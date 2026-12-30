@@ -211,6 +211,16 @@ Upstream reference: lymvista/deskdive @ `68349a8` (~208K LOC, 303 files).
 
 ## 11. Performance (phase 11)
 
+### Recorded measurements (2026-12-30, target machine: Ryzen 7 9800X3D / RTX 5090 / 128GB DDR5)
+
+| Measurement | Value | Notes |
+|---|---|---|
+| Wayland-backend capture, 1920x1080 | min 39.9 / **median 42.2** / max 44.7 ms (20 samples) | X11-root fallback path on GNOME; sub-6 ms target needs the SHM/pixmap fast path + smaller captures — optimization follow-up |
+| Wave-1 X11-backend capture, 12864x5120 | median ~1.34 s | full-desktop RGBA8; area-dominated |
+| Basalt first-turn latency (Qwen4-35B-A3B Heretic, text-only) | ~15 s/turn at reasoning effort high | /v1/models default_effort=high; a lower effort setting would cut it |
+| Voice round-trip (mic -> echo STT -> Basalt -> echo TTS) | 2 utterances processed cleanly | live; real STT/TTS services pending install |
+| doctor device scan | 16 input / 42 output devices | live ALSA enumeration |
+
 | Target | Status |
 |---|---|
 | Emergency stop < 100 ms | impl: stop polls at ≤200 ms boundaries; mid-request cancel best-effort — measure after daemon integration |
