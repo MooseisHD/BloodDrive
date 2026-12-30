@@ -1,7 +1,7 @@
 # BloodDrive quickstart tutorial
 
 BloodDrive is a Linux desktop-control agent with a floating HUD, offline voice tools, a resident
- daemon, and an MCP server for OpenCode/Basalt/Claude Code. It is still a work in progress; use the
+daemon, and an MCP server for OpenCode/Basalt/Claude Code. It is still a work in progress; use the
 verification notes in [HANDOFF.md](HANDOFF.md) before treating it as production ready.
 
 ## 1. Install build requirements
@@ -125,7 +125,8 @@ Model downloads are never implicit; select and test a provider before routing wo
 - `systemctl --user status blooddrive.service` shows the resident daemon.
 - `journalctl --user -u blooddrive.service -b` shows daemon logs.
 
-The current 0.0.28 review has **529 passed, 0 failed, 6 refused** uncached tests; all six refusals
-are caused by the voice watcher compatibility errors. Native C/event, Xvfb, and installer checks
-pass. The final release build and installation are deferred until compiler, test, and lint gates
-pass. See [HANDOFF.md](HANDOFF.md) for the complete evidence and remaining hardware blockers.
+The latest 0.0.28 review attempt has **529 passed, 0 failed, 6 refused** uncached tests. The current
+blocker is the `WatchSpeechToText.transcribe` contract: the service declares seven parameters while
+two production call sites still pass six. Native C/event, Xvfb, and installer checks pass. The final
+release build and installation are deferred until compiler, test, and lint gates pass. See
+[HANDOFF.md](HANDOFF.md) for the complete evidence and remaining hardware blockers.

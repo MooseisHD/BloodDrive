@@ -2,8 +2,9 @@
 
 Current integration handoff: 2026-12-30, Blood 0.0.28 migration and native controller progress; see
 [TUTORIAL.md](TUTORIAL.md) for the quickstart and [README.md](README.md) for build/release commands.
-The previous code milestones `56c46f1` and `617e1a7` were committed locally; this documentation
-handoff is committed with the current progress.
+GitHub milestone `b5a697c` (`Migrate BloodDrive to Blood 0.0.28 and add quickstart`) was pushed to
+`origin/main`; follow-up verification edits are being committed separately. The previous code
+milestones `56c46f1` and `617e1a7` were committed locally before that push.
 
 ## Blood 0.0.28 migration — in progress
 
@@ -18,11 +19,13 @@ handoff is committed with the current progress.
   The root HTTP provider now provides `tls.Unaudited`; a live HTTPS handshake/request still
   needs verification before claiming HTTPS compatibility.
 - The 0.0.28 compiler had passed at an earlier checkpoint, but the latest review is blocked by
-  `voice.blood` watcher compatibility diagnostics. The latest uncached attempt has **529 passed,
-  0 failed, 6 refused**; every refusal is caused by those voice watcher errors. Native C/event,
-  Xvfb, and installer checks pass. Release build and installation remain deferred until the full
-  compiler, test, and lint gates pass. The **524/524** result below is the last fully verified
-  0.0.26 integrated run, not a claim that the 0.0.28 migration has passed.
+  `voice.blood` watcher compatibility diagnostics: `WatchSpeechToText.transcribe` declares seven
+  parameters while `poll_watch_emergency_stop` and `LocalWatchSpeechToText` still call it with six.
+  The latest uncached attempt has **529 passed, 0 failed, 6 refused**; every refusal is caused by
+  those voice watcher errors. Native C/event, Xvfb, and installer checks pass. Release build and
+  installation remain deferred until the full compiler, test, and lint gates pass. The **524/524**
+  result below is the last fully verified 0.0.26 integrated run, not a claim that the 0.0.28
+  migration has passed.
 
 **BloodDrive is not production ready.** The last fully verified 0.0.26 workspace passed
 `blood check --all-errors`, **524/524** uncached tests, a release build, and `blood lint` with

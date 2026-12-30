@@ -2278,6 +2278,7 @@ pub fn poll_emergency_stop_on(
 }
 
 priv fn poll_watch_emergency_stop(
+    cancel: std.tasks.CancelSource,
     requested_input: Option<str>,
     request: WatchSpeechRequest,
     max_frames: u64,
@@ -2292,6 +2293,7 @@ priv fn poll_watch_emergency_stop(
     let t = WatchSpeechToText.transcribe(
         join_audio_frames(frames),
         .None,
+        cancel,
         request.opts,
         request.endpoint,
         request.model,
@@ -2475,6 +2477,7 @@ pub layer LocalWatchSpeechToText: WatchSpeechToText needs { std.sys.Process, std
             WatchSpeechRequest { opts: opts.clone(), endpoint: endpoint.clone(), model: model.clone(), engine: engine.clone() },
             frame,
             lang,
+            cancel,
         )?
     }
 }
@@ -2496,7 +2499,7 @@ priv fn watch_stop(
     defer std.sync.Shared.release_mutex<PlaybackGate>(move gate)
     let cycles: u64 = 0
     while cycles < max_cycles && !std.tasks.CancelSource.is_cancelled(cancel) && !std.tasks.scope_cancelled() {
-        let stopped = poll_watch_emergency_stop(requested_input, request, 5) catch { e => { let _ = dbg(e); false } }
+        let stopped = poll_watch_emergency_stop(cancel, requested_input, request, 5) catch { e => { let _ = dbg(e); false } }
         if stopped {
             // Set the gate before signalling the device so a persistent playback
             // call cannot pass its cancellation check after the request arrives.
