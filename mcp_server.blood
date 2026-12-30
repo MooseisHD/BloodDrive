@@ -139,6 +139,17 @@ priv fn display_for(cfg: blooddrive.config.AppConfig, monitors: Vec<blooddrive.d
     }
 }
 
+/// Resolves the monitor named by an observation request. Unknown IDs use the
+/// same primary/first fallback as capture_bounds instead of being mislabeled.
+priv fn observation_display(cfg: blooddrive.config.AppConfig, monitors: Vec<blooddrive.desktop.MonitorInfo>, requested: Option<str>) -> str {
+    if requested is .Some(want) {
+        for i in 0..monitors.len() {
+            if monitors[i].id == want { return want.clone() }
+        }
+    }
+    display_for(cfg, monitors)
+}
+
 /// Looks up one member of a JSON object by key (`.None` when the document is
 /// not an object or the key is absent). Production paths decode into typed
 /// arg/result structs; this helper serves the tests that inspect encoded
@@ -765,11 +776,11 @@ pub fn observe_desktop(args: ObserveArgs, cfg: blooddrive.config.AppConfig, mut 
     let monitors = blooddrive.desktop.Backend.monitors() catch { e => fail McpError.Backend { detail: desktop_detail(e) } }
     let monitor_id: Option<str> = match args.monitor_id { .Some(m) => .Some(m.clone()), .None => cfg.control.monitor_id.clone() }
     let max_size: Option<(u32, u32)> = match args.max_size { .Some(n) => .Some((n, n)), .None => .None }
-    let req = blooddrive.desktop.CaptureRequest { monitor_id: monitor_id, max_size: max_size, full_desktop: args.full_desktop ?? false }
+    let req = blooddrive.desktop.CaptureRequest { monitor_id: monitor_id.clone(), max_size: max_size, full_desktop: args.full_desktop ?? false }
     let bounds = blooddrive.desktop.capture_bounds(req, monitors)
     let frame = blooddrive.desktop.Backend.capture(bounds) catch { e => fail McpError.Backend { detail: desktop_detail(e) } }
     let window = blooddrive.desktop.Backend.foreground_window() catch { e => fail McpError.Backend { detail: desktop_detail(e) } }
-    let display = display_for(cfg, monitors)
+    let display = observation_display(cfg, monitors, monitor_id)
     let masked = blooddrive.policy.apply_capture_policy(cfg, frame, bounds, .Some(display.clone()), window)
     let observed = match args.roi {
         .Some(roi) => crop_frame(masked, roi),

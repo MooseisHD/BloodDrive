@@ -41,6 +41,17 @@ test "parse_mouse_button maps the wire names" {
     assert parse_mouse_button("") == .None
 }
 
+test "observation display honors requested monitor and fallback" {
+    let cfg = blooddrive.config.default_config()
+    let bounds = blooddrive.desktop.default_headless_rect()
+    let monitors = Vec.new<blooddrive.desktop.MonitorInfo>()
+    monitors.push(blooddrive.desktop.MonitorInfo { id: "DP-4", bounds: bounds, scale_factor: 1.0, primary: true })
+    monitors.push(blooddrive.desktop.MonitorInfo { id: "HDMI-3", bounds: bounds, scale_factor: 1.0, primary: false })
+    assert observation_display(cfg, monitors, .Some("HDMI-3")) == "HDMI-3"
+    assert observation_display(cfg, monitors, .Some("missing")) == "DP-4"
+    assert observation_display(cfg, monitors, .None) == "DP-4"
+}
+
 test "tool catalog preserves all six upstream tools and extensions" {
     let tools = tool_catalog()?
     assert tools.len() == 14
