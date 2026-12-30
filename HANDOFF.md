@@ -1,16 +1,17 @@
 # BloodDrive handoff: current state and next work
 
-Current integration handoff: 2026-12-30, code milestone `de09fbc` (not pushed); this documentation handoff is committed separately.
+Current integration handoff: 2026-12-30, code milestone `b659647` (not pushed); this documentation handoff is committed separately.
 
 **BloodDrive is not production ready.** The current workspace passes `blood check --all-errors`,
 **450/450** uncached tests, and a release build. The targeted acceptance/platform run passes
 **52/52 harness cases**, but its baseline explicitly contains two failures and five hardware-pending
 workflows. `blood lint` passes with **0 findings** under the documented allowances in `blood-lint.json`.
 
-The final rebuilt self-check returned `capture_ok:false` after three attempts while GNOME
-`GetActive` was restored to `true` after the check. The 36-byte portal restore token remains mode `0600` and was preserved.
-GNOME region capture, application-level editor input, physical audio, Windows/macOS native
-backends, and the remaining hardware acceptance workflows are not verified.
+The latest self-check before the input fix returned `capture_ok:false` after three attempts.
+The 36-byte portal restore token remains mode `0600` and was preserved. GNOME was left unlocked
+at the user's request after the acceptance runs. DP-4 pointer movement and AT-SPI editor-buffer
+text insertion are verified; on-disk editor save, GNOME region capture, physical audio,
+Windows/macOS native backends, and the remaining hardware workflows are not verified.
 
 ## CHUNK 26 packaging delivered (historical `7dd0be3` review)
 
@@ -48,7 +49,7 @@ blanket acceptance evidence for later workspace edits.
 
 ## Verification results
 
-### Current integrated run — commit `de09fbc`
+### Current integrated run — commit `b659647`
 
 - `blood check --all-errors --db /tmp/opencode/dd-lead-026.db`: **PASS**.
 - `BLOOD_NO_VERDICT_CACHE=1 blood test --db /tmp/opencode/dd-lead-026.db`: **450/450 PASS**.
@@ -57,9 +58,18 @@ blanket acceptance evidence for later workspace edits.
   The report contains 28 scripted Pass results, two explicit Fail results (29-30), and five
   Pending-Hardware results (31-35).
 - `blood lint --db /tmp/opencode/dd-lead-026.db`: **PASS** (`ok: 0 lint findings`) under the documented allowances.
-- `./blooddrive --json self-check` after rebuilding: backend `wayland`, `capture_ok:false`, three
-  failed capture attempts, `input_injection:true`, `physical_input_monitoring:false`.
-- GNOME `GetActive` was restored to `true` after the check; the 36-byte portal token remained mode `0600`.
+- Latest self-check before the input fix: backend `wayland`, `capture_ok:false`, three failed
+  capture attempts, `input_injection:true`, `physical_input_monitoring:false`.
+- GNOME was left unlocked at the user's request; the 36-byte portal token remained mode `0600`.
+
+### Editor input acceptance
+
+- `XWarpPointer` replaced the non-moving XTEST motion path in the X11 backend and Wayland fallback.
+- With temporary `monitor_id = "DP-4"`, normalized `(0.2704,0.2604)` moved the pointer to
+  `(5500,899)` inside the temporary editor.
+- Wayland `type_text` used AT-SPI `EditableText.InsertText` and inserted
+  `BloodDrive X11 acceptance` into the editor buffer. The buffer was read back successfully.
+- The editor's on-disk save was **not** verified: the keyboard save shortcut was ignored.
 
 ### Lint policy
 

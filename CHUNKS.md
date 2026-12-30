@@ -9,7 +9,7 @@ Updated 2026-12-30 by the integration lead. Status levels: 0 missing, 1 designed
 | 03 | Privacy and local confirmation | 4 | Genuine local console approval wired; hardware dialog verification pending | Confirmation and privacy regressions pass |
 | 04 | Configuration and data preservation | 4 | Unknown-key warning and live CLI round-trip remain | 7 config tests plus full suite pass |
 | 05 | GNOME Wayland screen capture | 5 | Native portal descriptor fix works in one historical live run; reconnect and current region acceptance remain | Real 3-stream frames consumed; full-desktop PNGs 7680x2560, non-black and changing; final self-check capture remains blocked by the active lock screen |
-| 06 | Multi-monitor and input control | 4 | Fractional XTEST coordinate mapping implemented and pointer placement verified on DP-4; application-level click/type acceptance remains blocked by editor focus | Two physical monitors verified; third-monitor coverage remains synthetic |
+| 06 | Multi-monitor and input control | 5 | XWarpPointer fixes pointer motion; DP-4 normalized click and AT-SPI text insertion verified in a temporary editor. Other monitors, native Wayland focus, and on-disk save remain pending | Current xrandr reports DP-3/DP-4/DP-5; DP-4 pointer reached (5500,899) and the editor buffer contained `BloodDrive X11 acceptance` |
 | 07 | Window intelligence and semantic control | 4 | Native AT-SPI tree/focus implemented; OCR, aliases and semantic discovery integration remain | AT-SPI parser/tests pass; live semantic acceptance pending |
 | 08 | Action execution and verification | 4 | Bounded workflows, lineage, receipts and post-action verification implemented; full editor-task acceptance remains | 450 project tests pass; Basalt plan smoke test passes |
 | 09 | Screenshot and vision optimization | 4 | vision_max_edge is applied in outgoing model requests; production latency/coordinate acceptance remains | Model resize tests pass |
@@ -50,7 +50,7 @@ Updated 2026-12-30 by the integration lead. Status levels: 0 missing, 1 designed
 - Live `self-check` (before the region refactor): three portal streams consumed 8,294,400 / 21,233,664 / 14,745,600 bytes; `capture: ok`.
 - Two real MCP `screen_capture` calls returned 7680x2560 PNGs with non-black content and different frame hashes.
 - Historical integrated verification at `77af487`: `blood check --all-errors` passes; uncached `blood test` passes 400/400; release build succeeds.
-- Current integrated verification at `de09fbc`: `blood check --all-errors` passes; uncached `blood test` passes **450/450**; release build succeeds. `blood lint` passes with **0 findings** under the documented allowances in `blood-lint.json`.
+- Current integrated verification at `b659647`: `blood check --all-errors` passes; uncached `blood test` passes **450/450**; release build succeeds. `blood lint` passes with **0 findings** under the documented allowances in `blood-lint.json`.
 - Targeted `acceptance_tests.blood` + `desktop_platform_tests.blood`: **52/52 harness cases pass**. This includes the expected explicit `FAIL` results for workflows 29-30 and five `PENDING-HARDWARE` results for workflows 31-35; it is not a claim that all user workflows passed.
 - Native X11/XWayland HUD window was observed during a real Basalt plan and hidden on exit.
 - OpenCode 2.7.0 shows both `blooddrive` and `rea` connected; `move_cursor` and `screen_capture` were called through OpenCode.
@@ -59,5 +59,6 @@ Updated 2026-12-30 by the integration lead. Status levels: 0 missing, 1 designed
 - Explicit X11 recording captured one frame and produced a valid MP4 (`ffprobe` duration 0.5 s); raw paths now work across CLI processes.
 - Isolated install/uninstall and real systemd user start/status/stop all passed; configuration and voice models were preserved.
 - X11 capture benchmark: 20 samples, median 788.4 ms, mean 790.8 ms. Daemon idle measured 0% CPU and 8.8 MiB RSS; SIGKILL restart and graceful stop passed.
-- Final `blooddrive --json self-check` after rebuilding at `de09fbc`: backend `wayland`, `capture_ok:false`, three capture attempts failed, `input_injection:true`, `physical_input_monitoring:false`. GNOME `GetActive` was restored to `true` after the check; the 36-byte portal restore token remained mode `0600`.
+- Latest self-check before the input fix: backend `wayland`, `capture_ok:false`, three capture attempts failed, `input_injection:true`, `physical_input_monitoring:false`. The 36-byte portal restore token remained mode `0600`; GNOME was left unlocked at the user's request after acceptance testing.
+- Input acceptance at `b659647`: `XWarpPointer` moved the DP-4 pointer to `(5500,899)` for normalized `(0.2704,0.2604)`; AT-SPI `EditableText.InsertText` inserted `BloodDrive X11 acceptance` into the temporary editor buffer. The editor's on-disk save was not verified because the keyboard save shortcut was ignored.
 - Current GNOME portal inhibition remains a hardware blocker; region-origin capture and per-monitor input are not claimed live-verified. Fractional XTEST mapping was verified by pointer placement on DP-4, but editor text acceptance remains unverified.

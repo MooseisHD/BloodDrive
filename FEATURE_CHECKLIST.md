@@ -8,7 +8,7 @@ BloodDrive is an **in-progress** port of [lymvista/DeskDive](https://github.com/
 `hardware verified` require the named evidence; `production ready` requires all acceptance gates.
 No subsystem is currently production ready.
 
-The current integrated run for commit `de09fbc` passed `blood check --all-errors`, passed **450/450**
+The current integrated run for commit `b659647` passed `blood check --all-errors`, passed **450/450**
 uncached project tests, and completed a release build. Targeted acceptance/platform tests passed
 **52/52 harness cases**, including expected explicit failures and hardware-pending results. `blood
 lint` passes with **0 findings** under the documented allowances in `blood-lint.json` (`sleep_in_test`,
@@ -76,8 +76,10 @@ evidence only. Packaging shell and installer checks are recorded in [HANDOFF.md]
 - Independent clicks, movement, dragging, scrolling, and typing still need acceptance on every
   scaled or rotated monitor.
 - Portal denial, closure, stale restore tokens, and reconnection need failure-path testing.
-- The rebuilt final self-check at `de09fbc` reported `capture_ok:false` after three attempts while
-  GNOME `GetActive` was restored to `true` after the check; the 36-byte mode-`0600` restore token was preserved.
+- The latest self-check before the input fix reported `capture_ok:false` after three attempts;
+  the 36-byte mode-`0600` restore token was preserved. GNOME was left unlocked at the user's request.
+- DP-4 pointer and AT-SPI editor-buffer acceptance passed at `b659647`; native Wayland focus,
+  other monitors, and the editor's on-disk save remain unverified.
 
 ## Installation and release packaging
 
@@ -100,18 +102,18 @@ below still require current integrated and target-hardware acceptance.
 
 These are release gates, not claims that the current workspace has passed them:
 
-- [x] `blood check --all-errors` passes on commit `de09fbc`.
+- [x] `blood check --all-errors` passes on commit `b659647`.
 - [x] Uncached `blood test` passes **450/450**, including pointer-following takeover and config-preservation regressions.
 - [x] `blood lint` passes with **0 findings** under the documented allowances in `blood-lint.json`.
-- [x] The integration lead builds the binary successfully with `--release` on commit `de09fbc`.
-- [ ] `blooddrive self-check` and `blooddrive doctor` pass on the target desktop — final self-check capture is blocked by the active GNOME lock screen.
+- [x] The integration lead builds the binary successfully with `--release` on commit `b659647`.
+- [ ] `blooddrive self-check` and `blooddrive doctor` pass on the target desktop — the latest capture attempt remains blocked by portal availability.
 - [ ] GNOME portal capture, reconnect, inhibition cleanup, and every monitor region pass hardware tests.
 - [ ] Real STT/TTS, spoken interruption, local confirmation, and config preservation pass acceptance.
 - [ ] Release packaging, installer/uninstall behavior, and third-party notices are reviewed.
 
 ## Current integration handoff
 
-- Current integrated code is committed locally as `de09fbc`; nothing has been pushed.
+- Current integrated code is committed locally as `b659647`; nothing has been pushed.
 - Control, cancellation, permissions, configuration, voice, daemon, MCP, and OpenCode workstreams
   have integrated changes; the hardware gates below remain open. Lint passes with the documented allowances.
 - EchoSTT/EchoTTS are test stand-ins, not real speech recognition or synthesis.

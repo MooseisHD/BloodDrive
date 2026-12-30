@@ -20,7 +20,7 @@ hardware verification, and hardware verification is not production readiness.
 
 ## Verification evidence ledger
 
-The current integrated run for commit `de09fbc` reports:
+The current integrated run for commit `b659647` reports:
 
 - `blood check --all-errors` passed;
 - uncached `blood test` passed **450/450** project tests;
@@ -40,10 +40,13 @@ Additional named integration/hardware evidence from the verification log:
   `screen_capture` were called through OpenCode;
 - real Piper synthesis and faster-whisper transcription completed the offline voice round trip
   `Hello Blood Drive`;
-- scripted first-run and retained `blooddrive ui` consoles accepted `q` and exited successfully.
+- scripted first-run and retained `blooddrive ui` consoles accepted `q` and exited successfully;
+- at `b659647`, a temporary DP-4 editor received a normalized click at physical pointer `(5500,899)`
+  and AT-SPI text insertion of `BloodDrive X11 acceptance`; the on-disk save remains unverified.
 
-The final rebuilt self-check at `de09fbc` returned `capture_ok:false` after three attempts while
-GNOME `GetActive` was restored to `true` after the check; the 36-byte mode-`0600` portal token was preserved. GNOME portal
+The latest self-check before the input fix returned `capture_ok:false` after three attempts;
+the 36-byte mode-`0600` portal token was preserved. GNOME was left unlocked at the user's request
+after acceptance testing. GNOME portal
 inhibition, current region-origin capture, and per-monitor input remain pending. No production-ready
 claim is made from the tests or smoke tests above.
 
@@ -55,7 +58,7 @@ claim is made from the tests or smoke tests above.
 | Fake desktop backend | `desktop_fake.blood` | Implemented; historical unit and Fake-backend integration coverage | Keep pointer-following and takeover regressions in the current suite |
 | GNOME ScreenCast portal capture | `desktop_wayland.blood`, `blooddrive_portal.c` | Implemented; historical unit tests and one pre-region-refactor live run consumed three streams | Reconnect, denial/closure recovery, inhibition cleanup, and current region capture need hardware verification |
 | Region-origin capture and cropping | `desktop_wayland.blood`, `blooddrive_portal.c` | **Implemented; not live-verified** | Verify full desktop and every monitor region after the refactor, including negative origins and gaps |
-| Portal RemoteDesktop input | `desktop_wayland.blood`, `blooddrive_portal.c` | Implemented Notify keyboard/pointer/axis paths | Independent click, move, drag, scroll, and type acceptance on every monitor |
+| Portal RemoteDesktop input | `desktop_wayland.blood`, `blooddrive_portal.c`, `blooddrive_wayland.c` | Notify paths plus XWarpPointer synchronization and AT-SPI EditableText insertion; DP-4 pointer and editor-buffer acceptance verified | Independent click, move, drag, scroll, native Wayland focus, and on-disk save acceptance on every monitor |
 | GNOME session inhibition recovery | `blooddrive_portal.c` | Implemented process-exit `Close` cleanup | GNOME inhibits new RemoteDesktop sessions while earlier sessions remain live; repeated-session and restart behavior is unverified |
 | KWin ScreenShot2 capture | `desktop_wayland.blood` | Implemented seam/fallback; portal path is used on GNOME | KWin-specific live capture remains unverified |
 | Wayland monitor enumeration | `desktop_wayland.blood` | Implemented; enumeration was reported live | Multi-monitor acceptance remains pending |
