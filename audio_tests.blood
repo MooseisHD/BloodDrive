@@ -187,6 +187,31 @@ test "format validation accepts pcm widths and refuses the rest" {
     assert odd_bits == "format"
 }
 
+test "device ids are validated and explicit unsupported routes fail honestly" {
+    assert validate_device_id("  hw:1,0  ")? == "hw:1,0"
+    assert validate_device_id("default")? == "default"
+    let empty = try {
+        let _ = validate_device_id("   ")?
+        "accepted"
+    } catch {
+        AudioError.Device { .. } => "rejected",
+        e => std.text.show(e),
+    }
+    assert empty == "rejected"
+    provide { Silent } {
+        let frame = Audio.capture_device_ms(default_audio_format(), 20, "default")?
+        assert frame.samples.len() == 320
+        let unsupported = try {
+            let _ = Audio.capture_device_ms(default_audio_format(), 20, "hw:1,0")?
+            "accepted"
+        } catch {
+            AudioError.Unavailable { .. } => "unsupported",
+            e => std.text.show(e),
+        }
+        assert unsupported == "unsupported"
+    }
+}
+
 test "live layer degrades gracefully over the test process layer" {
     provide { Live, std.sys.Process.Test } {
         // Process.Test returns empty stdout: no devices, no default input.
@@ -237,6 +262,19 @@ test "cancellable live reports unavailable native devices honestly" {
     }
 }
 
+test "default selection clears explicit cancellable routes" {
+    let control = new_audio_control()
+    defer std.sync.Shared.release_mutex<AudioControl>(move control)
+    provide { CancellableLive(std.sync.Shared.share(control)), std.sys.Process.Test } {
+        Audio.select_input("hw:1,0")?
+        Audio.select_output("hw:2,0")?
+        Audio.use_default_input()?
+        Audio.use_default_output()?
+    }
+    assert audio_input_device(control) == "default"
+    assert audio_output_device(control) == "default"
+}
+
 test "cancellable live control advances the operation epoch" {
     let control = new_audio_control()
     defer std.sync.Shared.release_mutex<AudioControl>(move control)
@@ -244,8 +282,12 @@ test "cancellable live control advances the operation epoch" {
     audio_set_capture_pid(control, 41)
     audio_set_playback_pid(control, 42)
     provide { CancellableLive(std.sync.Shared.share(control)), std.sys.Process.Test } {
+        Audio.select_input("hw:1,0")?
+        Audio.select_output("hw:2,0")?
         Audio.cancel()?
     }
+    assert audio_input_device(control) == "hw:1,0"
+    assert audio_output_device(control) == "hw:2,0"
     assert audio_epoch(control) == before + 1
     assert audio_cancelled(control, before)
     // A new operation uses the new epoch and is therefore not stuck cancelled.

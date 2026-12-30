@@ -11,12 +11,25 @@
 /// `NullHud` remains the stateless test/headless layer.
 namespace blooddrive.overlay
 
-/// Native X11/XWayland presentation for retained HUD RGBA frames. The window
-/// is override-redirect and click-through; native wl_surface support is a
-/// separate Wayland integration task.
+/// Native X11/XWayland presentation for retained HUD RGBA frames. Both windows
+/// are override-redirect and click-through; native wl_surface support remains a
+/// separate Wayland integration task.  The C shim also retains the small native
+/// chrome needed for lifecycle, context, confirmation and Guide-canvas updates.
 shareable extern service HudSys {
     fn blooddrive_hud_show(x: i32, y: i32, width: u32, height: u32, pixels: [u8]) -> i64 = "blooddrive_hud_show";
     fn blooddrive_hud_hide() -> i64 = "blooddrive_hud_hide";
+    fn blooddrive_hud_show_canvas(x: i32, y: i32, width: u32, height: u32, pixels: [u8]) -> i64 = "blooddrive_hud_show_canvas";
+    fn blooddrive_hud_hide_canvas() -> i64 = "blooddrive_hud_hide_canvas";
+    fn blooddrive_hud_set_state(state: u32) -> i64 = "blooddrive_hud_set_state";
+    fn blooddrive_hud_set_status(status: Option<std.ffi.CStr>) -> i64 = "blooddrive_hud_set_status";
+    fn blooddrive_hud_set_context(model: Option<std.ffi.CStr>, task: Option<std.ffi.CStr>) -> i64 = "blooddrive_hud_set_context";
+    fn blooddrive_hud_set_confirmation(prompt: Option<std.ffi.CStr>) -> i64 = "blooddrive_hud_set_confirmation";
+    fn blooddrive_hud_confirmation_pending() -> i64 = "blooddrive_hud_confirmation_pending";
+    fn blooddrive_hud_set_annotations_shared(shared: i32) -> i64 = "blooddrive_hud_set_annotations_shared";
+    fn blooddrive_hud_annotations_shared() -> i64 = "blooddrive_hud_annotations_shared";
+    /// 1 = excluded by an actual X11 root-capture probe, 0 = present in the
+    /// probe, -1 = unknown (including Wayland/XWayland and translucent frames).
+    fn blooddrive_hud_capture_exclusion() -> i32 = "blooddrive_hud_capture_exclusion";
 }
 
 // --- Anchors, styles, skins ---
@@ -120,21 +133,41 @@ pub fn default_hud_options() -> HudOptions {
     }
 }
 
-/// Presentation flags the native layer honours.
+/// Presentation flags requested from the native layer.
 @derive(Copy, std.Eq, std.Show)
 pub struct HudFlags {
-    /// When true the HUD ignores pointer events (annotations only, the
-    /// desktop stays fully interactive beneath it).
+    /// The X11/XWayland fallback is click-through; a future native surface may
+    /// opt into controls instead.
     click_through: bool,
-    /// When true the HUD window is marked skip-capture so screenshots and
-    /// observations exclude it automatically (the Rust capture-exclusion
-    /// strategy).
+    /// Request compositor skip-pager/skip-taskbar hints.  This is not, by
+    /// itself, proof that screenshots or recordings exclude the window.
     exclude_from_capture: bool,
 }
 
-/// The default flags: HUD receives clicks, but never appears in captures.
+/// The native fallback is click-through and requests capture-exclusion hints.
+/// Actual exclusion is probed separately and may be unknown.
 pub fn default_hud_flags() -> HudFlags {
-    HudFlags { click_through: false, exclude_from_capture: true }
+    HudFlags { click_through: true, exclude_from_capture: true }
+}
+
+/// The result of an actual capture probe, not a window-manager hint.
+@derive(Copy, std.Eq, std.Show)
+pub enum CaptureExclusion {
+    Included,
+    Excluded,
+    Unknown,
+}
+
+/// Converts the native probe's tri-state result without inventing a guarantee.
+pub fn capture_exclusion_from_code(code: i32) -> CaptureExclusion {
+    if code > 0 { .Excluded } else if code == 0 { .Included } else { .Unknown }
+}
+
+/// Shared annotations are allowed only when both requested and verified.  A
+/// local Guide canvas is still rendered when sharing is unavailable; callers
+/// must not describe that local canvas as capture-excluded or shared.
+pub fn hud_shared_annotations_allowed(requested: bool, actual: CaptureExclusion) -> bool {
+    requested && actual == .Excluded
 }
 
 // --- Placement math ---
@@ -485,8 +518,9 @@ pub fn plan_preview_from_actions_at(
 
 // --- HUD state machine ---
 
-/// The HUD lifecycle states (phase 8: Idle/Listening/Thinking/Speaking/
-/// Executing/Paused on top of the wave-2 surface states).
+/// The HUD lifecycle states.  `Executing` is retained for the original
+/// action-phase API; `Working` is the explicit task/action-phase state and
+/// `Stopped` is a persistent terminal state rather than another name for Idle.
 @derive(Copy, std.Eq, std.Show)
 pub enum HudState {
     Idle,
@@ -495,11 +529,13 @@ pub enum HudState {
     Speaking,
     Executing,
     Paused,
+    Working,
+    Stopped,
 }
 
 /// Every state, for reachability tests.
-priv fn hud_states_all() -> [HudState; 6] {
-    [.Idle, .Listening, .Thinking, .Speaking, .Executing, .Paused]
+priv fn hud_states_all() -> [HudState; 8] {
+    [.Idle, .Listening, .Thinking, .Speaking, .Executing, .Paused, .Working, .Stopped]
 }
 
 /// The events that drive the machine (mic, model, action, TTS and user).
@@ -509,21 +545,25 @@ pub enum HudEvent {
     ModelRequest,
     ModelResponse,
     ActionApplied,
+    WorkStarted,
+    WorkDone,
     TtsStart,
     TtsDone,
     UserPause,
     UserResume,
+    Stop,
     Error,
 }
 
-/// The pure HUD state machine (mirrors the Rust `PillState` transitions):
-/// mic open listens, a model request thinks, the response executes, TTS
-/// speaks, the user pause freezes everything (and errors pause too), and
-/// resume returns to Idle. Unhandled events hold the current state.
+/// The pure HUD state machine.  A model request thinks, a response enters the
+/// action phase, work can be reported explicitly, TTS speaks, and stop is a
+/// persistent terminal state.  Pause freezes lifecycle events; resume returns
+/// to Idle only from Paused.  Unhandled events hold the current state.
 pub fn next_state(current: HudState, event: HudEvent) -> HudState {
     match event {
         .UserPause => .Paused,
         .Error => .Paused,
+        .Stop => .Stopped,
         .UserResume => match current {
             .Paused => .Idle,
             _ => current,
@@ -533,17 +573,23 @@ pub fn next_state(current: HudState, event: HudEvent) -> HudState {
             _ => current,
         },
         .ModelRequest => match current {
-            .Listening => .Thinking,
+            .Idle | .Listening => .Thinking,
             _ => current,
         },
         .ModelResponse => match current {
             .Thinking => .Executing,
             _ => current,
         },
+        .WorkStarted => match current {
+            .Thinking | .Executing | .Listening => .Working,
+            _ => current,
+        },
+        .WorkDone => match current {
+            .Working => .Listening,
+            _ => current,
+        },
         .TtsStart => match current {
-            .Listening => .Speaking,
-            .Thinking => .Speaking,
-            .Executing => .Speaking,
+            .Listening | .Thinking | .Executing | .Working => .Speaking,
             _ => current,
         },
         .TtsDone => match current {
@@ -552,13 +598,42 @@ pub fn next_state(current: HudState, event: HudEvent) -> HudState {
         },
         .ActionApplied => match current {
             .Executing => .Executing,
+            .Working => .Working,
             _ => current,
         },
     }
 }
 
+/// Maps the console's stable status vocabulary onto the native HUD state.
+/// Unknown text deliberately falls back to Idle rather than inventing work.
+pub fn hud_state_from_status(status: str) -> HudState {
+    match std.text.ascii_lower_str(status.trim()) {
+        "listening" => .Listening,
+        "thinking" => .Thinking,
+        "speaking" => .Speaking,
+        "running" | "executing" | "working" => .Working,
+        "paused" => .Paused,
+        "stopped" | "terminated" => .Stopped,
+        _ => .Idle,
+    }
+}
+
+/// Stable native ABI value for `HudState` (keep in sync with the C shim).
+pub fn hud_state_code(state: HudState) -> u32 {
+    match state {
+        .Idle => 0,
+        .Listening => 1,
+        .Thinking => 2,
+        .Speaking => 3,
+        .Executing => 4,
+        .Paused => 5,
+        .Working => 6,
+        .Stopped => 7,
+    }
+}
+
 /// Pause/resume/stop button actions as pure state transitions: pause
-/// freezes, resume wakes from a pause, stop ends the surface back to Idle.
+/// freezes, resume wakes from a pause, and stop latches the stopped state.
 priv fn hud_button_next(current: HudState, button: HudButton) -> HudState {
     match button {
         .Pause => .Paused,
@@ -566,7 +641,7 @@ priv fn hud_button_next(current: HudState, button: HudButton) -> HudState {
             .Paused => .Idle,
             _ => current,
         },
-        .Stop => .Idle,
+        .Stop => .Stopped,
     }
 }
 
@@ -612,39 +687,59 @@ priv fn default_shortcuts() -> Vec<(str, HudShortcutAction)> {
 // --- Live content ---
 
 /// The extendable HUD content: live transcript (partial + final), the mic
-/// indicator level and the current status text. The native layer renders
-/// these into the pill/panel; tests build and diff them purely.
+/// indicator level, current status, active model/task and a local confirmation
+/// request.  Confirmation text is presentation only; it never auto-approves an
+/// action.  The native layer renders these into the pill/panel.
 @derive(std.Eq, std.Show)
 pub struct HudContent {
     partial: str,
     final: str,
     mic_level: f64,
     status: str,
+    model: str,
+    task: str,
+    confirmation: Option<str>,
 }
 
-/// Empty content (status unset, mic silent).
+/// Empty content (status unset, mic silent, no context or confirmation).
 pub fn hud_content_new() -> HudContent {
-    HudContent { partial: "", final: "", mic_level: 0.0, status: "" }
+    HudContent { partial: "", final: "", mic_level: 0.0, status: "", model: "", task: "", confirmation: .None }
 }
 
 /// Replaces the partial (live) transcript line.
-priv fn set_partial(move content: HudContent, move text: str) -> HudContent {
+pub fn set_partial(move content: HudContent, move text: str) -> HudContent {
     HudContent { partial: text, ..content }
 }
 
 /// Replaces the finalized transcript line.
-priv fn set_final(move content: HudContent, move text: str) -> HudContent {
+pub fn set_final(move content: HudContent, move text: str) -> HudContent {
     HudContent { final: text, ..content }
 }
 
 /// Sets the mic indicator level (0.0 silent .. 1.0 clipping).
-priv fn set_mic_level(move content: HudContent, level: f64) -> HudContent {
+pub fn set_mic_level(move content: HudContent, level: f64) -> HudContent {
     HudContent { mic_level: level, ..content }
 }
 
 /// Sets the status text shown beside the state.
-priv fn set_status_text(move content: HudContent, move status: str) -> HudContent {
+pub fn set_status_text(move content: HudContent, move status: str) -> HudContent {
     HudContent { status: status, ..content }
+}
+
+/// Sets the active model name displayed by panel/native chrome.
+pub fn set_model_context(move content: HudContent, move model: str) -> HudContent {
+    HudContent { model: model, ..content }
+}
+
+/// Sets the active task description displayed by panel/native chrome.
+pub fn set_task_context(move content: HudContent, move task: str) -> HudContent {
+    HudContent { task: task, ..content }
+}
+
+/// Sets or clears a local confirmation request.  Clearing is explicit; no
+/// approval is inferred from a redraw or from closing the HUD.
+pub fn set_confirmation_text(move content: HudContent, move prompt: Option<str>) -> HudContent {
+    HudContent { confirmation: prompt, ..content }
 }
 
 // --- Pointer trails ---
@@ -744,33 +839,96 @@ pub layer NullHud: Hud {
     }
 }
 
+/// Converts owned HUD text to the arena-backed C string used by the shim.
+priv fn hud_cstr(text: str) -> std.ffi.CStr needs { std.mem.Arena } fails { OverlayError } {
+    std.ffi.CStr.from_str(text) catch {
+        _ => fail OverlayError.Unavailable { detail: "HUD text contains a NUL byte" }
+    }
+}
+
+priv fn hud_optional_cstr(move text: Option<str>) -> Option<std.ffi.CStr> needs { std.mem.Arena } fails { OverlayError } {
+    match text {
+        .Some(value) => .Some(hud_cstr(value)?),
+        .None => .None,
+    }
+}
+
+/// Pushes all native metadata together so a confirmation clear also redraws the
+/// underlying transcript instead of leaving a stale prompt on the window.
+priv fn sync_native_content(move content: HudContent) needs { HudSys, std.mem.Arena } fails { OverlayError } {
+    let status = hud_cstr(content.status)?
+    let model = hud_cstr(content.model)?
+    let task = hud_cstr(content.task)?
+    let confirmation = hud_optional_cstr(content.confirmation.clone())?
+    if HudSys.blooddrive_hud_set_status(.Some(status)) < 0 ||
+       HudSys.blooddrive_hud_set_context(.Some(model), .Some(task)) < 0 ||
+       HudSys.blooddrive_hud_set_confirmation(confirmation) < 0 {
+        fail OverlayError.Unavailable { detail: "cannot update native HUD content" }
+    }
+}
+
 /// X11/XWayland HUD presentation. The pure Hud service keeps headless tests
-/// independent of the host-provided extern service.
-pub layer NativeHud: Hud needs { HudSys } {
+/// independent of the host-provided extern service.  The native fallback keeps
+/// its click-through behavior and redraws state/content through the C shim.
+pub layer NativeHud: Hud needs { HudSys, std.mem.Arena } {
     fn show(opts: HudOptions) fails { OverlayError } {
         let recorder = hud_for_options(opts.clone())
         if !present_hud(recorder) {
             fail OverlayError.Unavailable { detail: "cannot present the HUD on X11/XWayland" }
         }
+        sync_native_content(recorder.content.clone())?
+        let exclusion = capture_exclusion_from_code(HudSys.blooddrive_hud_capture_exclusion())
+        let shared = hud_shared_annotations_allowed(opts.share_annotations, exclusion)
+        let _ = HudSys.blooddrive_hud_set_annotations_shared(if shared { 1 } else { 0 })
     }
-    fn hide() fails { OverlayError } { hide_hud() }
+    fn hide() fails { OverlayError } {
+        if HudSys.blooddrive_hud_hide() < 0 || HudSys.blooddrive_hud_hide_canvas() < 0 {
+            fail OverlayError.Unavailable { detail: "cannot hide the native HUD" }
+        }
+    }
     fn update(preview: PlanPreview, annotations: AnnotationLayer) fails { OverlayError } {
-        let _ = (preview.clone(), annotations.clone())
+        // Guide annotations are a real second click-through canvas.  An empty
+        // layer clears it; no claim is made that the canvas is capture-excluded
+        // unless the native probe above verified that fact.
+        if render_annotations(annotations, .Some(preview.clone())) is .Some(frame) {
+            let b = frame.bounds
+            if HudSys.blooddrive_hud_show_canvas(b.x, b.y, b.width, b.height, frame.pixels) <= 0 {
+                fail OverlayError.Unavailable { detail: "cannot present Guide annotations" }
+            }
+        } else {
+            let _ = HudSys.blooddrive_hud_hide_canvas()
+        }
     }
-    fn set_status(status: str) fails { OverlayError } { let _ = status }
-    fn set_content(content: HudContent) fails { OverlayError } { let _ = content }
-    fn set_state(state: HudState) fails { OverlayError } { let _ = state }
+    fn set_status(status: str) fails { OverlayError } {
+        let cstatus = hud_cstr(status)?
+        if HudSys.blooddrive_hud_set_status(.Some(cstatus)) < 0 {
+            fail OverlayError.Unavailable { detail: "cannot update native HUD status" }
+        }
+    }
+    fn set_content(content: HudContent) fails { OverlayError } { sync_native_content(content.clone())? }
+    fn set_state(state: HudState) fails { OverlayError } {
+        if HudSys.blooddrive_hud_set_state(hud_state_code(state)) < 0 {
+            fail OverlayError.Unavailable { detail: "cannot update native HUD state" }
+        }
+    }
 }
 
-/// The system tray seam (mirrors `tray::TrayHost`): the native layer owns
-/// the status-icon icon and menu; this service is the pure contract.
+/// The system tray/control contract (mirrors `tray::TrayHost`).  This file
+/// provides the contract and a headless implementation, not a claim that a
+/// native StatusNotifierItem or tray menu exists on the current desktop.
 pub service TrayService {
-    /// Updates the tooltip text.
+    /// Updates the tooltip text when a tray host is available.
     fn set_tooltip(text: str) fails { TrayError };
-    /// Shows or hides the tray icon.
+    /// Shows or hides the tray icon when a tray host is available.
     fn set_visible(visible: bool) fails { TrayError };
     /// Reports the tray icon was activated (left-click seam).
     fn activate() -> bool fails { TrayError };
+    /// Requests pause at the session boundary; no immediate mutation is implied.
+    fn pause() fails { TrayError };
+    /// Requests resume at the session boundary; no immediate mutation is implied.
+    fn resume() fails { TrayError };
+    /// Requests stop at the session boundary; no immediate mutation is implied.
+    fn stop() fails { TrayError };
 }
 
 /// Tray failures: no tray host on this desktop (headless, minimal WM).
@@ -779,8 +937,8 @@ pub enum TrayError {
     Unavailable { detail: str },
 }
 
-/// The headless tray: always available, never visible, never activated
-/// (mirrors the Rust `NoopTrayHost`).
+/// The headless tray: presentation calls are discarded and control requests
+/// fail explicitly because there is no native tray host to execute them.
 pub layer NullTray: TrayService {
     fn set_tooltip(text: str) fails { TrayError } {
         let _ = text
@@ -792,6 +950,18 @@ pub layer NullTray: TrayService {
 
     fn activate() -> bool fails { TrayError } {
         false
+    }
+
+    fn pause() fails { TrayError } {
+        fail TrayError.Unavailable { detail: "no native tray control host" }
+    }
+
+    fn resume() fails { TrayError } {
+        fail TrayError.Unavailable { detail: "no native tray control host" }
+    }
+
+    fn stop() fails { TrayError } {
+        fail TrayError.Unavailable { detail: "no native tray control host" }
     }
 }
 
@@ -864,24 +1034,59 @@ pub fn HudRecorder.update(
     r
 }
 
-/// Records a status set.
+/// Records a status set and keeps the rendered content in sync.
 pub fn HudRecorder.set_status(move r: HudRecorder, move status: str) -> HudRecorder {
-    r.status = status
+    r.status = status.clone()
+    r.content = set_status_text(r.content, status)
     r.calls.push("set_status")
     r
 }
 
-/// Records a content set.
+/// Records a content set.  An empty status preserves the explicitly retained
+/// status, which keeps the original set_status -> set_content composition safe.
 pub fn HudRecorder.set_content(move r: HudRecorder, move content: HudContent) -> HudRecorder {
-    r.content = content
+    let status = if content.status.trim().len() > 0 { content.status.clone() } else { r.status.clone() }
+    r.content = set_status_text(content, status.clone())
+    r.status = status
     r.calls.push("set_content")
     r
 }
 
-/// Records a state set.
+/// Records a state set and its phase label.
 pub fn HudRecorder.set_state(move r: HudRecorder, state: HudState) -> HudRecorder {
     r.state = state
+    let label = hud_state_text(state)
+    r.status = label.clone()
+    r.content = set_status_text(r.content, label)
     r.calls.push("set_state")
+    r
+}
+
+/// Records the active model without changing lifecycle state.
+pub fn HudRecorder.set_model(move r: HudRecorder, move model: str) -> HudRecorder {
+    r.content = set_model_context(r.content, model)
+    r.calls.push("set_model")
+    r
+}
+
+/// Records the active task without changing lifecycle state.
+pub fn HudRecorder.set_task(move r: HudRecorder, move task: str) -> HudRecorder {
+    r.content = set_task_context(r.content, task)
+    r.calls.push("set_task")
+    r
+}
+
+/// Records a local confirmation request; it is never an approval.
+pub fn HudRecorder.request_confirmation(move r: HudRecorder, move prompt: str) -> HudRecorder {
+    r.content = set_confirmation_text(r.content, .Some(prompt))
+    r.calls.push("confirm")
+    r
+}
+
+/// Clears the local confirmation request without approving the action.
+pub fn HudRecorder.clear_confirmation(move r: HudRecorder) -> HudRecorder {
+    r.content = set_confirmation_text(r.content, .None)
+    r.calls.push("confirm_clear")
     r
 }
 
@@ -1076,7 +1281,8 @@ fn draw_orb(mut pixels: Vec<u8>, width: u32, height: u32, x: i32, y: i32, color:
     }
 }
 
-/// Localized-independent lifecycle label used by the mock renderer.
+/// Localized-independent lifecycle label used by the mock renderer and the
+/// native fallback's fixed-font chrome.
 fn hud_state_text(state: HudState) -> str {
     match state {
         .Idle => "READY",
@@ -1085,6 +1291,8 @@ fn hud_state_text(state: HudState) -> str {
         .Speaking => "SPEAKING",
         .Executing => "EXECUTING",
         .Paused => "PAUSED",
+        .Working => "WORKING",
+        .Stopped => "STOPPED",
     }
 }
 
@@ -1102,27 +1310,49 @@ fn render_surface(
     let alpha = (skin_alpha(skin) * 255.0).to_u32()
     let background = (alpha << 24) | 0x00141518
     fill_local(mut pixels, width, height, 0, 0, width.to_i32(), height.to_i32(), background)
-    let rim = match state {
-        .Paused => 0xFFFFC148,
-        .Listening | .Speaking => 0xFF7DD3FC,
-        .Thinking | .Executing => 0xFFFF6B35,
-        _ => 0xFF74747B,
+    let confirmation = match content.confirmation.clone() {
+        .Some(prompt) => "CONFIRM: ${prompt}",
+        .None => "",
+    }
+    let rim = if confirmation.len() > 0 {
+        0xFFFFC148
+    } else {
+        match state {
+            .Paused => 0xFFFFC148,
+            .Listening | .Speaking => 0xFF7DD3FC,
+            .Thinking | .Executing | .Working => 0xFFFF6B35,
+            .Stopped => 0xFF9A9A9A,
+            _ => 0xFF74747B,
+        }
     }
     draw_local_rect(mut pixels, width, height, (0, 0), (width.to_i32() - 1, height.to_i32() - 1), rim)
-    let orb = if state == .Paused { 0xFFFFC148 } else if state == .Idle { 0xFFF4F1EA } else { rim }
+    let orb = if state == .Paused || confirmation.len() > 0 { 0xFFFFC148 } else if state == .Idle { 0xFFF4F1EA } else { rim }
     draw_orb(mut pixels, width, height, 14, height.to_i32() / 2, orb)
-    let status = if content.status.trim().len() > 0 { content.status.clone() } else { hud_state_text(state) }
-    draw_local_text(mut pixels, width, height, 28, 7, status, 0xFFF4F1EA)
+    let status = if confirmation.len() > 0 { confirmation.clone() } else if content.status.trim().len() > 0 { content.status.clone() } else { hud_state_text(state) }
+    draw_local_text(mut pixels, width, height, 28, 7, status, if confirmation.len() > 0 { 0xFFFFC148 } else { 0xFFF4F1EA })
     if height.to_i32() > 40 {
-        let transcript = if content.partial.trim().len() > 0 { content.partial.clone() } else { content.final.clone() }
-        draw_local_text(mut pixels, width, height, 28, 25, transcript, 0xFFC2BFB8)
+        if confirmation.len() > 0 {
+            draw_local_text(mut pixels, width, height, 28, 25, confirmation, 0xFFFFD094)
+        } else if content.model.trim().len() > 0 {
+            draw_local_text(mut pixels, width, height, 28, 25, "MODEL ${content.model}", 0xFFC2BFB8)
+        } else {
+            let transcript = if content.partial.trim().len() > 0 { content.partial.clone() } else { content.final.clone() }
+            draw_local_text(mut pixels, width, height, 28, 25, transcript, 0xFFC2BFB8)
+        }
     }
     if height.to_i32() > 70 {
+        if content.task.trim().len() > 0 {
+            draw_local_text(mut pixels, width, height, 28, 43, "TASK ${content.task}", 0xFFC2BFB8)
+        }
+        if confirmation.len() > 0 {
+            draw_local_text(mut pixels, width, height, 28, 61, confirmation, 0xFFFFD094)
+        }
         if preview is .Some(p) {
             let step: u64 = 0
+            let preview_y: i32 = if content.task.trim().len() > 0 || confirmation.len() > 0 { 88 } else { 48 }
             for line in p.steps.clone() {
                 if step >= 3 { break }
-                draw_local_text(mut pixels, width, height, 12, 48 + (step * 18).to_i32(), line, 0xFFFFD094)
+                draw_local_text(mut pixels, width, height, 12, preview_y + (step * 18).to_i32(), line, 0xFFFFD094)
                 step = step + 1
             }
         }
@@ -1253,18 +1483,27 @@ pub fn HudRecorder.render(r: HudRecorder) -> Option<HudFrame> {
     render_hud(r)
 }
 
-/// Uploads the retained pill to the native click-through HUD surface.
+/// Uploads the retained pill and Guide canvas to the native click-through
+/// windows.  An empty annotation canvas is explicitly hidden.
 pub fn present_hud(r: HudRecorder) -> bool needs { HudSys } {
     if render_hud(r) is .Some(frame) {
         let b = frame.pill.bounds
-        return HudSys.blooddrive_hud_show(b.x, b.y, b.width, b.height, frame.pill.pixels) > 0
+        if HudSys.blooddrive_hud_show(b.x, b.y, b.width, b.height, frame.pill.pixels) <= 0 {
+            return false
+        }
+        if frame.canvas is .Some(canvas) {
+            let c = canvas.bounds
+            return HudSys.blooddrive_hud_show_canvas(c.x, c.y, c.width, c.height, canvas.pixels) > 0
+        }
+        return HudSys.blooddrive_hud_hide_canvas() >= 0
     }
     false
 }
 
-/// Hides the native HUD surface without destroying retained state.
+/// Hides both native surfaces without destroying retained state.
 pub fn hide_hud() needs { HudSys } {
     let _ = HudSys.blooddrive_hud_hide()
+    let _ = HudSys.blooddrive_hud_hide_canvas()
 }
 
 /// Hit-tests the mock pause/resume and stop controls in physical pixels.
@@ -1286,7 +1525,8 @@ pub fn hud_hit_button(state: HudState, layout: PillLayout, x: i32, y: i32) -> Op
 pub fn HudRecorder.click(move r: HudRecorder, x: i32, y: i32) -> HudRecorder {
     let layout = recorder_layout(r)
     if hud_hit_button(r.state, layout, x, y) is .Some(button) {
-        r.state = hud_button_next(r.state, button)
+        let next = hud_button_next(r.state, button)
+        r = HudRecorder.set_state(r, next)
         r.calls.push("click")
     }
     r
@@ -1309,21 +1549,18 @@ pub fn HudRecorder.add_trail_point(move r: HudRecorder, point: TrailPoint) -> Hu
 // --- Composition seam ---
 
 /// Composition seam: the host's entry point into the pure HUD domain. Builds
-/// a recorder-backed HUD state from `opts` — showing the surface at the
-/// placement `pill_layout` computes, driving `next_state` into Listening, and
-/// pushing a guide-mode `plan_preview_from_actions` through the `HudRecorder`
-/// `Hud` seam. The tests and the future native `pkg/ui` layer both compose
-/// their HUD state through here, which keeps the service-level overlay APIs
-/// (`HudRecorder`, `next_state`, `pill_layout`, `plan_preview_from_actions`)
-/// wired into production.
+/// an initially Ready recorder at the placement `pill_layout` computes and
+/// pushes an empty Guide preview through the `HudRecorder` seam.  Lifecycle,
+/// model/task and confirmation updates then use the same retained content;
+/// no microphone or model activity is invented just because the HUD opened.
 pub fn hud_for_options(move opts: HudOptions) -> HudRecorder {
     let monitor = blooddrive.desktop.Rect { x: 0, y: 0, width: 1920, height: 1080 }
     let locale = blooddrive.i18n.I18nCatalog.from_tag(opts.locale.clone() ?? "en")
     let preview = plan_preview_from_actions_at([], monitor)
     let recorder = HudRecorder.at(monitor)
     let shown = HudRecorder.show(recorder, opts)
-    let listening = HudRecorder.set_state(shown, next_state(.Idle, .MicOpen))
-    let with_status = HudRecorder.set_status(listening, locale.text(.StatusListening))
+    let idle = HudRecorder.set_state(shown, .Idle)
+    let with_status = HudRecorder.set_status(idle, locale.text(.StatusReady))
     let with_content = HudRecorder.set_content(with_status, hud_content_new())
     HudRecorder.update(with_content, preview, annotation_layer_at(monitor))
 }

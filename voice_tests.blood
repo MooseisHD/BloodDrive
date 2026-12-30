@@ -171,6 +171,61 @@ pub layer CountingMic(fail_first: std.sync.Shared<std.sync.Mutex<u64>>): blooddr
     }
 }
 
+/// A selected-device microphone/speaker. It records every explicit route and
+/// can fail a bounded number of captures to model disconnect/reconnect.
+pub layer DeviceMic(
+    fail_first: std.sync.Shared<std.sync.Mutex<u64>>,
+    seen: std.sync.Shared<std.sync.Mutex<Vec<str>>>,
+): blooddrive.audio.Audio {
+    fn list_input_devices() -> Vec<blooddrive.audio.DeviceInfo> fails { blooddrive.audio.AudioError } {
+        [blooddrive.audio.DeviceInfo { id: "test-mic", name: "Test microphone" }]
+    }
+
+    fn list_output_devices() -> Vec<blooddrive.audio.DeviceInfo> fails { blooddrive.audio.AudioError } {
+        [blooddrive.audio.DeviceInfo { id: "test-speaker", name: "Test speaker" }]
+    }
+
+    fn capture_ms(fmt: blooddrive.audio.AudioFormat, ms: u64) -> blooddrive.audio.AudioFrame fails { blooddrive.audio.AudioError } {
+        let rate = if fmt.sample_rate == 0 { 16000u64 } else { fmt.sample_rate }
+        blooddrive.audio.AudioFrame { samples: Vec.filled<f64>(ms * rate / 1000, 0.25), sample_rate: rate }
+    }
+
+    fn capture_device_ms(fmt: blooddrive.audio.AudioFormat, ms: u64, device: str) -> blooddrive.audio.AudioFrame fails { blooddrive.audio.AudioError } {
+        let id = blooddrive.audio.validate_device_id(device)?
+        std.sync.Shared.with_mutex<Vec<str>, ()>(seen, |mut l: Vec<str>| {
+            l.push("capture:$id")
+        })
+        let remaining: u64 = std.sync.Shared.with_mutex<u64, u64>(fail_first, |mut n: u64| {
+            let current = n
+            if n > 0 {
+                n = n - 1
+            }
+            current
+        })
+        if remaining > 0 {
+            fail blooddrive.audio.AudioError.Unavailable { detail: "test mic disconnected" }
+        }
+        let rate = if fmt.sample_rate == 0 { 16000u64 } else { fmt.sample_rate }
+        blooddrive.audio.AudioFrame { samples: Vec.filled<f64>(ms * rate / 1000, 0.25), sample_rate: rate }
+    }
+
+    fn play(fmt: blooddrive.audio.AudioFormat, frame: blooddrive.audio.AudioFrame) fails { blooddrive.audio.AudioError } {
+        let _ = (fmt, frame.clone())
+    }
+
+    fn play_device(fmt: blooddrive.audio.AudioFormat, frame: blooddrive.audio.AudioFrame, device: str) fails { blooddrive.audio.AudioError } {
+        let id = blooddrive.audio.validate_device_id(device)?
+        std.sync.Shared.with_mutex<Vec<str>, ()>(seen, |mut l: Vec<str>| {
+            l.push("play:$id")
+        })
+        let _ = (fmt, frame.clone())
+    }
+
+    fn default_input() -> Option<str> fails { blooddrive.audio.AudioError } {
+        .Some("test-mic")
+    }
+}
+
 // --- LocalService (STT) ---
 
 test "local stt service round-trips a stubbed transcription" {
@@ -339,6 +394,10 @@ test "local tts parses a pcm speech response" {
         let frame = TextToSpeech.synthesize("hello", default_voice_options())?
         assert frame.sample_rate == 24000
         assert frame.samples.len() == 6
+        let measured: bool = std.sync.Shared.with_mutex<PlaybackGate, bool>(gate, |mut g: PlaybackGate| {
+            g.latency.synthesis is .Some
+        })
+        assert measured
     }
 }
 
@@ -386,7 +445,7 @@ test "piper argv carries model, output file and length scale" {
     assert argv.get_cloned(3) == .Some("--output_file")
     assert argv.get_cloned(4) == .Some("/tmp/p.wav")
     assert argv.len() == 5
-    let fast = VoiceOptions { voice: .None, speed: 2.0, volume: 1.0, engine: .None }
+    let fast = VoiceOptions { voice: .None, speed: 2.0, volume: 1.0, engine: .None, output_device: .None }
     let argv2 = piper_argv("m.onnx", fast, "/tmp/p.wav")
     assert argv2.len() == 7
     assert argv2.get_cloned(5) == .Some("--length-scale")
@@ -403,7 +462,7 @@ test "flite argv escapes quotes and voices" {
     assert argv.get_cloned(5) == .Some("flite=text='it'\\''s here':voice='slt'")
     assert argv.contains("-f")
     assert argv.contains("wav")
-    let voiced = VoiceOptions { voice: .Some("rms"), speed: 1.5, volume: 1.0, engine: .None }
+    let voiced = VoiceOptions { voice: .Some("rms"), speed: 1.5, volume: 1.0, engine: .None, output_device: .None }
     let argv2 = flite_argv(voiced, "hello", "/tmp/f.wav")
     assert argv2.get_cloned(5) == .Some("flite=text='hello':voice='rms'")
     assert argv2.contains("atempo=1.5")
@@ -679,15 +738,15 @@ test "voice settings consume the ControlSettings voice fields" {
 
 test "voice_services_for composes the pipeline from the config" {
     let cfg = blooddrive.config.default_config()
-    cfg.control.stt_engine = "echo"
-    cfg.control.tts_engine = "echo"
+    cfg.control.stt_engine = "local"
+    cfg.control.tts_engine = "local"
     cfg.control.push_to_talk = true
-    let p = voice_services_for(cfg)
+    let p = voice_services_for(cfg)?
     defer release_voice_pipeline(move p)
     // The factory is the config -> settings -> pipeline composition seam:
     // the pipeline carries the mapped settings and an open (idle) gate.
-    assert p.settings.stt_engine == "echo"
-    assert p.settings.tts_engine == "echo"
+    assert p.settings.stt_engine == "local"
+    assert p.settings.tts_engine == "local"
     assert p.settings.push_to_talk
     assert mic_allowed(p)
     assert !pipeline_gate(p).cancelled
@@ -717,6 +776,59 @@ test "capture reports the microphone failure honestly after retries" {
         }
         assert r == "unavailable"
     }
+}
+
+test "selected microphone reconnects with bounded diagnostics" {
+    let counter: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(2u64)
+    let seen: std.sync.Shared<std.sync.Mutex<Vec<str>>> = std.sync.Shared.new_mutex<Vec<str>>(Vec.new<str>())
+    defer std.sync.Shared.release_mutex<u64>(move counter)
+    defer std.sync.Shared.release_mutex<Vec<str>>(move seen)
+    provide { DeviceMic(counter, seen), std.sys.Clock.Fixed } {
+        let f = capture_device_with_recovery(blooddrive.audio.default_audio_format(), 100, 3, 10, .Some("test-mic"))?
+        assert f.samples.len() == 1600
+    }
+    let routes: Vec<str> = std.sync.Shared.with_mutex<Vec<str>, Vec<str>>(seen, |mut l: Vec<str>| {
+        l.clone()
+    })
+    assert routes.len() == 3
+    assert routes[0] == "capture:test-mic"
+    assert routes[2] == "capture:test-mic"
+}
+
+test "selected microphone exhaustion retains reconnect detail" {
+    let counter: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(10u64)
+    let seen: std.sync.Shared<std.sync.Mutex<Vec<str>>> = std.sync.Shared.new_mutex<Vec<str>>(Vec.new<str>())
+    defer std.sync.Shared.release_mutex<u64>(move counter)
+    defer std.sync.Shared.release_mutex<Vec<str>>(move seen)
+    provide { DeviceMic(counter, seen), std.sys.Clock.Fixed } {
+        let detail = try {
+            let _ = capture_device_with_recovery(blooddrive.audio.default_audio_format(), 100, 2, 10, .Some("test-mic"))?
+            "accepted"
+        } catch {
+            blooddrive.audio.AudioError.Unavailable { detail } => detail,
+            e => std.text.show(e),
+        }
+        assert detail.contains("test-mic")
+        assert detail.contains("2 attempt")
+        assert detail.contains("test mic disconnected")
+    }
+}
+
+test "selected output reaches the audio device" {
+    let gate = new_shared_gate()
+    let counter: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(0u64)
+    let seen: std.sync.Shared<std.sync.Mutex<Vec<str>>> = std.sync.Shared.new_mutex<Vec<str>>(Vec.new<str>())
+    defer std.sync.Shared.release_mutex<PlaybackGate>(move gate)
+    defer std.sync.Shared.release_mutex<u64>(move counter)
+    defer std.sync.Shared.release_mutex<Vec<str>>(move seen)
+    provide { DeviceMic(counter, seen) } {
+        let frame = blooddrive.audio.AudioFrame { samples: Vec.filled<f64>(320, 0.2), sample_rate: 16000 }
+        play_chunked_on(gate, frame, 20, .Some("test-speaker"))?
+    }
+    let routes: Vec<str> = std.sync.Shared.with_mutex<Vec<str>, Vec<str>>(seen, |mut l: Vec<str>| {
+        l.clone()
+    })
+    assert routes.contains("play:test-speaker")
 }
 
 // --- Pipeline ---
@@ -793,6 +905,31 @@ test "echo suppression gates the mic while tts plays" {
     }
 }
 
+test "echo suppression can be disabled without losing PTT dictation" {
+    let settings = VoiceSettings { push_to_talk: true, ..default_voice_settings() }
+    let pipe = new_voice_pipeline(settings)
+    defer release_voice_pipeline(move pipe)
+    let captures: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(0u64)
+    defer std.sync.Shared.release_mutex<u64>(move captures)
+    provide { UtteranceMic(captures), PipelineSTT("click save"), std.sys.Clock.Fixed } {
+        set_push_to_talk(mut pipe, true)
+        mark_speaking(mut pipe)
+        let suppressed = dictation_cycle(mut pipe, 1)?
+        assert suppressed.text == ""
+        let used: u64 = std.sync.Shared.with_mutex<u64, u64>(captures, |mut n: u64| {
+            n
+        })
+        assert used == 0
+        pipe.settings.echo_suppression = false
+        let dictated = dictation_cycle(mut pipe, 1)?
+        assert dictated.text == "click save"
+        let used_after: u64 = std.sync.Shared.with_mutex<u64, u64>(captures, |mut n: u64| {
+            n
+        })
+        assert used_after == 1
+    }
+}
+
 test "speak_response speaks only the filtered visible text" {
     let base = new_shared_gate()
     let log = new_echo_log()
@@ -812,6 +949,8 @@ test "speak_response speaks only the filtered visible text" {
             g.playing
         })
         assert !playing
+        let response_measured = pipeline_latency(pipe).response is .Some
+        assert response_measured
     }
 }
 
@@ -824,6 +963,53 @@ test "pipeline partial marks speculative transcripts non-final" {
         assert !t.final
         assert t.text == ""
     }
+}
+
+// --- Deterministic latency and production regressions ---
+
+test "latency samples honor budgets and reversed clocks" {
+    let sample = latency_sample_at(1000000, 3500000, 2500)
+    assert sample.elapsed_ms == .Some(2.5)
+    assert sample.within_budget
+    let over = latency_sample_at(1000000, 4000000, 2)
+    assert over.elapsed_ms == .Some(3.0)
+    assert !over.within_budget
+    let reversed = latency_sample_at(9, 3, 2500)
+    assert reversed.elapsed_ms == .None
+    assert !reversed.within_budget
+    assert voice_http_timeout().total_ms == 60000
+}
+
+test "pipeline exposes monotonic voice latency samples" {
+    let gate = new_shared_gate()
+    let pipe = new_voice_pipeline_with_shared_gate(default_voice_settings(), std.sync.Shared.share(gate))
+    defer release_voice_pipeline(move pipe)
+    defer std.sync.Shared.release_mutex<PlaybackGate>(move gate)
+    let sample = latency_sample_at(100, 1100, 1000)
+    std.sync.Shared.with_mutex<PlaybackGate, ()>(gate, |mut g: PlaybackGate| {
+        g.latency.transcription = .Some(sample)
+        g.latency.synthesis = .Some(sample)
+        g.latency.response = .Some(sample)
+    })
+    let measured = pipeline_latency(pipe)
+    assert measured.transcription == .Some(sample)
+    assert measured.synthesis == .Some(sample)
+    assert measured.response == .Some(sample)
+}
+
+test "production factory rejects Echo engines" {
+    let cfg = blooddrive.config.default_config()
+    cfg.control.stt_engine = "echo"
+    cfg.control.tts_engine = "echo"
+    let result = try {
+        let p = voice_services_for(cfg)?
+        release_voice_pipeline(move p)
+        "accepted"
+    } catch {
+        VoiceError.Unavailable { .. } => "rejected",
+        e => std.text.show(e),
+    }
+    assert result == "rejected"
 }
 
 // --- Chunk 12-14 regressions ---
@@ -874,6 +1060,7 @@ test "push-to-talk dictation returns text without command wake gating" {
         let t = dictation_cycle(mut pipe, 2)?
         assert t.text == "click save"
         assert t.final
+        assert pipeline_latency(pipe).transcription is .Some
     }
 }
 
@@ -912,7 +1099,7 @@ test "resident TTS falls back to the local service when local engines are missin
 }
 
 test "Kokoro argv uses the local python driver and voice" {
-    let argv = kokoro_argv("python3", "hexgrad/Kokoro-82M", VoiceOptions { voice: .Some("af_heart"), speed: 1.2, volume: 1.0, engine: .Some("kokoro") }, "/tmp/k.wav")
+    let argv = kokoro_argv("python3", "hexgrad/Kokoro-82M", VoiceOptions { voice: .Some("af_heart"), speed: 1.2, volume: 1.0, engine: .Some("kokoro"), output_device: .None }, "/tmp/k.wav")
     assert argv.get_cloned(0) == .Some("python3")
     assert argv.get_cloned(1) == .Some("-c")
     assert argv.get_cloned(2) == .Some(KOKORO_SCRIPT)

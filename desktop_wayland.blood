@@ -117,6 +117,7 @@ shareable extern service PortalSys {
     fn blooddrive_portal_stream_info(mut dst: [u8]) -> i64 = "blooddrive_portal_stream_info";
     /// Ensure the combined session; 1 when live, negative on error.
     fn blooddrive_portal_remote_ensure() -> i64 = "blooddrive_portal_remote_ensure";
+    fn blooddrive_portal_remote_live() -> i64 = "blooddrive_portal_remote_live";
     /// NotifyKeyboardKeysym (o a{sv} i u): keysym, pressed 0/1.
     fn blooddrive_portal_remote_key(keysym: i64, pressed: i64) -> i64 = "blooddrive_portal_remote_key";
     /// NotifyPointerMotionAbsolute (o a{sv} u d d): x/y in the stream's logical
@@ -1573,7 +1574,7 @@ pub layer Wayland: Backend needs { WaylandSys, WaylandX11Sys, PortalSys, std.sys
     }
 
     fn release_all_inputs() fails { DesktopError } {
-        if portal_input_available() {
+        if PortalSys.blooddrive_portal_remote_live() > 0 {
             // Release the three buttons + the modifier keysyms (the same
             // set the XTEST path releases). A failed portal event is an
             // error, never a silent XTEST release.
@@ -1591,7 +1592,7 @@ pub layer Wayland: Backend needs { WaylandSys, WaylandX11Sys, PortalSys, std.sys
             }
             return
         }
-        let dpy = x11_for_input()?
+        let dpy = x11_for_input() catch { e => { let _ = dbg(e); return () } }
         for b in 1..4 {
             WaylandX11Sys.XTestFakeButtonEvent(dpy, b.to_u32(), 0, 0)
         }

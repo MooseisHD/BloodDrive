@@ -307,11 +307,22 @@ fn read_ipc_auth() -> Option<str> needs { std.sys.Fs, std.sys.Env } {
 }
 
 /// A settled response and the complete request fingerprint used for idempotency.
+/// The random daemon token scopes replay to one resident process instance. Records
+/// left by an earlier instance remain on disk but can never satisfy a new request.
 @derive(std.Json)
 priv struct PersistentResult {
+    instance_id: str,
     fingerprint: str,
     payload: str,
     shutdown: bool,
+}
+
+/// One client's greatest settled numeric request ID. IDs are compared as decimal
+/// strings so the existing 64-digit wire allowance does not overflow u64.
+@derive(std.Json)
+priv struct ClientWatermark {
+    instance_id: str,
+    request_id: str,
 }
 
 priv fn valid_result_client(value: str) -> bool {
@@ -331,27 +342,75 @@ priv fn valid_result_request(value: str) -> bool {
     true
 }
 
-priv fn result_path(client_id: str, request_id: str) -> Option<str> needs { std.sys.Env } {
-    if !valid_result_client(client_id) || !valid_result_request(request_id) { return .None }
-    let .Some(d) = daemon_dir() else { return .None }
-    .Some("$d/results/$client_id/$request_id.json")
+/// Canonicalizes leading zeroes without parsing, retaining the full wire range.
+priv fn normalize_result_request(value: str) -> Option<str> {
+    if !valid_result_request(value) { return .None }
+    let first: u64 = 0
+    while first + 1 < value.len() && value.byte(first) == '0' {
+        first = first + 1
+    }
+    let out = std.text.Builder.new()
+    out.push_str_range(value, first, value.len() - first)
+    .Some(std.text.Builder.finish(move out))
 }
 
-priv fn read_persistent_result(client_id: str, request_id: str) -> Option<PersistentResult> needs { std.sys.Fs, std.sys.Env } {
+/// Compares two canonical decimal request IDs: -1, 0, or 1.
+priv fn compare_result_request(left: str, right: str) -> i32 {
+    if left.len() < right.len() { return -1 }
+    if left.len() > right.len() { return 1 }
+    if left == right { return 0 }
+    if left < right { -1 } else { 1 }
+}
+
+priv fn result_path(client_id: str, request_id: str) -> Option<str> needs { std.sys.Env } {
+    if !valid_result_client(client_id) { return .None }
+    let .Some(normalized) = normalize_result_request(request_id) else { return .None }
+    let .Some(d) = daemon_dir() else { return .None }
+    .Some("$d/results/$client_id/$normalized.json")
+}
+
+priv fn watermark_path(client_id: str) -> Option<str> needs { std.sys.Env } {
+    if !valid_result_client(client_id) { return .None }
+    let .Some(d) = daemon_dir() else { return .None }
+    .Some("$d/results/$client_id/.watermark.json")
+}
+
+priv fn read_persistent_result(client_id: str, request_id: str, instance_id: str) -> Option<PersistentResult> needs { std.sys.Fs, std.sys.Env } {
     let .Some(path) = result_path(client_id, request_id) else { return .None }
     let text = std.sys.Fs.read_text(path) catch {
         std.sys.IoError { .. } | std.Malformed { .. } => return .None,
     }
     if text.len() > 8_388_608 { return .None }
     let decoded = std.json.decode<PersistentResult>(text) catch { std.json.Bad { .. } => return .None }
+    if decoded.instance_id != instance_id { return .None }
     .Some(decoded)
 }
 
-priv fn write_persistent_result(client_id: str, request_id: str, fingerprint: str, payload: str, shutdown: bool) -> bool needs { std.sys.Fs, std.sys.Env } {
+priv fn write_persistent_result(client_id: str, request_id: str, instance_id: str, fingerprint: str, payload: str, shutdown: bool) -> bool needs { std.sys.Fs, std.sys.Env } {
     let .Some(path) = result_path(client_id, request_id) else { return false }
     let .Some(d) = daemon_dir() else { return false }
     std.sys.Fs.make_dir_all("$d/results/$client_id") catch { std.sys.IoError { .. } => return false }
-    let record = PersistentResult { fingerprint: fingerprint.clone(), payload: payload.clone(), shutdown }
+    let record = PersistentResult { instance_id: instance_id.clone(), fingerprint: fingerprint.clone(), payload: payload.clone(), shutdown }
+    write_private_text(path, std.json.encode(record))
+}
+
+priv fn read_client_watermark(client_id: str, instance_id: str) -> Option<str> needs { std.sys.Fs, std.sys.Env } {
+    let .Some(path) = watermark_path(client_id) else { return .None }
+    let text = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => return .None,
+    }
+    if text.len() > 1024 { return .None }
+    let decoded = std.json.decode<ClientWatermark>(text) catch { std.json.Bad { .. } => return .None }
+    if decoded.instance_id != instance_id { return .None }
+    normalize_result_request(decoded.request_id)
+}
+
+priv fn write_client_watermark(client_id: str, request_id: str, instance_id: str) -> bool needs { std.sys.Fs, std.sys.Env } {
+    let .Some(path) = watermark_path(client_id) else { return false }
+    let .Some(normalized) = normalize_result_request(request_id) else { return false }
+    let .Some(d) = daemon_dir() else { return false }
+    std.sys.Fs.make_dir_all("$d/results/$client_id") catch { std.sys.IoError { .. } => return false }
+    let record = ClientWatermark { instance_id: instance_id.clone(), request_id: normalized }
     write_private_text(path, std.json.encode(record))
 }
 
@@ -424,12 +483,18 @@ fn send_ipc_reply(fd: std.os.Fd, reply: IpcReply) -> bool needs { std.sys.Net } 
     try { std.sys.Net.send(fd, bytes.view_of())?; true } catch { e => { let _ = dbg(e); false } }
 }
 
-/// Reads and validates a reply's protocol version and independent client id.
-fn read_ipc_reply(fd: std.os.Fd, expected_client: str) -> Option<IpcReply> needs { std.sys.Net, std.sys.Clock } {
+/// Reads and validates a reply's protocol version, independent client id, and
+/// (for v2) the exact request identity. Legacy v1 replies predate request IDs.
+fn read_ipc_reply_for_request(fd: std.os.Fd, expected_client: str, expected_request: Option<str>) -> Option<IpcReply> needs { std.sys.Net, std.sys.Clock } {
     let .Some(text) = read_socket_message(fd) else { return .None }
     let reply = std.json.decode<IpcReply>(text) catch { e => { let _ = dbg(e); return .None } }
     if (reply.version != IPC_LEGACY_PROTOCOL_VERSION && reply.version != IPC_PROTOCOL_VERSION) || reply.client_id != expected_client { return .None }
+    if reply.version == IPC_PROTOCOL_VERSION && reply.request_id != expected_request { return .None }
     .Some(reply)
+}
+
+fn read_ipc_reply(fd: std.os.Fd, expected_client: str) -> Option<IpcReply> needs { std.sys.Net, std.sys.Clock } {
+    read_ipc_reply_for_request(fd, expected_client, .None)
 }
 
 /// Current JSON envelope version. Version 1 remains accepted for older local
@@ -449,22 +514,34 @@ fn ipc_error_reply(client_id: str, detail: str) -> IpcReply {
     }
 }
 
+fn ipc_exchange_error(client_id: str, request_id: Option<str>, detail: str) -> IpcReply {
+    let reply = ipc_error_reply(client_id, detail)
+    reply.request_id = request_id.clone()
+    reply
+}
+
 /// One fresh authenticated exchange, returning the complete response envelope.
 fn ipc_exchange(client_id: str, req: IpcRequest, version: u64, request_id: Option<str>) -> IpcReply needs { std.sys.Unix, std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Clock } {
-    if client_id.len() == 0 || client_id.len() > 256 {
-        return ipc_error_reply(client_id, "client_id must contain 1..256 characters")
+    if !valid_result_client(client_id) {
+        return ipc_exchange_error(client_id, request_id, "invalid client_id: expected 1..256 safe path characters (letters, digits, '.', '_' or '-')")
     }
-    let .Some(socket) = ipc_socket_path() else { return ipc_error_reply(client_id, "no daemon IPC socket (HOME unset)") }
-    let .Some(token) = read_ipc_auth() else { return ipc_error_reply(client_id, "daemon authentication token unavailable") }
-    let fd = std.sys.Unix.connect(socket) catch { e => { let _ = dbg(e); return ipc_error_reply(client_id, "daemon IPC socket unavailable") } }
+    let .Some(socket) = ipc_socket_path() else { return ipc_exchange_error(client_id, request_id, "no daemon IPC socket (HOME unset)") }
+    let .Some(auth_path) = ipc_auth_path() else { return ipc_exchange_error(client_id, request_id, "daemon IPC authentication path unavailable") }
+    let .Some(token) = read_ipc_auth() else {
+        return ipc_exchange_error(client_id, request_id, "daemon IPC authentication token unavailable at $auth_path; the daemon may not be running")
+    }
+    let fd = std.sys.Unix.connect(socket) catch { e => {
+        let _ = dbg(e.clone());
+        return ipc_exchange_error(client_id, request_id, "cannot connect to daemon IPC socket $socket: ${std.text.show(e)}; the daemon may be starting or stopped")
+    } }
     defer std.sys.Net.close_quiet(move fd)
     let envelope = IpcEnvelope { version, token: token, client_id: client_id.clone(), request: req.clone(), request_id: request_id.clone() }
     if !send_ipc_envelope(fd, envelope) {
-        return ipc_error_reply(client_id, "cannot send the daemon IPC request")
+        return ipc_exchange_error(client_id, request_id, "cannot send the daemon IPC request to $socket")
     }
-    match read_ipc_reply(fd, client_id) {
+    match read_ipc_reply_for_request(fd, client_id, request_id) {
         .Some(reply) => reply,
-        .None => ipc_error_reply(client_id, "daemon IPC reply was invalid or timed out"),
+        .None => ipc_exchange_error(client_id, request_id, "daemon IPC reply from $socket was invalid, had the wrong request identity, or timed out"),
     }
 }
 
@@ -502,11 +579,41 @@ pub fn ipc_request(client_id: str, req: IpcRequest) -> IpcResponse needs { std.s
 
 /// Reads a settled result without dispatching its original request again.
 pub fn get_result(client_id: str, request_id: str) -> IpcResponse needs { std.sys.Unix, std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    if !valid_result_client(client_id) {
+        return IpcResponse.Error { detail: "invalid client_id for result lookup" }
+    }
+    if !valid_result_request(request_id) {
+        return IpcResponse.Error { detail: "request_id must contain 1..64 decimal digits" }
+    }
     ipc_request(client_id, IpcRequest.GetResult { client_id: client_id.clone(), request_id: request_id.clone() })
 }
 
+/// Executes one validated request and retains its complete result. The watermark
+/// was advanced before dispatch, so a crash cannot cause a second mutation when
+/// the same client/request ID is retried without a readable cached payload.
+fn dispatch_ipc_request(req: IpcRequest, instance_id: str, client_id: str, request_id: Option<str>, fingerprint: str) -> (IpcResponse, bool) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, blooddrive.desktop.Backend } {
+    let stop = req is .Shutdown
+    let is_reset = req is .ResetSession
+    let response = handle_request_scoped(req, instance_id)
+    if request_id is .Some(id) {
+        // ResetSession clears the result tree. Restore this request's watermark
+        // before retaining its result so reset itself remains idempotent.
+        if is_reset && response is .Ok && !write_client_watermark(client_id, id, instance_id) {
+            return (IpcResponse.Error { detail: "request watermark could not be restored after session reset" }, stop)
+        }
+        let payload = std.json.encode(response.clone())
+        if write_persistent_result(client_id, id, instance_id, fingerprint, payload, stop) {
+            (response, stop)
+        } else {
+            (IpcResponse.Error { detail: "result could not be persisted; the request may have executed" }, stop)
+        }
+    } else {
+        (response, stop)
+    }
+}
+
 /// Builds the response for one decoded or malformed frame. Peer credentials
-/// are captured by the accept path and carried through the worker boundary.
+/// are captured by the accept path and carried through the connection boundary.
 fn make_ipc_reply(token: str, mut connection_id: u64, peer_pid: Option<i32>, peer_uid: u32, peer_gid: u32, text: Option<str>) -> (IpcReply, bool) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, blooddrive.desktop.Backend } {
     let .Some(frame_text) = text else {
         let reply = IpcReply { version: 1, client_id: "", connection_id: connection_id, peer_pid: peer_pid, peer_uid: peer_uid, peer_gid: peer_gid, response: IpcResponse.Error { detail: "empty or invalid IPC frame" } }
@@ -517,39 +624,59 @@ fn make_ipc_reply(token: str, mut connection_id: u64, peer_pid: Option<i32>, pee
         return (reply, false)
     } } }
     connection_id = connection_id + 1
-    let authenticated = (envelope.version == IPC_LEGACY_PROTOCOL_VERSION || envelope.version == IPC_PROTOCOL_VERSION) && envelope.token == token && envelope.client_id.len() > 0 && envelope.client_id.len() <= 256
+    let valid_version = envelope.version == IPC_LEGACY_PROTOCOL_VERSION || envelope.version == IPC_PROTOCOL_VERSION
+    let valid_client = valid_result_client(envelope.client_id)
     let request_id = envelope.request_id.clone()
+    let valid_request = request_id is .None || valid_result_request(request_id ?? "")
     let fingerprint = std.json.encode(envelope.request.clone())
     let is_lookup = envelope.request is .GetResult { .. }
-    let cached: Option<PersistentResult> = if request_id is .Some(_) && !is_lookup {
-        read_persistent_result(envelope.client_id, request_id ?? "")
-    } else {
+    let lookup_error: Option<str> = if !is_lookup {
         .None
+    } else if request_id is .Some(_) {
+        .Some("GetResult uses its payload request_id and must not carry an envelope request_id")
+    } else if envelope.request is .GetResult { client_id: scope, request_id: lookup_id } {
+        if !valid_result_client(scope) {
+            .Some("invalid client_id in GetResult")
+        } else if !valid_result_request(lookup_id) {
+            .Some("request_id must contain 1..64 decimal digits in GetResult")
+        } else if scope != envelope.client_id {
+            .Some("GetResult client_id must match the envelope client_id")
+        } else {
+            .None
+        }
+    } else {
+        .Some("bad GetResult request scope")
     }
-    let (response, stop) = if authenticated {
+    let (response, stop) = if !valid_version || envelope.token != token {
+        (IpcResponse.Error { detail: "IPC authentication failed" }, false)
+    } else if !valid_client {
+        (IpcResponse.Error { detail: "invalid client_id: expected 1..256 safe path characters (letters, digits, '.', '_' or '-')" }, false)
+    } else if !valid_request {
+        (IpcResponse.Error { detail: "request_id must contain 1..64 decimal digits" }, false)
+    } else if lookup_error is .Some(detail) {
+        (IpcResponse.Error { detail: detail.clone() }, false)
+    } else if is_lookup {
+        (handle_request_scoped(envelope.request, token), false)
+    } else if request_id is .Some(id) {
+        let normalized = normalize_result_request(id) ?? ""
+        let cached = read_persistent_result(envelope.client_id, id, token)
+        let watermark = read_client_watermark(envelope.client_id, token)
         if cached is .Some(record) {
             if record.fingerprint != fingerprint {
-                (IpcResponse.Error { detail: "idempotency conflict: request ID was already used for a different payload" }, false)
+                (IpcResponse.Error { detail: "idempotency conflict: request ID was already used for a different payload in this daemon instance" }, false)
             } else {
                 let decoded = std.json.decode<IpcResponse>(record.payload.clone()) catch { std.json.Bad { .. } => IpcResponse.Error { detail: "cached result was invalid" } }
                 (decoded, record.shutdown)
             }
+        } else if watermark is .Some(previous) && compare_result_request(normalized, previous) <= 0 {
+            (IpcResponse.Error { detail: "request ID $normalized is at or below client watermark $previous; result unavailable" }, false)
+        } else if !write_client_watermark(envelope.client_id, id, token) {
+            (IpcResponse.Error { detail: "request watermark could not be persisted; request was not executed" }, false)
         } else {
-            let stop = envelope.request is .Shutdown
-            let response = handle_request(envelope.request)
-            if request_id is .Some(id) {
-                let payload = std.json.encode(response.clone())
-                if write_persistent_result(envelope.client_id, id, fingerprint, payload, stop) {
-                    (response, stop)
-                } else {
-                    (IpcResponse.Error { detail: "result could not be persisted; the request may have executed" }, stop)
-                }
-            } else {
-                (response, stop)
-            }
+            dispatch_ipc_request(envelope.request, token, envelope.client_id, request_id, fingerprint)
         }
     } else {
-        (IpcResponse.Error { detail: "IPC authentication failed" }, false)
+        dispatch_ipc_request(envelope.request, token, envelope.client_id, .None, fingerprint)
     }
     let reply = IpcReply {
         version: envelope.version,
@@ -577,12 +704,156 @@ fn serve_ipc_client(fd: std.os.Fd, token: str, mut connection_id: u64) -> bool n
     stop
 }
 
+/// Non-blocking resident-loop state for one request/response connection.
+priv struct SocketConnection {
+    fd: std.os.Fd,
+    connection_id: u64,
+    peer_pid: Option<i32>,
+    peer_uid: u32,
+    peer_gid: u32,
+    input: std.bytes.Bytes,
+    output: std.bytes.Bytes,
+    started_ns: u64,
+    finishing: bool,
+    shutdown: bool,
+}
+
+priv fn new_socket_connection(move fd: std.os.Fd, connection_id: u64) -> Option<SocketConnection> needs { std.sys.Unix, std.sys.Net } {
+    let peer = std.sys.Unix.peer(fd) catch { e => { let _ = dbg(e); std.sys.Net.close_quiet(move fd); return .None } }
+    std.sys.Net.set_nonblocking(fd, true) catch { e => { let _ = dbg(e); std.sys.Net.close_quiet(move fd); return .None } }
+    .Some(SocketConnection {
+        fd,
+        connection_id,
+        peer_pid: peer.pid(),
+        peer_uid: peer.uid(),
+        peer_gid: peer.gid(),
+        input: std.bytes.Bytes.with_capacity(4096),
+        output: std.bytes.Bytes.new(),
+        started_ns: std.perf.now_ns(),
+        finishing: false,
+        shutdown: false,
+    })
+}
+
+priv fn queue_socket_reply(mut connection: SocketConnection, mut reply: IpcReply, shutdown: bool) {
+    reply.connection_id = connection.connection_id
+    connection.output.push_str(std.json.encode(reply))
+    connection.output.push_byte('\n')
+    connection.finishing = true
+    connection.shutdown = shutdown
+}
+
+priv fn close_socket_connection(move connection: SocketConnection) -> (Option<SocketConnection>, bool) needs { std.sys.Net } {
+    let shutdown = connection.shutdown
+    std.sys.Net.close_quiet(move connection.fd)
+    (.None, shutdown)
+}
+
+/// Services one connection without waiting for its peer. A stalled read or a
+/// full non-blocking write leaves this connection queued for the next pass.
+fn service_socket_connection(move connection: SocketConnection, token: str) -> (Option<SocketConnection>, bool) needs { std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, blooddrive.desktop.Backend } {
+    if !connection.finishing {
+        let chunk = std.bytes.Bytes.with_capacity(4096)
+        let attempt: Result<u64, std.sys.IoError> = try { Result.Ok<u64, std.sys.IoError>(std.sys.Net.recv(connection.fd, mut chunk)?) } catch { e => Result.Err<u64, std.sys.IoError>(e) }
+        match attempt {
+            .Ok(count) => {
+                if count == 0 {
+                    let text = connection.input.to_str() catch { e => { let _ = dbg(e); "" } }
+                    let (reply, stop) = make_ipc_reply(token, mut 0u64, connection.peer_pid, connection.peer_uid, connection.peer_gid, .Some(text))
+                    queue_socket_reply(mut connection, mut reply, stop)
+                } else {
+                    connection.input.push_bytes(chunk.view_of())
+                    let i: u64 = 0
+                    let newline: Option<u64> = .None
+                    while i < connection.input.len() {
+                        if connection.input.byte(i) == '\n' {
+                            newline = .Some(i)
+                            break
+                        }
+                        i = i + 1
+                    }
+                    if newline is .Some(at) {
+                        let text = connection.input.to_str_range(0, at + 1) catch { e => { let _ = dbg(e); "" } }
+                        connection.input.consume(at + 1)
+                        let (reply, stop) = make_ipc_reply(token, mut 0u64, connection.peer_pid, connection.peer_uid, connection.peer_gid, .Some(text))
+                        queue_socket_reply(mut connection, mut reply, stop)
+                    } else if connection.input.len() > 1_048_576 {
+                        let reply = IpcReply { version: IPC_PROTOCOL_VERSION, client_id: "", connection_id: connection.connection_id, peer_pid: connection.peer_pid, peer_uid: connection.peer_uid, peer_gid: connection.peer_gid, response: IpcResponse.Error { detail: "IPC request exceeds the 1 MiB frame limit" } }
+                        queue_socket_reply(mut connection, mut reply, false)
+                    }
+                }
+            },
+            .Err(std.sys.IoError { kind: .WouldBlock, .. }) => {
+                if std.perf.now_ns().saturating_sub(connection.started_ns) > 2_000_000_000u64 {
+                    let reply = IpcReply { version: IPC_PROTOCOL_VERSION, client_id: "", connection_id: connection.connection_id, peer_pid: connection.peer_pid, peer_uid: connection.peer_uid, peer_gid: connection.peer_gid, response: IpcResponse.Error { detail: "daemon IPC request timed out before a complete frame arrived" } }
+                    queue_socket_reply(mut connection, mut reply, false)
+                }
+            },
+            .Err(e) => {
+                let _ = dbg(e);
+                return close_socket_connection(move connection)
+            },
+        }
+    }
+    if !connection.finishing {
+        return (.Some(move connection), false)
+    }
+    if connection.output.len() > 0 {
+        let sent = std.sys.Net.send_from(connection.fd, connection.output, 0) catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => {
+                if std.perf.now_ns().saturating_sub(connection.started_ns) > 2_000_000_000u64 {
+                    return close_socket_connection(move connection)
+                }
+                let shutdown = connection.shutdown
+                return (.Some(move connection), shutdown)
+            },
+            e => { let _ = dbg(e); return close_socket_connection(move connection) },
+        }
+        connection.output.consume(sent)
+    }
+    if connection.output.len() == 0 {
+        close_socket_connection(move connection)
+    } else {
+        let shutdown = connection.shutdown
+        (.Some(move connection), shutdown)
+    }
+}
+
+/// Services every queued connection once and returns the still-open set. The
+/// shutdown flag is reported only after its reply has drained or the socket failed.
+fn service_socket_connections(move connections: Vec<SocketConnection>, token: str) -> (Vec<SocketConnection>, bool) needs { std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, blooddrive.desktop.Backend } {
+    let shutdown = false
+    let open_connections: Vec<SocketConnection> = Vec.new_linear()
+    let remaining = connections.len()
+    while remaining > 0 {
+        let current = connections.swap_remove(0) catch { e => { let _ = dbg(e); break } }
+        let (next, did_shutdown) = service_socket_connection(move current, token)
+        remaining = remaining - 1
+        match move next {
+            .Some(open) => open_connections.push_linear(move open),
+            .None => if did_shutdown { shutdown = true },
+        }
+    }
+    // The loop normally drains the input exactly. Close any unexpected leftover
+    // rather than leaking a linear descriptor on an inconsistent removal.
+    connections.drain_with({ move connection => std.sys.Net.close_quiet(move connection.fd) })
+    (open_connections, shutdown)
+}
+
 // --- Request handling ---
 
 /// Handles one IPC request: the session lifecycle writes control commands,
 /// the memory operations hit the profile store, recording is an honest
 /// stub until phase 10 lands.
 pub fn handle_request(req: IpcRequest) -> IpcResponse needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, blooddrive.desktop.Backend } {
+    let instance_id = read_ipc_auth() ?? ""
+    handle_request_scoped(req, instance_id)
+}
+
+/// Instance-scoped request dispatch used by authenticated socket connections.
+/// Legacy callers use the current auth token (or an empty scope when no socket
+/// daemon is running); socket callers pass their authenticated token directly.
+fn handle_request_scoped(req: IpcRequest, instance_id: str) -> IpcResponse needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, blooddrive.desktop.Backend } {
     match req {
         .StatusCurrent => {
             let (st, turns, summary) = read_session_state()
@@ -625,9 +896,15 @@ pub fn handle_request(req: IpcRequest) -> IpcResponse needs { std.sys.Fs, std.sy
             }
         }
         .GetResult { client_id, request_id } => {
-            match read_persistent_result(client_id, request_id) {
+            if !valid_result_client(client_id) {
+                return IpcResponse.Error { detail: "invalid client_id in result lookup" }
+            }
+            if !valid_result_request(request_id) {
+                return IpcResponse.Error { detail: "request_id must contain 1..64 decimal digits in result lookup" }
+            }
+            match read_persistent_result(client_id, request_id, instance_id) {
                 .Some(record) => IpcResponse.Result { request_id: request_id.clone(), payload: record.payload.clone() },
-                .None => IpcResponse.Error { detail: "result_unavailable" },
+                .None => IpcResponse.Error { detail: "result_unavailable for client '$client_id' request '$request_id' in this daemon instance" },
             }
         }
         .MemoryRead { .. } => {
@@ -930,6 +1207,7 @@ priv fn daemon_run_signalled() needs { std.sys.Fs, std.sys.Env, std.sys.Clock, s
     daemon_log("daemon started (pid $pid)")
     let running = true
     let connection_id = 0u64
+    let connections: Vec<SocketConnection> = Vec.new_linear()
     while running {
         if daemon_signal_requested(watcher) {
             daemon_log("shutdown signal: shutting down")
@@ -947,23 +1225,29 @@ priv fn daemon_run_signalled() needs { std.sys.Fs, std.sys.Env, std.sys.Clock, s
         }
         match accepted {
             .Some(client) => {
-                let stop = serve_ipc_client(client, token, mut connection_id)
-                std.sys.Net.close_quiet(move client)
-                if stop {
-                    daemon_log("shutdown request: shutting down")
-                    running = false
+                connection_id = connection_id + 1
+                match new_socket_connection(move client, connection_id) {
+                    .Some(connection) => connections.push_linear(connection),
+                    .None => (),
                 }
-                continue
             },
             .None => (),
+        }
+        let (open_connections, shutdown) = service_socket_connections(move connections, token)
+        connections = open_connections
+        if shutdown {
+            daemon_log("shutdown request: shutting down")
+            running = false
+            continue
         }
         if serve_legacy_ipc() {
             running = false
             continue
         }
-        std.time.sleep(std.time.millis(50))
+        std.time.sleep(std.time.millis(5))
     }
     shutdown_session()
+    connections.drain_with({ move connection => std.sys.Net.close_quiet(move connection.fd) })
     std.sys.Net.close_quiet(move listener)
     let _ = remove_path(socket)
     let _ = remove_path(auth)
@@ -1627,6 +1911,65 @@ test "unix ipc serves multiple clients with independent ids and authentication" 
     }
 }
 
+@target(os: "linux", os: "macos")
+test "nonblocking ipc serves active clients while another client stalls" {
+    let root = "/tmp/opencode/dd-ipc-event-${std.os.current_pid().to_u64()}"
+    let env: std.sys.EnvMap = std.sys.EnvMap.from([("HOME", root.clone())])?
+    provide { std.os.Libc, std.sys.Unix.Live, std.sys.Net.Live, std.sys.SystemFs, std.sys.Env.Fixed(move env), std.sys.Clock.Live, std.sys.Process.Test, blooddrive.desktop.Fake } {
+        let _ = std.sys.Fs.remove_tree(root) catch { e => { let _ = dbg(e); () } }
+        defer { let _ = std.sys.Fs.remove_tree(root) catch { e => { let _ = dbg(e); () } } }
+        let run = "$root/.local/share/blooddrive/run"
+        std.sys.Fs.make_dir_all("$run/ipc")?
+        let socket = "$run/ipc/daemon.sock"
+        let token = "event-token"
+        let listener = std.sys.Unix.listen_with_mode(socket, 4, 0o600u32)?
+        defer std.sys.Net.close_quiet(move listener)
+        let stalled = std.sys.Unix.connect(socket)?
+        defer std.sys.Net.close_quiet(move stalled)
+        let client_a = std.sys.Unix.connect(socket)?
+        defer std.sys.Net.close_quiet(move client_a)
+        let client_b = std.sys.Unix.connect(socket)?
+        defer std.sys.Net.close_quiet(move client_b)
+        let queued: Vec<SocketConnection> = Vec.new_linear()
+        defer queued.drain_with({ move connection => std.sys.Net.close_quiet(move connection.fd) })
+        {
+            let server_stalled = std.sys.Unix.accept(listener)?
+            let stalled_raw = std.os.into_raw(move server_stalled)
+            let connection_stalled = std.Option.get(new_socket_connection(std.os.from_raw(stalled_raw), 3))?
+            queued.push_linear(move connection_stalled)
+            let server_a = std.sys.Unix.accept(listener)?
+            let active_raw = std.os.into_raw(move server_a)
+            let connection_a = std.Option.get(new_socket_connection(std.os.from_raw(active_raw), 1))?
+            queued.push_linear(move connection_a)
+            let server_b = std.sys.Unix.accept(listener)?
+            let other_raw = std.os.into_raw(move server_b)
+            let connection_b = std.Option.get(new_socket_connection(std.os.from_raw(other_raw), 2))?
+            queued.push_linear(move connection_b)
+        }
+        let envelope_a = IpcEnvelope { version: IPC_PROTOCOL_VERSION, token: token.clone(), client_id: "client-a", request: IpcRequest.StatusCurrent, request_id: .Some("7") }
+        let envelope_b = IpcEnvelope { version: IPC_PROTOCOL_VERSION, token: token.clone(), client_id: "client-b", request: IpcRequest.StatusCurrent, request_id: .Some("8") }
+        assert send_ipc_envelope(client_a, envelope_a)
+        assert send_ipc_envelope(client_b, envelope_b)
+
+        let (open, shutdown) = service_socket_connections(move queued, token)
+        queued = Vec.new_linear()
+        assert !shutdown
+        assert open.len() == 1
+        open.drain_with({ move connection => std.sys.Net.close_quiet(move connection.fd) })
+
+        let reply_a = std.Option.get(read_ipc_reply_for_request(client_a, "client-a", .Some("7")))?
+        let reply_b = std.Option.get(read_ipc_reply_for_request(client_b, "client-b", .Some("8")))?
+        assert reply_a.client_id == "client-a"
+        assert reply_b.client_id == "client-b"
+        assert reply_a.connection_id == 1
+        assert reply_b.connection_id == 2
+        assert reply_a.request_id == .Some("7")
+        assert reply_b.request_id == .Some("8")
+        assert reply_a.response is .Status
+        assert reply_b.response is .Status
+    }
+}
+
 test "persistent results replay full payloads and reject idempotency conflicts" {
     let env: std.sys.EnvMap = std.sys.EnvMap.from([("HOME", "/home/persistent-results")])?
     provide { std.sys.Env.Fixed(move env), std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Process.Test, blooddrive.desktop.Fake } {
@@ -1635,7 +1978,7 @@ test "persistent results replay full payloads and reject idempotency conflicts" 
         let (first_reply, _) = make_ipc_reply("token", mut connection_id, .None, 0, 0, .Some(std.json.encode(first)))
         assert first_reply.response is .Ok
         assert first_reply.request_id == .Some("1")
-        let lookup = handle_request(IpcRequest.GetResult { client_id: "client-a", request_id: "1" })
+        let lookup = handle_request_scoped(IpcRequest.GetResult { client_id: "client-a", request_id: "1" }, "token")
         let decoded = decode_result_payload(lookup)
         assert decoded is .Some(_)
         if decoded is .Some(payload) { assert payload is .Ok }
@@ -1652,10 +1995,89 @@ test "persistent results replay full payloads and reject idempotency conflicts" 
         // The same numeric ID in another client scope is independent.
         let other = IpcEnvelope { version: IPC_PROTOCOL_VERSION, token: "token", client_id: "client-b", request: IpcRequest.MemoryAppend { profile: .None, entry: "other" }, request_id: .Some("1") }
         let (_, _) = make_ipc_reply("token", mut connection_id, .None, 0, 0, .Some(std.json.encode(other)))
-        let other_lookup = handle_request(IpcRequest.GetResult { client_id: "client-b", request_id: "1" })
+        let other_lookup = handle_request_scoped(IpcRequest.GetResult { client_id: "client-b", request_id: "1" }, "token")
         assert decode_result_payload(other_lookup) is .Some(_)
         assert handle_request(IpcRequest.ResetSession) is .Ok
-        assert handle_request(IpcRequest.GetResult { client_id: "client-a", request_id: "1" }) is .Error
+        assert handle_request_scoped(IpcRequest.GetResult { client_id: "client-a", request_id: "1" }, "token") is .Error
+    }
+}
+
+test "request watermarks are per client and invalid scopes do not mutate" {
+    let env: std.sys.EnvMap = std.sys.EnvMap.from([("HOME", "/home/request-watermarks")])?
+    provide { std.sys.Env.Fixed(move env), std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Process.Test, blooddrive.desktop.Fake } {
+        let connection_id = 0u64
+        let second = IpcEnvelope { version: IPC_PROTOCOL_VERSION, token: "token", client_id: "client-a", request: IpcRequest.MemoryAppend { profile: .None, entry: "two" }, request_id: .Some("2") }
+        let (second_reply, _) = make_ipc_reply("token", mut connection_id, .None, 0, 0, .Some(std.json.encode(second)))
+        assert second_reply.response is .Ok
+        assert read_client_watermark("client-a", "token") == .Some("2")
+
+        let stale = IpcEnvelope { version: IPC_PROTOCOL_VERSION, token: "token", client_id: "client-a", request: IpcRequest.MemoryAppend { profile: .None, entry: "stale" }, request_id: .Some("1") }
+        let (stale_reply, _) = make_ipc_reply("token", mut connection_id, .None, 0, 0, .Some(std.json.encode(stale)))
+        if stale_reply.response is .Error { detail } {
+            assert detail.contains("watermark")
+        } else {
+            assert false
+        }
+
+        // The same numeric ID remains independent in another client's scope.
+        let other = IpcEnvelope { version: IPC_PROTOCOL_VERSION, token: "token", client_id: "client-b", request: IpcRequest.MemoryAppend { profile: .None, entry: "other" }, request_id: .Some("1") }
+        let (other_reply, _) = make_ipc_reply("token", mut connection_id, .None, 0, 0, .Some(std.json.encode(other)))
+        assert other_reply.response is .Ok
+        assert read_client_watermark("client-b", "token") == .Some("1")
+
+        let bad_client = IpcEnvelope { version: IPC_PROTOCOL_VERSION, token: "token", client_id: "../client-a", request: IpcRequest.MemoryAppend { profile: .None, entry: "bad-client" }, request_id: .Some("3") }
+        let (bad_client_reply, _) = make_ipc_reply("token", mut connection_id, .None, 0, 0, .Some(std.json.encode(bad_client)))
+        if bad_client_reply.response is .Error { detail } { assert detail.contains("invalid client_id") } else { assert false }
+
+        let bad_request = IpcEnvelope { version: IPC_PROTOCOL_VERSION, token: "token", client_id: "client-a", request: IpcRequest.MemoryAppend { profile: .None, entry: "bad-request" }, request_id: .Some("3x") }
+        let (bad_request_reply, _) = make_ipc_reply("token", mut connection_id, .None, 0, 0, .Some(std.json.encode(bad_request)))
+        if bad_request_reply.response is .Error { detail } { assert detail.contains("request_id") } else { assert false }
+        assert read_client_watermark("client-a", "token") == .Some("2")
+
+        let wrong_lookup_scope = IpcEnvelope { version: IPC_PROTOCOL_VERSION, token: "token", client_id: "client-a", request: IpcRequest.GetResult { client_id: "client-b", request_id: "1" } }
+        let (wrong_lookup_reply, _) = make_ipc_reply("token", mut connection_id, .None, 0, 0, .Some(std.json.encode(wrong_lookup_scope)))
+        if wrong_lookup_reply.response is .Error { detail } { assert detail.contains("must match") } else { assert false }
+
+        let memory = handle_request(IpcRequest.MemoryRead { profile: .None })
+        if memory is .Memory { entries } {
+            assert entries.len() == 2
+            assert entries[0] == "two"
+            assert entries[1] == "other"
+        } else {
+            assert false
+        }
+    }
+}
+
+test "persistent replay and watermarks are scoped to the daemon instance" {
+    let env: std.sys.EnvMap = std.sys.EnvMap.from([("HOME", "/home/instance-results")])?
+    provide { std.sys.Env.Fixed(move env), std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Process.Test, blooddrive.desktop.Fake } {
+        let connection_id = 0u64
+        let request = IpcEnvelope { version: IPC_PROTOCOL_VERSION, token: "instance-old", client_id: "client-a", request: IpcRequest.MemoryAppend { profile: .None, entry: "once-per-instance" }, request_id: .Some("1") }
+        let (first_reply, _) = make_ipc_reply("instance-old", mut connection_id, .None, 0, 0, .Some(std.json.encode(request.clone())))
+        assert first_reply.response is .Ok
+        let (replay_reply, _) = make_ipc_reply("instance-old", mut connection_id, .None, 0, 0, .Some(std.json.encode(request.clone())))
+        assert replay_reply.response is .Ok
+
+        // A restarted daemon must execute this ID again instead of replaying the
+        // old instance's payload or rejecting it with the old watermark.
+        let restarted = IpcEnvelope { version: IPC_PROTOCOL_VERSION, token: "instance-new", client_id: "client-a", request: IpcRequest.MemoryAppend { profile: .None, entry: "once-per-instance" }, request_id: .Some("1") }
+        let (restarted_reply, _) = make_ipc_reply("instance-new", mut connection_id, .None, 0, 0, .Some(std.json.encode(restarted)))
+        assert restarted_reply.response is .Ok
+        assert read_client_watermark("client-a", "instance-old") is .None
+        assert read_client_watermark("client-a", "instance-new") == .Some("1")
+
+        let old_lookup = handle_request_scoped(IpcRequest.GetResult { client_id: "client-a", request_id: "1" }, "instance-old")
+        assert old_lookup is .Error
+        let new_lookup = handle_request_scoped(IpcRequest.GetResult { client_id: "client-a", request_id: "1" }, "instance-new")
+        assert decode_result_payload(new_lookup) is .Some(_)
+
+        let memory = handle_request(IpcRequest.MemoryRead { profile: .None })
+        if memory is .Memory { entries } {
+            assert entries.len() == 2
+        } else {
+            assert false
+        }
     }
 }
 

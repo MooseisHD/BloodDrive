@@ -48,6 +48,20 @@ pub struct DeviceInfo {
     name: str,
 }
 
+/// Validates an ALSA device name without silently replacing a bad selection
+/// with the system default. Empty names are rejected; `default` remains a
+/// valid request for the device's system-default PCM.
+pub fn validate_device_id(device: str) -> str fails { AudioError } {
+    let id = device.trim()
+    if id.len() == 0 {
+        fail AudioError.Device { detail: "audio device id is empty" }
+    }
+    if std.text.contains(id, "\n") || std.text.contains(id, "\r") || std.text.contains(id, "\0") {
+        fail AudioError.Device { detail: "audio device id contains a control character" }
+    }
+    id
+}
+
 /// A captured or to-be-played audio frame: mono f64 samples in [-1, 1] at `sample_rate` Hz.
 @derive(std.Eq, std.Show)
 pub struct AudioFrame {
@@ -360,7 +374,52 @@ pub service Audio {
     fn list_input_devices() -> Vec<DeviceInfo> fails { AudioError };
     fn list_output_devices() -> Vec<DeviceInfo> fails { AudioError };
     fn capture_ms(fmt: AudioFormat, ms: u64) -> AudioFrame fails { AudioError };
+    /// Captures from a specific ALSA device. Simple backends retain their
+    /// system-default behavior only for `default`; an explicit non-default
+    /// device is an error rather than a silently ignored selection.
+    fn capture_device_ms(fmt: AudioFormat, ms: u64, device: str) -> AudioFrame fails { AudioError } {
+        let id = validate_device_id(device)?
+        if id == "default" {
+            Audio.use_default_input()?
+            return Audio.capture_ms(fmt, ms)?
+        }
+        Audio.select_input(id)?
+        Audio.capture_ms(fmt, ms)?
+    }
     fn play(fmt: AudioFormat, frame: AudioFrame) fails { AudioError };
+    /// Plays on a specific ALSA device, with the same explicit-selection rule
+    /// as [[capture_device_ms]].
+    fn play_device(fmt: AudioFormat, frame: AudioFrame, device: str) fails { AudioError } {
+        let id = validate_device_id(device)?
+        if id == "default" {
+            Audio.use_default_output()?
+            return Audio.play(fmt, frame)?
+        }
+        Audio.select_output(id)?
+        Audio.play(fmt, frame)?
+    }
+    /// Clears any backend-specific input override. Stateless backends need no
+    /// action; stateful ALSA layers select their system default here.
+    fn use_default_input() fails { AudioError } { () }
+    /// Clears any backend-specific output override.
+    fn use_default_output() fails { AudioError } { () }
+    /// Selects the input used by subsequent default captures. Backends with
+    /// no selection state reject explicit selection honestly.
+    fn select_input(device: str) fails { AudioError } {
+        let id = validate_device_id(device)?
+        if id == "default" {
+            return ()
+        }
+        fail AudioError.Unavailable { detail: "this audio backend does not support input selection" }
+    }
+    /// Selects the output used by subsequent default playback.
+    fn select_output(device: str) fails { AudioError } {
+        let id = validate_device_id(device)?
+        if id == "default" {
+            return ()
+        }
+        fail AudioError.Unavailable { detail: "this audio backend does not support output selection" }
+    }
     fn default_input() -> Option<str> fails { AudioError };
     /// Interrupts the active capture/playback child, if the layer supports it.
     /// The default is a no-op for deterministic and simple test layers.
@@ -373,16 +432,21 @@ pub service Audio {
 /// cancellation is requested; an operation records it at entry and aborts if
 /// it changes while the child is running. Pids let `cancel` signal the active
 /// child immediately instead of waiting for the next audio chunk.
-@derive(Copy, std.Eq, std.Show)
+@derive(std.Eq, std.Show)
 pub struct AudioControl {
     epoch: u64,
     capture_pid: u64,
     playback_pid: u64,
+    /// Empty means the ALSA system default. Non-empty values are validated
+    /// ALSA device ids and are re-read for every operation, so reconnects do
+    /// not leave a stale selection behind.
+    input_device: str,
+    output_device: str,
 }
 
 /// Creates the shared cancellation state for [[CancellableLive]].
 pub fn new_audio_control() -> std.sync.Shared<std.sync.Mutex<AudioControl>> {
-    std.sync.Shared.new_mutex<AudioControl>(AudioControl { epoch: 0, capture_pid: 0, playback_pid: 0 })
+    std.sync.Shared.new_mutex<AudioControl>(AudioControl { epoch: 0, capture_pid: 0, playback_pid: 0, input_device: "", output_device: "" })
 }
 
 priv fn audio_epoch(control: view std.sync.Shared<std.sync.Mutex<AudioControl>>) -> u64 {
@@ -404,6 +468,32 @@ priv fn audio_set_capture_pid(control: view std.sync.Shared<std.sync.Mutex<Audio
 priv fn audio_set_playback_pid(control: view std.sync.Shared<std.sync.Mutex<AudioControl>>, pid: u64) {
     std.sync.Shared.with_mutex<AudioControl, ()>(control, |mut c: AudioControl| {
         c.playback_pid = pid
+    })
+}
+
+priv fn audio_input_device(control: view std.sync.Shared<std.sync.Mutex<AudioControl>>) -> str {
+    std.sync.Shared.with_mutex<AudioControl, str>(control, |mut c: AudioControl| {
+        c.input_device.clone()
+    })
+}
+
+priv fn audio_output_device(control: view std.sync.Shared<std.sync.Mutex<AudioControl>>) -> str {
+    std.sync.Shared.with_mutex<AudioControl, str>(control, |mut c: AudioControl| {
+        c.output_device.clone()
+    })
+}
+
+priv fn audio_select_input(control: view std.sync.Shared<std.sync.Mutex<AudioControl>>, device: str) fails { AudioError } {
+    let id = validate_device_id(device)?
+    std.sync.Shared.with_mutex<AudioControl, ()>(control, |mut c: AudioControl| {
+        c.input_device = id.clone()
+    })
+}
+
+priv fn audio_select_output(control: view std.sync.Shared<std.sync.Mutex<AudioControl>>, device: str) fails { AudioError } {
+    let id = validate_device_id(device)?
+    std.sync.Shared.with_mutex<AudioControl, ()>(control, |mut c: AudioControl| {
+        c.output_device = id.clone()
     })
 }
 
@@ -435,6 +525,100 @@ priv fn audio_cancel(control: view std.sync.Shared<std.sync.Mutex<AudioControl>>
 
 // --- Layers ---
 
+/// Shared non-cancellable ALSA capture core. `device == .None` preserves the
+/// original system-default invocation; `.Some(id)` adds ALSA's `-D` selector.
+priv fn capture_live(fmt: AudioFormat, ms: u64, device: Option<str>) -> AudioFrame needs { std.sys.Process } fails { AudioError } {
+    let spec = validate_format(fmt)?
+    let wanted = ms * spec.sample_rate / 1000
+    let bytes = wanted * spec.channels.to_u64() * spec.bits_per_sample.to_u64() / 8
+    let pcm = pcm_format_name(spec.bits_per_sample)?
+    let cmd = std.sys.command("arecord")
+    std.sys.arg(mut cmd, "-f")
+    std.sys.arg(mut cmd, pcm)
+    std.sys.arg(mut cmd, "-r")
+    std.sys.arg(mut cmd, "${spec.sample_rate}")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "${spec.channels}")
+    std.sys.arg(mut cmd, "-t")
+    std.sys.arg(mut cmd, "raw")
+    let selected: str = if device is .Some(d) { d.clone() } else { "" }
+    if selected.len() > 0 {
+        std.sys.arg(mut cmd, "-D")
+        std.sys.arg(mut cmd, selected)
+    }
+    cmd.timeout_ns = ms * 1000000 + 2000000000
+    let out = std.sys.run_bytes(cmd, std.num.max(bytes, 1)) catch {
+        e => fail AudioError.Unavailable { detail: "arecord: ${std.text.show(e)}" }
+    }
+    if out.spawn is .Some(e) {
+        fail AudioError.Unavailable { detail: "arecord: ${std.text.show(e)}" }
+    }
+    if out.timed_out {
+        fail AudioError.Unavailable { detail: "microphone stalled" }
+    }
+    if out.status is .Code { code: c } {
+        if c != 0 {
+            fail AudioError.Device { detail: "arecord exited ${std.text.show(out.status)}" }
+        }
+    }
+    AudioFrame {
+        samples: pcm_to_mono(out.stdout.view_of(), spec.channels, spec.bits_per_sample, wanted),
+        sample_rate: spec.sample_rate,
+    }
+}
+
+/// Shared non-cancellable ALSA playback core, including optional `-D` routing.
+priv fn play_live(fmt: AudioFormat, frame: AudioFrame, device: Option<str>) needs { std.sys.Process } fails { AudioError } {
+    let spec = validate_format(fmt)?
+    if frame.samples.len() > 0 {
+        let from = if frame.sample_rate == 0 { spec.sample_rate } else { frame.sample_rate }
+        let mono = frame_mono_f32(frame.samples, from, spec.sample_rate)
+        let back = Vec.filled<f64>(mono.len(), 0.0)
+        for i in 0..mono.len() {
+            back[i] = mono[i].to_f64()
+        }
+        let pcm = pcm_format_name(spec.bits_per_sample)?
+        let cmd = std.sys.command("aplay")
+        std.sys.arg(mut cmd, "-f")
+        std.sys.arg(mut cmd, pcm)
+        std.sys.arg(mut cmd, "-r")
+        std.sys.arg(mut cmd, "${spec.sample_rate}")
+        std.sys.arg(mut cmd, "-c")
+        std.sys.arg(mut cmd, "${spec.channels}")
+        std.sys.arg(mut cmd, "-t")
+        std.sys.arg(mut cmd, "raw")
+        let selected: str = if device is .Some(d) { d.clone() } else { "" }
+        if selected.len() > 0 {
+            std.sys.arg(mut cmd, "-D")
+            std.sys.arg(mut cmd, selected)
+        }
+        // A playback child must not be able to stall a voice response forever.
+        cmd.timeout_ns = 5000000000
+        let bytes = mono_to_pcm(back, spec.channels, spec.bits_per_sample)
+        let child = std.sys.spawn_stdin(cmd) catch {
+            e => fail AudioError.Unavailable { detail: "aplay: ${std.text.show(e)}" }
+        }
+        let write_note: str = try {
+            child.write_all(bytes.view_of())?
+            ""
+        } catch {
+            std.sys.IoError { .. } => "playback write failed"
+        }
+        let out = std.sys.PipeChild.close(move child) catch {
+            e => fail AudioError.Unavailable { detail: "aplay: ${std.text.show(e)}" }
+        }
+        if write_note.len() > 0 {
+            fail AudioError.Unavailable { detail: "aplay: $write_note" }
+        }
+        if out.status is .Code { code: c } {
+            if c != 0 {
+                fail AudioError.Device { detail: "aplay exited ${std.text.show(out.status)}" }
+            }
+        }
+    }
+    ()
+}
+
 /// Real audio over the ALSA command-line tools (mirrors the Rust `LinuxAudio`:
 /// `arecord` for capture, `aplay` for playback, both `-t raw` PCM). Frames are
 /// converted to/from pkg/audio's f32 domain and resampled with its
@@ -457,87 +641,24 @@ pub layer Live: Audio needs { std.sys.Process } {
     /// device delivers less (the Rust path keeps a 2 s packet timeout; this
     /// adds it on top of the requested duration).
     fn capture_ms(fmt: AudioFormat, ms: u64) -> AudioFrame fails { AudioError } {
-        let spec = validate_format(fmt)?
-        let wanted = ms * spec.sample_rate / 1000
-        let bytes = wanted * spec.channels.to_u64() * spec.bits_per_sample.to_u64() / 8
-        let pcm = pcm_format_name(spec.bits_per_sample)?
-        let cmd = std.sys.command("arecord")
-        std.sys.arg(mut cmd, "-f")
-        std.sys.arg(mut cmd, pcm)
-        std.sys.arg(mut cmd, "-r")
-        std.sys.arg(mut cmd, "${spec.sample_rate}")
-        std.sys.arg(mut cmd, "-c")
-        std.sys.arg(mut cmd, "${spec.channels}")
-        std.sys.arg(mut cmd, "-t")
-        std.sys.arg(mut cmd, "raw")
-        cmd.timeout_ns = ms * 1000000 + 2000000000
-        let out = std.sys.run_bytes(cmd, std.num.max(bytes, 1)) catch {
-            e => fail AudioError.Unavailable { detail: "arecord: ${std.text.show(e)}" }
-        }
-        if out.spawn is .Some(e) {
-            fail AudioError.Unavailable { detail: "arecord: ${std.text.show(e)}" }
-        }
-        if out.timed_out {
-            fail AudioError.Unavailable { detail: "microphone stalled" }
-        }
-        if out.status is .Code { code: c } {
-            if c != 0 {
-                fail AudioError.Device { detail: "arecord exited ${std.text.show(out.status)}" }
-            }
-        }
-        AudioFrame {
-            samples: pcm_to_mono(out.stdout.view_of(), spec.channels, spec.bits_per_sample, wanted),
-            sample_rate: spec.sample_rate,
-        }
+        capture_live(fmt, ms, .None)?
+    }
+
+    fn capture_device_ms(fmt: AudioFormat, ms: u64, device: str) -> AudioFrame fails { AudioError } {
+        let id = validate_device_id(device)?
+        capture_live(fmt, ms, .Some(id))?
     }
 
     /// Playback: resamples the frame to the device rate, encodes to PCM and
     /// pipes it into `aplay -f <pcm> -r <rate> -c <ch> -t raw` (mirrors the
     /// Rust `play_24k`; an empty frame is a successful no-op).
     fn play(fmt: AudioFormat, frame: AudioFrame) fails { AudioError } {
-        let spec = validate_format(fmt)?
-        if frame.samples.len() > 0 {
-            let from = if frame.sample_rate == 0 { spec.sample_rate } else { frame.sample_rate }
-            let mono = frame_mono_f32(frame.samples, from, spec.sample_rate)
-            let back = Vec.filled<f64>(mono.len(), 0.0)
-            for i in 0..mono.len() {
-                back[i] = mono[i].to_f64()
-            }
-            let pcm = pcm_format_name(spec.bits_per_sample)?
-            let cmd = std.sys.command("aplay")
-            std.sys.arg(mut cmd, "-f")
-            std.sys.arg(mut cmd, pcm)
-            std.sys.arg(mut cmd, "-r")
-            std.sys.arg(mut cmd, "${spec.sample_rate}")
-            std.sys.arg(mut cmd, "-c")
-            std.sys.arg(mut cmd, "${spec.channels}")
-            std.sys.arg(mut cmd, "-t")
-            std.sys.arg(mut cmd, "raw")
-            let bytes = mono_to_pcm(back, spec.channels, spec.bits_per_sample)
-            let child = std.sys.spawn_stdin(cmd) catch {
-                e => fail AudioError.Unavailable { detail: "aplay: ${std.text.show(e)}" }
-            }
-            // The pipe child is linear: consume it on every path, so a write
-            // failure is reported after the close instead of leaking the handle.
-            let write_note: str = try {
-                child.write_all(bytes.view_of())?
-                ""
-            } catch {
-                std.sys.IoError { .. } => "playback write failed"
-            }
-            let out = std.sys.PipeChild.close(move child) catch {
-                e => fail AudioError.Unavailable { detail: "aplay: ${std.text.show(e)}" }
-            }
-            if write_note.len() > 0 {
-                fail AudioError.Unavailable { detail: "aplay: $write_note" }
-            }
-            if out.status is .Code { code: c } {
-                if c != 0 {
-                    fail AudioError.Device { detail: "aplay exited ${std.text.show(out.status)}" }
-                }
-            }
-        }
-        ()
+        play_live(fmt, frame, .None)?
+    }
+
+    fn play_device(fmt: AudioFormat, frame: AudioFrame, device: str) fails { AudioError } {
+        let id = validate_device_id(device)?
+        play_live(fmt, frame, .Some(id))?
     }
 
     /// The system default input: ALSA's `default` PCM when enumerated, else the
@@ -557,6 +678,174 @@ pub layer Live: Audio needs { std.sys.Process } {
     }
 }
 
+/// Cancellable ALSA capture core. Keeping this outside the layer avoids a
+/// self-service dependency while preserving the existing cancellation pid and
+/// epoch protocol for both default and explicitly selected devices.
+priv fn capture_cancellable(control: view std.sync.Shared<std.sync.Mutex<AudioControl>>, fmt: AudioFormat, ms: u64) -> AudioFrame needs { std.sys.Process } fails { AudioError } {
+    let spec = validate_format(fmt)?
+    let wanted = ms * spec.sample_rate / 1000
+    let pcm = pcm_format_name(spec.bits_per_sample)?
+    let cmd = std.sys.command("arecord")
+    std.sys.arg(mut cmd, "-f")
+    std.sys.arg(mut cmd, pcm)
+    std.sys.arg(mut cmd, "-r")
+    std.sys.arg(mut cmd, "${spec.sample_rate}")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "${spec.channels}")
+    std.sys.arg(mut cmd, "-t")
+    std.sys.arg(mut cmd, "raw")
+    let selected_input = audio_input_device(control)
+    if selected_input.len() > 0 {
+        std.sys.arg(mut cmd, "-D")
+        std.sys.arg(mut cmd, selected_input)
+    }
+    cmd.timeout_ns = ms * 1000000 + 2000000000
+    let epoch = audio_epoch(control)
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped()) catch {
+        e => fail AudioError.Unavailable { detail: "arecord: ${std.text.show(e)}" }
+    }
+    let pid = std.sys.IoChild.pid(child).to_u64()
+    audio_set_capture_pid(control, pid)
+    if audio_cancelled(control, epoch) {
+        std.sys.IoChild.abort(move child)
+        audio_set_capture_pid(control, 0)
+        fail AudioError.Unavailable { detail: "microphone capture cancelled" }
+    }
+    std.sys.IoChild.close_stdin(mut child)
+    let slices = (ms + 2000) / 20 + 1
+    loop (waited: u64 = 0) {
+        if audio_cancelled(control, epoch) {
+            std.sys.IoChild.abort(move child)
+            audio_set_capture_pid(control, 0)
+            fail AudioError.Unavailable { detail: "microphone capture cancelled" }
+        }
+        let exited = std.sys.IoChild.wait_within(mut child, 20000000) catch {
+            e => {
+                std.sys.IoChild.abort(move child)
+                audio_set_capture_pid(control, 0)
+                fail AudioError.Unavailable { detail: "arecord: ${std.text.show(e)}" }
+            }
+        }
+        if exited is .Some(_) {
+            break
+        }
+        if waited >= slices {
+            std.sys.IoChild.abort(move child)
+            audio_set_capture_pid(control, 0)
+            fail AudioError.Unavailable { detail: "microphone stalled" }
+        }
+        continue(waited + 1)
+    }
+    let out_bytes = std.bytes.Bytes.new()
+    let err_bytes = std.bytes.Bytes.new()
+    let out_open = true
+    while out_open {
+        let n = std.sys.IoChild.read_stdout_within(mut child, mut out_bytes, 20000000) catch {
+            e => {
+                std.sys.IoChild.abort(move child)
+                audio_set_capture_pid(control, 0)
+                fail AudioError.Unavailable { detail: "arecord stdout: ${std.text.show(e)}" }
+            }
+        }
+        if n == 0 {
+            out_open = false
+        }
+    }
+    let err_open = true
+    while err_open {
+        let n = std.sys.IoChild.read_stderr_within(mut child, mut err_bytes, 20000000) catch {
+            e => {
+                std.sys.IoChild.abort(move child)
+                audio_set_capture_pid(control, 0)
+                fail AudioError.Unavailable { detail: "arecord stderr: ${std.text.show(e)}" }
+            }
+        }
+        if n == 0 {
+            err_open = false
+        }
+    }
+    let closed = std.sys.IoChild.close(move child) catch {
+        e => fail AudioError.Unavailable { detail: "arecord: ${std.text.show(e)}" }
+    }
+    audio_set_capture_pid(control, 0)
+    if audio_cancelled(control, epoch) {
+        fail AudioError.Unavailable { detail: "microphone capture cancelled" }
+    }
+    if closed.status is .Code { code: c } {
+        if c != 0 {
+            fail AudioError.Device { detail: "arecord exited ${std.text.show(closed.status)}" }
+        }
+    }
+    AudioFrame {
+        samples: pcm_to_mono(out_bytes.view_of(), spec.channels, spec.bits_per_sample, wanted),
+        sample_rate: spec.sample_rate,
+    }
+}
+
+/// Cancellable ALSA playback core. The selected output is read for every
+/// chunk; cancellation still signals the active pid and advances the epoch.
+priv fn play_cancellable(control: view std.sync.Shared<std.sync.Mutex<AudioControl>>, fmt: AudioFormat, frame: AudioFrame) needs { std.sys.Process } fails { AudioError } {
+    let spec = validate_format(fmt)?
+    if frame.samples.len() > 0 {
+        let from = if frame.sample_rate == 0 { spec.sample_rate } else { frame.sample_rate }
+        let mono = frame_mono_f32(frame.samples, from, spec.sample_rate)
+        let back = Vec.filled<f64>(mono.len(), 0.0)
+        for i in 0..mono.len() {
+            back[i] = mono[i].to_f64()
+        }
+        let pcm = pcm_format_name(spec.bits_per_sample)?
+        let cmd = std.sys.command("aplay")
+        std.sys.arg(mut cmd, "-f")
+        std.sys.arg(mut cmd, pcm)
+        std.sys.arg(mut cmd, "-r")
+        std.sys.arg(mut cmd, "${spec.sample_rate}")
+        std.sys.arg(mut cmd, "-c")
+        std.sys.arg(mut cmd, "${spec.channels}")
+        std.sys.arg(mut cmd, "-t")
+        std.sys.arg(mut cmd, "raw")
+        let selected_output = audio_output_device(control)
+        if selected_output.len() > 0 {
+            std.sys.arg(mut cmd, "-D")
+            std.sys.arg(mut cmd, selected_output)
+        }
+        cmd.timeout_ns = 5000000000
+        let bytes = mono_to_pcm(back, spec.channels, spec.bits_per_sample)
+        let epoch = audio_epoch(control)
+        let child = std.sys.spawn_stdin(cmd) catch {
+            e => fail AudioError.Unavailable { detail: "aplay: ${std.text.show(e)}" }
+        }
+        let pid = std.sys.PipeChild.pid(child).to_u64()
+        audio_set_playback_pid(control, pid)
+        if audio_cancelled(control, epoch) {
+            std.sys.PipeChild.abort(move child)
+            audio_set_playback_pid(control, 0)
+            fail AudioError.Unavailable { detail: "playback cancelled" }
+        }
+        let write_note: str = try {
+            child.write_all(bytes.view_of())?
+            ""
+        } catch {
+            std.sys.IoError { .. } => "playback write failed"
+        }
+        let out = std.sys.PipeChild.close(move child) catch {
+            e => fail AudioError.Unavailable { detail: "aplay: ${std.text.show(e)}" }
+        }
+        audio_set_playback_pid(control, 0)
+        if audio_cancelled(control, epoch) {
+            fail AudioError.Unavailable { detail: "playback cancelled" }
+        }
+        if write_note.len() > 0 {
+            fail AudioError.Unavailable { detail: "aplay: $write_note" }
+        }
+        if out.status is .Code { code: c } {
+            if c != 0 {
+                fail AudioError.Device { detail: "aplay exited ${std.text.show(out.status)}" }
+            }
+        }
+    }
+    ()
+}
+
 /// ALSA layer with immediate cancellation. Provide one shared control with
 /// `new_audio_control`; callers cancel through [[Audio.cancel]]. Capture and
 /// playback poll the epoch while waiting, and `cancel` signals the active pid.
@@ -570,155 +859,11 @@ pub layer CancellableLive(move control: std.sync.Shared<std.sync.Mutex<AudioCont
     }
 
     fn capture_ms(fmt: AudioFormat, ms: u64) -> AudioFrame fails { AudioError } {
-        let spec = validate_format(fmt)?
-        let wanted = ms * spec.sample_rate / 1000
-        let pcm = pcm_format_name(spec.bits_per_sample)?
-        let cmd = std.sys.command("arecord")
-        std.sys.arg(mut cmd, "-f")
-        std.sys.arg(mut cmd, pcm)
-        std.sys.arg(mut cmd, "-r")
-        std.sys.arg(mut cmd, "${spec.sample_rate}")
-        std.sys.arg(mut cmd, "-c")
-        std.sys.arg(mut cmd, "${spec.channels}")
-        std.sys.arg(mut cmd, "-t")
-        std.sys.arg(mut cmd, "raw")
-        cmd.timeout_ns = ms * 1000000 + 2000000000
-        let epoch = audio_epoch(control)
-        let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped()) catch {
-            e => fail AudioError.Unavailable { detail: "arecord: ${std.text.show(e)}" }
-        }
-        let pid = std.sys.IoChild.pid(child).to_u64()
-        audio_set_capture_pid(control, pid)
-        if audio_cancelled(control, epoch) {
-            std.sys.IoChild.abort(move child)
-            audio_set_capture_pid(control, 0)
-            fail AudioError.Unavailable { detail: "microphone capture cancelled" }
-        }
-        std.sys.IoChild.close_stdin(mut child)
-        let slices = (ms + 2000) / 20 + 1
-        loop (waited: u64 = 0) {
-            if audio_cancelled(control, epoch) {
-                std.sys.IoChild.abort(move child)
-                audio_set_capture_pid(control, 0)
-                fail AudioError.Unavailable { detail: "microphone capture cancelled" }
-            }
-            let exited = std.sys.IoChild.wait_within(mut child, 20000000) catch {
-                e => {
-                    std.sys.IoChild.abort(move child)
-                    audio_set_capture_pid(control, 0)
-                    fail AudioError.Unavailable { detail: "arecord: ${std.text.show(e)}" }
-                }
-            }
-            if exited is .Some(_) {
-                break
-            }
-            if waited >= slices {
-                std.sys.IoChild.abort(move child)
-                audio_set_capture_pid(control, 0)
-                fail AudioError.Unavailable { detail: "microphone stalled" }
-            }
-            continue(waited + 1)
-        }
-        let out_bytes = std.bytes.Bytes.new()
-        let err_bytes = std.bytes.Bytes.new()
-        let out_open = true
-        while out_open {
-            let n = std.sys.IoChild.read_stdout_within(mut child, mut out_bytes, 20000000) catch {
-                e => {
-                    std.sys.IoChild.abort(move child)
-                    audio_set_capture_pid(control, 0)
-                    fail AudioError.Unavailable { detail: "arecord stdout: ${std.text.show(e)}" }
-                }
-            }
-            if n == 0 {
-                out_open = false
-            }
-        }
-        let err_open = true
-        while err_open {
-            let n = std.sys.IoChild.read_stderr_within(mut child, mut err_bytes, 20000000) catch {
-                e => {
-                    std.sys.IoChild.abort(move child)
-                    audio_set_capture_pid(control, 0)
-                    fail AudioError.Unavailable { detail: "arecord stderr: ${std.text.show(e)}" }
-                }
-            }
-            if n == 0 {
-                err_open = false
-            }
-        }
-        let closed = std.sys.IoChild.close(move child) catch {
-            e => fail AudioError.Unavailable { detail: "arecord: ${std.text.show(e)}" }
-        }
-        audio_set_capture_pid(control, 0)
-        if audio_cancelled(control, epoch) {
-            fail AudioError.Unavailable { detail: "microphone capture cancelled" }
-        }
-        if closed.status is .Code { code: c } {
-            if c != 0 {
-                fail AudioError.Device { detail: "arecord exited ${std.text.show(closed.status)}" }
-            }
-        }
-        AudioFrame {
-            samples: pcm_to_mono(out_bytes.view_of(), spec.channels, spec.bits_per_sample, wanted),
-            sample_rate: spec.sample_rate,
-        }
+        capture_cancellable(control, fmt, ms)?
     }
 
     fn play(fmt: AudioFormat, frame: AudioFrame) fails { AudioError } {
-        let spec = validate_format(fmt)?
-        if frame.samples.len() > 0 {
-            let from = if frame.sample_rate == 0 { spec.sample_rate } else { frame.sample_rate }
-            let mono = frame_mono_f32(frame.samples, from, spec.sample_rate)
-            let back = Vec.filled<f64>(mono.len(), 0.0)
-            for i in 0..mono.len() {
-                back[i] = mono[i].to_f64()
-            }
-            let pcm = pcm_format_name(spec.bits_per_sample)?
-            let cmd = std.sys.command("aplay")
-            std.sys.arg(mut cmd, "-f")
-            std.sys.arg(mut cmd, pcm)
-            std.sys.arg(mut cmd, "-r")
-            std.sys.arg(mut cmd, "${spec.sample_rate}")
-            std.sys.arg(mut cmd, "-c")
-            std.sys.arg(mut cmd, "${spec.channels}")
-            std.sys.arg(mut cmd, "-t")
-            std.sys.arg(mut cmd, "raw")
-            let bytes = mono_to_pcm(back, spec.channels, spec.bits_per_sample)
-            let epoch = audio_epoch(control)
-            let child = std.sys.spawn_stdin(cmd) catch {
-                e => fail AudioError.Unavailable { detail: "aplay: ${std.text.show(e)}" }
-            }
-            let pid = std.sys.PipeChild.pid(child).to_u64()
-            audio_set_playback_pid(control, pid)
-            if audio_cancelled(control, epoch) {
-                std.sys.PipeChild.abort(move child)
-                audio_set_playback_pid(control, 0)
-                fail AudioError.Unavailable { detail: "playback cancelled" }
-            }
-            let write_note: str = try {
-                child.write_all(bytes.view_of())?
-                ""
-            } catch {
-                std.sys.IoError { .. } => "playback write failed"
-            }
-            let out = std.sys.PipeChild.close(move child) catch {
-                e => fail AudioError.Unavailable { detail: "aplay: ${std.text.show(e)}" }
-            }
-            audio_set_playback_pid(control, 0)
-            if audio_cancelled(control, epoch) {
-                fail AudioError.Unavailable { detail: "playback cancelled" }
-            }
-            if write_note.len() > 0 {
-                fail AudioError.Unavailable { detail: "aplay: $write_note" }
-            }
-            if out.status is .Code { code: c } {
-                if c != 0 {
-                    fail AudioError.Device { detail: "aplay exited ${std.text.show(out.status)}" }
-                }
-            }
-        }
-        ()
+        play_cancellable(control, fmt, frame)?
     }
 
     fn default_input() -> Option<str> fails { AudioError } {
@@ -732,6 +877,34 @@ pub layer CancellableLive(move control: std.sync.Shared<std.sync.Mutex<AudioCont
             }
         }
         .Some(devices[0].id.clone())
+    }
+
+    fn capture_device_ms(fmt: AudioFormat, ms: u64, device: str) -> AudioFrame fails { AudioError } {
+        let id = validate_device_id(device)?
+        audio_select_input(control, id)?
+        capture_cancellable(control, fmt, ms)?
+    }
+
+    fn play_device(fmt: AudioFormat, frame: AudioFrame, device: str) fails { AudioError } {
+        let id = validate_device_id(device)?
+        audio_select_output(control, id)?
+        play_cancellable(control, fmt, frame)?
+    }
+
+    fn use_default_input() fails { AudioError } {
+        audio_select_input(control, "default")?
+    }
+
+    fn use_default_output() fails { AudioError } {
+        audio_select_output(control, "default")?
+    }
+
+    fn select_input(device: str) fails { AudioError } {
+        audio_select_input(control, device)?
+    }
+
+    fn select_output(device: str) fails { AudioError } {
+        audio_select_output(control, device)?
     }
 
     fn cancel() fails { AudioError } {

@@ -175,6 +175,10 @@ pub layer FileHost: IpcHost needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.
     }
 }
 
+priv fn socket_transport_error(detail: str) -> bool {
+    detail.starts_with("no daemon IPC socket") || detail.starts_with("daemon IPC") || detail.starts_with("cannot connect to daemon IPC") || detail.starts_with("cannot send the daemon IPC")
+}
+
 /// Authenticated Unix-socket host. Each request uses a fresh connection while
 /// the process-stable client ID gives the daemon a persistent client scope.
 /// Unlike FileHost, concurrent hosts never share request/response files.
@@ -185,7 +189,16 @@ pub layer SocketHost: IpcHost needs { std.sys.Unix, std.sys.Net, std.sys.Fs, std
             .Some(dp) => if !blooddrive.daemon.pid_alive(dp.pid) { return fail HostError.NotRunning },
         }
         let client = "socket-${std.os.current_pid().to_u64()}"
-        blooddrive.daemon.ipc_request_envelope(client, req).response
+        if req is blooddrive.daemon.IpcRequest.GetResult { client_id: scope, .. } {
+            client = scope.clone()
+        }
+        let response = blooddrive.daemon.ipc_request_envelope(client, req).response
+        if response is .Error { detail } {
+            if socket_transport_error(detail) {
+                fail HostError.Io { detail: "$detail (client 'socket-${std.os.current_pid().to_u64()}')" }
+            }
+        }
+        response
     }
 
     fn client_id() -> ClientId {

@@ -134,8 +134,13 @@ pub enum TuiCommand {
     SetStatus(str),
     SetMic(f64),
     SetModel(str),
+    SetTask(str),
+    RequestConfirmation(str),
+    ClearConfirmation,
     ShowHelp,
     StartVoice,
+    PauseVoice,
+    ResumeVoice,
     StopVoice,
 }
 
@@ -184,6 +189,9 @@ pub struct TuiState {
     dashboard_status: str,
     mic_level: f64,
     model_name: str,
+    active_task: str = "",
+    confirmation_prompt: Option<str> = .None,
+    hud_enabled: bool = true,
     selected_provider: str = "basalt",
     voice_lines: Vec<str>,
     provider_test_results: Vec<str>,
@@ -242,6 +250,9 @@ pub fn initial_state(tab: Tab) -> TuiState {
         dashboard_status: "Ready",
         mic_level: 0.0,
         model_name: "Qwen4-35B-A3B Heretic",
+        active_task: "",
+        confirmation_prompt: .None,
+        hud_enabled: true,
         selected_provider: "basalt",
         voice_lines: [],
         provider_test_results: [],
@@ -320,6 +331,9 @@ fn set_setting_value(move s: TuiState, name: str, value: str) -> TuiState {
     let share_annotations = if name == "annotations" {
         value == "on" || value == "true" || value == "yes"
     } else { s.share_annotations }
+    let hud_enabled = if name == "hud" {
+        value == "on" || value == "true" || value == "yes"
+    } else { s.hud_enabled }
     TuiState {
         settings_lines: items,
         locale,
@@ -327,6 +341,7 @@ fn set_setting_value(move s: TuiState, name: str, value: str) -> TuiState {
         hud_anchor,
         hud_scale,
         share_annotations,
+        hud_enabled,
         ..s
     }
 }
@@ -340,7 +355,7 @@ pub fn dashboard_lines(s: TuiState) -> Vec<str> {
         "Stopped" => blooddrive.i18n.MsgKey.StatusStopped,
         "Thinking" => blooddrive.i18n.MsgKey.StatusThinking,
         "Speaking" => blooddrive.i18n.MsgKey.StatusSpeaking,
-        "Executing" => blooddrive.i18n.MsgKey.StatusExecuting,
+        "Executing" | "Working" => blooddrive.i18n.MsgKey.StatusExecuting,
         _ => blooddrive.i18n.MsgKey.StatusReady,
     }
     let status = blooddrive.i18n.text(status_key, s.locale)
@@ -348,7 +363,60 @@ pub fn dashboard_lines(s: TuiState) -> Vec<str> {
     items.push("Status: ${status}")
     items.push("Mic: ${s.mic_level}")
     items.push("Model: ${s.model_name}")
+    if s.active_task.trim().len() > 0 {
+        items.push("Task: ${s.active_task}")
+    }
+    if s.confirmation_prompt is .Some(prompt) {
+        items.push("Confirmation: ${prompt} (local approval required)")
+    }
     items
+}
+
+/// Bridges retained console state into the overlay's pure/native HUD recorder.
+/// The returned recorder can be rendered by tests or uploaded by NativeHud;
+/// constructing it does not claim that a native tray or confirmation dialog has
+/// already acted on the request.
+pub fn hud_recorder_from_tui(s: TuiState) -> blooddrive.overlay.HudRecorder {
+    let anchor = match s.hud_anchor.clone() {
+        "top-left" => blooddrive.overlay.HudAnchor.TopLeft,
+        "top-right" => blooddrive.overlay.HudAnchor.TopRight,
+        "bottom-center" => blooddrive.overlay.HudAnchor.BottomCenter,
+        "bottom-left" => blooddrive.overlay.HudAnchor.BottomLeft,
+        "bottom-right" => blooddrive.overlay.HudAnchor.BottomRight,
+        _ => blooddrive.overlay.HudAnchor.TopCenter,
+    }
+    let style = match s.hud_style.clone() {
+        "panel" => blooddrive.overlay.HudStyle.Panel,
+        "compact" => blooddrive.overlay.HudStyle.Compact,
+        _ => blooddrive.overlay.HudStyle.Pill,
+    }
+    let monitor = blooddrive.desktop.default_headless_rect()
+    let opts = blooddrive.overlay.HudOptions {
+        share_annotations: s.share_annotations,
+        top_offset: 18,
+        scale: .Some(s.hud_scale),
+        anchor,
+        style,
+        skin: .None,
+        locale: .Some(blooddrive.i18n.locale_tag(s.locale)),
+        monitor_id: .None,
+    }
+    let r = blooddrive.overlay.HudRecorder.at(monitor)
+    let r = blooddrive.overlay.HudRecorder.show(r, opts)
+    let r = blooddrive.overlay.HudRecorder.set_state(r, blooddrive.overlay.hud_state_from_status(s.dashboard_status))
+    let content = blooddrive.overlay.hud_content_new()
+    let content = blooddrive.overlay.set_mic_level(content, s.mic_level)
+    let content = blooddrive.overlay.set_status_text(content, s.dashboard_status.clone())
+    let content = blooddrive.overlay.set_model_context(content, s.model_name.clone())
+    let content = blooddrive.overlay.set_task_context(content, s.active_task.clone())
+    let content = blooddrive.overlay.set_confirmation_text(content, s.confirmation_prompt.clone())
+    let r = blooddrive.overlay.HudRecorder.set_content(r, content)
+    let r = blooddrive.overlay.HudRecorder.update(
+        r,
+        blooddrive.overlay.plan_preview_from_actions_at([], monitor),
+        blooddrive.overlay.annotation_layer_at(monitor),
+    )
+    if !s.hud_enabled { blooddrive.overlay.HudRecorder.hide(r) } else { r }
 }
 
 // --- Apply ---
@@ -474,15 +542,58 @@ pub fn apply(move s: TuiState, move cmd: TuiCommand) -> TuiState {
             TuiState { mic_level: clamped, ..s }
         }
         .SetModel(model) => TuiState { model_name: model, notice: "model updated", ..s },
+        .SetTask(task) => {
+            let status = if task.trim().len() > 0 {
+                "Working"
+            } else if s.dashboard_status == "Working" {
+                "Ready"
+            } else {
+                s.dashboard_status.clone()
+            }
+            TuiState {
+                active_task: task.clone(),
+                dashboard_status: status,
+                session_lines: append_line(s.session_lines, if task.trim().len() > 0 { "Task started" } else { "Task cleared" }),
+                notice: "task updated",
+                ..s
+            }
+        }
+        .RequestConfirmation(prompt) => TuiState {
+            dashboard_status: "Paused",
+            confirmation_prompt: .Some(prompt.clone()),
+            session_lines: append_line(s.session_lines, "Confirmation requested: ${prompt}"),
+            notice: "local confirmation required",
+            ..s
+        },
+        .ClearConfirmation => TuiState {
+            confirmation_prompt: .None,
+            session_lines: append_line(s.session_lines, "Confirmation request cleared; no action approved"),
+            notice: "confirmation cleared",
+            ..s
+        },
         .ShowHelp => TuiState { show_help: true, ..s },
         .StartVoice => TuiState {
             dashboard_status: "Listening",
+            confirmation_prompt: .None,
             session_lines: append_line(s.session_lines, "Voice session started"),
             notice: "voice started",
             ..s
         },
+        .PauseVoice => TuiState {
+            dashboard_status: "Paused",
+            session_lines: append_line(s.session_lines, "Voice session paused"),
+            notice: "voice paused",
+            ..s
+        },
+        .ResumeVoice => TuiState {
+            dashboard_status: "Listening",
+            session_lines: append_line(s.session_lines, "Voice session resumed"),
+            notice: "voice resumed",
+            ..s
+        },
         .StopVoice => TuiState {
             dashboard_status: "Stopped",
+            confirmation_prompt: .None,
             session_lines: append_line(s.session_lines, "Voice session stopped"),
             notice: "voice stopped",
             ..s
@@ -612,6 +723,8 @@ fn help_lines() -> Vec<str> {
     items.push("Keys: m/h/c toggle mic/hud/confirm, ? help")
     items.push("Line commands: next/prev, memory TEXT, delete N, answer TEXT")
     items.push("Line commands: toggle NAME, set NAME VALUE, status TEXT, mic 0..1")
+    items.push("Line commands: model NAME, task TEXT, confirm TEXT, confirm clear")
+    items.push("Voice controls: voice start/pause/resume/stop")
     items
 }
 
@@ -781,7 +894,10 @@ pub fn ConsoleSession.handle(move s: ConsoleSession, line: str) -> ConsoleSessio
     if input == "back" { return ConsoleSession { state: apply(s.state, .SetupBack) } }
     if input == "help" || input == "?" { return ConsoleSession { state: apply(s.state, .ShowHelp) } }
     if input == "voice start" { return ConsoleSession { state: apply(s.state, .StartVoice) } }
+    if input == "voice pause" { return ConsoleSession { state: apply(s.state, .PauseVoice) } }
+    if input == "voice resume" { return ConsoleSession { state: apply(s.state, .ResumeVoice) } }
     if input == "voice stop" { return ConsoleSession { state: apply(s.state, .StopVoice) } }
+    if input == "confirm clear" { return ConsoleSession { state: apply(s.state, .ClearConfirmation) } }
     if tab_from_str(input) is .Some(tab) {
         return ConsoleSession { state: apply(s.state, .SelectTab(tab)) }
     }
@@ -814,6 +930,14 @@ pub fn ConsoleSession.handle(move s: ConsoleSession, line: str) -> ConsoleSessio
     if input.starts_with("model ") {
         let model = input["model ".len()..].clone()
         return ConsoleSession { state: apply(s.state, .SetModel(model)) }
+    }
+    if input.starts_with("task ") {
+        let task = input["task ".len()..].clone()
+        return ConsoleSession { state: apply(s.state, .SetTask(task)) }
+    }
+    if input.starts_with("confirm ") {
+        let prompt = input["confirm ".len()..].clone()
+        return ConsoleSession { state: apply(s.state, .RequestConfirmation(prompt)) }
     }
     if input.starts_with("mic ") {
         let raw = input["mic ".len()..].trim().clone()

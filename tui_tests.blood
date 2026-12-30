@@ -295,3 +295,53 @@ test "run_console processes repeated captured input and renders updates" {
         assert output.contains("blooddrive>")
     }
 }
+
+test "console HUD wiring retains task confirmation and lifecycle state" {
+    let s = apply(initial_state(.Session), .SetModel("local-model"))
+    let s = apply(s, .SetTask("edit the file"))
+    assert s.active_task == "edit the file"
+    assert s.dashboard_status == "Working"
+    let working = hud_recorder_from_tui(s)
+    assert working.state == .Working
+    assert working.content.model == "local-model"
+    assert working.content.task == "edit the file"
+    let dash = dashboard_lines(s)
+    assert dash.len() == 4
+    assert dash[3].contains("Task: edit the file")
+    let s = apply(s, .RequestConfirmation("Delete this file?"))
+    assert s.dashboard_status == "Paused"
+    assert s.confirmation_prompt == .Some("Delete this file?")
+    let requested = hud_recorder_from_tui(s)
+    assert requested.state == .Paused
+    assert requested.content.confirmation == .Some("Delete this file?")
+    let dash = dashboard_lines(s)
+    assert dash.len() == 5
+    assert dash[4].contains("local approval required")
+    let cleared = apply(s, .ClearConfirmation)
+    assert cleared.confirmation_prompt is .None
+    // Clearing a request is not an approval and does not resume by itself.
+    assert cleared.dashboard_status == "Paused"
+    let resumed = apply(cleared, .ResumeVoice)
+    assert resumed.dashboard_status == "Listening"
+    let stopped = apply(resumed, .StopVoice)
+    assert stopped.dashboard_status == "Stopped"
+    assert hud_recorder_from_tui(stopped).state == .Stopped
+    let hidden = apply(stopped, .ToggleSetting("hud"))
+    assert !hidden.hud_enabled
+    assert !hud_recorder_from_tui(hidden).visible
+}
+
+test "console line commands expose task and local confirmation controls" {
+    let s = ConsoleSession.new(.Session)
+    let s = ConsoleSession.handle(s, "task inspect the desktop")
+    assert s.state.active_task == "inspect the desktop"
+    assert s.state.dashboard_status == "Working"
+    let s = ConsoleSession.handle(s, "confirm Continue?")
+    assert s.state.confirmation_prompt == .Some("Continue?")
+    let s = ConsoleSession.handle(s, "confirm clear")
+    assert s.state.confirmation_prompt is .None
+    let s = ConsoleSession.handle(s, "voice pause")
+    assert s.state.dashboard_status == "Paused"
+    let s = ConsoleSession.handle(s, "voice resume")
+    assert s.state.dashboard_status == "Listening"
+}

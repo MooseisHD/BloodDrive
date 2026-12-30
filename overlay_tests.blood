@@ -138,13 +138,17 @@ test "state machine reaches every state and resumes from paused" {
     assert next_state(.Idle, .MicOpen) == .Listening
     assert next_state(.Listening, .ModelRequest) == .Thinking
     assert next_state(.Thinking, .ModelResponse) == .Executing
-    assert next_state(.Executing, .TtsStart) == .Speaking
+    assert next_state(.Executing, .WorkStarted) == .Working
+    assert next_state(.Working, .WorkDone) == .Listening
+    assert next_state(.Working, .TtsStart) == .Speaking
     assert next_state(.Speaking, .TtsDone) == .Listening
     assert next_state(.Listening, .UserPause) == .Paused
     assert next_state(.Paused, .UserResume) == .Idle
     assert next_state(.Paused, .MicOpen) == .Paused
     assert next_state(.Idle, .Error) == .Paused
     assert next_state(.Executing, .Error) == .Paused
+    assert next_state(.Working, .Stop) == .Stopped
+    assert next_state(.Stopped, .UserResume) == .Stopped
     // Unhandled events hold the state.
     assert next_state(.Idle, .TtsDone) == .Idle
     assert next_state(.Thinking, .MicOpen) == .Thinking
@@ -154,8 +158,10 @@ test "state machine reaches every state and resumes from paused" {
     reached.push(next_state(.Idle, .MicOpen))
     reached.push(next_state(.Listening, .ModelRequest))
     reached.push(next_state(.Thinking, .ModelResponse))
-    reached.push(next_state(.Executing, .TtsStart))
+    reached.push(next_state(.Executing, .WorkStarted))
+    reached.push(next_state(.Working, .TtsStart))
     reached.push(next_state(.Listening, .UserPause))
+    reached.push(next_state(.Working, .Stop))
     for state in hud_states_all() {
         assert reached.contains(state)
     }
@@ -165,7 +171,7 @@ test "button actions pause, resume and stop" {
     assert hud_button_next(.Listening, .Pause) == .Paused
     assert hud_button_next(.Paused, .Resume) == .Idle
     assert hud_button_next(.Thinking, .Resume) == .Thinking
-    assert hud_button_next(.Executing, .Stop) == .Idle
+    assert hud_button_next(.Executing, .Stop) == .Stopped
 }
 
 test "legacy annotation layer literals keep default source bounds" {
@@ -301,8 +307,8 @@ test "HudRecorder records what the HUD was asked to do" {
 test "hud_for_options composes a visible recorder-backed HUD state" {
     let r = hud_for_options(default_hud_options())
     assert r.visible
-    assert r.state == .Listening
-    assert r.status == "Listening"
+    assert r.state == .Idle
+    assert r.status == "Ready"
     if r.render() is .Some(frame) {
         assert frame.generation > 0
         assert frame.pill.pixels.len() == frame.pill.bounds.width.to_u64() * frame.pill.bounds.height.to_u64() * 4
@@ -360,4 +366,59 @@ test "preview annotations use the real capture origin" {
     let layer = annotation_layer_for_preview(preview, bounds)
     assert layer.annotations.len() == 1
     assert layer.annotations[0].kind == .Rect
+}
+
+test "working stopped and status mapping drive native HUD labels" {
+    assert hud_state_text(.Working) == "WORKING"
+    assert hud_state_text(.Stopped) == "STOPPED"
+    assert hud_state_code(.Working) == 6
+    assert hud_state_code(.Stopped) == 7
+    assert hud_state_from_status("Working") == .Working
+    assert hud_state_from_status("stopped") == .Stopped
+    assert hud_state_from_status("not a phase") == .Idle
+    let r = HudRecorder.show(HudRecorder.new(), default_hud_options())
+    let working = HudRecorder.set_state(r, .Working)
+    assert working.status == "WORKING"
+    assert working.content.status == "WORKING"
+    let stopped = HudRecorder.set_state(working, .Stopped)
+    assert stopped.status == "STOPPED"
+    assert stopped.content.status == "STOPPED"
+}
+
+test "model task and local confirmation stay in retained content" {
+    let r = HudRecorder.show(HudRecorder.new(), default_hud_options())
+    let r = HudRecorder.set_status(r, "Working")
+    let r = HudRecorder.set_model(r, "local-model")
+    let r = HudRecorder.set_task(r, "edit the file")
+    let r = HudRecorder.request_confirmation(r, "Delete this file?")
+    assert r.content.model == "local-model"
+    assert r.content.task == "edit the file"
+    assert r.content.confirmation == .Some("Delete this file?")
+    assert r.status == "Working"
+    let cleared = HudRecorder.clear_confirmation(r)
+    assert cleared.content.confirmation is .None
+    assert cleared.content.model == "local-model"
+    assert cleared.content.task == "edit the file"
+}
+
+test "capture exclusion and annotation sharing are not inferred from hints" {
+    assert capture_exclusion_from_code(1) == .Excluded
+    assert capture_exclusion_from_code(0) == .Included
+    assert capture_exclusion_from_code(-1) == .Unknown
+    assert hud_shared_annotations_allowed(true, .Excluded)
+    assert !hud_shared_annotations_allowed(true, .Included)
+    assert !hud_shared_annotations_allowed(true, .Unknown)
+    assert !hud_shared_annotations_allowed(false, .Excluded)
+    let flags = default_hud_flags()
+    assert flags.click_through
+    assert flags.exclude_from_capture
+}
+
+test "headless tray controls fail honestly instead of claiming execution" {
+    provide { NullTray } {
+        let pause_refused = try { TrayService.pause()?; false } catch { TrayError.Unavailable { .. } => true }
+        let resume_refused = try { TrayService.resume()?; false } catch { TrayError.Unavailable { .. } => true }
+        let stop_refused = try { TrayService.stop()?; false } catch { TrayError.Unavailable { .. } => true }
+        assert pause_refused && resume_refused && stop_refused
+    }
 }

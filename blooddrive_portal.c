@@ -1037,6 +1037,11 @@ int64_t blooddrive_portal_capture_region(uint8_t *dst, int64_t cap, int64_t widt
 
 // --- RemoteDesktop input (same combined session) ----------------------------
 
+int64_t blooddrive_portal_remote_live(void) {
+    // Release paths must not create a portal session or wait for consent.
+    return bd_session[0] != '\0' ? 1 : 0;
+}
+
 int64_t blooddrive_portal_remote_ensure(void) {
     DBusConnection *conn = portal_open();
     if (conn == NULL) return -1;

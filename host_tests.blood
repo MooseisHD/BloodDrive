@@ -584,6 +584,26 @@ test "socket host keeps one client scope across requests" {
     }
 }
 
+test "socket host reports the missing authentication path when IPC is unavailable" {
+    let env: std.sys.EnvMap = std.sys.EnvMap.from([("HOME", "/home/socket-unavailable")])?
+    provide { SocketHost, std.os.Libc, std.sys.Unix.Live, std.sys.Net.Live, std.sys.MemFs(), std.sys.Env.Fixed(move env), std.sys.Clock.Fixed } {
+        let run = "/home/socket-unavailable/.local/share/blooddrive/run"
+        std.sys.Fs.make_dir_all("$run/ipc")?
+        std.sys.Fs.make_dir_all("/proc/${std.os.current_pid().to_u64()}")?
+        std.sys.write_text("/proc/${std.os.current_pid().to_u64()}/status", "State: S (sleeping)\n")?
+        let marker = std.json.encode(blooddrive.daemon.DaemonProcess { pid: std.os.current_pid().to_u64(), started_ns: 1, state: "running" })
+        std.sys.write_text("$run/daemon.json", marker)?
+        let unavailable = try {
+            let _ = IpcHost.request(blooddrive.daemon.IpcRequest.StatusCurrent)?
+            false
+        } catch {
+            HostError.Io { detail } => detail.contains("auth.token") && detail.contains("daemon may not be running"),
+            e => { let _ = dbg(e); false },
+        }
+        assert unavailable
+    }
+}
+
 test "live ACP runner drives initialize session and prompt" {
     if std.os.target() is .Windows | .Wasm {
         return

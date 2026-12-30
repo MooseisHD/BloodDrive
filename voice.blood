@@ -70,6 +70,50 @@ pub enum VoiceError {
 
 // ============================== Core types ==============================
 
+/// Upper bounds used for voice latency observations. HTTP requests have
+/// bounded phase timeouts, bundled engines have process timeouts, and these
+/// budgets make the resulting measurements explicitly attributable.
+pub const TRANSCRIPTION_LATENCY_BUDGET_MS: u64 = 600000
+pub const SYNTHESIS_LATENCY_BUDGET_MS: u64 = 180000
+pub const RESPONSE_LATENCY_BUDGET_MS: u64 = 600000
+
+/// One monotonic latency observation. A reversed clock produces `None`, never
+/// a fabricated zero; `within_budget` is false when no valid sample exists.
+@derive(Copy, std.Eq, std.Show)
+pub struct LatencySample {
+    elapsed_ms: Option<f64>,
+    budget_ms: u64,
+    within_budget: bool,
+}
+
+/// Builds a deterministic latency sample from two monotonic timestamps.
+pub fn latency_sample_at(started_ns: u64, ended_ns: u64, budget_ms: u64) -> LatencySample {
+    let elapsed: Option<f64> = if ended_ns < started_ns {
+        .None
+    } else {
+        .Some((ended_ns - started_ns).to_f64() / 1000000.0)
+    }
+    let within = if elapsed is .Some(ms) {
+        ms <= budget_ms.to_f64()
+    } else {
+        false
+    }
+    LatencySample { elapsed_ms: elapsed, budget_ms: budget_ms, within_budget: within }
+}
+
+/// The latest voice operation observations shared with the pipeline. Missing
+/// samples mean that the operation did not complete or the clock was invalid.
+@derive(std.Eq, std.Show)
+pub struct VoiceLatency {
+    transcription: Option<LatencySample>,
+    synthesis: Option<LatencySample>,
+    response: Option<LatencySample>,
+}
+
+priv fn empty_voice_latency() -> VoiceLatency {
+    VoiceLatency { transcription: .None, synthesis: .None, response: .None }
+}
+
 /// One transcription result. `final` separates a speculative (partial)
 /// hypothesis — [[pipeline_partial]] during VAD `EarlyAsr` — from a committed
 /// utterance. `language` is the tag the transcript was produced for (the
@@ -92,13 +136,15 @@ pub struct VoiceOptions {
     speed: f64 = 1.0,
     volume: f64 = 1.0,
     engine: Option<str>,
+    /// Optional ALSA output device. `.None` preserves the system default.
+    output_device: Option<str> = .None,
 }
 
 /// The default synthesis options: engine default voice, normal speed, full
 /// volume, no engine override. Test-only helper (the production path builds
 /// options through [[voice_options_from]]), so it is private.
 priv fn default_voice_options() -> VoiceOptions {
-    VoiceOptions { voice: .None, speed: 1.0, volume: 1.0, engine: .None }
+    VoiceOptions { voice: .None, speed: 1.0, volume: 1.0, engine: .None, output_device: .None }
 }
 
 /// Bundled whisper engine selection for [[BundledWhisper]]. `engine` is
@@ -171,6 +217,13 @@ pub fn default_stt_model() -> str {
 /// The default model name sent to the local TTS endpoint.
 pub fn default_tts_model() -> str {
     "tts"
+}
+
+/// Bounded HTTP phase timeouts for resident transcription/synthesis requests.
+/// The default client also has ceilings; setting them explicitly keeps the
+/// offline voice contract independent of client defaults.
+pub fn voice_http_timeout() -> http.ClientTimeout {
+    http.ClientTimeout { connect_ms: 10000, headers_ms: 30000, total_ms: 60000, idle_ms: 30000 }
 }
 
 /// Default local Piper model path used by [[ResidentTextToSpeech]].
@@ -331,7 +384,7 @@ pub layer LocalService(endpoint: str, model: str): SpeechToText needs { http.Cli
 pub fn local_service_transcribe(endpoint: str, model: str, frame: blooddrive.audio.AudioFrame, lang: Option<str>) -> Transcript needs { http.Client } fails { VoiceError } {
     let wav = frame_to_wav_bytes(frame)?
     let body = transcription_multipart(model, lang, wav)
-    let req = http.ClientRequest.post(endpoint).with_bytes_body(body).with_header("content-type", multipart_content_type()) catch {
+    let req = http.ClientRequest.post(endpoint).with_timeout(voice_http_timeout()).with_bytes_body(body).with_header("content-type", multipart_content_type()) catch {
         _ => fail VoiceError.Http { detail: "invalid multipart content-type header" },
     }
     let resp = http.Client.execute(req) catch {
@@ -604,32 +657,35 @@ pub layer EchoSTT: SpeechToText {
 /// with pid cancellation in [[blooddrive.audio.CancellableLive]]) until the next
 /// `gate_begin_speech`. pkg/audio has no device
 /// stop/cancel API, hence the flag-and-chunks strategy.
-@derive(Copy, std.Eq, std.Show)
+@derive(std.Eq, std.Show)
 pub struct PlaybackGate {
     /// True while TTS audio is playing: mic capture is gated.
     playing: bool,
     /// True once `stop_speaking` was requested: remaining chunks are skipped.
     cancelled: bool,
+    /// Latest monotonic voice observations; playback state transitions do not
+    /// erase them, so diagnostics remain available after an utterance.
+    latency: VoiceLatency,
 }
 
 /// A fresh idle gate: mic open, nothing cancelled.
 pub fn new_playback_gate() -> PlaybackGate {
-    PlaybackGate { playing: false, cancelled: false }
+    PlaybackGate { playing: false, cancelled: false, latency: empty_voice_latency() }
 }
 
 /// Marks speech playback starting (resets any previous cancellation).
 pub fn gate_begin_speech(g: PlaybackGate) -> PlaybackGate {
-    PlaybackGate { playing: true, cancelled: false, ..g }
+    PlaybackGate { playing: true, cancelled: false, ..g.clone() }
 }
 
 /// Marks playback finished (mic reopens).
 pub fn gate_end_speech(g: PlaybackGate) -> PlaybackGate {
-    PlaybackGate { playing: false, ..g }
+    PlaybackGate { playing: false, ..g.clone() }
 }
 
 /// Flags a cancellation request: chunked playback skips the remaining chunks.
 pub fn gate_cancel(g: PlaybackGate) -> PlaybackGate {
-    PlaybackGate { cancelled: true, ..g }
+    PlaybackGate { cancelled: true, ..g.clone() }
 }
 
 /// Maps device cancellation failures onto the voice service's error contract.
@@ -726,21 +782,44 @@ pub fn join_audio_frames(frames: Vec<blooddrive.audio.AudioFrame>) -> blooddrive
 /// between chunks so [[TextToSpeech.stop_speaking]] can interrupt playback at
 /// chunk granularity (a cancelled chunk is skipped, not played). The audio
 /// layer's `cancel` operation interrupts the active child immediately.
+priv fn play_chunked_on(
+    gate: std.sync.Shared<std.sync.Mutex<PlaybackGate>>,
+    frame: blooddrive.audio.AudioFrame,
+    chunk_ms: u64,
+    output_device: Option<str>,
+) needs { blooddrive.audio.Audio } fails { blooddrive.audio.AudioError } {
+    let fmt = blooddrive.audio.default_audio_format()
+    let chunks = split_audio_frame(frame, chunk_ms)
+    if output_device is .Some(id) {
+        for chunk in chunks {
+            let cancelled: bool = std.sync.Shared.with_mutex<PlaybackGate, bool>(gate, |mut g: PlaybackGate| {
+                g.cancelled
+            })
+            if !cancelled {
+                blooddrive.audio.Audio.play_device(fmt, chunk, id)?
+            }
+        }
+    } else {
+        for chunk in chunks {
+            let cancelled: bool = std.sync.Shared.with_mutex<PlaybackGate, bool>(gate, |mut g: PlaybackGate| {
+                g.cancelled
+            })
+            if !cancelled {
+                blooddrive.audio.Audio.use_default_output()?
+                blooddrive.audio.Audio.play(fmt, chunk)?
+            }
+        }
+    }
+}
+
+/// Plays through the system default output. Device-specific callers use
+/// [[play_chunked_on]] so an explicit selection is never silently discarded.
 priv fn play_chunked(
     gate: std.sync.Shared<std.sync.Mutex<PlaybackGate>>,
     frame: blooddrive.audio.AudioFrame,
     chunk_ms: u64,
 ) needs { blooddrive.audio.Audio } fails { blooddrive.audio.AudioError } {
-    let fmt = blooddrive.audio.default_audio_format()
-    let chunks = split_audio_frame(frame, chunk_ms)
-    for chunk in chunks {
-        let cancelled: bool = std.sync.Shared.with_mutex<PlaybackGate, bool>(gate, |mut g: PlaybackGate| {
-            g.cancelled
-        })
-        if !cancelled {
-            blooddrive.audio.Audio.play(fmt, chunk)?
-        }
-    }
+    play_chunked_on(gate, frame, chunk_ms, .None)?
 }
 
 // ============================== LocalTts ==============================
@@ -770,7 +849,7 @@ pub fn local_tts_synthesize(endpoint: str, model: str, text: str, opts: VoiceOpt
         speed: opts.speed,
         response_format: "pcm",
     }
-    let req = http.ClientRequest.post(endpoint).with_json(body)
+    let req = http.ClientRequest.post(endpoint).with_timeout(voice_http_timeout()).with_json(body)
     let resp = http.Client.execute(req) catch {
         e => fail VoiceError.Http { detail: e.describe() },
     }
@@ -798,7 +877,10 @@ pub fn local_tts_synthesize(endpoint: str, model: str, text: str, opts: VoiceOpt
 /// playing, the gate closes the mic window (half-duplex self-hearing guard).
 pub layer LocalTts(endpoint: str, model: str, move gate: std.sync.Shared<std.sync.Mutex<PlaybackGate>>): TextToSpeech needs { http.Client, blooddrive.audio.Audio } {
     fn synthesize(text: str, opts: VoiceOptions) -> blooddrive.audio.AudioFrame fails { VoiceError } {
-        local_tts_synthesize(endpoint, model, text, opts)?
+        let started = std.perf.now_ns()
+        let frame = local_tts_synthesize(endpoint, model, text, opts)?
+        record_synthesis(gate, started)
+        frame
     }
 
     fn speak(text: str, opts: VoiceOptions) fails { VoiceError } {
@@ -806,9 +888,11 @@ pub layer LocalTts(endpoint: str, model: str, move gate: std.sync.Shared<std.syn
             g = gate_begin_speech(g)
         })
         defer end_shared_playback(gate)
+        let synthesis_started = std.perf.now_ns()
         let frame = local_tts_synthesize(endpoint, model, text, opts)?
+        record_synthesis(gate, synthesis_started)
         let voiced = apply_volume(frame, opts.volume)
-        let _ = play_chunked(gate, voiced, 20) catch {
+        let _ = play_chunked_on(gate, voiced, 20, opts.output_device) catch {
             e => fail VoiceError.Unavailable { detail: "playback failed: ${std.text.show(e)}" },
         }
         std.sync.Shared.with_mutex<PlaybackGate, ()>(gate, |mut g: PlaybackGate| {
@@ -900,7 +984,10 @@ pub fn piper_synthesize(model: str, text: str, opts: VoiceOptions, out_path: str
 /// via the shared [[PlaybackGate]] (chunked playback).
 pub layer PiperTts(model: str, move gate: std.sync.Shared<std.sync.Mutex<PlaybackGate>>): TextToSpeech needs { std.sys.Process, std.sys.Fs, std.sys.Env, blooddrive.audio.Audio } {
     fn synthesize(text: str, opts: VoiceOptions) -> blooddrive.audio.AudioFrame fails { VoiceError } {
-        piper_synthesize(model, text, opts, voice_temp_path("blooddrive-voice-piper.wav"))?
+        let started = std.perf.now_ns()
+        let frame = piper_synthesize(model, text, opts, voice_temp_path("blooddrive-voice-piper.wav"))?
+        record_synthesis(gate, started)
+        frame
     }
 
     fn speak(text: str, opts: VoiceOptions) fails { VoiceError } {
@@ -908,9 +995,11 @@ pub layer PiperTts(model: str, move gate: std.sync.Shared<std.sync.Mutex<Playbac
             g = gate_begin_speech(g)
         })
         defer end_shared_playback(gate)
+        let synthesis_started = std.perf.now_ns()
         let frame = piper_synthesize(model, text, opts, voice_temp_path("blooddrive-voice-piper.wav"))?
+        record_synthesis(gate, synthesis_started)
         let voiced = apply_volume(frame, opts.volume)
-        let _ = play_chunked(gate, voiced, 20) catch {
+        let _ = play_chunked_on(gate, voiced, 20, opts.output_device) catch {
             e => fail VoiceError.Unavailable { detail: "playback failed: ${std.text.show(e)}" },
         }
         std.sync.Shared.with_mutex<PlaybackGate, ()>(gate, |mut g: PlaybackGate| {
@@ -997,7 +1086,10 @@ pub fn flite_synthesize(text: str, opts: VoiceOptions, out_path: str) -> blooddr
 /// [[PlaybackGate]] like the other TTS layers.
 pub layer FliteFallback(move gate: std.sync.Shared<std.sync.Mutex<PlaybackGate>>): TextToSpeech needs { std.sys.Process, std.sys.Fs, std.sys.Env, blooddrive.audio.Audio } {
     fn synthesize(text: str, opts: VoiceOptions) -> blooddrive.audio.AudioFrame fails { VoiceError } {
-        flite_synthesize(text, opts, voice_temp_path("blooddrive-voice-flite.wav"))?
+        let started = std.perf.now_ns()
+        let frame = flite_synthesize(text, opts, voice_temp_path("blooddrive-voice-flite.wav"))?
+        record_synthesis(gate, started)
+        frame
     }
 
     fn speak(text: str, opts: VoiceOptions) fails { VoiceError } {
@@ -1005,9 +1097,11 @@ pub layer FliteFallback(move gate: std.sync.Shared<std.sync.Mutex<PlaybackGate>>
             g = gate_begin_speech(g)
         })
         defer end_shared_playback(gate)
+        let synthesis_started = std.perf.now_ns()
         let frame = flite_synthesize(text, opts, voice_temp_path("blooddrive-voice-flite.wav"))?
+        record_synthesis(gate, synthesis_started)
         let voiced = apply_volume(frame, opts.volume)
-        let _ = play_chunked(gate, voiced, 20) catch {
+        let _ = play_chunked_on(gate, voiced, 20, opts.output_device) catch {
             e => fail VoiceError.Unavailable { detail: "playback failed: ${std.text.show(e)}" },
         }
         std.sync.Shared.with_mutex<PlaybackGate, ()>(gate, |mut g: PlaybackGate| {
@@ -1101,7 +1195,10 @@ pub fn kokoro_synthesize(model: str, text: str, opts: VoiceOptions, out_path: st
 /// gate as Piper and FFmpeg-Flite.
 pub layer KokoroTts(model: str, move gate: std.sync.Shared<std.sync.Mutex<PlaybackGate>>): TextToSpeech needs { std.sys.Process, std.sys.Fs, std.sys.Env, blooddrive.audio.Audio } {
     fn synthesize(text: str, opts: VoiceOptions) -> blooddrive.audio.AudioFrame fails { VoiceError } {
-        kokoro_synthesize(model, text, opts, voice_temp_path("blooddrive-voice-kokoro.wav"))?
+        let started = std.perf.now_ns()
+        let frame = kokoro_synthesize(model, text, opts, voice_temp_path("blooddrive-voice-kokoro.wav"))?
+        record_synthesis(gate, started)
+        frame
     }
 
     fn speak(text: str, opts: VoiceOptions) fails { VoiceError } {
@@ -1109,9 +1206,11 @@ pub layer KokoroTts(model: str, move gate: std.sync.Shared<std.sync.Mutex<Playba
             g = gate_begin_speech(g)
         })
         defer end_shared_playback(gate)
+        let synthesis_started = std.perf.now_ns()
         let frame = kokoro_synthesize(model, text, opts, voice_temp_path("blooddrive-voice-kokoro.wav"))?
+        record_synthesis(gate, synthesis_started)
         let voiced = apply_volume(frame, opts.volume)
-        let _ = play_chunked(gate, voiced, 20) catch {
+        let _ = play_chunked_on(gate, voiced, 20, opts.output_device) catch {
             e => fail VoiceError.Unavailable { detail: "playback failed: ${std.text.show(e)}" },
         }
         std.sync.Shared.with_mutex<PlaybackGate, ()>(gate, |mut g: PlaybackGate| {
@@ -1198,7 +1297,10 @@ pub layer ResidentTextToSpeech(
     move gate: std.sync.Shared<std.sync.Mutex<PlaybackGate>>,
 ): TextToSpeech needs { std.sys.Process, std.sys.Fs, std.sys.Env, http.Client, blooddrive.audio.Audio } {
     fn synthesize(text: str, opts: VoiceOptions) -> blooddrive.audio.AudioFrame fails { VoiceError } {
-        resident_tts_synthesize(piper_model, kokoro_model, endpoint, model, text, opts)?
+        let started = std.perf.now_ns()
+        let frame = resident_tts_synthesize(piper_model, kokoro_model, endpoint, model, text, opts)?
+        record_synthesis(gate, started)
+        frame
     }
 
     fn speak(text: str, opts: VoiceOptions) fails { VoiceError } {
@@ -1206,9 +1308,11 @@ pub layer ResidentTextToSpeech(
             g = gate_begin_speech(g)
         })
         defer end_shared_playback(gate)
+        let synthesis_started = std.perf.now_ns()
         let frame = resident_tts_synthesize(piper_model, kokoro_model, endpoint, model, text, opts)?
+        record_synthesis(gate, synthesis_started)
         let voiced = apply_volume(frame, opts.volume)
-        let _ = play_chunked(gate, voiced, 20) catch {
+        let _ = play_chunked_on(gate, voiced, 20, opts.output_device) catch {
             e => fail VoiceError.Unavailable { detail: "playback failed: ${std.text.show(e)}" },
         }
         std.sync.Shared.with_mutex<PlaybackGate, ()>(gate, |mut g: PlaybackGate| {
@@ -1239,7 +1343,8 @@ priv fn new_echo_log() -> std.sync.Shared<std.sync.Mutex<Vec<str>>> {
 /// `stop_speaking` flags the gate cancelled. No audio I/O.
 pub layer EchoTTS(move gate: std.sync.Shared<std.sync.Mutex<PlaybackGate>>, move log: std.sync.Shared<std.sync.Mutex<Vec<str>>>): TextToSpeech {
     fn synthesize(text: str, opts: VoiceOptions) -> blooddrive.audio.AudioFrame fails { VoiceError } {
-        let _ = (text.clone(), opts.clone())
+        let _ = text
+        let _ = opts
         blooddrive.audio.AudioFrame { samples: Vec.filled<f64>(1600, 0.1), sample_rate: 16000 }
     }
 
@@ -1545,6 +1650,11 @@ pub struct VoiceSettings {
     push_to_talk: bool = false,
     /// Half-duplex echo suppression: gate mic capture while TTS plays.
     echo_suppression: bool = true,
+    /// Optional physical ALSA input selection. `.None` asks for the current
+    /// system default on every capture, allowing a reconnected microphone.
+    input_device: Option<str> = .None,
+    /// Optional physical ALSA output selection for synthesized responses.
+    output_device: Option<str> = .None,
 }
 
 /// The default voice settings: resident local-engine composition with the
@@ -1568,6 +1678,8 @@ pub fn default_voice_settings() -> VoiceSettings {
         vad: default_vad_settings(),
         push_to_talk: false,
         echo_suppression: true,
+        input_device: .None,
+        output_device: .None,
     }
 }
 
@@ -1654,7 +1766,7 @@ pub fn voice_settings_from(cfg: blooddrive.config.AppConfig) -> VoiceSettings {
 /// Builds [[VoiceOptions]] from voice settings (TTS voice/speed/volume +
 /// engine override). Pure.
 pub fn voice_options_from(s: VoiceSettings) -> VoiceOptions {
-    VoiceOptions { voice: s.tts_voice.clone(), speed: s.tts_speed, volume: s.tts_volume, engine: .Some(s.tts_engine.clone()) }
+    VoiceOptions { voice: s.tts_voice.clone(), speed: s.tts_speed, volume: s.tts_volume, engine: .Some(s.tts_engine.clone()), output_device: s.output_device.clone() }
 }
 
 /// Rejects test-only or unknown engines before a production voice session can
@@ -1673,6 +1785,9 @@ pub fn validate_production_voice_settings(s: VoiceSettings) fails { VoiceError }
     }
     if s.tts_engine != "local" && s.tts_engine != "piper" && s.tts_engine != "kokoro" && s.tts_engine != "flite" {
         fail VoiceError.Unavailable { detail: "unknown TTS engine '${s.tts_engine}'; expected local, piper, kokoro or flite" }
+    }
+    if s.wake.enabled {
+        let _ = require_local_for_wake(s.stt_endpoint)?
     }
 }
 
@@ -1704,8 +1819,9 @@ pub fn production_voice_settings_from(cfg: blooddrive.config.AppConfig) -> Voice
 /// Accepted unwired (composition root): this factory is the seam the lead
 /// wires from `blooddrive.main` in the integration wave (this wave owns
 /// voice.blood only) — until then no production code reaches it.
-pub fn voice_services_for(cfg: blooddrive.config.AppConfig) -> VoicePipeline {
-    new_voice_pipeline(voice_settings_from(cfg))
+pub fn voice_services_for(cfg: blooddrive.config.AppConfig) -> VoicePipeline fails { VoiceError } {
+    let settings = production_voice_settings_from(cfg)?
+    new_voice_pipeline(settings)
 }
 
 // ============================== Pipeline ==============================
@@ -1744,7 +1860,7 @@ pub fn new_voice_pipeline(settings: VoiceSettings) -> VoicePipeline {
 
 /// A new pipeline starting from the given playback gate state.
 pub fn new_voice_pipeline_with_gate(settings: VoiceSettings, gate: PlaybackGate) -> VoicePipeline {
-    new_voice_pipeline_with_shared_gate(settings, std.sync.Shared.new_mutex<PlaybackGate>(gate))
+    new_voice_pipeline_with_shared_gate(settings, std.sync.Shared.new_mutex<PlaybackGate>(gate.clone()))
 }
 
 /// A new pipeline sharing an existing gate with TTS layers. The caller retains
@@ -1778,6 +1894,34 @@ priv fn pipeline_gate(p: VoicePipeline) -> PlaybackGate {
     })
 }
 
+priv fn record_transcription(gate: view std.sync.Shared<std.sync.Mutex<PlaybackGate>>, started_ns: u64) {
+    let sample = latency_sample_at(started_ns, std.perf.now_ns(), TRANSCRIPTION_LATENCY_BUDGET_MS)
+    std.sync.Shared.with_mutex<PlaybackGate, ()>(gate, |mut g: PlaybackGate| {
+        g.latency.transcription = .Some(sample)
+    })
+}
+
+priv fn record_synthesis(gate: view std.sync.Shared<std.sync.Mutex<PlaybackGate>>, started_ns: u64) {
+    let sample = latency_sample_at(started_ns, std.perf.now_ns(), SYNTHESIS_LATENCY_BUDGET_MS)
+    std.sync.Shared.with_mutex<PlaybackGate, ()>(gate, |mut g: PlaybackGate| {
+        g.latency.synthesis = .Some(sample)
+    })
+}
+
+priv fn record_response(gate: view std.sync.Shared<std.sync.Mutex<PlaybackGate>>, started_ns: u64) {
+    let sample = latency_sample_at(started_ns, std.perf.now_ns(), RESPONSE_LATENCY_BUDGET_MS)
+    std.sync.Shared.with_mutex<PlaybackGate, ()>(gate, |mut g: PlaybackGate| {
+        g.latency.response = .Some(sample)
+    })
+}
+
+/// Returns the latest monotonic transcription, synthesis and response samples.
+/// Samples are optional because failed operations and reversed clocks do not
+/// produce a trustworthy duration.
+pub fn pipeline_latency(p: VoicePipeline) -> VoiceLatency {
+    pipeline_gate(p).latency
+}
+
 /// The pipeline's wake settings.
 pub fn pipeline_wake(p: VoicePipeline) -> blooddrive.audio.WakeSettings {
     p.settings.wake.clone()
@@ -1785,7 +1929,7 @@ pub fn pipeline_wake(p: VoicePipeline) -> blooddrive.audio.WakeSettings {
 
 /// Half-duplex: true when the mic may capture (TTS not playing).
 priv fn mic_allowed(p: VoicePipeline) -> bool {
-    gate_mic_allowed(pipeline_gate(p))
+    !p.settings.echo_suppression || gate_mic_allowed(pipeline_gate(p))
 }
 
 /// Flags TTS playback starting in the shared pipeline gate (mic closes).
@@ -1838,30 +1982,76 @@ pub fn set_voice_mode(mut p: VoicePipeline, mode: VoiceMode) {
 /// backoff (up to `attempts` total tries, delay doubling from `backoff_ms`
 /// each time). Format/Busy errors propagate immediately. When every attempt
 /// fails the microphone error is reported honestly (never simulated).
-pub fn capture_with_recovery(
+/// Resolves the requested input immediately before a capture attempt. An
+/// explicit device must still be present in the ALSA listing; the system
+/// default is re-queried so a reconnected microphone can become the default.
+pub fn resolve_input_device(requested: Option<str>) -> str needs { blooddrive.audio.Audio } fails { blooddrive.audio.AudioError } {
+    if requested is .Some(id) {
+        let selected = blooddrive.audio.validate_device_id(id)?
+        if selected == "default" {
+            return selected
+        }
+        let devices = blooddrive.audio.Audio.list_input_devices()?
+        for device in devices {
+            if device.id == selected {
+                return selected
+            }
+        }
+        fail blooddrive.audio.AudioError.Device { detail: "requested microphone '$selected' is not connected; reconnect it or select another input" }
+    }
+    let default = blooddrive.audio.Audio.default_input()?
+    if default is .Some(id) {
+        return id
+    }
+    fail blooddrive.audio.AudioError.Unavailable { detail: "no microphone input is available; reconnect the microphone and retry" }
+}
+
+/// Pure reconnect diagnostic shared by successful/failed recovery callers.
+/// The attempt count is bounded by the caller and the last engine error is
+/// retained instead of being replaced by a generic placeholder.
+pub fn microphone_reconnect_diagnostic(requested: Option<str>, attempts: u64, failures: u64, last_error: Option<str>) -> str {
+    let device: str = if requested is .Some(id) { id } else { "system-default" }
+    let cause: str = if last_error is .Some(e) { e } else { "no device error detail was supplied" }
+    "microphone '$device' reconnect failed after $attempts attempt(s) ($failures device error(s)): $cause"
+}
+
+/// Device-aware capture with exponential reconnect backoff. Every attempt
+/// re-resolves the input, so a selected microphone can disappear and return
+/// without leaving a stale device id in the pipeline.
+pub fn capture_device_with_recovery(
     fmt: blooddrive.audio.AudioFormat,
     ms: u64,
     attempts: u64,
     backoff_ms: u64,
+    requested: Option<str>,
 ) -> blooddrive.audio.AudioFrame needs { blooddrive.audio.Audio, std.sys.Clock } fails { blooddrive.audio.AudioError } {
     let tries = if attempts == 0 { 1u64 } else { attempts }
     let delay = backoff_ms
     let frame: Option<blooddrive.audio.AudioFrame> = .None
-    let failure: Option<blooddrive.audio.AudioError> = .None
+    let failures = 0u64
+    let last_error: Option<str> = .None
     for i in 0..tries {
         if i > 0 {
             std.time.sleep(std.time.millis(delay.to_i64()))
             delay = delay * 2
         }
         let attempt: Option<blooddrive.audio.AudioFrame> = try {
-            .Some(blooddrive.audio.Audio.capture_ms(fmt, ms)?)
+            if requested is .Some(_) {
+                let id = resolve_input_device(requested)?
+                .Some(blooddrive.audio.Audio.capture_device_ms(fmt, ms, id)?)
+            } else {
+                blooddrive.audio.Audio.use_default_input()?
+                .Some(blooddrive.audio.Audio.capture_ms(fmt, ms)?)
+            }
         } catch {
             blooddrive.audio.AudioError.Unavailable { detail: d } => {
-                failure = .Some(blooddrive.audio.AudioError.Unavailable { detail: d })
+                failures = failures + 1
+                last_error = .Some(d)
                 .None
             },
             blooddrive.audio.AudioError.Device { detail: d } => {
-                failure = .Some(blooddrive.audio.AudioError.Device { detail: d })
+                failures = failures + 1
+                last_error = .Some(d)
                 .None
             },
             blooddrive.audio.AudioError.Format { detail: d } => fail blooddrive.audio.AudioError.Format { detail: d },
@@ -1873,14 +2063,20 @@ pub fn capture_with_recovery(
         }
     }
     let .Some(got) = frame else {
-        let detail: str = if failure is .Some(e) {
-            std.text.show(e)
-        } else {
-            "microphone capture failed"
-        }
-        fail blooddrive.audio.AudioError.Unavailable { detail: detail }
+        fail blooddrive.audio.AudioError.Unavailable { detail: microphone_reconnect_diagnostic(requested, tries, failures, last_error) }
     }
     got
+}
+
+/// System-default compatibility wrapper for existing callers and the stop
+/// watcher. New voice pipelines use [[capture_device_with_recovery]].
+pub fn capture_with_recovery(
+    fmt: blooddrive.audio.AudioFormat,
+    ms: u64,
+    attempts: u64,
+    backoff_ms: u64,
+) -> blooddrive.audio.AudioFrame needs { blooddrive.audio.Audio, std.sys.Clock } fails { blooddrive.audio.AudioError } {
+    capture_device_with_recovery(fmt, ms, attempts, backoff_ms, .None)?
 }
 
 /// One hands-free listen cycle: mic -> VAD -> STT -> wake gating -> final
@@ -1918,7 +2114,7 @@ priv fn empty_transcript(p: VoicePipeline, final: bool) -> Transcript {
 }
 
 priv fn capture_pipeline_frame(p: VoicePipeline, fmt: blooddrive.audio.AudioFormat, ms: u64) -> blooddrive.audio.AudioFrame needs { blooddrive.audio.Audio, std.sys.Clock } fails { VoiceError, blooddrive.audio.AudioError } {
-    let frame = capture_with_recovery(fmt, ms, 3, 100) catch {
+    let frame = capture_device_with_recovery(fmt, ms, 3, 100, p.settings.input_device) catch {
         e => {
             if pipeline_gate(p).cancelled {
                 fail VoiceError.Cancelled
@@ -1970,7 +2166,7 @@ priv fn listen_cycle_impl(
         if collected >= max_frames {
             break ()
         }
-        if p.settings.echo_suppression && !mic_allowed(p) {
+        if !mic_allowed(p) {
             collected = collected + 1
             continue(i + 1)
         }
@@ -1986,7 +2182,9 @@ priv fn listen_cycle_impl(
         return empty_transcript(p, true)
     }
     let joined = join_audio_frames(p.buffer)
+    let transcription_started = std.perf.now_ns()
     let t = SpeechToText.transcribe(joined, p.settings.stt_language)?
+    record_transcription(p.gate, transcription_started)
     if t.text.trim().len() == 0 {
         return empty_transcript(p, true)
     }
@@ -2138,7 +2336,9 @@ pub fn pipeline_partial(p: VoicePipeline) -> Transcript needs { SpeechToText } f
         return Transcript { text: "", final: false, language: p.settings.stt_language.clone() }
     }
     let joined = join_audio_frames(p.buffer)
+    let transcription_started = std.perf.now_ns()
     let t = SpeechToText.transcribe(joined, p.settings.stt_language)?
+    record_transcription(p.gate, transcription_started)
     Transcript { text: t.text, final: false, language: t.language }
 }
 
@@ -2155,6 +2355,7 @@ pub fn speak_response(mut p: VoicePipeline, text: str) needs { TextToSpeech } fa
     validate_production_voice_settings(p.settings)?
     let visible = filter_internal_text(text)
     if visible.trim().len() > 0 {
+        let response_started = std.perf.now_ns()
         mark_speaking(mut p)
         let result: std.Result<(), VoiceError> = try {
             TextToSpeech.speak(visible, voice_options_from(p.settings))?
@@ -2163,6 +2364,7 @@ pub fn speak_response(mut p: VoicePipeline, text: str) needs { TextToSpeech } fa
             e => .Err(e),
         }
         mark_idle(mut p)
+        record_response(p.gate, response_started)
         if result is .Err(e) {
             fail e
         }
