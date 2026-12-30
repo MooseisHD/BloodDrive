@@ -3,6 +3,46 @@
 /// locale catalogs (no empty translations, real non-English strings).
 namespace blooddrive.i18n
 
+/// Extracts upstream `{slot}` placeholders for cross-locale consistency tests.
+priv fn test_slots(s: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    let i: u64 = 0
+    while i < s.len() {
+        if s.byte(i) == 123u8 {
+            let start = i
+            i = i + 1
+            while i < s.len() && s.byte(i) != 125u8 { i = i + 1 }
+            if i < s.len() { i = i + 1 }
+            out.push(s[start..i].clone())
+        } else { i = i + 1 }
+    }
+    out
+}
+
+/// Counts non-overlapping occurrences of one placeholder.
+priv fn test_slot_count(s: str, needle: str) -> u64 {
+    let count: u64 = 0
+    let from: u64 = 0
+    loop {
+        let at = s.find_from(needle, from) catch { std.NotFound { .. } => std.u64.MAX }
+        if at == std.u64.MAX { break count }
+        count = count + 1
+        from = at + needle.len()
+        if from >= s.len() { break count }
+    }
+}
+
+/// Upstream requires the same placeholder multiset in every translation.
+priv fn test_same_slots(a: str, b: str) -> bool {
+    let left = test_slots(a)
+    let right = test_slots(b)
+    if left.len() != right.len() { return false }
+    for slot in left {
+        if test_slot_count(a, slot.clone()) != test_slot_count(b, slot) { return false }
+    }
+    true
+}
+
 test "locale_from_tag parses the shipped tags" {
     assert locale_from_tag("en") == .Some(.En)
     assert locale_from_tag("en-US") == .Some(.En)
@@ -92,12 +132,12 @@ test "each non-English locale differs from English on a sample key" {
         }
     }
     // Spot-check real translations across the catalog.
-    assert text(.TabSettings, .ZhCn) == "设置"
+    assert text(.TabSettings, .ZhCn) == "偏好设置"
     assert text(.ModeRun, .Ja) == "実行"
     assert text(.ActionCancel, .Ko) == "취소"
     assert text(.BtnStop, .Es) == "Detener"
     assert text(.CommonYes, .PtBr) == "Sim"
-    assert text(.DoctorTitle, .Ru) == "Проверка системы"
+    assert text(.DoctorTitle, .Ru) == "Диагностика DeskDive"
     assert text(.SetupWelcome, .De).contains("BloodDrive")
     assert text(.CommonNo, .Tr) == "Hayır"
     // Empty-string fallback: the En column is always the safety net.
@@ -108,4 +148,36 @@ test "system_welcome returns a localized welcome line" {
         let w = system_welcome()
         assert w.trim().len() > 0
     }
+}
+
+test "all 453 upstream keys have nine Unicode and ASCII translations" {
+    assert upstream_msg_keys_all().len() == 453
+    assert msg_keys_all().len() == 481
+    for key in upstream_msg_keys_all() {
+        let english = text(key, .En)
+        let english_ascii = ascii_text(key, .En)
+        assert english.trim().len() > 0
+        assert english_ascii.trim().len() > 0
+        for locale in locales_all() {
+            let translated = text(key, locale)
+            let ascii = ascii_text(key, locale)
+            assert translated.trim().len() > 0
+            assert ascii.trim().len() > 0
+            assert test_same_slots(english, translated)
+            assert test_same_slots(english_ascii, ascii)
+            for byte in std.bytes.of_str(ascii) {
+                assert byte >= 0x20u8 && byte <= 0x7eu8
+            }
+        }
+    }
+}
+
+test "format substitutes upstream slots and catalog tag fallback works" {
+    let values: Vec<(str, str)> = Vec.new<(str, str)>()
+    values.push(("name", "ollama"))
+    values.push(("ms", "12"))
+    assert format("Delete {name}?", values.clone()) == "Delete ollama?"
+    assert format("Reachable in {ms} ms", values) == "Reachable in 12 ms"
+    assert I18nCatalog.from_tag("fr").text(.StatusReady) == text(.StatusReady, .En)
+    assert I18nCatalog.new(.Ko).ascii_text(.ActionCancel).len() > 0
 }

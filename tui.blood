@@ -1,14 +1,9 @@
-/// blooddrive.tui: the terminal console's pure render/state core.
+/// blooddrive.tui: retained terminal-console state and pure frame rendering.
 ///
-/// Ported from DeskDive's `src/tui/` (`mod.rs`, `tab.rs`, `setup.rs`, the
-/// `run.rs` view bodies) and `src/ui_copy.rs` labels: five tabs (Session,
-/// Settings, Memory, Credentials, Providers), a pure `render` that emits
-/// frame lines, a pure `apply` for console commands, the first-run setup
-/// wizard (Welcome -> Provider -> Roles -> Voice -> Review -> Done), the
-/// live dashboard, model/voice/provider-test/activity/usage/settings/
-/// memory/diagnostics content and responsive layout. The terminal run loop
-/// (`pkg/tui` / a crossterm equivalent) stays a thin seam: it maps keys to
-/// `key_action` names and paints the returned lines.
+/// The five console tabs, setup wizard, dashboard, memory, credentials and
+/// provider views are pure state machines. `ConsoleSession` retains them across
+/// input events; `run_console` is a line-oriented interactive stdio loop. A
+/// native `pkg/tui` adapter can drive the same state with whole-cell frames.
 namespace blooddrive.tui
 
 // --- Tabs ---
@@ -29,7 +24,7 @@ pub fn tabs_all() -> [Tab; 5] {
 }
 
 /// Parses a tab name (case-insensitive); `.None` for unknown names.
-priv fn tab_from_str(s: str) -> Option<Tab> {
+pub fn tab_from_str(s: str) -> Option<Tab> {
     match std.text.ascii_lower_str(s.trim()) {
         "session" => .Some(.Session),
         "settings" => .Some(.Settings),
@@ -74,8 +69,7 @@ pub fn tab_cycle(t: Tab, forward: bool) -> Tab {
 
 // --- Setup wizard ---
 
-/// The first-run wizard steps (phase 8; mirrors the Rust `setup::Step`
-/// flow, extended to roles/voice/review).
+/// The first-run wizard steps (Welcome -> Provider -> Roles -> Voice -> Review -> Done).
 @derive(Copy, std.Eq, std.Show)
 pub enum SetupStep {
     Welcome,
@@ -104,7 +98,7 @@ pub fn setup_next(step: SetupStep) -> SetupStep {
 }
 
 /// The pure wizard transition backward (Welcome is terminal).
-priv fn setup_prev(step: SetupStep) -> SetupStep {
+pub fn setup_prev(step: SetupStep) -> SetupStep {
     match step {
         .Welcome => .Welcome,
         .Provider => .Welcome,
@@ -117,9 +111,7 @@ priv fn setup_prev(step: SetupStep) -> SetupStep {
 
 // --- Commands ---
 
-/// Console commands the key/text seams produce; `apply` folds them into
-/// state. Text-bearing variants carry the typed payload (the terminal layer
-/// collects it before dispatching).
+/// Console commands produced by keys or the interactive line parser.
 @derive(std.Eq, std.Show)
 pub enum TuiCommand {
     Quit,
@@ -132,33 +124,34 @@ pub enum TuiCommand {
     Refresh,
     CycleTab,
     PrevTab,
+    SelectTab(Tab),
     StartSetup,
+    SetupBack,
     SetupAnswer(str),
     TestProvider(str),
     ToggleSetting(str),
+    SetSetting(str, str),
+    SetStatus(str),
+    SetMic(f64),
+    SetModel(str),
+    ShowHelp,
     StartVoice,
     StopVoice,
 }
 
-/// Maps a key name (the terminal seam translates `KeyCode` to these names:
-/// "q", "ctrl+c", "up", "k", "down", "j", "pageup", "pagedown", "tab",
-/// "backtab", "a", "d", "r", "s", "t", "m", "h", "c", "v", "x", "?") to a
-/// command. `.None` for unmapped keys.
+/// Maps a key name (the terminal seam translates `KeyCode` to these names) to
+/// a command. Text-bearing commands are completed by the line editor.
 pub fn key_action(key: str) -> Option<TuiCommand> {
     match std.text.ascii_lower_str(key.trim()) {
-        "q" => .Some(.Quit),
-        "ctrl+c" => .Some(.Quit),
-        "up" => .Some(.ScrollUp),
-        "k" => .Some(.ScrollUp),
-        "down" => .Some(.ScrollDown),
-        "j" => .Some(.ScrollDown),
+        "q" | "ctrl+c" | "escape" => .Some(.Quit),
+        "up" | "k" => .Some(.ScrollUp),
+        "down" | "j" => .Some(.ScrollDown),
         "pageup" => .Some(.PageUp),
         "pagedown" => .Some(.PageDown),
         "tab" => .Some(.CycleTab),
-        "backtab" => .Some(.PrevTab),
-        "shift+tab" => .Some(.PrevTab),
-        "a" => .Some(.AddMemory("")),
-        "d" => .Some(.DeleteMemory(0)),
+        "backtab" | "shift+tab" => .Some(.PrevTab),
+        "a" | "+" => .Some(.AddMemory("")),
+        "d" | "-" => .Some(.DeleteMemory(0)),
         "r" => .Some(.Refresh),
         "s" => .Some(.StartSetup),
         "t" => .Some(.TestProvider("")),
@@ -174,10 +167,9 @@ pub fn key_action(key: str) -> Option<TuiCommand> {
 
 // --- State ---
 
-/// The pure console state. Tabs plus the phase-8 content buckets: wizard
-/// progress, the live dashboard (status/mic/model), voice configuration
-/// lines, provider-test results, activity/history, usage statistics,
-/// diagnostics and the help overlay flag.
+/// Retained pure console state. All fields are owned so a session can be
+/// snapshot, diffed and rendered without hidden terminal or filesystem state.
+@derive(std.Eq, std.Show)
 pub struct TuiState {
     tab: Tab,
     session_lines: Vec<str>,
@@ -192,12 +184,21 @@ pub struct TuiState {
     dashboard_status: str,
     mic_level: f64,
     model_name: str,
+    selected_provider: str = "basalt",
     voice_lines: Vec<str>,
     provider_test_results: Vec<str>,
     activity_lines: Vec<str>,
     usage_lines: Vec<str>,
     diagnostics_lines: Vec<str>,
     show_help: bool,
+    locale: blooddrive.i18n.Locale = blooddrive.i18n.Locale.En,
+    first_run: bool = false,
+    quit: bool = false,
+    notice: str = "",
+    hud_style: str = "pill",
+    hud_anchor: str = "top-center",
+    hud_scale: f64 = 1.0,
+    share_annotations: bool = true,
 }
 
 /// The default provider list (local-first, mirroring the config defaults).
@@ -209,19 +210,24 @@ pub fn default_providers() -> Vec<str> {
     items
 }
 
-/// The default settings toggles (name: on/off lines).
+/// The default settings toggles and floating-HUD dashboard values.
 pub fn default_settings() -> Vec<str> {
     let items: Vec<str> = Vec.new<str>()
     items.push("theme: dark")
     items.push("confirm: on")
     items.push("mic: on")
     items.push("hud: on")
+    items.push("locale: en")
+    items.push("hud-style: pill")
+    items.push("hud-anchor: top-center")
+    items.push("hud-scale: 1.0")
+    items.push("annotations: on")
     items
 }
 
-/// Builds the initial console state for `tab`: ready dashboard, default
-/// providers/settings, wizard at Welcome.
-priv fn initial_state(tab: Tab) -> TuiState {
+/// Builds the initial console state for `tab` in English. Use
+/// `first_run_state` when onboarding should be shown immediately.
+pub fn initial_state(tab: Tab) -> TuiState {
     TuiState {
         tab,
         session_lines: ["Ready", "Ask BloodDrive to do something..."],
@@ -236,29 +242,110 @@ priv fn initial_state(tab: Tab) -> TuiState {
         dashboard_status: "Ready",
         mic_level: 0.0,
         model_name: "Qwen4-35B-A3B Heretic",
+        selected_provider: "basalt",
         voice_lines: [],
         provider_test_results: [],
         activity_lines: [],
         usage_lines: [],
         diagnostics_lines: [],
         show_help: false,
+        locale: .En,
+        first_run: false,
+        quit: false,
+        notice: "",
+        hud_style: "pill",
+        hud_anchor: "top-center",
+        hud_scale: 1.0,
+        share_annotations: true,
+    }
+}
+
+/// Builds a first-run console state in the requested locale.
+pub fn first_run_state(tab: Tab, locale: blooddrive.i18n.Locale) -> TuiState {
+    let base = initial_state(tab)
+    let localized = TuiState { locale, ..base }
+    let settings = set_setting_value(localized, "locale", blooddrive.i18n.locale_tag(locale))
+    TuiState {
+        first_run: true,
+        setup_step: .Welcome,
+        setup_done: false,
+        setup_answers: [],
+        ..settings
     }
 }
 
 /// Advances to the next tab.
-priv fn next_tab(move s: TuiState) -> TuiState {
-    TuiState { tab: tab_cycle(s.tab, true), ..s }
+pub fn next_tab(move s: TuiState) -> TuiState {
+    TuiState { tab: tab_cycle(s.tab, true), scroll: 0, ..s }
 }
 
 /// Steps back to the previous tab.
-priv fn prev_tab(move s: TuiState) -> TuiState {
-    TuiState { tab: tab_cycle(s.tab, false), ..s }
+pub fn prev_tab(move s: TuiState) -> TuiState {
+    TuiState { tab: tab_cycle(s.tab, false), scroll: 0, ..s }
 }
 
-/// The live dashboard lines: session status, mic level and model name.
-pub fn dashboard_lines(s: TuiState) -> Vec<str> {
+/// Finds a setting's current value from the dashboard lines.
+fn setting_value(s: TuiState, name: str) -> Option<str> {
+    let prefix = "${name}:"
+    for line in s.settings_lines {
+        if line.starts_with(prefix) {
+            return .Some(line[prefix.len()..].trim().clone())
+        }
+    }
+    .None
+}
+
+/// Writes one setting line and updates the structured HUD/locale fields.
+fn set_setting_value(move s: TuiState, name: str, value: str) -> TuiState {
+    let prefix = "${name}:"
     let items: Vec<str> = Vec.new<str>()
-    items.push("Status: ${s.dashboard_status}")
+    let found = false
+    for line in s.settings_lines.clone() {
+        if line.starts_with(prefix) && !found {
+            found = true
+            items.push("${prefix} ${value}")
+        } else {
+            items.push(line.clone())
+        }
+    }
+    if !found { items.push("${prefix} ${value}") }
+    let locale = if name == "locale" {
+        blooddrive.i18n.locale_from_tag(value.clone()) ?? s.locale
+    } else { s.locale }
+    let hud_style = if name == "hud-style" { value.clone() } else { s.hud_style.clone() }
+    let hud_anchor = if name == "hud-anchor" { value.clone() } else { s.hud_anchor.clone() }
+    let hud_scale = if name == "hud-scale" {
+        std.num.parse_f64(value.clone()) ?? s.hud_scale
+    } else { s.hud_scale }
+    let share_annotations = if name == "annotations" {
+        value == "on" || value == "true" || value == "yes"
+    } else { s.share_annotations }
+    TuiState {
+        settings_lines: items,
+        locale,
+        hud_style,
+        hud_anchor,
+        hud_scale,
+        share_annotations,
+        ..s
+    }
+}
+
+/// The live dashboard lines: localized status, mic level and model name.
+pub fn dashboard_lines(s: TuiState) -> Vec<str> {
+    let status_key = match s.dashboard_status.clone() {
+        "Listening" => blooddrive.i18n.MsgKey.StatusListening,
+        "Running" => blooddrive.i18n.MsgKey.StatusRunning,
+        "Paused" => blooddrive.i18n.MsgKey.StatusPaused,
+        "Stopped" => blooddrive.i18n.MsgKey.StatusStopped,
+        "Thinking" => blooddrive.i18n.MsgKey.StatusThinking,
+        "Speaking" => blooddrive.i18n.MsgKey.StatusSpeaking,
+        "Executing" => blooddrive.i18n.MsgKey.StatusExecuting,
+        _ => blooddrive.i18n.MsgKey.StatusReady,
+    }
+    let status = blooddrive.i18n.text(status_key, s.locale)
+    let items: Vec<str> = Vec.new<str>()
+    items.push("Status: ${status}")
     items.push("Mic: ${s.mic_level}")
     items.push("Model: ${s.model_name}")
     items
@@ -266,12 +353,29 @@ pub fn dashboard_lines(s: TuiState) -> Vec<str> {
 
 // --- Apply ---
 
-/// Folds one command into the state (pure; the run loop owns the terminal).
-/// `Quit` leaves the state untouched (the caller decides to exit); the text
-/// commands carry their payload from the terminal seam.
+/// Appends one line to a list (helper for the apply arms).
+fn append_line(lines: Vec<str>, move line: str) -> Vec<str> {
+    let items = lines.clone()
+    items.push(line)
+    items
+}
+
+/// Returns the setup answer's stable key for the current step.
+fn setup_answer_key(step: SetupStep) -> str {
+    match step {
+        .Welcome => "locale",
+        .Provider => "provider",
+        .Roles => "roles",
+        .Voice => "voice",
+        .Review => "save",
+        .Done => "done",
+    }
+}
+
+/// Folds one command into retained state (pure; the run loop owns terminal I/O).
 pub fn apply(move s: TuiState, move cmd: TuiCommand) -> TuiState {
     match cmd {
-        .Quit => s,
+        .Quit => TuiState { quit: true, notice: "quit", ..s },
         .ScrollUp => TuiState { scroll: if s.scroll > 0 { s.scroll - 1 } else { 0 }, ..s },
         .ScrollDown => TuiState { scroll: s.scroll + 1, ..s },
         .PageUp => TuiState { scroll: if s.scroll > 10 { s.scroll - 10 } else { 0 }, ..s },
@@ -280,7 +384,7 @@ pub fn apply(move s: TuiState, move cmd: TuiCommand) -> TuiState {
             if text.trim().len() == 0 { s } else {
                 let items = s.memory.clone()
                 items.push(text)
-                TuiState { memory: items, ..s }
+                TuiState { memory: items, notice: "memory added", ..s }
             }
         }
         .DeleteMemory(index) => {
@@ -291,75 +395,103 @@ pub fn apply(move s: TuiState, move cmd: TuiCommand) -> TuiState {
                     if i != index { items.push(m.clone()) }
                     i = i + 1
                 }
-                TuiState { memory: items, ..s }
+                TuiState { memory: items, notice: "memory deleted", ..s }
             }
         }
         .Refresh => TuiState {
             providers: default_providers(),
             settings_lines: default_settings(),
+            locale: .En,
+            hud_style: "pill",
+            hud_anchor: "top-center",
+            hud_scale: 1.0,
+            share_annotations: true,
+            notice: "refreshed",
             ..s
-        },
-        .CycleTab => TuiState { tab: tab_cycle(s.tab, true), ..s },
-        .PrevTab => TuiState { tab: tab_cycle(s.tab, false), ..s },
-        .StartSetup => TuiState { setup_step: .Welcome, setup_done: false, setup_answers: [], ..s },
+        }
+        .CycleTab => next_tab(s),
+        .PrevTab => prev_tab(s),
+        .SelectTab(tab) => TuiState { tab, scroll: 0, notice: "tab changed", ..s },
+        .StartSetup => TuiState {
+            first_run: true,
+            setup_step: .Welcome,
+            setup_done: false,
+            setup_answers: [],
+            notice: "setup started",
+            ..s
+        }
+        .SetupBack => TuiState {
+            first_run: true,
+            setup_step: setup_prev(s.setup_step),
+            setup_done: false,
+            notice: "setup back",
+            ..s
+        }
         .SetupAnswer(text) => {
             if s.setup_step == .Done { s } else {
                 let answers = s.setup_answers.clone()
-                answers.push((tab_to_str(s.tab), text))
+                answers.push((setup_answer_key(s.setup_step), text.clone()))
                 let next = setup_next(s.setup_step)
-                TuiState { setup_step: next, setup_done: next == .Done, setup_answers: answers, ..s }
+                let locale = if s.setup_step == .Welcome {
+                    blooddrive.i18n.locale_from_tag(text.clone()) ?? s.locale
+                } else { s.locale }
+                let provider = if s.setup_step == .Provider { text.clone() } else { s.selected_provider.clone() }
+                let configured = set_setting_value(
+                    TuiState { locale, selected_provider: provider, ..s },
+                    "locale",
+                    blooddrive.i18n.locale_tag(locale),
+                )
+                TuiState {
+                    setup_step: next,
+                    setup_done: next == .Done,
+                    first_run: next != .Done,
+                    setup_answers: answers,
+                    notice: if next == .Done { "setup saved" } else { "setup answer saved" },
+                    ..configured
+                }
             }
         }
         .TestProvider(name) => {
             let items = s.provider_test_results.clone()
             items.push("${name}: testing...")
-            TuiState { provider_test_results: items, ..s }
+            TuiState { provider_test_results: items, notice: "provider test started", ..s }
         }
         .ToggleSetting(name) => {
             if name == "help" {
                 TuiState { show_help: !s.show_help, ..s }
             } else {
-                let prefix = "${name}:"
-                let items: Vec<str> = Vec.new<str>()
-                let found = false
-                for line in s.settings_lines {
-                    if line.starts_with(prefix) && !found {
-                        found = true
-                        let next = if line.contains("on") { "off" } else { "on" }
-                        items.push("${prefix} ${next}")
-                    } else {
-                        items.push(line.clone())
-                    }
-                }
-                if !found {
-                    items.push("${prefix} on")
-                }
-                TuiState { settings_lines: items, ..s }
+                let current = setting_value(s.clone(), name) ?? "off"
+                let next = if name == "theme" {
+                    if current == "dark" { "light" } else { "dark" }
+                } else if current == "on" { "off" } else { "on" }
+                set_setting_value(s, name, next)
             }
         }
+        .SetSetting(name, value) => set_setting_value(s, name, value),
+        .SetStatus(status) => TuiState { dashboard_status: status, notice: "status updated", ..s },
+        .SetMic(level) => {
+            let clamped = if level < 0.0 { 0.0 } else if level > 1.0 { 1.0 } else { level }
+            TuiState { mic_level: clamped, ..s }
+        }
+        .SetModel(model) => TuiState { model_name: model, notice: "model updated", ..s },
+        .ShowHelp => TuiState { show_help: true, ..s },
         .StartVoice => TuiState {
             dashboard_status: "Listening",
             session_lines: append_line(s.session_lines, "Voice session started"),
+            notice: "voice started",
             ..s
         },
         .StopVoice => TuiState {
             dashboard_status: "Stopped",
             session_lines: append_line(s.session_lines, "Voice session stopped"),
+            notice: "voice stopped",
             ..s
         },
     }
 }
 
-/// Appends one line to a list (helper for the apply arms).
-fn append_line(lines: Vec<str>, move line: str) -> Vec<str> {
-    let items = lines.clone()
-    items.push(line)
-    items
-}
-
-/// Records a real provider-test outcome (the console seam probes the
-/// provider through `blooddrive.models` and folds the result back in).
-priv fn record_provider_test(move s: TuiState, name: str, ok: bool) -> TuiState {
+/// Records a real provider-test outcome for the console seam.
+pub fn record_provider_test(move s: TuiState, name: str, ok: bool) -> TuiState {
     let verdict = if ok { "ok" } else { "failed" }
     let items: Vec<str> = Vec.new<str>()
     let replaced = false
@@ -372,13 +504,12 @@ priv fn record_provider_test(move s: TuiState, name: str, ok: bool) -> TuiState 
         }
     }
     if !replaced { items.push("${name}: ${verdict}") }
-    TuiState { provider_test_results: items, ..s }
+    TuiState { provider_test_results: items, notice: "provider test finished", ..s }
 }
 
 // --- Render ---
 
-/// Truncates a line to `width` display characters, ending with "…" when it
-/// had to cut (the pure stand-in for the terminal layer's wrapping).
+/// Truncates a line to `width` Unicode scalar values, ending with an ellipsis.
 pub fn truncate_line(move s: str, width: u64) -> str {
     if width == 0 { return "" }
     let count: u64 = 0
@@ -395,57 +526,77 @@ pub fn truncate_line(move s: str, width: u64) -> str {
     out
 }
 
-/// The tab bar line: the current tab in brackets.
-fn tab_bar_line(current: Tab) -> str {
+/// Pads/truncates a frame to exact terminal dimensions.
+fn pad_frame(lines: Vec<str>, width: u64, height: u64) -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    let i: u64 = 0
+    for line in lines {
+        if i >= height { break }
+        out.push(truncate_line(line.clone(), width))
+        i = i + 1
+    }
+    if out.len() < height { out.reserve(height - out.len()) }
+    while out.len() < height { out.push("") }
+    out
+}
+
+/// The localized tab bar line: the current tab in brackets.
+fn tab_bar_line(current: Tab, locale: blooddrive.i18n.Locale) -> str {
     let parts: Vec<str> = Vec.new<str>()
     for t in tabs_all() {
-        let name = tab_to_str(t)
-        if t == current {
-            parts.push("[${name}]")
-        } else {
-            parts.push(name)
+        let key = match t {
+            .Session => blooddrive.i18n.MsgKey.TabSession,
+            .Settings => blooddrive.i18n.MsgKey.TabSettings,
+            .Memory => blooddrive.i18n.MsgKey.TabMemory,
+            .Credentials => blooddrive.i18n.MsgKey.TabCredentials,
+            .Providers => blooddrive.i18n.MsgKey.TabProviders,
         }
+        let name = if locale == .En { tab_to_str(t) } else { blooddrive.i18n.text(key, locale) }
+        if t == current { parts.push("[${name}]") } else { parts.push(name) }
     }
     std.text.join(parts, " ")
 }
 
-/// The body lines for the current tab (dashboard, settings+diagnostics,
-/// memory, credentials, providers+test results).
+/// The body lines for the current tab.
 fn body_lines(s: TuiState) -> Vec<str> {
     match s.tab {
         .Session => {
-            let items = dashboard_lines(s)
-            for l in s.session_lines { items.push(l.clone()) }
-            for l in s.voice_lines { items.push(l.clone()) }
+            let items = dashboard_lines(s.clone())
+            for line in s.session_lines { items.push(line.clone()) }
+            for line in s.voice_lines { items.push(line.clone()) }
             items
         }
         .Settings => {
             let items: Vec<str> = Vec.new<str>()
-            for l in s.settings_lines { items.push(l.clone()) }
+            for line in s.settings_lines { items.push(line.clone()) }
             if s.diagnostics_lines.len() == 0 {
                 items.push("Diagnostics: run 'blooddrive doctor'")
             }
-            for l in s.diagnostics_lines { items.push(l.clone()) }
+            for line in s.diagnostics_lines { items.push(line.clone()) }
             items
         }
         .Memory => {
             if s.memory.len() == 0 {
                 let items: Vec<str> = Vec.new<str>()
-                items.push("(no memory entries)")
+                if s.locale == .En { items.push("(no memory entries)") } else {
+                    items.push(blooddrive.i18n.text(.TuiMemoryEmpty, s.locale))
+                }
                 items
             } else { s.memory.clone() }
         }
         .Credentials => {
             if s.credentials.len() == 0 {
                 let items: Vec<str> = Vec.new<str>()
-                items.push("(no credentials)")
+                if s.locale == .En { items.push("(no credentials)") } else {
+                    items.push(blooddrive.i18n.text(.CliCredentials, s.locale))
+                }
                 items
             } else { s.credentials.clone() }
         }
         .Providers => {
             let items: Vec<str> = Vec.new<str>()
-            for p in s.providers { items.push(p.clone()) }
-            for r in s.provider_test_results { items.push(r.clone()) }
+            for provider in s.providers { items.push(provider.clone()) }
+            for result in s.provider_test_results { items.push(result.clone()) }
             items
         }
     }
@@ -461,6 +612,8 @@ fn help_lines() -> Vec<str> {
     items.push("Keys: r refresh, s setup, t test provider")
     items.push("Keys: v voice start, x voice stop")
     items.push("Keys: m/h/c toggle mic/hud/confirm, ? help")
+    items.push("Line commands: next/prev, memory TEXT, delete N, answer TEXT")
+    items.push("Line commands: toggle NAME, set NAME VALUE, status TEXT, mic 0..1")
     items
 }
 
@@ -469,58 +622,43 @@ fn status_line(s: TuiState) -> str {
     "row ${s.scroll} — q quit, ? help"
 }
 
-/// Renders one frame as pure lines: header, tab bar, body (scrolling and
-/// truncated to the height budget) and a status line. Exactly `height`
-/// lines are returned for any `height >= 1` (empty lines pad short frames);
-/// every line is truncated to `width` with an ellipsis. Designed for
-/// width >= 20 and height >= 6; smaller sizes still return exact counts but
-/// content collapses to the header.
+/// Renders one retained-state frame as pure lines: header, tab bar, body and
+/// status. Exactly `height` lines are returned for every height.
 pub fn render(s: TuiState, width: u64, height: u64) -> Vec<str> {
     if height == 0 { return [] }
+    if s.first_run && !s.setup_done { return setup_frame(s, width, height) }
     let lines: Vec<str> = Vec.new<str>()
     lines.push("BloodDrive — ${tab_to_str(s.tab)}")
-    if height >= 2 { lines.push(tab_bar_line(s.tab)) }
+    if height >= 2 { lines.push(tab_bar_line(s.tab, s.locale)) }
     if height >= 4 {
         let budget = height - 3
-        let body = body_lines(s)
+        let body = body_lines(s.clone())
         if s.show_help {
             let help = help_lines()
-            for h in help { body = append_line(body, h.clone()) }
+            for line in help { body = append_line(body, line.clone()) }
         }
-        // Apply the scroll offset by dropping the first `scroll` body lines.
         let shown: u64 = 0
-        let pushed: u64 = 0
-        for l in body {
-            if pushed < s.scroll {
-                pushed = pushed + 1
+        let skipped: u64 = 0
+        for line in body {
+            if skipped < s.scroll {
+                skipped = skipped + 1
                 continue
             }
             if shown >= budget { break }
-            lines.push(l.clone())
+            lines.push(line.clone())
             shown = shown + 1
         }
         while shown < budget {
             lines.push("")
             shown = shown + 1
         }
-        lines.push(status_line(s))
+        lines.push(status_line(s.clone()))
     }
-    // Clamp to exactly `height` lines, truncating each to `width`.
-    let out: Vec<str> = Vec.new<str>()
-    let i: u64 = 0
-    for l in lines {
-        if i >= height { break }
-        out.push(truncate_line(l.clone(), width))
-        i = i + 1
-    }
-    out.reserve(height - out.len())
-    while out.len() < height { out.push("") }
-    out
+    pad_frame(lines, width, height)
 }
 
-/// Renders the first-run wizard step as pure lines (the seam overlays these
-/// on first launch; `width` truncates them like the main frame).
-priv fn setup_render(step: SetupStep, width: u64) -> Vec<str> {
+/// Renders the first-run wizard step as three pure lines (compatibility seam).
+fn setup_render(step: SetupStep, width: u64) -> Vec<str> {
     let (title, detail, hint) = match step {
         .Welcome => ("Welcome", "Welcome to BloodDrive", "press Enter to continue"),
         .Provider => ("Provider", "Choose a provider", "basalt (local) / ollama / openai-compatible"),
@@ -536,13 +674,230 @@ priv fn setup_render(step: SetupStep, width: u64) -> Vec<str> {
     out
 }
 
-// --- Composition seam ---
+/// A localized setup title for the first-run dashboard.
+fn setup_title(step: SetupStep, locale: blooddrive.i18n.Locale) -> str {
+    let key = match step {
+        .Welcome => blooddrive.i18n.MsgKey.SetupWelcome,
+        .Provider => blooddrive.i18n.MsgKey.SetupProvider,
+        .Roles => blooddrive.i18n.MsgKey.SetupRoles,
+        .Voice => blooddrive.i18n.MsgKey.SetupVoice,
+        .Review => blooddrive.i18n.MsgKey.SetupReview,
+        .Done => blooddrive.i18n.MsgKey.SetupDone,
+    }
+    blooddrive.i18n.text(key, locale)
+}
 
-/// Composition seam: the console run loop's frame builder. Builds the initial
-/// state for `tab`, folds the pressed `key` into a command via `key_action`,
-/// applies it (`apply`), and renders the frame (`render`) — the pure core the
-/// terminal seam (`pkg/tui`) drives. Keeping this composition here wires the
-/// service-level TUI APIs (`key_action`, `apply`, `render`) into production.
+/// Setup answers and current settings in a reviewable, save-friendly form.
+pub fn setup_snapshot(s: TuiState) -> Vec<str> {
+    let lines: Vec<str> = Vec.new<str>()
+    for (key, value) in s.setup_answers.clone() { lines.push("${key}: ${value}") }
+    for line in s.settings_lines.clone() { lines.push(line.clone()) }
+    lines
+}
+
+/// Renders the complete first-run/settings dashboard, including locale and
+/// provider choices and a review of all setup answers.
+fn setup_frame(s: TuiState, width: u64, height: u64) -> Vec<str> {
+    if height == 0 { return [] }
+    let lines: Vec<str> = Vec.new<str>()
+    lines.push("BloodDrive setup — ${setup_title(s.setup_step, s.locale)}")
+    for line in setup_render(s.setup_step, width) { lines.push(line.clone()) }
+    match s.setup_step {
+        .Welcome => {
+            for locale in blooddrive.i18n.locales_all() {
+                let marker = if locale == s.locale { "[x]" } else { "[ ]" }
+                lines.push("${marker} ${blooddrive.i18n.locale_display_name(locale)} (${blooddrive.i18n.locale_tag(locale)})")
+            }
+        }
+        .Provider => {
+            for provider in s.providers.clone() { lines.push(provider.clone()) }
+        }
+        .Roles => {
+            lines.push("brain / decide / motor / verify / speech")
+            for (key, value) in s.setup_answers.clone() { lines.push("${key}: ${value}") }
+        }
+        .Voice => {
+            lines.push("wake words and microphone")
+            for line in s.voice_lines.clone() { lines.push(line.clone()) }
+        }
+        .Review => {
+            for line in setup_snapshot(s.clone()) { lines.push(line.clone()) }
+        }
+        .Done => {
+            lines.push("All set")
+        }
+    }
+    lines.push("answer TEXT to continue; back to go back; q to quit")
+    pad_frame(lines, width, height)
+}
+
+// --- Interactive line console ---
+
+/// A retained interactive console session. The terminal owner feeds lines and
+/// paints `render` after each event; no state is reconstructed per frame.
+@derive(std.Eq, std.Show)
+pub struct ConsoleSession {
+    state: TuiState,
+}
+
+/// Starts a normal (non-first-run) console session.
+pub fn ConsoleSession.new(tab: Tab) -> ConsoleSession {
+    ConsoleSession { state: initial_state(tab) }
+}
+
+/// Starts a first-run console session in `locale`.
+pub fn ConsoleSession.first_run(locale: blooddrive.i18n.Locale) -> ConsoleSession {
+    ConsoleSession { state: first_run_state(.Session, locale) }
+}
+
+/// Whether the current session has received Quit.
+pub fn ConsoleSession.should_quit(s: ConsoleSession) -> bool {
+    s.state.quit
+}
+
+/// Renders the current retained session.
+pub fn ConsoleSession.render(s: ConsoleSession, width: u64, height: u64) -> Vec<str> {
+    render(s.state, width, height)
+}
+
+/// Wraps a state update with a user-visible notice.
+fn console_notice(move s: TuiState, move notice: str) -> ConsoleSession {
+    ConsoleSession { state: TuiState { notice, ..s } }
+}
+
+/// Applies one human-readable console command line to retained state.
+pub fn ConsoleSession.handle(move s: ConsoleSession, line: str) -> ConsoleSession {
+    let input = line.trim().clone()
+    if input.len() == 0 { return s }
+    if input == "q" || input == "quit" || input == "exit" {
+        return ConsoleSession { state: apply(s.state, .Quit) }
+    }
+    if input == "next" || input == "tab" {
+        return ConsoleSession { state: apply(s.state, .CycleTab) }
+    }
+    if input == "prev" || input == "backtab" {
+        return ConsoleSession { state: apply(s.state, .PrevTab) }
+    }
+    if input == "refresh" { return ConsoleSession { state: apply(s.state, .Refresh) } }
+    if input == "setup" { return ConsoleSession { state: apply(s.state, .StartSetup) } }
+    if input == "back" { return ConsoleSession { state: apply(s.state, .SetupBack) } }
+    if input == "help" || input == "?" { return ConsoleSession { state: apply(s.state, .ShowHelp) } }
+    if input == "voice start" { return ConsoleSession { state: apply(s.state, .StartVoice) } }
+    if input == "voice stop" { return ConsoleSession { state: apply(s.state, .StopVoice) } }
+    if tab_from_str(input.clone()) is .Some(tab) {
+        return ConsoleSession { state: apply(s.state, .SelectTab(tab)) }
+    }
+    if input.starts_with("memory ") {
+        let text = input["memory ".len()..].clone()
+        return ConsoleSession { state: apply(s.state, .AddMemory(text)) }
+    }
+    if input.starts_with("delete ") {
+        let raw = input["delete ".len()..].trim().clone()
+        let index = std.num.parse_u64(raw) ?? std.u64.MAX
+        if index == std.u64.MAX { return console_notice(s.state, "invalid memory index") }
+        return ConsoleSession { state: apply(s.state, .DeleteMemory(index)) }
+    }
+    if input.starts_with("answer ") {
+        let text = input["answer ".len()..].clone()
+        return ConsoleSession { state: apply(s.state, .SetupAnswer(text)) }
+    }
+    if input.starts_with("test ") {
+        let name = input["test ".len()..].clone()
+        return ConsoleSession { state: apply(s.state, .TestProvider(name)) }
+    }
+    if input.starts_with("toggle ") {
+        let name = input["toggle ".len()..].trim().clone()
+        return ConsoleSession { state: apply(s.state, .ToggleSetting(name)) }
+    }
+    if input.starts_with("status ") {
+        let status = input["status ".len()..].clone()
+        return ConsoleSession { state: apply(s.state, .SetStatus(status)) }
+    }
+    if input.starts_with("model ") {
+        let model = input["model ".len()..].clone()
+        return ConsoleSession { state: apply(s.state, .SetModel(model)) }
+    }
+    if input.starts_with("mic ") {
+        let raw = input["mic ".len()..].trim().clone()
+        let level = std.num.parse_f64(raw) ?? -1.0
+        if level < 0.0 { return console_notice(s.state, "invalid mic level") }
+        return ConsoleSession { state: apply(s.state, .SetMic(level)) }
+    }
+    if input.starts_with("set ") {
+        let rest = input["set ".len()..].trim().clone()
+        let parts = rest.split(" ")
+        let name = parts.get_cloned(0) ?? ""
+        let value = parts.get_cloned(1) ?? ""
+        if name.len() == 0 || value.len() == 0 { return console_notice(s.state, "usage: set NAME VALUE") }
+        return ConsoleSession { state: apply(s.state, .SetSetting(name, value)) }
+    }
+    console_notice(s.state, "unknown command; ? for help")
+}
+
+/// Reads one UTF-8 line without waiting for EOF. One-byte reads make this work
+/// with both a terminal and `Stdio.Capture`; EOF terminates the console cleanly.
+fn read_console_line() -> Option<str> needs { std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    let input = std.bytes.Bytes.new()
+    loop {
+        let n = std.sys.Stdio.read_in_max(mut input, 1)?
+        if n == 0 {
+            if input.len() == 0 { return .None }
+            let text = input.to_str()?
+            return .Some(text.trim().clone())
+        }
+        let last = input.view_of()[input.len() - 1]
+        if last == 10 {
+            input.truncate(input.len() - 1)
+            if input.len() > 0 && input.view_of()[input.len() - 1] == 13 {
+                input.truncate(input.len() - 1)
+            }
+            let text = input.to_str()?
+            return .Some(text.trim().clone())
+        }
+        if input.len() >= 4096 {
+            let text = input.to_str()?
+            return .Some(text.trim().clone())
+        }
+    }
+}
+
+/// Paints one retained frame to stdout.
+fn write_console_frame(s: ConsoleSession, width: u64, height: u64) -> () needs { std.sys.Stdio } fails { std.sys.IoError } {
+    for line in s.render(width, height) {
+        std.sys.Stdio.write_out("$line\n")?
+    }
+    if s.state.notice.len() > 0 { std.sys.Stdio.write_out("${s.state.notice}\n")? }
+}
+
+/// Runs the interactive console until Quit or EOF, retaining state between
+/// every input/render cycle. Returns the final state for embedders and tests.
+pub fn run_console_session(move session: ConsoleSession, width: u64, height: u64) -> TuiState needs { std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    write_console_frame(session.clone(), width, height)?
+    loop {
+        std.sys.Stdio.write_out("blooddrive> ")?
+        let line = read_console_line()?
+        if line is .None { break }
+        let .Some(text) = line else { break }
+        session = ConsoleSession.handle(session, text)
+        if session.should_quit() { break }
+        write_console_frame(session.clone(), width, height)?
+    }
+    session.state
+}
+
+/// Runs a normal interactive console.
+pub fn run_console(tab: Tab, width: u64, height: u64) -> TuiState needs { std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    run_console_session(ConsoleSession.new(tab), width, height)?
+}
+
+/// Runs the first-run interactive setup dashboard.
+pub fn run_first_run_console(locale: blooddrive.i18n.Locale, width: u64, height: u64) -> TuiState needs { std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    run_console_session(ConsoleSession.first_run(locale), width, height)?
+}
+
+/// Compatibility one-shot frame builder. New terminal owners should retain a
+/// `ConsoleSession` and call `run_console_session` instead of rebuilding state
+/// for every key.
 pub fn console_frame(tab: Tab, key: str, width: u64, height: u64) -> Vec<str> {
     let state = initial_state(tab)
     let cmd = key_action(key) ?? .Refresh

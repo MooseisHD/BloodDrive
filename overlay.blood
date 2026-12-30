@@ -5,9 +5,10 @@
 /// `src/tray/`: anchors, styles, skins, the pure pill placement math,
 /// guide-mode annotations, the plan preview, the HUD state machine, live
 /// transcript content, draggable per-monitor placement, pointer trails,
-/// button actions, keyboard shortcuts and the tray seam. Native windowing
-/// (`pkg/ui`) lands behind the `Hud` service; `NullHud` is the stateless
-/// test/headless layer and `HudRecorder` records calls for tests.
+/// button actions, keyboard shortcuts and the tray seam. `HudRecorder` is the
+/// retained floating-state/draw seam and produces RGBA `HudFrame` mocks for a
+/// native adapter. Native windowing (`pkg/ui`) lands behind the `Hud` service;
+/// `NullHud` remains the stateless test/headless layer.
 namespace blooddrive.overlay
 
 // --- Anchors, styles, skins ---
@@ -98,7 +99,7 @@ pub struct HudOptions {
 }
 
 /// The Rust default: centered pill, 18px offset, no annotations shared.
-priv fn default_hud_options() -> HudOptions {
+pub fn default_hud_options() -> HudOptions {
     HudOptions {
         share_annotations: false,
         top_offset: 18,
@@ -265,15 +266,22 @@ pub struct Annotation {
 pub struct AnnotationLayer {
     annotations: Vec<Annotation>,
     next_id: u64,
+    /// Absolute physical-pixel reference frame for all annotation points.
+    bounds: blooddrive.desktop.Rect = blooddrive.desktop.Rect { x: 0, y: 0, width: 1280, height: 720 },
 }
 
 /// An empty layer (ids start at 1, like the Rust observation ids).
 pub fn annotation_layer_new() -> AnnotationLayer {
-    AnnotationLayer { annotations: [], next_id: 1 }
+    annotation_layer_at(blooddrive.desktop.default_headless_rect())
+}
+
+/// An empty annotation layer rooted at an absolute desktop rectangle.
+pub fn annotation_layer_at(bounds: blooddrive.desktop.Rect) -> AnnotationLayer {
+    AnnotationLayer { annotations: [], next_id: 1, bounds }
 }
 
 /// Appends one annotation, assigning the next id; returns the new layer.
-priv fn annotation_add(
+pub fn annotation_add(
     layer: AnnotationLayer,
     kind: AnnotationKind,
     move points: Vec<(i32, i32)>,
@@ -282,16 +290,16 @@ priv fn annotation_add(
 ) -> AnnotationLayer {
     let items = layer.annotations.clone()
     items.push(Annotation { id: layer.next_id, kind, points, color, label })
-    AnnotationLayer { annotations: items, next_id: layer.next_id + 1 }
+    AnnotationLayer { annotations: items, next_id: layer.next_id + 1, bounds: layer.bounds }
 }
 
 /// Drops every annotation but keeps the id sequence moving forward.
-priv fn annotation_clear(layer: AnnotationLayer) -> AnnotationLayer {
-    AnnotationLayer { annotations: [], next_id: layer.next_id }
+pub fn annotation_clear(layer: AnnotationLayer) -> AnnotationLayer {
+    AnnotationLayer { annotations: [], next_id: layer.next_id, bounds: layer.bounds }
 }
 
 /// Shifts every point of the annotation with `id` by (dx, dy).
-priv fn annotation_move(layer: AnnotationLayer, id: u64, dx: i32, dy: i32) -> AnnotationLayer {
+pub fn annotation_move(layer: AnnotationLayer, id: u64, dx: i32, dy: i32) -> AnnotationLayer {
     let items: Vec<Annotation> = Vec.new<Annotation>()
     for a in layer.annotations {
         let next = a.clone()
@@ -304,7 +312,7 @@ priv fn annotation_move(layer: AnnotationLayer, id: u64, dx: i32, dy: i32) -> An
         }
         items.push(next)
     }
-    AnnotationLayer { annotations: items, next_id: layer.next_id }
+    AnnotationLayer { annotations: items, next_id: layer.next_id, bounds: layer.bounds }
 }
 
 /// Guide-mode presets (id 0 is a placeholder; `annotation_add` reassigns).
@@ -337,6 +345,33 @@ priv fn preset_label(at: (i32, i32), move text: str) -> Annotation {
     let pts: Vec<(i32, i32)> = Vec.new<(i32, i32)>()
     pts.push(at)
     Annotation { id: 0, kind: .Text, points: pts, color: 0xFFF2E8CF, label: .Some(text) }
+}
+
+/// Appends a guide preset while assigning its stable layer id.
+pub fn annotation_add_preset(layer: AnnotationLayer, preset: Annotation) -> AnnotationLayer {
+    annotation_add(layer, preset.kind, preset.points.clone(), preset.color, preset.label.clone())
+}
+
+/// Builds a visible rectangle annotation for every guide preview highlight.
+pub fn annotation_layer_for_preview(
+    preview: PlanPreview,
+    bounds: blooddrive.desktop.Rect,
+) -> AnnotationLayer {
+    let layer = annotation_layer_at(bounds)
+    let steps = preview.steps.clone()
+    let index: u64 = 1
+    let result = layer
+    for highlight in preview.highlights {
+        let points: Vec<(i32, i32)> = Vec.new<(i32, i32)>()
+        points.push((highlight.x, highlight.y))
+        points.push((highlight.x + highlight.width.to_i32(), highlight.y + highlight.height.to_i32()))
+        let label: Option<str> = if index <= steps.len() {
+            Option.Some("${index}. ${steps[index - 1]}")
+        } else { Option.None }
+        result = annotation_add(result, .Rect, points, 0xFF7DD3FC, label)
+        index = index + 1
+    }
+    result
 }
 
 // --- Plan preview ---
@@ -380,7 +415,15 @@ fn highlight_at(x: i32, y: i32) -> blooddrive.desktop.Rect {
 /// actions) a highlight rect. Pure: no backend, no side effects; the numbers
 /// come from the nominal preview canvas (`preview_bounds`).
 pub fn plan_preview_from_actions(actions: Vec<blooddrive.desktop.Primitive>) -> PlanPreview {
-    let bounds = preview_bounds()
+    plan_preview_from_actions_at(actions, preview_bounds())
+}
+
+/// Maps primitives against a real capture rectangle instead of the nominal
+/// headless canvas, so Guide highlights use the observation's coordinates.
+pub fn plan_preview_from_actions_at(
+    actions: Vec<blooddrive.desktop.Primitive>,
+    bounds: blooddrive.desktop.Rect,
+) -> PlanPreview {
     let steps: Vec<str> = Vec.new<str>()
     let highlights: Vec<blooddrive.desktop.Rect> = Vec.new<blooddrive.desktop.Rect>()
     let index: u64 = 1
@@ -740,11 +783,19 @@ pub struct HudRecorder {
     content: HudContent,
     preview: Option<PlanPreview>,
     annotations: AnnotationLayer,
+    monitor: blooddrive.desktop.Rect = blooddrive.desktop.Rect { x: 0, y: 0, width: 1280, height: 720 },
+    drag_offset: Option<(i32, i32)> = .None,
+    trail: Vec<TrailPoint> = [],
     calls: Vec<str>,
 }
 
 /// A fresh recorder: hidden, Idle, empty content.
 pub fn HudRecorder.new() -> HudRecorder {
+    HudRecorder.at(blooddrive.desktop.default_headless_rect())
+}
+
+/// A fresh recorder docked to one absolute monitor rectangle.
+pub fn HudRecorder.at(monitor: blooddrive.desktop.Rect) -> HudRecorder {
     HudRecorder {
         visible: false,
         opts: .None,
@@ -752,7 +803,10 @@ pub fn HudRecorder.new() -> HudRecorder {
         status: "",
         content: hud_content_new(),
         preview: .None,
-        annotations: annotation_layer_new(),
+        annotations: annotation_layer_at(monitor),
+        monitor,
+        drag_offset: .None,
+        trail: [],
         calls: [],
     }
 }
@@ -805,6 +859,413 @@ pub fn HudRecorder.set_state(move r: HudRecorder, state: HudState) -> HudRecorde
     r
 }
 
+// --- Floating HUD rendering seam ---
+
+/// A retained RGBA frame ready for a native Wayland/X11 surface upload. The
+/// pill is always present; `canvas` contains Guide/annotation pixels only when
+/// there is something to draw. Coordinates are absolute desktop pixels.
+@derive(std.Show)
+pub struct HudFrame {
+    generation: u64,
+    pill: blooddrive.desktop.Frame,
+    canvas: Option<blooddrive.desktop.Frame>,
+}
+
+/// Intersects two absolute rectangles, returning None for an empty result.
+fn intersect_rect(a: blooddrive.desktop.Rect, b: blooddrive.desktop.Rect) -> Option<blooddrive.desktop.Rect> {
+    let left = if a.x > b.x { a.x } else { b.x }
+    let top = if a.y > b.y { a.y } else { b.y }
+    let a_right = a.x + a.width.to_i32()
+    let a_bottom = a.y + a.height.to_i32()
+    let b_right = b.x + b.width.to_i32()
+    let b_bottom = b.y + b.height.to_i32()
+    let right = if a_right < b_right { a_right } else { b_right }
+    let bottom = if a_bottom < b_bottom { a_bottom } else { b_bottom }
+    if right <= left || bottom <= top { .None } else {
+        .Some(blooddrive.desktop.Rect {
+            x: left,
+            y: top,
+            width: (right - left).to_u32(),
+            height: (bottom - top).to_u32(),
+        })
+    }
+}
+
+/// Writes one straight-alpha RGBA pixel, clipping to the frame.
+fn set_pixel(mut pixels: Vec<u8>, width: u32, height: u32, x: i32, y: i32, color: u32) {
+    if x < 0 || y < 0 || x >= width.to_i32() || y >= height.to_i32() { return }
+    let index = (y.to_u64() * width.to_u64() + x.to_u64()) * 4
+    pixels[index] = ((color >> 16) & 0xff).to_u8()
+    pixels[index + 1] = ((color >> 8) & 0xff).to_u8()
+    pixels[index + 2] = (color & 0xff).to_u8()
+    pixels[index + 3] = ((color >> 24) & 0xff).to_u8()
+}
+
+/// Fills a clipped local rectangle with one RGBA color.
+fn fill_local(mut pixels: Vec<u8>, width: u32, height: u32, x: i32, y: i32, w: i32, h: i32, color: u32) {
+    let py: i32 = 0
+    while py < h {
+        let px: i32 = 0
+        while px < w {
+            set_pixel(mut pixels, width, height, x + px, y + py, color)
+            px = px + 1
+        }
+        py = py + 1
+    }
+}
+
+/// Draws a clipped line using integer DDA sampling.
+fn draw_local_line(
+    mut pixels: Vec<u8>,
+    width: u32,
+    height: u32,
+    from: (i32, i32),
+    to: (i32, i32),
+    color: u32,
+) {
+    let dx = to.0 - from.0
+    let dy = to.1 - from.1
+    let adx = if dx < 0 { -dx } else { dx }
+    let ady = if dy < 0 { -dy } else { dy }
+    let steps = if adx > ady { adx } else { ady }
+    if steps == 0 {
+        set_pixel(mut pixels, width, height, from.0, from.1, color)
+        return
+    }
+    let i: i32 = 0
+    while i <= steps {
+        let x = from.0 + dx * i / steps
+        let y = from.1 + dy * i / steps
+        set_pixel(mut pixels, width, height, x, y, color)
+        set_pixel(mut pixels, width, height, x + 1, y, color)
+        i = i + 1
+    }
+}
+
+/// Draws a rectangle outline from any two opposite corners.
+fn draw_local_rect(mut pixels: Vec<u8>, width: u32, height: u32, a: (i32, i32), b: (i32, i32), color: u32) {
+    let left = if a.0 < b.0 { a.0 } else { b.0 }
+    let right = if a.0 < b.0 { b.0 } else { a.0 }
+    let top = if a.1 < b.1 { a.1 } else { b.1 }
+    let bottom = if a.1 < b.1 { b.1 } else { a.1 }
+    draw_local_line(mut pixels, width, height, (left, top), (right, top), color)
+    draw_local_line(mut pixels, width, height, (right, top), (right, bottom), color)
+    draw_local_line(mut pixels, width, height, (right, bottom), (left, bottom), color)
+    draw_local_line(mut pixels, width, height, (left, bottom), (left, top), color)
+}
+
+/// Draws an arrow with a compact native-independent head.
+fn draw_local_arrow(mut pixels: Vec<u8>, width: u32, height: u32, from: (i32, i32), to: (i32, i32), color: u32) {
+    draw_local_line(mut pixels, width, height, from, to, color)
+    let dx = to.0 - from.0
+    let dy = to.1 - from.1
+    let sx = if dx < 0 { -1 } else { 1 }
+    let sy = if dy < 0 { -1 } else { 1 }
+    draw_local_line(mut pixels, width, height, to, (to.0 - sx * 12, to.1 - sy * 4), color)
+    draw_local_line(mut pixels, width, height, to, (to.0 - sx * 4, to.1 - sy * 12), color)
+}
+
+/// A tiny 3x5 uppercase/digit font for deterministic draw mocks. Native
+/// adapters should replace this with shaped font rendering for full Unicode.
+fn glyph_rows(c: u32) -> [u8; 5] {
+    match c {
+        65 => [2, 5, 7, 5, 5], // A
+        66 => [6, 5, 6, 5, 6],
+        67 => [3, 4, 4, 4, 3],
+        68 => [6, 5, 5, 5, 6],
+        69 => [7, 4, 6, 4, 7],
+        70 => [7, 4, 6, 4, 4],
+        71 => [3, 4, 5, 5, 3],
+        72 => [5, 5, 7, 5, 5],
+        73 => [7, 2, 2, 2, 7],
+        74 => [1, 1, 1, 5, 2],
+        75 => [5, 5, 6, 5, 5],
+        76 => [4, 4, 4, 4, 7],
+        77 => [5, 7, 7, 5, 5],
+        78 => [5, 7, 7, 7, 5],
+        79 => [2, 5, 5, 5, 2],
+        80 => [6, 5, 6, 4, 4],
+        81 => [2, 5, 5, 7, 3],
+        82 => [6, 5, 6, 5, 5],
+        83 => [3, 4, 2, 1, 6],
+        84 => [7, 2, 2, 2, 2],
+        85 => [5, 5, 5, 5, 7],
+        86 => [5, 5, 5, 5, 2],
+        87 => [5, 5, 7, 7, 5],
+        88 => [5, 5, 2, 5, 5],
+        89 => [5, 5, 2, 2, 2],
+        90 => [7, 1, 2, 4, 7],
+        48 => [7, 5, 5, 5, 7],
+        49 => [2, 6, 2, 2, 7],
+        50 => [6, 1, 2, 4, 7],
+        51 => [6, 1, 2, 1, 6],
+        52 => [5, 5, 7, 1, 1],
+        53 => [7, 4, 6, 1, 6],
+        54 => [3, 4, 7, 5, 7],
+        55 => [7, 1, 2, 2, 2],
+        56 => [7, 5, 7, 5, 7],
+        57 => [7, 5, 7, 1, 6],
+        32 => [0, 0, 0, 0, 0],
+        45 => [0, 0, 7, 0, 0],
+        46 => [0, 0, 0, 0, 2],
+        58 => [0, 2, 0, 2, 0],
+        _ => [7, 5, 5, 5, 7],
+    }
+}
+
+/// Draws deterministic mock text. Lowercase maps to uppercase; non-ASCII
+/// scalar values use the fallback glyph. This is not a font-shaping claim.
+fn draw_local_text(mut pixels: Vec<u8>, width: u32, height: u32, x: i32, y: i32, text: str, color: u32) {
+    let cursor: i32 = x
+    for scalar in std.text.chars(text) {
+        if scalar == 10 { continue }
+        let c: u32 = if scalar >= 97u32 && scalar <= 122u32 { scalar - 32u32 } else if scalar > 127u32 { 63u32 } else { scalar }
+        let rows = glyph_rows(c)
+        let row: u64 = 0
+        while row < 5 {
+            let col: u64 = 0
+            while col < 3 {
+                let bit: u8 = if col == 0 { 4 } else if col == 1 { 2 } else { 1 }
+                if (rows[row] & bit) != 0 {
+                    set_pixel(mut pixels, width, height, cursor + col.to_i32(), y + row.to_i32(), color)
+                }
+                col = col + 1
+            }
+            row = row + 1
+        }
+        cursor = cursor + 4
+    }
+}
+
+/// Draws a small filled orb used as the lifecycle indicator.
+fn draw_orb(mut pixels: Vec<u8>, width: u32, height: u32, x: i32, y: i32, color: u32) {
+    let dy: i32 = -5
+    while dy <= 5 {
+        let dx: i32 = -5
+        while dx <= 5 {
+            if dx * dx + dy * dy <= 25 { set_pixel(mut pixels, width, height, x + dx, y + dy, color) }
+            dx = dx + 1
+        }
+        dy = dy + 1
+    }
+}
+
+/// Localized-independent lifecycle label used by the mock renderer.
+fn hud_state_text(state: HudState) -> str {
+    match state {
+        .Idle => "READY",
+        .Listening => "LISTENING",
+        .Thinking => "THINKING",
+        .Speaking => "SPEAKING",
+        .Executing => "EXECUTING",
+        .Paused => "PAUSED",
+    }
+}
+
+/// Rasterizes the floating pill/panel surface into tight RGBA8 pixels.
+fn render_surface(
+    layout: PillLayout,
+    state: HudState,
+    content: HudContent,
+    preview: Option<PlanPreview>,
+    skin: Skin,
+) -> blooddrive.desktop.Frame {
+    let width = layout.width
+    let height = layout.height
+    let pixels = Vec.filled<u8>(width.to_u64() * height.to_u64() * 4, 0)
+    let alpha = (skin_alpha(skin) * 255.0).to_u32()
+    let background = (alpha << 24) | 0x00141518
+    fill_local(mut pixels, width, height, 0, 0, width.to_i32(), height.to_i32(), background)
+    let rim = match state {
+        .Paused => 0xFFFFC148,
+        .Listening | .Speaking => 0xFF7DD3FC,
+        .Thinking | .Executing => 0xFFFF6B35,
+        _ => 0xFF74747B,
+    }
+    draw_local_rect(mut pixels, width, height, (0, 0), (width.to_i32() - 1, height.to_i32() - 1), rim)
+    let orb = if state == .Paused { 0xFFFFC148 } else if state == .Idle { 0xFFF4F1EA } else { rim }
+    draw_orb(mut pixels, width, height, 14, height.to_i32() / 2, orb)
+    let status = if content.status.trim().len() > 0 { content.status.clone() } else { hud_state_text(state) }
+    draw_local_text(mut pixels, width, height, 28, 7, status, 0xFFF4F1EA)
+    if height.to_i32() > 40 {
+        let transcript = if content.partial.trim().len() > 0 { content.partial.clone() } else { content.final.clone() }
+        draw_local_text(mut pixels, width, height, 28, 25, transcript, 0xFFC2BFB8)
+    }
+    if height.to_i32() > 70 {
+        if preview is .Some(p) {
+            let step: u64 = 0
+            for line in p.steps.clone() {
+                if step >= 3 { break }
+                draw_local_text(mut pixels, width, height, 12, 48 + (step * 18).to_i32(), line, 0xFFFFD094)
+                step = step + 1
+            }
+        }
+    }
+    blooddrive.desktop.Frame {
+        bounds: blooddrive.desktop.Rect { x: layout.x, y: layout.y, width, height },
+        pixels,
+    }
+}
+
+/// Computes the tight annotation canvas from shapes and preview highlights,
+/// then clips it to the layer's absolute source rectangle.
+fn annotation_canvas_bounds(layer: AnnotationLayer, preview: Option<PlanPreview>) -> Option<blooddrive.desktop.Rect> {
+    let union: Option<blooddrive.desktop.Rect> = .None
+    for annotation in layer.annotations.clone() {
+        for (x, y) in annotation.points.clone() {
+            let point = blooddrive.desktop.Rect { x: x - 12, y: y - 12, width: 24, height: 24 }
+            union = .Some(match union {
+                .Some(old) => blooddrive.desktop.rect_union(old, point),
+                .None => point,
+            })
+        }
+        if annotation.label is .Some(label) && annotation.points.len() > 0 {
+            let at = annotation.points[0]
+            let width = (label.len() * 4 + 8).to_u32()
+            let point = blooddrive.desktop.Rect { x: at.0, y: at.1 - 8, width, height: 20 }
+            union = .Some(match union {
+                .Some(old) => blooddrive.desktop.rect_union(old, point),
+                .None => point,
+            })
+        }
+    }
+    if preview is .Some(p) {
+        for highlight in p.highlights.clone() {
+            union = .Some(match union {
+                .Some(old) => blooddrive.desktop.rect_union(old, highlight),
+                .None => highlight,
+            })
+        }
+    }
+    match union {
+        .Some(bounds) => intersect_rect(bounds, layer.bounds),
+        .None => .None,
+    }
+}
+
+/// Rasterizes line/rect/text/arrow annotations and Guide highlight frames.
+fn render_annotations(
+    layer: AnnotationLayer,
+    preview: Option<PlanPreview>,
+) -> Option<blooddrive.desktop.Frame> {
+    let bounds = annotation_canvas_bounds(layer.clone(), preview.clone()) ?? return .None
+    if bounds.width == 0 || bounds.height == 0 || bounds.width > 4096 || bounds.height > 4096 { return .None }
+    let pixels = Vec.filled<u8>(bounds.width.to_u64() * bounds.height.to_u64() * 4, 0)
+    let width = bounds.width
+    let height = bounds.height
+    for annotation in layer.annotations.clone() {
+        let color = annotation.color
+        match annotation.kind {
+            .Line => {
+                if annotation.points.len() >= 2 {
+                    let a = annotation.points[0]
+                    let b = annotation.points[1]
+                    draw_local_line(mut pixels, width, height, (a.0 - bounds.x, a.1 - bounds.y), (b.0 - bounds.x, b.1 - bounds.y), color)
+                }
+            }
+            .Arrow => {
+                if annotation.points.len() >= 2 {
+                    let a = annotation.points[0]
+                    let b = annotation.points[1]
+                    draw_local_arrow(mut pixels, width, height, (a.0 - bounds.x, a.1 - bounds.y), (b.0 - bounds.x, b.1 - bounds.y), color)
+                }
+            }
+            .Rect => {
+                if annotation.points.len() >= 2 {
+                    let a = annotation.points[0]
+                    let b = annotation.points[1]
+                    draw_local_rect(mut pixels, width, height, (a.0 - bounds.x, a.1 - bounds.y), (b.0 - bounds.x, b.1 - bounds.y), color)
+                }
+            }
+            .Text => {
+                if annotation.points.len() > 0 {
+                    let at = annotation.points[0]
+                    if annotation.label is .Some(label) {
+                        draw_local_text(mut pixels, width, height, at.0 - bounds.x, at.1 - bounds.y, label, color)
+                    }
+                }
+            }
+        }
+    }
+    if preview is .Some(p) {
+        let index: u64 = 1
+        for highlight in p.highlights.clone() {
+            draw_local_rect(
+                mut pixels,
+                width,
+                height,
+                (highlight.x - bounds.x, highlight.y - bounds.y),
+                (highlight.x + highlight.width.to_i32() - bounds.x, highlight.y + highlight.height.to_i32() - bounds.y),
+                0xFF7DD3FC,
+            )
+            draw_local_text(mut pixels, width, height, highlight.x - bounds.x + 4, highlight.y - bounds.y + 4, std.text.show(index), 0xFFFF6B35)
+            index = index + 1
+        }
+    }
+    .Some(blooddrive.desktop.Frame { bounds, pixels })
+}
+
+/// Resolves the retained recorder's current floating layout.
+fn recorder_layout(r: HudRecorder) -> PillLayout {
+    let opts = r.opts.clone() ?? default_hud_options()
+    pill_layout_at(opts, r.monitor, r.monitor, r.drag_offset)
+}
+
+/// Pure composition of retained HUD state into uploadable RGBA frames.
+pub fn render_hud(r: HudRecorder) -> Option<HudFrame> {
+    if !r.visible { return .None }
+    let opts = r.opts.clone() ?? default_hud_options()
+    let layout = recorder_layout(r.clone())
+    let skin = skin_from_str(opts.skin.clone() ?? "dark") ?? .Dark
+    let pill = render_surface(layout, r.state, r.content.clone(), r.preview.clone(), skin)
+    let canvas = render_annotations(r.annotations.clone(), r.preview.clone())
+    .Some(HudFrame { generation: r.calls.len(), pill, canvas })
+}
+
+/// Renders the current recorder snapshot without consuming it.
+pub fn HudRecorder.render(r: HudRecorder) -> Option<HudFrame> {
+    render_hud(r)
+}
+
+/// Hit-tests the mock pause/resume and stop controls in physical pixels.
+pub fn hud_hit_button(state: HudState, layout: PillLayout, x: i32, y: i32) -> Option<HudButton> {
+    let bounds = blooddrive.desktop.Rect { x: layout.x, y: layout.y, width: layout.width, height: layout.height }
+    if !blooddrive.desktop.rect_contains(bounds, x, y) { return .None }
+    let local_x = x - layout.x
+    let local_y = y - layout.y
+    if local_y >= layout.height.to_i32() - 24 && local_x >= layout.width.to_i32() - 64 {
+        return .Some(.Stop)
+    }
+    if local_x < 48 {
+        return .Some(if state == .Paused { .Resume } else { .Pause })
+    }
+    .None
+}
+
+/// Applies a physical HUD click to pause/resume/stop state.
+pub fn HudRecorder.click(move r: HudRecorder, x: i32, y: i32) -> HudRecorder {
+    let layout = recorder_layout(r.clone())
+    if hud_hit_button(r.state, layout, x, y) is .Some(button) {
+        r.state = hud_button_next(r.state, button)
+        r.calls.push("click")
+    }
+    r
+}
+
+/// Retains a dragged floating position, clamped by `pill_layout_at` on render.
+pub fn HudRecorder.drag_to(move r: HudRecorder, dx: i32, dy: i32) -> HudRecorder {
+    r.drag_offset = .Some((dx, dy))
+    r.calls.push("drag")
+    r
+}
+
+/// Retains the newest pointer samples for native cue rendering.
+pub fn HudRecorder.add_trail_point(move r: HudRecorder, point: TrailPoint) -> HudRecorder {
+    r.trail = trail_append(r.trail, point, 32)
+    r.calls.push("trail")
+    r
+}
+
 // --- Composition seam ---
 
 /// Composition seam: the host's entry point into the pure HUD domain. Builds
@@ -817,17 +1278,12 @@ pub fn HudRecorder.set_state(move r: HudRecorder, state: HudState) -> HudRecorde
 /// wired into production.
 pub fn hud_for_options(move opts: HudOptions) -> HudRecorder {
     let monitor = blooddrive.desktop.Rect { x: 0, y: 0, width: 1920, height: 1080 }
-    let placed = pill_layout(opts, monitor, monitor)
-    let preview = plan_preview_from_actions([])
-    let recorder = HudRecorder.new()
+    let locale = blooddrive.i18n.I18nCatalog.from_tag(opts.locale.clone() ?? "en")
+    let preview = plan_preview_from_actions_at([], monitor)
+    let recorder = HudRecorder.at(monitor)
     let shown = HudRecorder.show(recorder, opts)
     let listening = HudRecorder.set_state(shown, next_state(.Idle, .MicOpen))
-    let with_status = HudRecorder.set_status(listening, "Listening")
+    let with_status = HudRecorder.set_status(listening, locale.text(.StatusListening))
     let with_content = HudRecorder.set_content(with_status, hud_content_new())
-    let with_preview = HudRecorder.update(with_content, preview, annotation_layer_new())
-    let hidden = HudRecorder.hide(with_preview)
-    // The native layer docks the surface at `placed`; the recorder keeps the
-    // operations the host asked for.
-    let _ = placed
-    hidden
+    HudRecorder.update(with_content, preview, annotation_layer_at(monitor))
 }

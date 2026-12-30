@@ -54,7 +54,9 @@ test "render returns exactly height lines at fixed dimensions" {
     assert frame[23].contains("q quit")
     // Every line fits the width.
     for line in frame {
-        assert line.len() <= 80
+        let cells: u64 = 0
+        for _ in std.text.chars(line) { cells = cells + 1 }
+        assert cells <= 80
     }
 }
 
@@ -102,6 +104,32 @@ test "wizard transitions run Welcome to Done and back" {
     assert lines[1].contains("Welcome to BloodDrive")
     let done_lines = setup_render(.Done, 40)
     assert done_lines[1].contains("All set")
+}
+
+test "legacy TuiState literals use defaults for retained dashboard fields" {
+    let s = TuiState {
+        tab: .Session,
+        session_lines: [],
+        memory: [],
+        providers: [],
+        credentials: [],
+        settings_lines: [],
+        scroll: 0,
+        setup_step: .Welcome,
+        setup_done: false,
+        setup_answers: [],
+        dashboard_status: "Ready",
+        mic_level: 0.0,
+        model_name: "model",
+        voice_lines: [],
+        provider_test_results: [],
+        activity_lines: [],
+        usage_lines: [],
+        diagnostics_lines: [],
+        show_help: false,
+    }
+    assert s.locale == .En && !s.first_run && !s.quit
+    assert s.hud_style == "pill" && s.hud_scale == 1.0 && s.share_annotations
 }
 
 test "apply walks the setup wizard through answers" {
@@ -169,7 +197,7 @@ test "apply handles tabs, provider tests, settings toggles and voice" {
     assert toggled.settings_lines[2].contains("mic: off")
     let added = apply(toggled.clone(), .ToggleSetting("notifications"))
     assert added.settings_lines.len() == toggled.settings_lines.len() + 1
-    assert added.settings_lines[4].contains("notifications: on")
+    assert added.settings_lines[added.settings_lines.len() - 1].contains("notifications: on")
     // Help overlay toggles.
     let help = apply(added, .ToggleSetting("help"))
     assert help.show_help
@@ -204,4 +232,66 @@ test "render shows dashboard, settings, memory, credentials and provider bodies"
 test "console_frame renders the session frame" {
     let frame = console_frame(.Session, "q", 80, 24)
     assert frame.len() == 24
+}
+
+test "console session retains line commands and settings" {
+    let s = ConsoleSession.new(.Session)
+    let s = ConsoleSession.handle(s, "next")
+    assert s.state.tab == .Settings
+    let s = ConsoleSession.handle(s, "toggle mic")
+    assert setting_value(s.state.clone(), "mic") == .Some("off")
+    let s = ConsoleSession.handle(s, "memory remember the desktop")
+    assert s.state.memory.len() == 1
+    let s = ConsoleSession.handle(s, "delete 0")
+    assert s.state.memory.len() == 0
+    let s = ConsoleSession.handle(s, "status Paused")
+    assert s.state.dashboard_status == "Paused"
+    let s = ConsoleSession.handle(s, "set hud-scale 2.0")
+    assert s.state.hud_scale == 2.0
+    let s = ConsoleSession.handle(s, "set annotations off")
+    assert !s.state.share_annotations
+    let s = ConsoleSession.handle(s, "q")
+    assert ConsoleSession.should_quit(s)
+}
+
+test "first-run dashboard accepts answers and produces a review snapshot" {
+    let s = ConsoleSession.first_run(.De)
+    assert s.state.first_run && s.state.locale == .De
+    let welcome = s.render(100, 24)
+    assert welcome.len() == 24
+    assert welcome[0].contains("Willkommen")
+    let s = ConsoleSession.handle(s, "answer de")
+    let s = ConsoleSession.handle(s, "answer ollama")
+    let s = ConsoleSession.handle(s, "answer default")
+    let s = ConsoleSession.handle(s, "answer piper")
+    let s = ConsoleSession.handle(s, "answer save")
+    assert s.state.setup_done && !s.state.first_run
+    let snapshot = setup_snapshot(s.state.clone())
+    assert snapshot.len() >= 5
+    assert snapshot[1].contains("provider: ollama")
+    assert snapshot[4].contains("save: save")
+}
+
+test "first-run dashboard lists every upstream locale" {
+    let s = first_run_state(.Session, .Ja)
+    let frame = render(s, 100, 30)
+    let found = false
+    for line in frame {
+        if line.contains("日本語") { found = true }
+    }
+    assert found
+}
+
+test "run_console processes repeated captured input and renders updates" {
+    provide { std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.feed_text("next\ntoggle mic\nmemory remember this\ndelete 0\nq\n")
+        let final = run_console(.Session, 60, 8)?
+        assert final.quit
+        assert std.sys.Stdio.Capture.stdin_left() == 0
+        let output = std.sys.Stdio.Capture.stdout_text()?
+        assert output.contains("settings")
+        assert output.contains("memory added")
+        assert output.contains("memory deleted")
+        assert output.contains("blooddrive>")
+    }
 }
