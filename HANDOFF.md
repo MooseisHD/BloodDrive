@@ -1,10 +1,32 @@
 # BloodDrive handoff: current state and next work
 
-Current integration handoff: 2026-12-30, code milestones `56c46f1` and `617e1a7` (committed locally; not pushed); this documentation handoff is committed separately.
+Current integration handoff: 2026-12-30, Blood 0.0.28 migration and native controller progress; see
+[TUTORIAL.md](TUTORIAL.md) for the quickstart and [README.md](README.md) for build/release commands.
+The previous code milestones `56c46f1` and `617e1a7` were committed locally; this documentation
+handoff is committed with the current progress.
 
-**BloodDrive is not production ready.** The current workspace passes `blood check --all-errors`,
-**524/524** uncached tests, a release build, and `blood lint` with **0 findings** under the
-documented allowances in `blood-lint.json`. The targeted acceptance/platform run passes
+## Blood 0.0.28 migration — in progress
+
+- The optional Jarvis port was stopped for this review. Its untracked files were preserved in
+  `/tmp/opencode/blooddrive-jarvis-pause` and are not part of the BloodDrive changes.
+
+- `package.blood` now pins Blood **0.0.28**, and `package.lock` has been regenerated for the
+  0.0.28 dependency tag. CI installs 0.0.28 and checks for compiler updates.
+- A daily OpenCode automation (`aut_2c8ffcc64001JwkPNnFk6YMuBz`, 09:00 UTC) checks for newer
+  Blood releases, migrates and validates them locally, and never pushes automatically.
+- The 0.0.28 manifest migration adds the required grant sources and a direct TLS dependency.
+  The root HTTP provider now provides `tls.Unaudited`; a live HTTPS handshake/request still
+  needs verification before claiming HTTPS compatibility.
+- The 0.0.28 compiler had passed at an earlier checkpoint, but the latest review is blocked by
+  `voice.blood` watcher compatibility diagnostics. The latest uncached attempt has **529 passed,
+  0 failed, 6 refused**; every refusal is caused by those voice watcher errors. Native C/event,
+  Xvfb, and installer checks pass. Release build and installation remain deferred until the full
+  compiler, test, and lint gates pass. The **524/524** result below is the last fully verified
+  0.0.26 integrated run, not a claim that the 0.0.28 migration has passed.
+
+**BloodDrive is not production ready.** The last fully verified 0.0.26 workspace passed
+`blood check --all-errors`, **524/524** uncached tests, a release build, and `blood lint` with
+**0 findings** under the documented allowances in `blood-lint.json`. The targeted acceptance/platform run passes
 **52/52 harness cases**, but its baseline explicitly contains two failures and five hardware-pending
 workflows.
 

@@ -30,6 +30,7 @@ shareable extern service HudSys {
     fn blooddrive_hud_confirmation_pending() -> i64 = "blooddrive_hud_confirmation_pending";
     fn blooddrive_hud_set_annotations_shared(shared: i32) -> i64 = "blooddrive_hud_set_annotations_shared";
     fn blooddrive_hud_set_opacity(value: f64) -> i64 = "blooddrive_hud_set_opacity";
+    fn blooddrive_hud_grab_emergency_stop() -> i64 = "blooddrive_hud_grab_emergency_stop";
     fn blooddrive_hud_annotations_shared() -> i64 = "blooddrive_hud_annotations_shared";
     /// Drain pending X11 events and return the next intent code, 0 when the
     /// queue is empty, or -1 when the native HUD was hidden. This never blocks
@@ -1180,6 +1181,8 @@ pub service Hud {
     /// updates presentation state only; Submit remains a separate intent.
     fn set_panel(tab: str, prompt: str) fails { OverlayError };
     fn set_opacity(value: f64) fails { OverlayError };
+    /// Grabs the global emergency-stop shortcut when the native host supports it.
+    fn grab_emergency_stop() fails { OverlayError } { () }
 }
 
 /// The stateless test/headless HUD: every method succeeds and does nothing
@@ -1353,6 +1356,11 @@ pub layer NativeHud: Hud needs { HudSys, std.mem.Arena } {
     fn set_opacity(value: f64) fails { OverlayError } {
         if HudSys.blooddrive_hud_set_opacity(value) < 0 {
             fail OverlayError.Unavailable { detail: "cannot update native HUD opacity" }
+        }
+    }
+    fn grab_emergency_stop() fails { OverlayError } {
+        if HudSys.blooddrive_hud_grab_emergency_stop() < 0 {
+            fail OverlayError.Unavailable { detail: "cannot grab the global emergency-stop shortcut" }
         }
     }
 }

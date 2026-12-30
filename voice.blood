@@ -196,6 +196,23 @@ pub service TextToSpeech {
     fn stop_speaking() fails { VoiceError };
 }
 
+/// Watcher-only transcription seam. Unlike the general SpeechToText service,
+/// its default implementation is deliberately limited to shareable Process/Fs
+/// providers: an in-process stop watcher must not capture the stateful root
+/// http.ClientFetch/TLS bundle. The Python driver preserves bundled-whisper
+/// first and loopback resident-service fallback behavior.
+pub shareable service WatchSpeechToText default LocalWatchSpeechToText {
+    fn transcribe(
+        frame: blooddrive.audio.AudioFrame,
+        lang: Option<str>,
+        cancel: std.tasks.CancelSource,
+        opts: WhisperOptions,
+        endpoint: str,
+        model: str,
+        engine: str,
+    ) -> Transcript fails { VoiceError };
+}
+
 // ============================== Endpoints & WAV helpers ==============================
 
 /// The default local STT endpoint (OpenAI-compatible `/v1/audio/transcriptions`).
@@ -2223,18 +2240,36 @@ priv fn listen_cycle_impl(
 pub fn poll_emergency_stop(
     max_frames: u64,
 ) -> bool needs { blooddrive.audio.Audio, SpeechToText, std.sys.Clock } fails { VoiceError, blooddrive.audio.AudioError } {
-    if max_frames == 0 {
-        return false
-    }
+    poll_emergency_stop_on(.None, max_frames)?
+}
+
+/// Device-aware form of [[poll_emergency_stop]]. Every capture attempt uses
+/// the same reconnect/backoff path as normal voice capture, so a disconnected
+/// selected microphone is re-resolved instead of leaving a stale ALSA route.
+priv fn capture_emergency_frames(
+    requested_input: Option<str>,
+    max_frames: u64,
+) -> Vec<blooddrive.audio.AudioFrame> needs { blooddrive.audio.Audio, std.sys.Clock } fails { blooddrive.audio.AudioError } {
     let fmt = blooddrive.audio.default_audio_format()
     let frames = Vec.new<blooddrive.audio.AudioFrame>()
     for _i in 0..max_frames {
-        let frame = capture_with_recovery(fmt, 200, 3, 100)?
+        let frame = capture_device_with_recovery(fmt, 200, 3, 100, requested_input)?
         frames.push(frame)
         if buffer_has_speech(frames) {
             break
         }
     }
+    frames
+}
+
+pub fn poll_emergency_stop_on(
+    requested_input: Option<str>,
+    max_frames: u64,
+) -> bool needs { blooddrive.audio.Audio, SpeechToText, std.sys.Clock } fails { VoiceError, blooddrive.audio.AudioError } {
+    if max_frames == 0 {
+        return false
+    }
+    let frames = capture_emergency_frames(requested_input, max_frames)?
     if !buffer_has_speech(frames) {
         return false
     }
@@ -2242,17 +2277,241 @@ pub fn poll_emergency_stop(
     is_emergency_stop_phrase(t.text)
 }
 
-priv fn watch_stop(move cancel: std.tasks.CancelSource, max_cycles: u64) needs { blooddrive.audio.Audio, SpeechToText, std.sys.Clock } {
+priv fn poll_watch_emergency_stop(
+    requested_input: Option<str>,
+    request: WatchSpeechRequest,
+    max_frames: u64,
+) -> bool needs { blooddrive.audio.Audio, WatchSpeechToText, std.sys.Clock } fails { VoiceError, blooddrive.audio.AudioError } {
+    if max_frames == 0 {
+        return false
+    }
+    let frames = capture_emergency_frames(requested_input, max_frames)?
+    if !buffer_has_speech(frames) {
+        return false
+    }
+    let t = WatchSpeechToText.transcribe(
+        join_audio_frames(frames),
+        .None,
+        request.opts,
+        request.endpoint,
+        request.model,
+        request.engine,
+    )?
+    is_emergency_stop_phrase(t.text)
+}
+
+/// PID-scoped files keep concurrent watcher processes from sharing a WAV or
+/// multipart body. No environment service is needed in the worker.
+priv fn watch_temp_path(name: str) -> str needs { std.sys.Process } {
+    let pid = std.sys.Process.pid()
+    let job = std.tasks.job_id()
+    std.path.join("/tmp", "blooddrive-voice-watch-$pid-$job-$name")
+}
+
+/// Prefer the project-owned voice environment, then fall back to PATH. Fs is
+/// shareable, so this remains valid inside the stop-watcher fork.
+priv fn watch_python_binary() -> str needs { std.sys.Fs } {
+    let local = "/home/gumbyj/.local/share/blooddrive/voice-venv/bin/python3"
+    if std.sys.Fs.exists(local) catch { std.sys.IoError { .. } => false } {
+        local
+    } else {
+        "python3"
+    }
+}
+
+/// One Python driver keeps the watcher fork independent of http.Client and
+/// std.sys.Env. It tries the configured bundled engine first, then uses the
+/// loopback OpenAI-compatible endpoint for the production `local` composition.
+priv const WATCH_STT_SCRIPT: str = "import sys,json,subprocess,urllib.request\nengine,driver,model,compute,device,lang,wav_path,endpoint,body_path = sys.argv[1:10]\nok = False\ntext = \"\"\nif driver == \"faster-whisper\":\n try:\n  from faster_whisper import WhisperModel\n  m = WhisperModel(model, device=device, compute_type=compute)\n  segments, info = m.transcribe(wav_path, language=None if lang == \"auto\" else lang)\n  text = \"\".join(seg.text for seg in segments).strip()\n  ok = True\n except Exception:\n  if engine == \"bundled\":\n   raise\nelif driver == \"whisper-cpp\":\n for prog in (\"whisper-cli\", \"whisper-cpp\"):\n  try:\n   argv = [prog, \"-m\", model, \"-f\", wav_path]\n   if lang != \"auto\":\n    argv += [\"-l\", lang]\n   if device == \"cuda\":\n    argv += [\"--gpu\"]\n   r = subprocess.run(argv, capture_output=True, text=True, timeout=600)\n   if r.returncode == 0:\n    text = r.stdout.strip()\n    ok = True\n    break\n  except FileNotFoundError:\n   pass\n if not ok:\n  raise RuntimeError(\"whisper.cpp unavailable\")\nelse:\n raise RuntimeError(\"unknown bundled whisper engine\")\nif not ok and engine == \"local\":\n body = open(body_path, \"rb\").read()\n req = urllib.request.Request(endpoint, data=body, headers={\"Content-Type\": \"multipart/form-data; boundary=blooddrive-voice-7f3a9c21\"}, method=\"POST\")\n with urllib.request.urlopen(req, timeout=60) as response:\n  text = json.loads(response.read().decode()).get(\"text\", \"\")\n ok = True\nif not ok:\n raise RuntimeError(\"no usable local STT engine\")\nprint(text)"
+
+@derive(std.Eq, std.Show)
+priv struct WatchSpeechRequest {
+    opts: WhisperOptions,
+    endpoint: str,
+    model: str,
+    engine: str,
+}
+
+priv fn watch_local_transcribe(
+    request: WatchSpeechRequest,
+    frame: blooddrive.audio.AudioFrame,
+    lang: Option<str>,
+    cancel: std.tasks.CancelSource,
+) -> Transcript needs { std.sys.Process, std.sys.Fs } fails { VoiceError } {
+    if request.engine == "echo" {
+        fail VoiceError.Unavailable { detail: "EchoSTT is test-only and cannot back the production watcher" }
+    }
+    if request.opts.engine != "faster-whisper" && request.opts.engine != "whisper-cpp" {
+        fail VoiceError.Unavailable { detail: "unknown bundled whisper engine '${request.opts.engine}'" }
+    }
+    if request.model.trim().len() == 0 {
+        fail VoiceError.Unavailable { detail: "whisper model is empty" }
+    }
+    let wav = frame_to_wav_bytes(frame)?
+    let body = transcription_multipart(request.model, lang, wav)
+    let stem = watch_temp_path("stt")
+    let wav_path = "${stem}.wav"
+    let body_path = "${stem}.multipart"
+    std.sys.Fs.write_atomic(wav_path, wav.view_of()) catch {
+        e => fail VoiceError.Unavailable { detail: "cannot write watcher WAV: ${std.text.show(e)}" },
+    }
+    std.sys.Fs.write_atomic(body_path, body.view_of()) catch {
+        e => fail VoiceError.Unavailable { detail: "cannot write watcher multipart body: ${std.text.show(e)}" },
+    }
+    let lang_tag: Option<str> = if lang is .Some(l) { .Some(l.clone()) } else { request.opts.language.clone() }
+    let lang_text: str = if lang_tag is .Some(l) { l.clone() } else { "auto" }
+    let device = if request.opts.gpu { "cuda" } else { "cpu" }
+    let argv = Vec.new<str>()
+    argv.push("-c")
+    argv.push(WATCH_STT_SCRIPT.clone())
+    argv.push(request.engine.clone())
+    argv.push(request.opts.engine.clone())
+    argv.push(request.model.clone())
+    argv.push(request.opts.compute_type.clone())
+    argv.push(device)
+    argv.push(lang_text)
+    argv.push(wav_path)
+    argv.push(request.endpoint.clone())
+    argv.push(body_path)
+    let cmd = std.sys.command(watch_python_binary())
+    for i in 0..argv.len() {
+        std.sys.arg(mut cmd, argv.get_cloned(i) ?? "")
+    }
+    cmd.timeout_ns = 600 * 1000000000
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped()) catch {
+        e => fail VoiceError.Unavailable { detail: "watcher STT Python could not start: ${std.text.show(e)}" },
+    }
+    if std.tasks.scope_cancelled() {
+        std.sys.IoChild.abort(move child)
+        fail VoiceError.Cancelled
+    }
+    std.sys.IoChild.close_stdin(mut child)
+    loop (waited: u64 = 0) {
+        if std.tasks.scope_cancelled() {
+            std.sys.IoChild.abort(move child)
+            fail VoiceError.Cancelled
+        }
+        let exited = std.sys.IoChild.wait_within(mut child, 20000000) catch {
+            e => {
+                std.sys.IoChild.abort(move child)
+                fail VoiceError.Unavailable { detail: "watcher STT wait: ${std.text.show(e)}" }
+            }
+        }
+        if exited is .Some(_) {
+            break
+        }
+        if waited >= 30000 {
+            std.sys.IoChild.abort(move child)
+            fail VoiceError.Unavailable { detail: "watcher STT stalled" }
+        }
+        continue(waited + 1)
+    }
+    let out_bytes = std.bytes.Bytes.new()
+    let err_bytes = std.bytes.Bytes.new()
+    let out_open = true
+    while out_open {
+        if std.tasks.scope_cancelled() {
+            std.sys.IoChild.abort(move child)
+            fail VoiceError.Cancelled
+        }
+        let n = std.sys.IoChild.read_stdout_within(mut child, mut out_bytes, 20000000) catch {
+            e => {
+                std.sys.IoChild.abort(move child)
+                fail VoiceError.Unavailable { detail: "watcher STT stdout: ${std.text.show(e)}" }
+            }
+        }
+        if n == 0 {
+            out_open = false
+        }
+    }
+    let err_open = true
+    while err_open {
+        if std.tasks.scope_cancelled() {
+            std.sys.IoChild.abort(move child)
+            fail VoiceError.Cancelled
+        }
+        let n = std.sys.IoChild.read_stderr_within(mut child, mut err_bytes, 20000000) catch {
+            e => {
+                std.sys.IoChild.abort(move child)
+                fail VoiceError.Unavailable { detail: "watcher STT stderr: ${std.text.show(e)}" }
+            }
+        }
+        if n == 0 {
+            err_open = false
+        }
+    }
+    let closed = std.sys.IoChild.close(move child) catch {
+        e => fail VoiceError.Unavailable { detail: "watcher STT close: ${std.text.show(e)}" },
+    }
+    if std.tasks.scope_cancelled() {
+        fail VoiceError.Cancelled
+    }
+    if closed.status is .Code { code: c } {
+        if c != 0 {
+            let note: str = err_bytes.to_str() ?? ""
+            if note.trim().len() > 0 {
+                fail VoiceError.Unavailable { detail: "watcher STT failed: ${note.trim()}" }
+            }
+            fail VoiceError.Unavailable { detail: "watcher STT exited non-zero" }
+        }
+    }
+    let text: str = out_bytes.to_str() ?? ""
+    Transcript { text: text.trim(), final: true, language: lang_tag }
+}
+
+/// Default watcher STT layer: only shareable Process/Fs capabilities cross the
+/// fork boundary. Tests can provide a deterministic WatchSpeechToText instead.
+pub layer LocalWatchSpeechToText: WatchSpeechToText needs { std.sys.Process, std.sys.Fs } {
+    fn transcribe(
+        frame: blooddrive.audio.AudioFrame,
+        lang: Option<str>,
+        cancel: std.tasks.CancelSource,
+        opts: WhisperOptions,
+        endpoint: str,
+        model: str,
+        engine: str,
+    ) -> Transcript fails { VoiceError } {
+        watch_local_transcribe(
+            WatchSpeechRequest { opts: opts.clone(), endpoint: endpoint.clone(), model: model.clone(), engine: engine.clone() },
+            frame,
+            lang,
+        )?
+    }
+}
+
+/// Watches for a spoken stop in the current process. Sharing the cancellation
+/// source, playback gate and AudioControl with the caller is what makes this
+/// effective during model streaming, desktop execution and persistent ALSA
+/// playback; a separate `voice-watch` process cannot share that in-memory state.
+priv fn watch_stop(
+    move cancel: std.tasks.CancelSource,
+    move watch_scope: std.tasks.CancelToken,
+    move gate: std.sync.Shared<std.sync.Mutex<PlaybackGate>>,
+    control_path: Option<str>,
+    requested_input: Option<str>,
+    request: WatchSpeechRequest,
+    max_cycles: u64,
+) needs { blooddrive.audio.Audio, WatchSpeechToText, std.sys.Clock, std.sys.Fs, std.tasks.Tasks } {
     defer std.tasks.CancelSource.close(move cancel)
+    defer std.sync.Shared.release_mutex<PlaybackGate>(move gate)
     let cycles: u64 = 0
-    while cycles < max_cycles && !std.tasks.CancelSource.is_cancelled(cancel) {
-        let stopped = poll_emergency_stop(5) catch { e => { let _ = dbg(e); false } }
+    while cycles < max_cycles && !std.tasks.CancelSource.is_cancelled(cancel) && !std.tasks.scope_cancelled() {
+        let stopped = poll_watch_emergency_stop(requested_input, request, 5) catch { e => { let _ = dbg(e); false } }
         if stopped {
+            // Set the gate before signalling the device so a persistent playback
+            // call cannot pass its cancellation check after the request arrives.
+            std.sync.Shared.with_mutex<PlaybackGate, ()>(gate, |mut g: PlaybackGate| {
+                g = gate_cancel(g)
+            })
+            blooddrive.policy.write_control_command(control_path, blooddrive.policy.ControlCommand.Stop) catch { e => { let _ = dbg(e); () } }
             std.tasks.CancelSource.cancel(cancel)
+            watch_scope.cancel()
             let _ = blooddrive.audio.Audio.cancel() catch { e => { let _ = dbg(e); () } }
             break
         }
         cycles = cycles + 1
+        // Avoid a busy STT loop while inference or playback is in flight.
+        std.time.sleep(std.time.millis(20))
     }
 }
 
@@ -2295,22 +2554,79 @@ pub fn watch_loop(cfg: blooddrive.config.AppConfig) needs { blooddrive.audio.Aud
     }
 }
 
-/// Runs one session with a separate-process microphone stop watcher. The
-/// watcher is aborted on every exit path; no host-scope fork is required.
-pub fn run_session_with_watch(opts: blooddrive.control.SessionOptions, cfg: blooddrive.config.AppConfig, bundle: blooddrive.models.ModelBundle, memory: Vec<str>, cancel: std.tasks.CancelSource) -> blooddrive.control.SessionResult needs { blooddrive.desktop.Backend, http.Client, std.sys.Stdio, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Env, std.tasks.Tasks, blooddrive.engine.ConfirmGate, blooddrive.audio.Audio } fails { blooddrive.control.ControlError, blooddrive.models.ModelError, blooddrive.desktop.DesktopError, blooddrive.config.ConfigError } {
-    let binary = std.sys.Process.self_path() catch {
-        e => fail blooddrive.models.ModelError.Http { detail: "cannot locate blooddrive for the voice watcher: ${std.text.show(e)}" },
+/// A stopped streaming request is a normal user interruption, not a provider
+/// failure. Preserve the incoming conversation history for the voice loop.
+priv fn interrupted_session_result(history: Vec<blooddrive.models.BrainMessage>) -> blooddrive.control.SessionResult {
+    blooddrive.control.SessionResult {
+        status: .Completed,
+        summary: "",
+        turns: 0,
+        observations: 0,
+        applied: [],
+        stopped_by_user: true,
+        stop_reason: "stop_command",
+        history: history.clone(),
     }
-    let cmd = std.sys.command(binary)
-    std.sys.arg(mut cmd, "voice-watch")
-    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped()) catch {
-        e => fail blooddrive.models.ModelError.Http { detail: "cannot start the voice watcher: ${std.text.show(e)}" },
+}
+
+/// Runs one session with an in-process microphone stop watcher. The watcher
+/// shares the caller's cancellation source and AudioControl, so it can interrupt
+/// incremental model streaming and cancellable desktop actions immediately.
+/// Streaming is enabled for every voice turn; normal callers remain unchanged.
+/// The caller's source is not cancelled on an ordinary completed turn, allowing
+/// the next utterance to reuse it. A spoken stop remains latched in the control
+/// file and in the returned session result.
+pub fn run_session_with_watch(opts: blooddrive.control.SessionOptions, cfg: blooddrive.config.AppConfig, bundle: blooddrive.models.ModelBundle, memory: Vec<str>, cancel: std.tasks.CancelSource) -> blooddrive.control.SessionResult needs { blooddrive.desktop.Backend, http.Client, std.sys.Stdio, std.sys.Clock, std.sys.Fs, std.sys.Env, std.tasks.Tasks, blooddrive.engine.ConfirmGate, blooddrive.audio.Audio, WatchSpeechToText } fails { blooddrive.control.ControlError, blooddrive.models.ModelError, blooddrive.desktop.DesktopError, blooddrive.config.ConfigError } {
+    run_session_with_watch_using(opts, cfg, bundle, memory, cancel)?
+}
+
+priv fn run_session_with_watch_using(opts: blooddrive.control.SessionOptions, cfg: blooddrive.config.AppConfig, bundle: blooddrive.models.ModelBundle, memory: Vec<str>, cancel: std.tasks.CancelSource) -> blooddrive.control.SessionResult needs { blooddrive.desktop.Backend, http.Client, std.sys.Stdio, std.sys.Clock, std.sys.Fs, std.sys.Env, std.tasks.Tasks, blooddrive.engine.ConfirmGate, blooddrive.audio.Audio, WatchSpeechToText } fails { blooddrive.control.ControlError, blooddrive.models.ModelError, blooddrive.desktop.DesktopError, blooddrive.config.ConfigError } {
+    let session_opts = opts.clone()
+    session_opts.stream_replies = true
+    let control_path = opts.control_path.clone()
+    let voice_settings = voice_settings_from(cfg)
+    let requested_input = voice_settings.input_device.clone()
+    let watch_request = WatchSpeechRequest {
+        opts: voice_settings.whisper.clone(),
+        endpoint: voice_settings.stt_endpoint.clone(),
+        model: voice_settings.stt_model.clone(),
+        engine: voice_settings.stt_engine.clone(),
     }
-    defer std.sys.IoChild.abort(move child)
-    let result = blooddrive.control.run_session_with_records_cancellable(opts, cfg, bundle, memory, cancel)?
-    std.tasks.CancelSource.cancel(cancel)
-    let _ = blooddrive.audio.Audio.cancel() catch { e => { let _ = dbg(e); () } }
-    result.0
+    let prior_history = opts.history.clone()
+    let result = scope(max_concurrency = 2) {
+        let watcher = fork {
+            scope {
+                let watcher_cancel = cancel.share()
+                let watch_gate = new_shared_gate()
+                let watch_scope = std.tasks.scope_token()
+                watch_stop(watcher_cancel, move watch_scope, watch_gate, control_path.clone(), requested_input.clone(), watch_request.clone(), u64.MAX)
+            }
+        }
+        defer {
+            // Interrupt an in-flight watcher capture before scope exit waits for
+            // it. Task cancellation also wakes its bounded sleep.
+            let _ = blooddrive.audio.Audio.cancel() catch { e => { let _ = dbg(e); () } }
+            std.tasks.Task.cancel(move watcher)
+        }
+        try {
+            let (session, _records) = blooddrive.control.run_session_with_records_cancellable(session_opts, cfg, bundle, memory, cancel)?
+            session
+        } catch {
+            e => {
+                if std.tasks.CancelSource.is_cancelled(cancel) {
+                    interrupted_session_result(prior_history)
+                } else {
+                    fail e
+                }
+            }
+        }
+    }
+    if result.stopped_by_user {
+        // main speaks the returned summary even when stopped_by_user is set.
+        // Keep the interruption silent instead of speaking the discarded reply.
+        result.summary = ""
+    }
+    result
 }
 
 /// One hands-free command cycle. Noise and incomplete utterances return an
@@ -2365,20 +2681,67 @@ pub fn pipeline_partial(p: VoicePipeline) -> Transcript needs { SpeechToText } f
 /// Accepted unwired: the pipeline's TTS feedback entry — a production API
 /// the daemon drives after each assistant turn (this wave owns voice.blood
 /// only; main.blood integration lands with the lead).
-pub fn speak_response(mut p: VoicePipeline, text: str) needs { TextToSpeech } fails { VoiceError } {
+pub fn speak_response(mut p: VoicePipeline, text: str) needs { TextToSpeech, blooddrive.audio.Audio, WatchSpeechToText, std.tasks.Tasks, std.sys.Clock, std.sys.Env, std.sys.Fs } fails { VoiceError } {
+    speak_response_using(mut p, text)?
+}
+
+priv fn speak_response_using(mut p: VoicePipeline, text: str) needs { TextToSpeech, blooddrive.audio.Audio, WatchSpeechToText, std.tasks.Tasks, std.sys.Clock, std.sys.Env, std.sys.Fs } fails { VoiceError } {
     validate_production_voice_settings(p.settings)?
+    if pipeline_gate(p).cancelled {
+        // A stop that arrived between generation and playback suppresses the
+        // stale response and leaves the microphone open for the next command.
+        mark_idle(mut p)
+        return
+    }
     let visible = filter_internal_text(text)
     if visible.trim().len() > 0 {
         let response_started = std.perf.now_ns()
         mark_speaking(mut p)
-        let result: std.Result<(), VoiceError> = try {
-            TextToSpeech.speak(visible, voice_options_from(p.settings))?
-            .Ok(())
-        } catch {
-            e => .Err(e),
+        let speech_cancel = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move speech_cancel)
+        let control_path: Option<str> = match blooddrive.telemetry.runtime_dir() {
+            .Some(d) => .Some("$d/run/control"),
+            .None => .None,
+        }
+        let result: std.Result<(), VoiceError> = scope(max_concurrency = 2) {
+            let watcher = fork {
+                scope {
+                    let watcher_cancel = speech_cancel.share()
+                    let watch_scope = std.tasks.scope_token()
+                    watch_stop(
+                        watcher_cancel,
+                        move watch_scope,
+                        std.sync.Shared.share(p.gate),
+                        control_path.clone(),
+                        p.settings.input_device.clone(),
+                        WatchSpeechRequest {
+                            opts: p.settings.whisper.clone(),
+                            endpoint: p.settings.stt_endpoint.clone(),
+                            model: p.settings.stt_model.clone(),
+                            engine: p.settings.stt_engine.clone(),
+                        },
+                        u64.MAX,
+                    )
+                }
+            }
+            defer {
+                let _ = blooddrive.audio.Audio.cancel() catch { e => { let _ = dbg(e); () } }
+                std.tasks.Task.cancel(move watcher)
+            }
+            try {
+                TextToSpeech.speak(visible, voice_options_from(p.settings))?
+                .Ok(())
+            } catch {
+                e => .Err(e),
+            }
         }
         mark_idle(mut p)
         record_response(p.gate, response_started)
+        if std.tasks.CancelSource.is_cancelled(speech_cancel) {
+            // stop_speaking/Audio.cancel commonly surface as an AudioError from
+            // the active child. A spoken stop is successful playback truncation.
+            return
+        }
         if result is .Err(e) {
             fail e
         }

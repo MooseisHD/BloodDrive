@@ -43,6 +43,11 @@ Updated 2026-12-30 by the integration lead. Status levels: 0 missing, 1 designed
 
 ## Verification log
 
+- Blood 0.0.28 migration is in progress: the manifest and lockfile are updated, CI uses 0.0.28,
+  and a daily update-check automation is active. The latest uncached review attempt has **529
+  passed, 0 failed, 6 refused**; all refusals are voice watcher compatibility errors. Native event,
+  Xvfb, and installer checks pass. Full compiler/lint/release gates remain pending; the 524/524
+  result is the last verified 0.0.26 run.
 - `56c46f1`: Emergency Stop now exits the HUD and stops the user service cleanly; Xft shutdown no
   longer segfaults. `617e1a7`: persistent ALSA playback removes per-chunk process gaps, and voice
   turns retain conversation history with a longer idle window. Live transcription and multi-turn

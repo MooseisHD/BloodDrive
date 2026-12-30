@@ -55,6 +55,11 @@ test "observation display honors requested monitor and fallback" {
 test "tool catalog preserves all six upstream tools and extensions" {
     let tools = tool_catalog()?
     assert tools.len() == 14
+    for tool in tools.view_of() {
+        assert tool.meta is .None
+        assert tool.output_schema is .None
+        assert tool.visibility is .Listed
+    }
     let upstream = ["desktop_observe", "desktop_act", "overlay_annotate", "session_status", "session_resume", "session_stop"]
     for wanted in upstream {
         let found = false
@@ -67,12 +72,17 @@ test "tool catalog preserves all six upstream tools and extensions" {
     }
 }
 
+test "server session retains the pre-0.0.27 message limit" {
+    assert server_session_config().max_message_bytes == 4_194_304
+}
+
 test "screen_capture returns base64 png image content" {
     provide { blooddrive.desktop.Fake, std.sys.Env.Test, std.sys.MemFs } {
         let cfg = blooddrive.config.default_config()
         let result = capture_screen(true, cfg)?
         assert result.content.len() == 1
         assert !mcp.Tool.Result.is_error(result)
+        assert result.meta is .None
         if result.content[0] is .Image { data_base64: b64, mime_type: mt } {
             assert mt == "image/png"
             assert b64.len() > 0
@@ -233,18 +243,33 @@ test "MCP mutations refuse Plan mode" {
 test "run_mcp_server answers a tools/call over stdio" {
     let env: std.sys.EnvMap = std.sys.EnvMap.from([("HOME", "/home/mcp")])?
     provide { blooddrive.desktop.Fake, std.sys.Stdio.Capture, std.sys.Env.Fixed(move env), std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed } {
-        std.sys.Stdio.Capture.feed_text("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-11-25\",\"capabilities\":{},\"clientInfo\":{\"name\":\"test\",\"version\":\"0\"}}}\n{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"get_active_window\",\"arguments\":{}}}\n")
+        std.sys.Stdio.Capture.feed_text("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-11-25\",\"capabilities\":{},\"clientInfo\":{\"name\":\"test\",\"version\":\"0\"}}}\n{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\",\"params\":{}}\n{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"get_active_window\",\"arguments\":{}}}\n")
         run_mcp_server(false, .None)?
         let out = std.sys.Stdio.Capture.stdout_text()?
         // The focused-window tool ran and its result went out on stdout.
         assert out.contains("Fake Window")
         // stdio shutdown emits no plain-text status line: every frame is JSON.
         assert !out.contains("mcp server stopped")
+        let saw_tools_list = false
         for line in out.lines() {
             if line.trim().len() > 0 {
-                let _frame = std.json.Value.parse(line)?
+                let frame = std.json.Value.parse(line)?
+                if line.contains("\"id\":2") {
+                    saw_tools_list = true
+                    let result = json_member(frame, "result")
+                    assert result is .Some(_)
+                    if result is .Some(r) {
+                        let tools = json_member(r, "tools")
+                        assert tools is .Some(_)
+                        assert json_member(r, "nextCursor") is .None
+                        if tools is .Some(t) {
+                            assert t.len() == 14
+                        }
+                    }
+                }
             }
         }
+        assert saw_tools_list
     }
 }
 
@@ -329,7 +354,12 @@ test "desktop_act command ids replay and refusals are structured" {
         let state = ServerState {}
         let first = act_desktop(ActArgs { type: .Some("move"), x: .Some(0.25), y: .Some(0.75), command_id: .Some("cmd-replay") }, cfg, mut state)?
         assert !mcp.Tool.Result.is_error(first)
-        assert first.structured is .Some(_)
+        assert first.meta is .None
+        if first.structured is .Some(structured) {
+            assert structured.as_str().contains("\"ok\":true")
+        } else {
+            assert false
+        }
         let replay = act_desktop(ActArgs { type: .Some("move"), x: .Some(0.25), y: .Some(0.75), command_id: .Some("cmd-replay") }, cfg, mut state)?
         if replay.content[0] is .Text { text: t } {
             let doc = std.json.Value.parse(t)?

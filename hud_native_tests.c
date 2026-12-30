@@ -13,6 +13,7 @@ static void reset_fixture(void) {
     hud_image_width = 240;
     hud_image_height = 44;
     hud_state = 0;
+    hud_stop_keycode = 0;
     hud_x = 100;
     hud_y = 200;
     hud_confirmation_pending = 0;
@@ -298,7 +299,33 @@ static void test_panel_keyboard_editing_and_navigation(void) {
     assert(hud_panel_focus == HUD_PANEL_PROMPT);
 }
 
+static void test_global_emergency_shortcut(void) {
+    reset_fixture();
+    hud_stop_keycode = 53;
+    XEvent event;
+    memset(&event, 0, sizeof(event));
+    event.type = KeyPress;
+    event.xkey.keycode = 53;
+    event.xkey.state = ControlMask | Mod1Mask;
+    event.xkey.x_root = 300;
+    event.xkey.y_root = 400;
+    hud_handle_event(&event);
+    expect_event(HUD_EVENT_STOP, 300, 400, "stop");
+    event.xkey.state = ControlMask;
+    hud_handle_event(&event);
+    assert(blooddrive_hud_poll_event() == 0);
+    event.xkey.state = Mod1Mask;
+    hud_handle_event(&event);
+    assert(blooddrive_hud_poll_event() == 0);
+    event.xkey.state = ControlMask | Mod1Mask | LockMask | Mod2Mask;
+    hud_handle_event(&event);
+    expect_event(HUD_EVENT_STOP, 300, 400, "stop");
+    hud_ungrab_emergency_stop();
+    assert(hud_stop_keycode == 0);
+}
+
 int main(void) {
+    test_global_emergency_shortcut();
     test_geometry_and_click_through_gaps();
     test_button_intents_and_payloads();
     test_release_cancellation_and_drag();

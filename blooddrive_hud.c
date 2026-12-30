@@ -72,6 +72,8 @@ static int hud_x = 0;
 static int hud_y = 0;
 static int hud_opaque_frame = 1;
 static double hud_opacity = 0.82;
+static KeyCode hud_stop_keycode = 0;
+static void hud_ungrab_emergency_stop(void);
 
 typedef struct {
     int x;
@@ -559,6 +561,7 @@ static BdXftFontDestroy bd_xft_font_destroy_fn;
 static BdXftDrawDestroy bd_xft_draw_destroy_fn;
 
 static void hud_cleanup(void) {
+    hud_ungrab_emergency_stop();
     hud_reset_pointer_state();
     hud_event_head = 0;
     hud_event_count = 0;
@@ -1335,6 +1338,7 @@ int64_t blooddrive_hud_hide_canvas(void) {
 
 int64_t blooddrive_hud_hide(void) {
     if (hud_prompt_editing) hud_restore_focus();
+    hud_ungrab_emergency_stop();
     hud_reset_pointer_state();
     if (hud_display != NULL && hud_window != 0) {
         hud_queue_event(HUD_EVENT_HIDE, hud_x, hud_y);
@@ -1625,6 +1629,12 @@ static void hud_handle_panel_pointer_event(XEvent *event) {
  * suppresses that click. No backend call is made here: consumers receive
  * intent events only. */
 static void hud_handle_event(XEvent *event) {
+    if (event->type == KeyPress && hud_stop_keycode != 0 &&
+        event->xkey.keycode == hud_stop_keycode &&
+        (event->xkey.state & (ControlMask | Mod1Mask)) == (ControlMask | Mod1Mask)) {
+        hud_queue_event(HUD_EVENT_STOP, event->xkey.x_root, event->xkey.y_root);
+        return;
+    }
     if (hud_is_expanded_panel()) {
         if (event->type == KeyPress) {
             hud_handle_panel_key_event(event);
@@ -1720,6 +1730,37 @@ int64_t blooddrive_hud_event_text(char *dst, int64_t cap) {
     if (dst == NULL || cap <= 0) return -1;
     snprintf(dst, (size_t)cap, "%s", hud_current_event.text);
     return (int64_t)strlen(dst);
+}
+
+/* Grab Ctrl+Alt+S on the root window so emergency stop remains available even
+ * when the expanded panel or model connection is frozen. NumLock/CapsLock
+ * variants are grabbed too, without changing the user's lock state. */
+int64_t blooddrive_hud_grab_emergency_stop(void) {
+    if (hud_ensure() != 0) return -1;
+    hud_stop_keycode = XKeysymToKeycode(hud_display, XK_s);
+    if (hud_stop_keycode == 0) return -1;
+    Window root = DefaultRootWindow(hud_display);
+    unsigned int modifiers = ControlMask | Mod1Mask;
+    const unsigned int extra[] = { 0, LockMask, Mod2Mask, LockMask | Mod2Mask };
+    for (size_t i = 0; i < sizeof(extra) / sizeof(extra[0]); i++) {
+        XGrabKey(hud_display, hud_stop_keycode, modifiers | extra[i], root,
+                 False, GrabModeAsync, GrabModeAsync);
+    }
+    XSync(hud_display, False);
+    return 0;
+}
+
+static void hud_ungrab_emergency_stop(void) {
+    if (hud_stop_keycode == 0) return;
+    if (hud_display != NULL) {
+        Window root = DefaultRootWindow(hud_display);
+        unsigned int modifiers = ControlMask | Mod1Mask;
+        const unsigned int extra[] = { 0, LockMask, Mod2Mask, LockMask | Mod2Mask };
+        for (size_t i = 0; i < sizeof(extra) / sizeof(extra[0]); i++) {
+            XUngrabKey(hud_display, hud_stop_keycode, modifiers | extra[i], root);
+        }
+    }
+    hud_stop_keycode = 0;
 }
 
 static int hud_probe_error = 0;

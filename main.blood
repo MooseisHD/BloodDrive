@@ -130,26 +130,26 @@ pub fn main() -> u8 needs { std.sys.Host } {
     // Local-first HTTP: plain http (Basalt/llama.cpp/ollama on the loopback)
     // and private addresses are allowed; every other http default stays
     // fail-closed.
-    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, std.mem.Arena, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }), blooddrive.confirm_ui.UiConfirm, overlay.NativeHud } {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, std.mem.Arena, tls.Unaudited, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }), blooddrive.confirm_ui.UiConfirm, overlay.NativeHud } {
         // Backend selection (phase 4): a Wayland session gets the native
         // Wayland layer (wlr-screencopy capture with portal/KWin seams and
         // XTEST input through XWayland), an X11 session the X11 layer, and
         // headless the simulated Fake backend.
         match desktop.pick_backend(detected) {
-            .Wayland => provide { audio.CancellableLive(audio.new_audio_control()), desktop.Wayland, blooddrive.engine.Standard } {
+            .Wayland => provide { audio.CancellableLive(audio.new_audio_control()), voice.LocalWatchSpeechToText, desktop.Wayland, blooddrive.engine.Standard } {
                 run_cli_mapped(c, detected)
             },
-            .X11 => provide { audio.CancellableLive(audio.new_audio_control()), desktop.X11, blooddrive.engine.Standard } {
+            .X11 => provide { audio.CancellableLive(audio.new_audio_control()), voice.LocalWatchSpeechToText, desktop.X11, blooddrive.engine.Standard } {
                 run_cli_mapped(c, detected)
             },
-            .Fake => provide { audio.Silent, desktop.Fake, blooddrive.engine.Standard } {
+            .Fake => provide { audio.Silent, voice.LocalWatchSpeechToText, desktop.Fake, blooddrive.engine.Standard } {
                 run_cli_mapped(c, detected)
             },
         }
     }
 }
 
-pub fn run_cli(c: cli.Cli, detected: session.Session) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Unix, std.sys.Net, http.Client, audio.Audio, desktop.Backend, std.tasks.Tasks, blooddrive.engine.ConfirmGate, blooddrive.engine.Engine, overlay.Hud } fails { config.ConfigError, desktop.DesktopError, models.ModelError, control.ControlError, connect.ConnectError, mcp_server.McpError, telemetry.TelemetryError, std.sys.IoError, std.sys.Nonzero, std.json.Bad, std.Malformed } {
+pub fn run_cli(c: cli.Cli, detected: session.Session) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Unix, std.sys.Net, http.Client, audio.Audio, voice.WatchSpeechToText, desktop.Backend, std.tasks.Tasks, blooddrive.engine.ConfirmGate, blooddrive.engine.Engine, overlay.Hud } fails { config.ConfigError, desktop.DesktopError, models.ModelError, control.ControlError, connect.ConnectError, mcp_server.McpError, telemetry.TelemetryError, std.sys.IoError, std.sys.Nonzero, std.json.Bad, std.Malformed } {
     // Logging: the --log spec and --log-format/--log-file flags override the
     // defaults (the config [logging] section lands with the config phase).
     let log_overrides = match c.log {
@@ -254,7 +254,7 @@ pub fn run_cli(c: cli.Cli, detected: session.Session) -> u8 needs { std.sys.Env,
 
 /// Runs one CLI command and maps every failure to a friendly stderr message
 /// plus the Rust `ExitStatusCode` contract.
-priv fn run_cli_mapped(c: cli.Cli, detected: session.Session) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Unix, std.sys.Net, http.Client, audio.Audio, desktop.Backend, std.tasks.Tasks, blooddrive.engine.ConfirmGate, blooddrive.engine.Engine, overlay.Hud } {
+priv fn run_cli_mapped(c: cli.Cli, detected: session.Session) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Unix, std.sys.Net, http.Client, audio.Audio, voice.WatchSpeechToText, desktop.Backend, std.tasks.Tasks, blooddrive.engine.ConfirmGate, blooddrive.engine.Engine, overlay.Hud } {
     try {
         run_cli(c, detected)?
     } catch {
@@ -471,7 +471,7 @@ priv fn push_unique(list: Vec<str>, item: str) -> Vec<str> {
 /// max_task_responses (default 50 utterances), honors the control plane
 /// between utterances, and releases held inputs on stop or a spoken
 /// emergency phrase.
-priv fn voice_loop(json: bool, cfg: config.AppConfig, detected: session.Session, dir: Option<str>, opts: cli.TaskOptions, bundle: models.ModelBundle, memory: Vec<str>, kind: control.TaskKind, move gate: std.sync.Shared<std.sync.Mutex<voice.PlaybackGate>>) -> u8 needs { audio.Audio, voice.SpeechToText, voice.TextToSpeech, desktop.Backend, http.Client, std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.tasks.Tasks, blooddrive.engine.ConfirmGate, blooddrive.engine.Engine } fails { telemetry.TelemetryError, std.sys.IoError } {
+priv fn voice_loop(json: bool, cfg: config.AppConfig, detected: session.Session, dir: Option<str>, opts: cli.TaskOptions, bundle: models.ModelBundle, memory: Vec<str>, kind: control.TaskKind, move gate: std.sync.Shared<std.sync.Mutex<voice.PlaybackGate>>) -> u8 needs { audio.Audio, voice.SpeechToText, voice.WatchSpeechToText, voice.TextToSpeech, desktop.Backend, http.Client, std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, std.tasks.Tasks, blooddrive.engine.ConfirmGate, blooddrive.engine.Engine } fails { telemetry.TelemetryError, std.sys.IoError } {
     let p0 = voice.new_voice_pipeline_with_shared_gate(voice.voice_settings_from(cfg), move gate)
     let p = p0
     defer voice.release_voice_pipeline(move p)
@@ -712,7 +712,7 @@ priv fn hud_current_monitor(cfg: config.AppConfig) -> Option<desktop.Rect> needs
     hud_monitor_from_config(cfg, hud_presentation_monitors())
 }
 
-priv fn task_command(json: bool, cfg: config.AppConfig, detected: session.Session, dir: Option<str>, config_dir: str, kind_override: Option<str>, opts: cli.TaskOptions, dev: bool) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, http.Client, audio.Audio, desktop.Backend, std.tasks.Tasks, blooddrive.engine.ConfirmGate, blooddrive.engine.Engine, overlay.Hud } fails { config.ConfigError, models.ModelError, control.ControlError, desktop.DesktopError, telemetry.TelemetryError, std.sys.IoError } {
+priv fn task_command(json: bool, cfg: config.AppConfig, detected: session.Session, dir: Option<str>, config_dir: str, kind_override: Option<str>, opts: cli.TaskOptions, dev: bool) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, http.Client, audio.Audio, voice.WatchSpeechToText, desktop.Backend, std.tasks.Tasks, blooddrive.engine.ConfirmGate, blooddrive.engine.Engine, overlay.Hud } fails { config.ConfigError, models.ModelError, control.ControlError, desktop.DesktopError, telemetry.TelemetryError, std.sys.IoError } {
     let kind = match kind_override {
         .Some(s) => {
             let parsed = control.task_kind_from_str(s)
@@ -1729,6 +1729,7 @@ pub fn hud_command(config_path: Option<str>, move cfg: config.AppConfig, detecte
         std.sys.Stdio.eprintln("error: cannot present the floating controller on X11/XWayland")
         return EXIT_UNAVAILABLE
     }
+    overlay.Hud.grab_emergency_stop() catch { e => { let _ = dbg(e); () } }
     defer overlay.Hud.hide() catch { e => { let _ = dbg(e); () } }
 
     let voice_pid: u64 = 0
@@ -2321,7 +2322,7 @@ test "push_unique adds and replaces" {
 /// prints annotations, and headless runs say the backend is simulated.
 test "regression 1/3/15: plan and guide dispatch, headless is explicit" {
     let env: std.sys.EnvMap = std.sys.EnvMap.from([("HOME", "/home/plan"), ("STUB_KEY", "sk-test")])?
-    provide { desktop.Fake, audio.Silent, http.Client.Stub(.empty()), std.tasks.Tasks.Deterministic, std.sys.Stdio.Capture, std.sys.Env.Fixed(move env), std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Process.Test, std.sys.Random.Fixed, std.sys.Unix.Live, std.sys.Net.Live, blooddrive.engine.ConsoleConfirm, blooddrive.engine.Permissive, overlay.NullHud } {
+    provide { desktop.Fake, audio.Silent, http.Client.Stub(.empty()), voice.LocalWatchSpeechToText, std.tasks.Tasks.Deterministic, std.sys.Stdio.Capture, std.sys.Env.Fixed(move env), std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Process.Test, std.sys.Random.Fixed, std.sys.Unix.Live, std.sys.Net.Live, blooddrive.engine.ConsoleConfirm, blooddrive.engine.Permissive, overlay.NullHud } {
         let cfg_text = """
 [providers.stub]
 kind = "openai-compatible"

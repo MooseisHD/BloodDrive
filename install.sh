@@ -24,8 +24,8 @@ Usage:
 Actions:
   install     Install the existing release binary and user service (default).
   uninstall   Stop/disable the service and remove only installed files.
-  build       Run blood check, blood test, and a release build in the source tree.
-  check       Run blood check --all-errors and blood test in the source tree.
+  build       Run compiler checks, uncached tests, lint, and a release build.
+  check       Run compiler checks, uncached tests, and lint in the source tree.
 
 Options:
   --build         Build a release binary before installing it.
@@ -88,7 +88,8 @@ check_project() {
     (
         cd "$SOURCE_DIR"
         blood check --all-errors
-        blood test
+        BLOOD_NO_VERDICT_CACHE=1 blood test
+        blood lint
     )
 }
 
@@ -97,7 +98,8 @@ build_release() {
     (
         cd "$SOURCE_DIR"
         blood check --all-errors
-        blood test
+        BLOOD_NO_VERDICT_CACHE=1 blood test
+        blood lint
         blood build blooddrive.main --release -o "$SOURCE_BINARY"
     )
 }

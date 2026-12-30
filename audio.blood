@@ -739,6 +739,9 @@ pub layer Live: Audio needs { std.sys.Process } {
 /// self-service dependency while preserving the existing cancellation pid and
 /// epoch protocol for both default and explicitly selected devices.
 priv fn capture_cancellable(control: view std.sync.Shared<std.sync.Mutex<AudioControl>>, fmt: AudioFormat, ms: u64) -> AudioFrame needs { std.sys.Process } fails { AudioError } {
+    // Record the operation epoch before validation and process setup. A stop
+    // requested while the command is being prepared must still cancel it.
+    let epoch = audio_epoch(control)
     let spec = validate_format(fmt)?
     let wanted = ms * spec.sample_rate / 1000
     let pcm = pcm_format_name(spec.bits_per_sample)?
@@ -759,7 +762,6 @@ priv fn capture_cancellable(control: view std.sync.Shared<std.sync.Mutex<AudioCo
         std.sys.arg(mut cmd, selected_input)
     }
     cmd.timeout_ns = ms * 1000000 + 2000000000
-    let epoch = audio_epoch(control)
     let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped()) catch {
         e => fail AudioError.Unavailable { detail: "arecord: ${std.text.show(e)}" }
     }
@@ -844,6 +846,9 @@ priv fn capture_cancellable(control: view std.sync.Shared<std.sync.Mutex<AudioCo
 /// Cancellable ALSA playback core. The selected output is read for every
 /// chunk; cancellation still signals the active pid and advances the epoch.
 priv fn play_cancellable(control: view std.sync.Shared<std.sync.Mutex<AudioControl>>, fmt: AudioFormat, frame: AudioFrame) needs { std.sys.Process } fails { AudioError } {
+    // As with capture, cancellation during resampling/PCM encoding must be
+    // observed when the child is registered, not only after playback starts.
+    let epoch = audio_epoch(control)
     let spec = validate_format(fmt)?
     if frame.samples.len() > 0 {
         let from = if frame.sample_rate == 0 { spec.sample_rate } else { frame.sample_rate }
@@ -869,7 +874,6 @@ priv fn play_cancellable(control: view std.sync.Shared<std.sync.Mutex<AudioContr
         }
         cmd.timeout_ns = 5000000000
         let bytes = mono_to_pcm(back, spec.channels, spec.bits_per_sample)
-        let epoch = audio_epoch(control)
         let child = std.sys.spawn_stdin(cmd) catch {
             e => fail AudioError.Unavailable { detail: "aplay: ${std.text.show(e)}" }
         }

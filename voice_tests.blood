@@ -136,6 +136,22 @@ pub layer PipelineSTT(text: str): SpeechToText {
     }
 }
 
+/// Deterministic watcher-only STT. It has no HTTP or environment dependency,
+/// matching the shareable service contract required by the in-process fork.
+pub layer PipelineWatchSTT(text: str): WatchSpeechToText {
+    fn transcribe(
+        frame: blooddrive.audio.AudioFrame,
+        lang: Option<str>,
+        opts: WhisperOptions,
+        endpoint: str,
+        model: str,
+        engine: str,
+    ) -> Transcript fails { VoiceError } {
+        let _ = (frame.clone(), opts.clone(), endpoint.clone(), model.clone(), engine.clone())
+        Transcript { text: text.clone(), final: true, language: lang.clone() }
+    }
+}
+
 /// A test microphone that fails the first `fail_first` captures with
 /// `AudioError.Unavailable`, then succeeds (disconnect/recovery testing).
 pub layer CountingMic(fail_first: std.sync.Shared<std.sync.Mutex<u64>>): blooddrive.audio.Audio {
@@ -224,6 +240,217 @@ pub layer DeviceMic(
     fn default_input() -> Option<str> fails { blooddrive.audio.AudioError } {
         .Some("test-mic")
     }
+}
+
+// --- Concurrent voice-watch fixtures ---
+
+@derive(Copy, std.Eq, std.Show)
+priv struct WatchState {
+    started: bool = false,
+    cancelled: bool = false,
+    plays: u64 = 0,
+    buttons: u64 = 0,
+    releases: u64 = 0,
+}
+
+priv fn new_watch_state() -> std.sync.Shared<std.sync.Mutex<WatchState>> {
+    std.sync.Shared.new_mutex<WatchState>(WatchState {})
+}
+
+priv fn watch_wait_started(state: view std.sync.Shared<std.sync.Mutex<WatchState>>) needs { std.sys.Clock } {
+    for _i in 0..5000 {
+        let started: bool = std.sync.Shared.with_mutex<WatchState, bool>(state, |mut s: WatchState| {
+            s.started
+        })
+        if started {
+            return
+        }
+        std.time.sleep(std.time.millis(1))
+    }
+}
+
+/// Waits for the model request to open before reporting a spoken stop.
+pub layer RequestWatchSTT: WatchSpeechToText needs { http.ClientStubCtrl, std.sys.Clock } {
+    fn transcribe(
+        frame: blooddrive.audio.AudioFrame,
+        lang: Option<str>,
+        opts: WhisperOptions,
+        endpoint: str,
+        model: str,
+        engine: str,
+    ) -> Transcript fails { VoiceError } {
+        let _ = (frame.clone(), opts.clone(), endpoint.clone(), model.clone(), engine.clone())
+        for _i in 0..5000 {
+            if http.ClientStubCtrl.request_count() > 0 {
+                break
+            }
+            std.time.sleep(std.time.millis(1))
+        }
+        Transcript { text: "stop please", final: true, language: lang.clone() }
+    }
+}
+
+/// Waits for the desktop action or persistent playback to start.
+pub layer StateWatchSTT(
+    state: std.sync.Shared<std.sync.Mutex<WatchState>>,
+    text: str,
+): WatchSpeechToText needs { std.sys.Clock } {
+    fn transcribe(
+        frame: blooddrive.audio.AudioFrame,
+        lang: Option<str>,
+        opts: WhisperOptions,
+        endpoint: str,
+        model: str,
+        engine: str,
+    ) -> Transcript fails { VoiceError } {
+        let _ = (frame.clone(), opts.clone(), endpoint.clone(), model.clone(), engine.clone())
+        watch_wait_started(state)
+        Transcript { text: text.clone(), final: true, language: lang.clone() }
+    }
+}
+
+/// A fixed-pointer desktop whose first move blocks long enough for the watcher
+/// to interrupt the action sequence.
+pub layer BlockingDesktop(state: std.sync.Shared<std.sync.Mutex<WatchState>>): blooddrive.desktop.Backend needs { std.sys.Clock } {
+    fn name() -> str { "blocking-desktop" }
+
+    fn capabilities() -> blooddrive.desktop.Capabilities {
+        blooddrive.desktop.Capabilities { capture: true, input_injection: true, physical_input_monitoring: false, keyboard_confirmation: false }
+    }
+
+    fn monitors() -> Vec<blooddrive.desktop.MonitorInfo> fails { blooddrive.desktop.DesktopError } {
+        [blooddrive.desktop.MonitorInfo { id: "primary", bounds: blooddrive.desktop.default_headless_rect(), scale_factor: 1.0, primary: true }]
+    }
+
+    fn capture(bounds: blooddrive.desktop.Rect) -> blooddrive.desktop.Frame fails { blooddrive.desktop.DesktopError } {
+        blooddrive.desktop.Frame { bounds, pixels: Vec.filled<u8>(bounds.width.to_u64() * 4 * bounds.height.to_u64(), 0x80) }
+    }
+
+    fn move_to(x: i32, y: i32) fails { blooddrive.desktop.DesktopError } {
+        let _ = (x, y)
+        std.sync.Shared.with_mutex<WatchState, ()>(state, |mut s: WatchState| {
+            s.started = true
+        })
+        std.time.sleep(std.time.millis(300))
+    }
+
+    fn button(button: blooddrive.desktop.MouseButton, pressed: bool) fails { blooddrive.desktop.DesktopError } {
+        let _ = (button, pressed)
+        std.sync.Shared.with_mutex<WatchState, ()>(state, |mut s: WatchState| {
+            s.buttons = s.buttons + 1
+        })
+    }
+
+    fn key(key: str, pressed: bool) fails { blooddrive.desktop.DesktopError } { let _ = (key.clone(), pressed) }
+    fn type_text(text: str) fails { blooddrive.desktop.DesktopError } { let _ = text.clone() }
+    fn wheel(delta: i32) fails { blooddrive.desktop.DesktopError } { let _ = delta }
+
+    fn release_all_inputs() fails { blooddrive.desktop.DesktopError } {
+        std.sync.Shared.with_mutex<WatchState, ()>(state, |mut s: WatchState| {
+            s.releases = s.releases + 1
+        })
+    }
+
+    fn pointer() -> Option<blooddrive.desktop.PointerState> fails { blooddrive.desktop.DesktopError } {
+        let r = blooddrive.desktop.default_headless_rect()
+        .Some(blooddrive.desktop.PointerState { x: r.x + r.width.to_i32() / 2, y: r.y + r.height.to_i32() / 2, left: false, right: false })
+    }
+
+    fn foreground_window() -> Option<blooddrive.desktop.WindowInfo> fails { blooddrive.desktop.DesktopError } {
+        .Some(blooddrive.desktop.WindowInfo { id: "blocking", title: "Blocking", app: .Some("blocking"), bounds: .Some(blooddrive.desktop.default_headless_rect()) })
+    }
+}
+
+/// Persistent playback blocks until cancellation, modeling one long-lived aplay
+/// child. The watcher must cancel this exact child rather than a later chunk.
+pub layer BlockingPersistentAudio(state: std.sync.Shared<std.sync.Mutex<WatchState>>): blooddrive.audio.Audio needs { std.sys.Clock } {
+    fn list_input_devices() -> Vec<blooddrive.audio.DeviceInfo> fails { blooddrive.audio.AudioError } { [] }
+    fn list_output_devices() -> Vec<blooddrive.audio.DeviceInfo> fails { blooddrive.audio.AudioError } { [] }
+
+    fn capture_ms(fmt: blooddrive.audio.AudioFormat, ms: u64) -> blooddrive.audio.AudioFrame fails { blooddrive.audio.AudioError } {
+        let rate = if fmt.sample_rate == 0 { 16000u64 } else { fmt.sample_rate }
+        blooddrive.audio.AudioFrame { samples: Vec.filled<f64>(ms * rate / 1000, 0.25), sample_rate: rate }
+    }
+
+    fn play(fmt: blooddrive.audio.AudioFormat, frame: blooddrive.audio.AudioFrame) fails { blooddrive.audio.AudioError } {
+        let _ = (fmt, frame.clone())
+    }
+
+    fn persistent_playback() -> bool { true }
+
+    fn play_chunks(fmt: blooddrive.audio.AudioFormat, chunks: Vec<blooddrive.audio.AudioFrame>) fails { blooddrive.audio.AudioError } {
+        let _ = (fmt, chunks.clone())
+        std.sync.Shared.with_mutex<WatchState, ()>(state, |mut s: WatchState| {
+            s.started = true
+            s.plays = s.plays + 1
+        })
+        for _i in 0..100 {
+            let cancelled: bool = std.sync.Shared.with_mutex<WatchState, bool>(state, |mut s: WatchState| {
+                s.cancelled
+            })
+            if cancelled {
+                break
+            }
+            std.time.sleep(std.time.millis(5))
+        }
+        std.sync.Shared.with_mutex<WatchState, ()>(state, |mut s: WatchState| {
+            s.started = false
+        })
+    }
+
+    fn default_input() -> Option<str> fails { blooddrive.audio.AudioError } { .None }
+
+    fn cancel() fails { blooddrive.audio.AudioError } {
+        std.sync.Shared.with_mutex<WatchState, ()>(state, |mut s: WatchState| {
+            s.cancelled = true
+        })
+    }
+}
+
+priv fn watch_stub_bundle() -> blooddrive.models.ModelBundle {
+    let brain = blooddrive.models.ResolvedProvider {
+        name: "watch-stub",
+        kind: "openai-compatible",
+        endpoint: .Some("https://stub.local/v1/chat/completions"),
+        model: "watch-stub-model",
+        api_key: .None,
+        thinking: false,
+        timeout_secs: .None,
+        vision_max_edge: .None,
+    }
+    let disabled = blooddrive.models.ResolvedProvider {
+        name: "disabled",
+        kind: "disabled",
+        endpoint: .None,
+        model: "",
+        api_key: .None,
+        thinking: false,
+        timeout_secs: .None,
+        vision_max_edge: .None,
+    }
+    blooddrive.models.ModelBundle { brain: brain.clone(), decide: disabled.clone(), motor: disabled.clone(), verify: disabled.clone(), speech: brain }
+}
+
+priv fn watch_session_opts() -> blooddrive.control.SessionOptions {
+    blooddrive.control.SessionOptions {
+        prompt: .Some("watch this task"),
+        text_only: true,
+        transcript: false,
+        headless: false,
+        task_kind: .Some(blooddrive.control.TaskKind.Run),
+        config_path: .None,
+        control_path: .Some("/run/control"),
+        state_path: .Some("/run/session.json"),
+    }
+}
+
+priv fn watch_sse(repetitions: u64) -> str {
+    let parts = Vec.new<str>()
+    for _i in 0..repetitions {
+        parts.push("data: {\"choices\":[{\"delta\":{\"content\":\"x\"}}]}\n\n")
+    }
+    parts.push("data: [DONE]\n\n")
+    std.text.join(parts, "")
 }
 
 // --- LocalService (STT) ---
@@ -935,9 +1162,18 @@ test "speak_response speaks only the filtered visible text" {
     let log = new_echo_log()
     defer std.sync.Shared.release_mutex<PlaybackGate>(move base)
     defer std.sync.Shared.release_mutex<Vec<str>>(move log)
-    let pipe = new_voice_pipeline(default_voice_settings())
+    let pipe = new_voice_pipeline_with_shared_gate(default_voice_settings(), std.sync.Shared.share(base))
     defer release_voice_pipeline(move pipe)
-    provide { EchoTTS(std.sync.Shared.share(base), std.sync.Shared.share(log)) } {
+    let env: std.sys.EnvMap = std.sys.EnvMap.from([("HOME", "/home/voice-filter-test")])?
+    provide {
+        EchoTTS(std.sync.Shared.share(base), std.sync.Shared.share(log)),
+        PipelineWatchSTT("click save"),
+        QuietMic,
+        std.tasks.PoolTasks,
+        std.sys.Clock.Live,
+        std.sys.Env.Fixed(move env),
+        std.sys.MemFs,
+    } {
         speak_response(mut pipe, "TOOL: open x\nHello there\n<internal>hmm</internal>\nBye")?
         let spoken: Vec<str> = std.sync.Shared.with_mutex<Vec<str>, Vec<str>>(log, |mut l: Vec<str>| {
             l.clone()
@@ -1176,6 +1412,144 @@ test "barge-in poll recognizes stop and rejects ambient noise" {
     provide { QuietMic, PipelineSTT("stop please"), std.sys.Clock.Fixed } {
         assert !poll_emergency_stop(1)?
     }
+}
+
+test "spoken stop interrupts streaming inference" {
+    provide {
+        blooddrive.desktop.Fake,
+        http.Client.Stub(.empty()),
+        std.tasks.PoolTasks,
+        std.sys.Stdio.Null,
+        blooddrive.engine.AutoConfirm,
+        std.sys.Env.Test,
+        std.sys.MemFs(),
+        std.sys.Clock.Live,
+        SpeechMic,
+        RequestWatchSTT,
+    } {
+        http.ClientStubCtrl.on_post("/v1/chat/completions", 200, watch_sse(2000))
+        http.ClientStubCtrl.set_chunk_size(1)
+        let cancel = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move cancel)
+        let result = run_session_with_watch_using(watch_session_opts(), blooddrive.config.default_config(), watch_stub_bundle(), [], cancel)?
+        assert result.stopped_by_user
+        assert result.summary.len() == 0
+        assert std.tasks.CancelSource.is_cancelled(cancel)
+        assert blooddrive.policy.peek_control_command(.Some("/run/control")) == .Some(blooddrive.policy.ControlCommand.Stop)
+        assert http.ClientStubCtrl.open_body_count() == 0
+    }
+}
+
+test "spoken stop interrupts desktop execution" {
+    let state = new_watch_state()
+    defer std.sync.Shared.release_mutex<WatchState>(move state)
+    provide {
+        BlockingDesktop(state),
+        http.Client.Stub(.empty()),
+        std.tasks.PoolTasks,
+        std.sys.Stdio.Null,
+        blooddrive.engine.AutoConfirm,
+        std.sys.Env.Test,
+        std.sys.MemFs(),
+        std.sys.Clock.Live,
+        SpeechMic,
+        StateWatchSTT(state, "stop please"),
+    } {
+        let sse = r#"data: {"choices":[{"delta":{"content":"{\"actions\":[{\"type\":\"move\",\"x\":0.5,\"y\":0.5},{\"type\":\"click\",\"x\":0.5,\"y\":0.5,\"button\":\"left\",\"count\":1}],\"summary\":\"done\",\"status\":\"completed\"}"}}]}
+
+data: [DONE]
+
+"#
+        http.ClientStubCtrl.on_post("/v1/chat/completions", 200, sse)
+        let cancel = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move cancel)
+        let result = run_session_with_watch_using(watch_session_opts(), blooddrive.config.default_config(), watch_stub_bundle(), [], cancel)?
+        assert result.stopped_by_user
+        assert result.summary.len() == 0
+        let snapshot: WatchState = std.sync.Shared.with_mutex<WatchState, WatchState>(state, |mut s: WatchState| {
+            s
+        })
+        assert snapshot.started
+        assert snapshot.buttons == 0
+        assert snapshot.releases > 0
+        assert blooddrive.policy.peek_control_command(.Some("/run/control")) == .Some(blooddrive.policy.ControlCommand.Stop)
+    }
+}
+
+test "spoken stop cancels persistent TTS playback and reopens the mic" {
+    let base = new_shared_gate()
+    defer std.sync.Shared.release_mutex<PlaybackGate>(move base)
+    let state = new_watch_state()
+    defer std.sync.Shared.release_mutex<WatchState>(move state)
+    let pipe = new_voice_pipeline_with_shared_gate(default_voice_settings(), std.sync.Shared.share(base))
+    defer release_voice_pipeline(move pipe)
+    let env: std.sys.EnvMap = std.sys.EnvMap.from([("HOME", "/home/voice-playback-stop")])?
+    provide {
+        LocalTts(default_tts_endpoint(), "tts", std.sync.Shared.share(base)),
+        BlockingPersistentAudio(state),
+        StateWatchSTT(state, "stop please"),
+        http.Client.Stub(.empty()),
+        std.tasks.PoolTasks,
+        std.sys.Clock.Live,
+        std.sys.Env.Fixed(move env),
+        std.sys.MemFs,
+    } {
+        http.ClientStubCtrl.on_post("/v1/audio/speech", 200, "abcdefghijkl")
+        speak_response_using(mut pipe, "response")?
+        let control = "/home/voice-playback-stop/.local/share/blooddrive/run/control"
+        assert blooddrive.policy.peek_control_command(.Some(control)) == .Some(blooddrive.policy.ControlCommand.Stop)
+    }
+    let snapshot: WatchState = std.sync.Shared.with_mutex<WatchState, WatchState>(state, |mut s: WatchState| {
+        s
+    })
+    assert snapshot.plays == 1
+    assert snapshot.cancelled
+    let gate = pipeline_gate(pipe)
+    assert gate.cancelled && !gate.playing
+    assert mic_allowed(pipe)
+}
+
+test "non-emergency playback audio does not latch a stop" {
+    let base = new_shared_gate()
+    defer std.sync.Shared.release_mutex<PlaybackGate>(move base)
+    let state = new_watch_state()
+    defer std.sync.Shared.release_mutex<WatchState>(move state)
+    let pipe = new_voice_pipeline_with_shared_gate(default_voice_settings(), std.sync.Shared.share(base))
+    defer release_voice_pipeline(move pipe)
+    let env: std.sys.EnvMap = std.sys.EnvMap.from([("HOME", "/home/voice-playback-echo")])?
+    provide {
+        LocalTts(default_tts_endpoint(), "tts", std.sync.Shared.share(base)),
+        BlockingPersistentAudio(state),
+        StateWatchSTT(state, "click save"),
+        http.Client.Stub(.empty()),
+        std.tasks.PoolTasks,
+        std.sys.Clock.Live,
+        std.sys.Env.Fixed(move env),
+        std.sys.MemFs,
+    } {
+        http.ClientStubCtrl.on_post("/v1/audio/speech", 200, "abcdefghijkl")
+        speak_response_using(mut pipe, "response")?
+        let control = "/home/voice-playback-echo/.local/share/blooddrive/run/control"
+        assert !(blooddrive.policy.peek_control_command(.Some(control)) == .Some(blooddrive.policy.ControlCommand.Stop))
+    }
+    assert !pipeline_gate(pipe).cancelled
+    assert mic_allowed(pipe)
+}
+
+test "watcher probe reconnects a selected microphone" {
+    let counter: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(2u64)
+    let seen: std.sync.Shared<std.sync.Mutex<Vec<str>>> = std.sync.Shared.new_mutex<Vec<str>>(Vec.new<str>())
+    defer std.sync.Shared.release_mutex<u64>(move counter)
+    defer std.sync.Shared.release_mutex<Vec<str>>(move seen)
+    provide { DeviceMic(counter, seen), PipelineSTT("stop"), std.sys.Clock.Fixed } {
+        assert poll_emergency_stop_on(.Some("test-mic"), 1)?
+    }
+    let routes: Vec<str> = std.sync.Shared.with_mutex<Vec<str>, Vec<str>>(seen, |mut l: Vec<str>| {
+        l.clone()
+    })
+    assert routes.len() == 3
+    assert routes[0] == "capture:test-mic"
+    assert routes[2] == "capture:test-mic"
 }
 
 test "missing local TTS engines fail with installation details" {

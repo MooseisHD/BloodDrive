@@ -77,11 +77,11 @@ pub enum IpcRequest {
     RecordStatus,
     /// Read a settled result retained for one client/request scope.
     GetResult { client_id: str, request_id: str },
-    /// Start a resident task. The current daemon has no task executor, so this
-    /// returns `Unsupported` instead of acknowledging work that cannot run.
+    /// Queue a resident task and start its first prompt when no other task is
+    /// active. The supplied task id is retained in every later result query.
     StartTask { task_id: str, prompt: str, mode: ExecutionMode },
-    /// Submit another prompt to a resident task; likewise fail closed until a
-    /// task queue/executor is integrated.
+    /// Persist another prompt for a resident task. Prompts remain queued while
+    /// another prompt or task owns the single process slot.
     SubmitPrompt { task_id: str, prompt: str },
     /// Cancel the active session through the existing control latch.
     Cancel,
@@ -150,7 +150,7 @@ pub enum DesktopResponse {
     ConfigurationUpdated { keys: Vec<str> },
     Providers { providers: Vec<ProviderEntry> },
     Activity { session_id: str, events: Vec<IpcEvent>, next_cursor: u64 },
-    TaskResult { task_id: str, status: str, turns: u64, recorded_at: str, payload: Option<str> },
+    TaskResult { task_id: str, status: str, turns: u64, recorded_at: str, payload: Option<str>, summary: str = "", pid: Option<u64> = .None, queued: u64 = 0 },
     RecordingStatus { status: blooddrive.session.RecordingStatus },
     RecordingHistory { records: Vec<blooddrive.session.RecordingHistoryRecord> },
     Diagnostics { self_check: blooddrive.doctor.SelfCheckResult, recording: blooddrive.session.RecordingStatus, daemon: str },
@@ -1383,13 +1383,608 @@ priv fn provider_route_response(role: str, provider: str, model: Option<str>) ->
     save_persistent_config(blooddrive.config.AppConfig { routing, ..cfg }, ["routing.$role.provider", "routing.$role.model"])
 }
 
-priv fn task_result_response(task_id: str) -> DesktopResponse needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
-    if task_id.trim().len() == 0 { return DesktopResponse.Error { detail: "task_id must not be empty" } }
+// --- Process-backed task executor ---
+
+/// Durable state for one caller-supplied task id. The queue sequence and prompt
+/// cursor make retries and daemon restarts idempotent without an in-memory
+/// registry. All records and prompt files are private to the runtime directory.
+@derive(std.Json)
+priv struct TaskRecord {
+    task_id: str,
+    prompt: str,
+    mode: str,
+    status: str,
+    started_ns: u64,
+    recorded_at: str,
+    pid: Option<u64> = .None,
+    agent_pid: Option<u64> = .None,
+    turns: u64 = 0,
+    summary: str = "",
+    payload: Option<str> = .None,
+    exit_code: Option<i32> = .None,
+    next_sequence: u64 = 0,
+    next_prompt: u64 = 0,
+}
+
+priv fn task_root() -> Option<str> needs { std.sys.Env } {
+    match daemon_dir() { .Some(d) => .Some("$d/tasks"), .None => .None }
+}
+
+priv fn task_dir(task_id: str) -> Option<str> needs { std.sys.Env } {
+    if !valid_result_client(task_id) { return .None }
+    let .Some(root) = task_root() else { return .None }
+    .Some("$root/$task_id")
+}
+
+priv fn task_record_path(task_id: str) -> Option<str> needs { std.sys.Env } {
+    let .Some(dir) = task_dir(task_id) else { return .None }
+    .Some("$dir/task.json")
+}
+
+priv fn task_output_path(task_id: str) -> Option<str> needs { std.sys.Env } {
+    let .Some(dir) = task_dir(task_id) else { return .None }
+    .Some("$dir/output.jsonl")
+}
+
+priv fn task_exit_path(task_id: str) -> Option<str> needs { std.sys.Env } {
+    let .Some(dir) = task_dir(task_id) else { return .None }
+    .Some("$dir/exit")
+}
+
+priv fn task_agent_pid_path(task_id: str) -> Option<str> needs { std.sys.Env } {
+    let .Some(dir) = task_dir(task_id) else { return .None }
+    .Some("$dir/agent.pid")
+}
+
+priv fn queued_prompt_path(task_id: str, sequence: u64) -> Option<str> needs { std.sys.Env } {
+    let .Some(dir) = task_dir(task_id) else { return .None }
+    .Some("$dir/queue/$sequence.prompt")
+}
+
+priv fn task_queue_path() -> Option<str> needs { std.sys.Env } {
+    match daemon_dir() { .Some(d) => .Some("$d/task-queue.json"), .None => .None }
+}
+
+priv fn task_lock_target() -> Option<str> needs { std.sys.Env } {
+    match daemon_dir() { .Some(d) => .Some("$d/ipc/task-executor"), .None => .None }
+}
+
+priv fn task_lock_sentinel() -> Option<str> needs { std.sys.Env } {
+    match daemon_dir() { .Some(d) => .Some("$d/ipc/.task-executor.lock"), .None => .None }
+}
+
+/// Atomic replacement for executor-owned files. Existing IPC result/approval
+/// files deliberately retain their original write path and semantics.
+priv fn write_private_text_atomic(path: str, text: str) -> bool needs { std.sys.Fs } {
+    if !prepare_private_file(path) { return false }
+    try { std.sys.Fs.write_atomic(path, std.bytes.of_str(text))?; true } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn write_task_record(record: TaskRecord) -> bool needs { std.sys.Fs, std.sys.Env } {
+    let .Some(path) = task_record_path(record.task_id) else { return false }
+    let .Some(dir) = task_dir(record.task_id) else { return false }
+    std.sys.Fs.make_dir_all("$dir/queue") catch { std.sys.IoError { .. } => return false }
+    write_private_text_atomic(path, std.json.encode(record))
+}
+
+priv fn read_task_record(task_id: str) -> Option<TaskRecord> needs { std.sys.Fs, std.sys.Env } {
+    let .Some(path) = task_record_path(task_id) else { return .None }
+    let text = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => return .None,
+    }
+    if text.len() > 2_097_152 { return .None }
+    let record = std.json.decode<TaskRecord>(text) catch { std.json.Bad { .. } => return .None }
+    if record.task_id != task_id { return .None }
+    .Some(record)
+}
+
+priv fn acquire_task_lock() -> Option<std.sys.Fs.Lock> needs { std.sys.Fs, std.sys.Env } {
+    let .Some(target) = task_lock_target() else { return .None }
+    let .Some(sentinel) = task_lock_sentinel() else { return .None }
+    if daemon_dir() is .Some(d) {
+        std.sys.Fs.make_dir_all("$d/ipc") catch { std.sys.IoError { .. } => return .None }
+    }
+    if !prepare_private_file(sentinel) { return .None }
+    let guard = std.sys.Fs.lock_path(target) catch { std.sys.IoError { .. } => return .None }
+    if !prepare_private_file(sentinel) {
+        guard.release()
+        return .None
+    }
+    .Some(guard)
+}
+
+priv fn read_task_queue() -> Option<Vec<str>> needs { std.sys.Fs, std.sys.Env } {
+    let .Some(path) = task_queue_path() else { return .None }
+    let exists = std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => return .None }
+    if !exists { return .Some(Vec.new<str>()) }
+    let text = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => return .None,
+    }
+    if text.len() > 1_048_576 { return .None }
+    let ids = Vec.new<str>()
+    for line in text.lines() {
+        let id = line.trim()
+        if valid_result_client(id) && !ids.contains(id) { ids.push(id.clone()) }
+    }
+    .Some(ids)
+}
+
+priv fn write_task_queue(ids: Vec<str>) -> bool needs { std.sys.Fs, std.sys.Env } {
+    let .Some(path) = task_queue_path() else { return false }
+    let .Some(d) = daemon_dir() else { return false }
+    std.sys.Fs.make_dir_all(d) catch { std.sys.IoError { .. } => return false }
+    let text = std.bytes.Bytes.new()
+    for id in ids {
+        text.push_str(id)
+        text.push_byte('\n')
+    }
+    write_private_text_atomic(path, text.to_str() ?? "")
+}
+
+priv fn ensure_task_queued(task_id: str) -> bool needs { std.sys.Fs, std.sys.Env } {
+    let ids = match read_task_queue() {
+        .Some(ids) => ids,
+        .None => return false,
+    }
+    if !ids.contains(task_id.clone()) { ids.push(task_id.clone()) }
+    write_task_queue(ids)
+}
+
+priv fn parse_queue_sequence(name: str) -> Option<u64> {
+    if !name.ends_with(".prompt") || name.len() <= 7 { return .None }
+    let digits = name[0..name.len() - 7].clone()
+    let sequence = try { std.num.parse_u64(digits)? } catch {
+        std.Malformed { .. } | std.Overflow { .. } => return .None,
+    }
+    .Some(sequence)
+}
+
+priv struct QueueScan {
+    count: u64,
+    next_sequence: u64,
+    next_prompt: str,
+    readable: bool,
+}
+
+/// Scans only this task's durable prompt files. Files at or below next_prompt
+/// are stale after a completed dispatch and are never run twice.
+priv fn read_queue_scan(record: TaskRecord) -> QueueScan needs { std.sys.Fs, std.sys.Env } {
+    let scan = QueueScan { count: 0, next_sequence: 0, next_prompt: "", readable: true }
+    let .Some(dir) = task_dir(record.task_id) else {
+        scan.readable = false
+        return scan
+    }
+    let entries = std.sys.Fs.list("$dir/queue") catch {
+        std.sys.IoError { .. } => {
+            scan.readable = false
+            return scan
+        },
+    }
+    for entry in entries {
+        let .Some(sequence) = parse_queue_sequence(entry.name) else { continue }
+        if sequence < record.next_prompt { continue }
+        scan.count = scan.count + 1
+        if scan.count == 1 || sequence < scan.next_sequence {
+            scan.next_sequence = sequence
+        }
+    }
+    if scan.count == 0 { return scan }
+    let .Some(path) = queued_prompt_path(record.task_id, scan.next_sequence) else {
+        scan.readable = false
+        return scan
+    }
+    scan.next_prompt = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => {
+            scan.readable = false
+            return scan
+        },
+    }
+    scan
+}
+
+priv fn read_task_output(task_id: str) -> str needs { std.sys.Fs, std.sys.Env } {
+    let .Some(path) = task_output_path(task_id) else { return "" }
+    let bytes = std.sys.Fs.read_regular_bounded(path, 1_048_576) catch {
+        std.sys.IoError { .. } => return "",
+    }
+    std.text.from_utf8_lossy(bytes.view_of())
+}
+
+priv fn read_task_exit_code(task_id: str) -> Option<i32> needs { std.sys.Fs, std.sys.Env } {
+    let .Some(path) = task_exit_path(task_id) else { return .None }
+    let text = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => return .None,
+    }
+    let code = std.num.parse_i64(text.trim()) catch {
+        std.Malformed { .. } | std.Overflow { .. } => return .None,
+    }
+    if code < 0 || code > 255 { return .None }
+    .Some(code.to_i32())
+}
+
+priv fn read_task_agent_pid(task_id: str) -> Option<u64> needs { std.sys.Fs, std.sys.Env } {
+    let .Some(path) = task_agent_pid_path(task_id) else { return .None }
+    let text = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => return .None,
+    }
+    let pid = std.num.parse_u64(text.trim()) catch {
+        std.Malformed { .. } | std.Overflow { .. } => return .None,
+    }
+    if pid == 0 { .None } else { .Some(pid) }
+}
+
+priv fn decode_task_output_line(line: str) -> Option<blooddrive.TaskOutput> {
+    let trimmed = line.trim()
+    if !trimmed.starts_with("{") { return .None }
+    let output = try { std.json.decode<blooddrive.TaskOutput>(trimmed)? } catch { std.json.Bad { .. } => return .None }
+    .Some(output)
+}
+
+priv fn parse_task_output(text: str) -> Option<blooddrive.TaskOutput> {
+    for line in text.lines() {
+        if parse_task_output_line(line) is .Some(output) { return .Some(output) }
+    }
+    .None
+}
+
+// Keep line decoding separate so malformed diagnostics and the headless note
+// in the merged output stream can never be mistaken for a task result.
+priv fn parse_task_output_line(line: str) -> Option<blooddrive.TaskOutput> {
+    decode_task_output_line(line)
+}
+
+priv fn matching_session_state(record: TaskRecord) -> Option<blooddrive.RunState> needs { std.sys.Fs, std.sys.Env } {
+    let .Some(d) = daemon_dir() else { return .None }
+    let text = std.sys.Fs.read_text("$d/run/session.json") catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => return .None,
+    }
+    let state = std.json.decode<blooddrive.RunState>(text) catch { std.json.Bad { .. } => return .None }
+    let expected_pid: Option<u64> = match record.agent_pid { .Some(pid) => Option.Some(pid), .None => record.pid }
+    if state.pid != expected_pid { return .None }
+    .Some(state)
+}
+
+priv fn apply_output_summary(record: TaskRecord, output: blooddrive.TaskOutput) -> TaskRecord {
+    let updated = record.clone()
+    updated.turns = output.turns
+    updated.summary = output.summary.clone()
+    updated
+}
+
+priv fn apply_session_summary(record: TaskRecord, state: blooddrive.RunState) -> TaskRecord {
+    let updated = record.clone()
+    updated.turns = state.turns
+    updated.summary = state.summary.clone()
+    updated
+}
+
+/// Reconciles a dead supervisor with its durable exit code and the child's own
+/// JSON/session state. A zero exit alone is never sufficient for completion.
+priv fn settle_task_record(mut record: TaskRecord) needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    let pid = record.pid ?? 0
+    if pid == 0 {
+        record.status = "failed"
+        record.summary = "task record has no supervisor process"
+        record.recorded_at = blooddrive.telemetry.now_rfc3339()
+        let _ = write_task_record(record)
+        return
+    }
+    if pid_alive(pid) { return }
+    let output_text = read_task_output(record.task_id)
+    let output = parse_task_output(output_text)
+    let agent_pid = read_task_agent_pid(record.task_id)
+    record.agent_pid = agent_pid
+    let session = matching_session_state(record)
+    let exit_code = read_task_exit_code(record.task_id)
+    record.exit_code = exit_code
+    record.payload = if output_text.len() > 0 { .Some(output_text) } else { .None }
+    record.recorded_at = blooddrive.telemetry.now_rfc3339()
+    if exit_code is .None {
+        record.status = "failed"
+        if output is .Some(value) {
+            record = apply_output_summary(record.clone(), value)
+        } else if session is .Some(state) {
+            record = apply_session_summary(record.clone(), state)
+        } else {
+            record.summary = "task supervisor exited without recording an exit status"
+        }
+        let _ = write_task_record(record)
+        return
+    }
+    let code = exit_code ?? -1
+    if code != 0 {
+        record.status = "failed"
+        if output is .Some(value) {
+            record = apply_output_summary(record.clone(), value)
+        } else if session is .Some(state) {
+            record = apply_session_summary(record.clone(), state)
+        } else {
+            record.summary = "blooddrive task process exited with status $code"
+        }
+        let _ = write_task_record(record)
+        return
+    }
+    if output is .Some(value) {
+        let completed = value.status == "completed"
+        record = apply_output_summary(record.clone(), value)
+        record.status = if completed { "completed" } else { "failed" }
+    } else if session is .Some(state) {
+        let completed = state.status == "completed"
+        record = apply_session_summary(record.clone(), state)
+        record.status = if completed { "completed" } else { "failed" }
+    } else {
+        record.status = "failed"
+        record.summary = "blooddrive exited successfully without a task result"
+    }
+    let _ = write_task_record(record)
+}
+
+priv fn fail_task_record(record: TaskRecord, detail: str) needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    let updated = record.clone()
+    updated.status = "failed"
+    updated.pid = .None
+    updated.agent_pid = .None
+    updated.exit_code = .None
+    updated.payload = .None
+    updated.summary = detail.clone()
+    updated.recorded_at = blooddrive.telemetry.now_rfc3339()
+    let _ = write_task_record(updated)
+}
+
+/// The detached supervisor runs the real executable in the background, records
+/// its pid, waits for it, and persists the exact exit code. All blooddrive
+/// arguments remain separate argv elements; the prompt is never shell-evaluated.
+priv fn task_command(binary: str, prompt: str, mode: str, exit_path: str, pid_path: str) -> std.sys.Command {
+    let cmd = std.sys.command("/bin/sh")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "exit_file=$$1\npid_file=$$2\nshift 2\n\"$$@\" &\nagent=$$!\nprintf '%s\\n' \"$$agent\" > \"$$pid_file\"\nwait \"$$agent\"\ncode=$$?\nprintf '%s\\n' \"$$code\" > \"$$exit_file\"\nexit \"$$code\"\n")
+    std.sys.arg(mut cmd, "blooddrive-task")
+    std.sys.arg(mut cmd, exit_path)
+    std.sys.arg(mut cmd, pid_path)
+    std.sys.arg(mut cmd, binary)
+    std.sys.arg(mut cmd, "--json")
+    std.sys.arg(mut cmd, mode)
+    std.sys.arg(mut cmd, "--headless")
+    std.sys.arg(mut cmd, prompt)
+    cmd
+}
+
+/// Spawns one prompt and detaches only after its running record is durable.
+/// Failure to persist or detach aborts the child instead of leaking an
+/// untracked process that could violate the single-active-task rule.
+priv fn spawn_task_prompt(mut record: TaskRecord, binary: str) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } {
+    if binary.len() == 0 {
+        fail_task_record(record, "blooddrive executable is unavailable")
+        return false
+    }
+    let .Some(exit_path) = task_exit_path(record.task_id) else {
+        fail_task_record(record, "task exit-status path unavailable")
+        return false
+    }
+    let .Some(pid_path) = task_agent_pid_path(record.task_id) else {
+        fail_task_record(record, "task agent-pid path unavailable")
+        return false
+    }
+    let .Some(output_path) = task_output_path(record.task_id) else {
+        fail_task_record(record, "task output path unavailable")
+        return false
+    }
+    let _ = remove_path(exit_path)
+    let _ = remove_path(pid_path)
+    let cmd = task_command(binary, record.prompt, record.mode, exit_path, pid_path)
+    let options = std.sys.SpawnOptions {
+        stdin: std.sys.StdinMode.Null,
+        stdout: std.sys.Stream.File { path: output_path, append: false },
+        stderr: std.sys.Stream.MergeStdout,
+        own_group: false,
+        reset_sigpipe: true,
+        detached: true,
+    }
+    let child = std.sys.spawn_io(cmd, options) catch {
+        e => {
+            fail_task_record(record, "cannot start blooddrive task process: ${std.text.show(e)}")
+            return false
+        },
+    }
+    let pid = std.sys.IoChild.pid(child).to_u64()
+    if pid == 0 {
+        std.sys.IoChild.abort(move child)
+        fail_task_record(record, "blooddrive task process exited during spawn")
+        return false
+    }
+    record.status = "running"
+    record.pid = .Some(pid)
+    record.agent_pid = .None
+    record.exit_code = .None
+    record.payload = .None
+    record.recorded_at = blooddrive.telemetry.now_rfc3339()
+    if !write_task_record(record) {
+        std.sys.IoChild.abort(move child)
+        fail_task_record(record, "running task state could not be persisted")
+        return false
+    }
+    match std.sys.IoChild.detach(move child) {
+        .Ok(detached_pid) => {
+            if detached_pid == 0 {
+                fail_task_record(record, "blooddrive task process exited before it could be detached")
+                false
+            } else {
+                true
+            }
+        },
+        .Err(std.sys.IoDetachError { child, .. }) => {
+            std.sys.IoChild.abort(move child)
+            fail_task_record(record, "cannot detach the blooddrive task process")
+            false
+        },
+    }
+}
+
+/// Runs queued prompts for one task until it either owns the active process or
+/// has no work left. Spawn failures consume only the current prompt; later
+/// durable prompts still get their own honest attempt.
+priv fn pump_one_task_locked(task_id: str, binary: str) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } {
+    let record = match read_task_record(task_id) {
+        .Some(record) => record,
+        .None => return false,
+    }
+    loop {
+        if record.status == "queued" {
+            if spawn_task_prompt(mut record.clone(), binary) { return true }
+            let .Some(updated) = read_task_record(task_id) else { return false }
+            record = updated
+            continue
+        }
+        if record.status == "running" {
+            if record.pid is .Some(pid) && pid_alive(pid) { return true }
+            settle_task_record(mut record.clone())
+            let .Some(updated) = read_task_record(task_id) else { return false }
+            record = updated
+            continue
+        }
+        if record.status != "completed" && record.status != "failed" {
+            fail_task_record(record, "task record has an unknown state")
+            return false
+        }
+        let scan = read_queue_scan(record)
+        if !scan.readable {
+            fail_task_record(record, "queued prompt files are unreadable")
+            return false
+        }
+        if scan.count == 0 { return false }
+        record.status = "queued"
+        record.prompt = scan.next_prompt.clone()
+        record.next_prompt = scan.next_sequence + 1
+        record.recorded_at = blooddrive.telemetry.now_rfc3339()
+        if !write_task_record(record) { return false }
+    }
+}
+
+/// Starts at most one supervisor across the persistent global FIFO. If a task
+/// already owns the slot, every later task id remains queued without being
+/// dropped or silently acknowledged as running.
+priv fn pump_tasks_locked(binary: str) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } {
+    let .Some(ids) = read_task_queue() else { return }
+    let pending = Vec.new<str>()
+    let active = false
+    for task_id in ids {
+        if active {
+            pending.push(task_id.clone())
+            continue
+        }
+        if pump_one_task_locked(task_id, binary) {
+            pending.push(task_id.clone())
+            active = true
+        }
+    }
+    let _ = write_task_queue(pending)
+}
+
+priv fn task_executable() -> Option<str> needs { std.sys.Env, std.sys.Process } {
+    if std.sys.Env.var("BLOODDRIVE_DAEMON_EXECUTABLE") is .Some(path) {
+        if path.len() > 0 && std.path.is_abs(path) { return .Some(path) }
+        return .None
+    }
+    let path = try { std.sys.Process.self_path()? } catch {
+        std.sys.IoError { .. } => return .None,
+    }
+    .Some(path)
+}
+
+priv fn task_response(record: TaskRecord) -> DesktopResponse needs { std.sys.Fs, std.sys.Env } {
+    let scan = read_queue_scan(record)
+    DesktopResponse.TaskResult {
+        task_id: record.task_id.clone(),
+        status: record.status.clone(),
+        turns: record.turns,
+        recorded_at: record.recorded_at.clone(),
+        payload: record.payload.clone(),
+        summary: record.summary.clone(),
+        pid: record.pid,
+        queued: if scan.readable { scan.count } else { 0 },
+    }
+}
+
+priv fn start_task_binary(task_id: str, prompt: str, mode: ExecutionMode, binary: str) -> DesktopResponse needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } {
+    if !valid_result_client(task_id) {
+        return DesktopResponse.Error { detail: "task_id must contain 1..256 safe path characters" }
+    }
+    if prompt.trim().len() == 0 { return DesktopResponse.Error { detail: "task prompt must not be empty" } }
+    if prompt.len() > 1_048_576 { return DesktopResponse.Error { detail: "task prompt exceeds the 1 MiB limit" } }
+    let .Some(_lock) = acquire_task_lock() else {
+        return DesktopResponse.Error { detail: "task executor is busy with another dispatcher" }
+    }
+    defer _lock.release()
+    if read_task_record(task_id) is .Some(_) {
+        return DesktopResponse.Error { detail: "task_id '$task_id' already exists; use SubmitPrompt to continue it" }
+    }
+    let record = TaskRecord {
+        task_id: task_id.clone(),
+        prompt: prompt.clone(),
+        mode: execution_mode_name(mode),
+        status: "queued",
+        started_ns: std.perf.now_ns(),
+        recorded_at: blooddrive.telemetry.now_rfc3339(),
+    }
+    if !write_task_record(record) {
+        return DesktopResponse.Error { detail: "task record could not be persisted; prompt was not started" }
+    }
+    if !ensure_task_queued(task_id) {
+        fail_task_record(record, "task prompt could not be added to the executor queue")
+        return DesktopResponse.Error { detail: "task prompt was retained in its record but could not be scheduled" }
+    }
+    pump_tasks_locked(binary)
+    let .Some(updated) = read_task_record(task_id) else {
+        return DesktopResponse.Error { detail: "task record disappeared after dispatch" }
+    }
+    task_response(updated)
+}
+
+priv fn start_task_response(task_id: str, prompt: str, mode: ExecutionMode) -> DesktopResponse needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } {
+    start_task_binary(task_id, prompt, mode, task_executable() ?? "")
+}
+
+priv fn submit_prompt_response(task_id: str, prompt: str) -> DesktopResponse needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } {
+    if !valid_result_client(task_id) {
+        return DesktopResponse.Error { detail: "task_id must contain 1..256 safe path characters" }
+    }
+    if prompt.trim().len() == 0 { return DesktopResponse.Error { detail: "task prompt must not be empty" } }
+    if prompt.len() > 1_048_576 { return DesktopResponse.Error { detail: "task prompt exceeds the 1 MiB limit" } }
+    let .Some(_lock) = acquire_task_lock() else {
+        return DesktopResponse.Error { detail: "task executor is busy with another dispatcher; prompt was not queued" }
+    }
+    defer _lock.release()
+    let record = match read_task_record(task_id) {
+        .Some(record) => record,
+        .None => return DesktopResponse.Error { detail: "unknown task_id '$task_id'; prompt was not queued" },
+    }
+    let sequence = record.next_sequence
+    record.next_sequence = sequence + 1
+    if !write_task_record(record) {
+        return DesktopResponse.Error { detail: "task queue sequence could not be persisted; prompt was not queued" }
+    }
+    let .Some(path) = queued_prompt_path(task_id, sequence) else {
+        return DesktopResponse.Error { detail: "task prompt path unavailable; prompt was not queued" }
+    }
+    if !write_private_text_atomic(path, prompt) {
+        return DesktopResponse.Error { detail: "task prompt could not be persisted; prompt was not queued" }
+    }
+    if !ensure_task_queued(task_id) {
+        return DesktopResponse.Error { detail: "prompt was persisted but could not be scheduled; query TaskResult to retry scheduling" }
+    }
+    pump_tasks_locked(task_executable() ?? "")
+    let .Some(updated) = read_task_record(task_id) else {
+        return DesktopResponse.Error { detail: "task record disappeared after prompt dispatch" }
+    }
+    task_response(updated)
+}
+
+priv fn task_history_response(task_id: str) -> DesktopResponse needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
     let .Some(ledger) = blooddrive.telemetry.ledger() else {
         return DesktopResponse.Error { detail: "task result history unavailable (runtime directory unset)" }
     }
-    // History is metadata-only. Search a bounded ten-year window and report the
-    // newest matching row rather than inventing a prompt/reply payload.
+    // Legacy history is metadata-only. New executor records take precedence and
+    // additionally carry the real process pid, summary, and queued-prompt count.
     let records = blooddrive.telemetry.history_records(ledger, 3650) catch {
         e => return DesktopResponse.Error { detail: "task result history unreadable: ${std.text.show(e)}" },
     }
@@ -1401,6 +1996,30 @@ priv fn task_result_response(task_id: str) -> DesktopResponse needs { std.sys.Fs
         DesktopResponse.TaskResult { task_id: task_id.clone(), status: record.status.clone(), turns: record.turns, recorded_at: record.ts.clone(), payload: .None }
     } else {
         DesktopResponse.Error { detail: "task_result_unavailable for '$task_id'" }
+    }
+}
+
+priv fn task_result_response(task_id: str) -> DesktopResponse needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } {
+    if !valid_result_client(task_id) {
+        return DesktopResponse.Error { detail: "task_id must contain 1..256 safe path characters" }
+    }
+    let .Some(_lock) = acquire_task_lock() else {
+        return DesktopResponse.Error { detail: "task executor is busy with another dispatcher" }
+    }
+    defer _lock.release()
+    match read_task_record(task_id) {
+        .Some(original) => {
+            let scan = read_queue_scan(original)
+            if original.status == "queued" || original.status == "running" || scan.count > 0 {
+                let _ = ensure_task_queued(task_id)
+            }
+            pump_tasks_locked(task_executable() ?? "")
+            let .Some(updated) = read_task_record(task_id) else {
+                return DesktopResponse.Error { detail: "task record disappeared during result reconciliation" }
+            }
+            task_response(updated)
+        },
+        .None => task_history_response(task_id),
     }
 }
 
@@ -1509,8 +2128,8 @@ fn handle_request_scoped(req: IpcRequest, instance_id: str) -> IpcResponse needs
                 IpcResponse.Error { detail: "cannot reset the session" }
             }
         }
-        .StartTask { .. } => desktop_ipc_response("task.start", DesktopResponse.Unsupported { operation: "task.start", detail: "the resident daemon does not own a task executor; start the task in the desktop/session runtime first" }),
-        .SubmitPrompt { .. } => desktop_ipc_response("task.submit_prompt", DesktopResponse.Unsupported { operation: "task.submit_prompt", detail: "the resident daemon has no task prompt queue" }),
+        .StartTask { task_id, prompt, mode } => desktop_ipc_response("task.start", start_task_response(task_id, prompt, mode)),
+        .SubmitPrompt { task_id, prompt } => desktop_ipc_response("task.submit_prompt", submit_prompt_response(task_id, prompt)),
         .ListeningStart => desktop_ipc_response("listening.start", DesktopResponse.Unsupported { operation: "listening.start", detail: "the resident daemon does not own a voice watch loop" }),
         .ListeningStop => desktop_ipc_response("listening.stop", DesktopResponse.Unsupported { operation: "listening.stop", detail: "the resident daemon does not own a voice watch loop" }),
         .SetExecutionMode { mode } => desktop_ipc_response("settings.execution_mode", set_execution_mode_response(mode)),

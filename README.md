@@ -14,8 +14,11 @@ with small C shims for the native desktop APIs.
 
 ## Current verification snapshot
 
-The current integrated run for commit `617e1a7` passed `blood check --all-errors`, passed
+The last fully verified 0.0.26 integrated run for commit `617e1a7` passed `blood check --all-errors`, passed
 **524/524** uncached project tests, completed a release build, and reported **0 lint findings**.
+The latest 0.0.28 review attempt has **529 passed, 0 failed, 6 refused** uncached tests; all six
+refusals are caused by the voice watcher compatibility errors. Compiler, lint, and final
+release build/installation gates remain pending before a new binary is installed.
 The acceptance/platform harness remains **52/52** with its documented two explicit failures and
 five hardware-pending entries. Native pill/panel controls, persistent dragging, focus restoration,
 Basalt discovery/setup, and a real panel Plan task were also verified on GNOME. Emergency Stop now
@@ -56,7 +59,8 @@ separately in the progress documents; no area is currently marked production-rea
 
 ## Build, check, and release
 
-Use a Blood toolchain compatible with `package.blood` and a C11 compiler. The native shims use
+`package.blood` pins Blood **0.0.28**. Use that toolchain (or a newer compatible release after
+running the bundled migration) and a C11 compiler. The native shims use
 X11, Xtst, Xext, Wayland client, and D-Bus; GNOME portal capture also uses GStreamer with
 `pipewiresrc` and `gst-launch-1.0`.
 
@@ -70,8 +74,10 @@ The integration lead can run the following commands. A successful build and test
 hardware verification:
 
 ```sh
+blood update --check || test $? -eq 1
 blood check --all-errors
-blood test
+BLOOD_NO_VERDICT_CACHE=1 blood test
+blood lint
 blood build blooddrive.main --release -o blooddrive
 ./blooddrive self-check
 ./blooddrive doctor
@@ -79,7 +85,20 @@ blood build blooddrive.main --release -o blooddrive
 
 The installer exposes the same release workflow as `./install.sh check` and
 `./install.sh build`. `install --build` runs check, test, and the release build before installing.
-Do not confuse the release build with the development binary used for iteration.
+Do not confuse the release build with the development binary used for iteration. When a newer
+Blood release is available, update the compiler, then run `BLOOD_TOOLCHAIN=local blood pkg update`
+and `BLOOD_TOOLCHAIN=<version> blood rewrite --to <version> --from 0.0.28`, and rerun all checks
+before installing. A recurring
+update check keeps this project from silently remaining on an old compiler; updates are still
+validated locally and are not pushed to GitHub without approval. OpenCode automation
+`aut_2c8ffcc64001JwkPNnFk6YMuBz` runs this check daily at 09:00 UTC.
+
+## Quickstart tutorial
+
+New to BloodDrive? Follow the [quickstart tutorial](TUTORIAL.md) for installation, the floating HUD,
+desktop tasks, MCP setup, offline voice, optional Ollama providers, and troubleshooting. The tutorial
+also includes the current verification limitations so you do not mistake a source milestone for a
+production-ready release.
 
 ## Floating controller and application launcher
 

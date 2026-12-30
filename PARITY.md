@@ -20,7 +20,8 @@ hardware verification, and hardware verification is not production readiness.
 
 ## Verification evidence ledger
 
-The current integrated run for commit `617e1a7` reports:
+The last fully verified 0.0.26 integrated run for commit `617e1a7` reports (the 0.0.28 migration
+is in progress and has not yet passed its final gates):
 
 - `blood check --all-errors` passed;
 - uncached `blood test` passed **524/524** project tests;
@@ -42,7 +43,8 @@ Additional named integration/hardware evidence from the verification log:
 - at `56c46f1` / `617e1a7`, Stop exits the HUD and service without a shutdown crash. Persistent
   ALSA playback removes per-chunk gaps, and voice turns retain conversation history with a longer
   idle window. Live speech was transcribed and multiple desktop turns completed before a clean stop.
-  Explicit DP-4 targeting fixed Steam profile input; 524/524 tests and lint remain green.
+  Explicit DP-4 targeting fixed Steam profile input; the historical 0.0.26 run had 524/524 tests
+  and lint green. The 0.0.28 migration gates are still pending.
 - at `519785c`, the native pill/panel provides real expand, microphone, pause/resume, stop, tab,
   prompt, approval, and drag intents. The 500x90 pill and 780x960 panel were captured on GNOME;
   dragging persisted `(100,1400)` on DP-5 across restart. XRandR placement now honors actual X11
@@ -57,7 +59,8 @@ Additional named integration/hardware evidence from the verification log:
   voice device routing/reconnect, and native HUD states are integrated. The 100-cycle MCP stop regression
   passed with p50 **0.32 ms**, p95 **0.437 ms**, and maximum **2.329 ms**; every mutation was refused
   until local Resume. Physical audio and Wayland capture exclusion remain unverified.
-- CI workflow `dd67909` pins Blood `v0.0.26` and covers check, uncached tests, lint, release build,
+- CI workflow `dd67909` historically pinned Blood `v0.0.26`; the current workflow is updated to
+  `v0.0.28` and also checks for compiler updates. It covers check, uncached tests, lint, release build,
   native C syntax, installer/service verification, and diff hygiene.
 - Primary Wayland capture benchmark (20 samples): median **100.41 ms**, p95 **146.01 ms**, maximum
   **206.27 ms**. Full-three-monitor observation benchmark: median **1665.88 ms**, p95 **1990.70 ms**,

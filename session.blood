@@ -84,7 +84,7 @@ pub fn x11_display_number(display: str) -> Option<u64> {
 /// `$XDG_RUNTIME_DIR` (the Rust `wayland_reachable` probe, minus the
 /// `UnixStream::connect`).
 priv fn wayland_socket_exists(name: str) -> bool needs { std.sys.Env, std.sys.Fs } {
-    let path: str = name
+    let path: str = name.clone()
     if !name.starts_with("/") {
         let .Some(runtime) = env_set("XDG_RUNTIME_DIR") else { return false }
         path = "$runtime/$name"
@@ -1010,8 +1010,8 @@ pub fn export_history(max_rows: u64) -> Vec<ExportRecord> needs { std.sys.Env, s
     rows
 }
 
-/// Bounds-checked RGBA crop for the image API pinned by Blood 0.0.26 (which
-/// predates `image.crop`). The result remains tightly packed RGBA8.
+/// Bounds-checked RGBA crop for the current image API. The result remains
+/// tightly packed RGBA8.
 priv fn crop_rgba(source: image.Image, x: u32, y: u32, width: u32, height: u32) -> image.Image fails { blooddrive.telemetry.TelemetryError } {
     let expected = source.w.to_u64() * source.h.to_u64() * 4
     if source.pixels.len() != expected || width == 0 || height == 0 || x > source.w || y > source.h || width > source.w - x || height > source.h - y {

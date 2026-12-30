@@ -1,0 +1,131 @@
+# BloodDrive quickstart tutorial
+
+BloodDrive is a Linux desktop-control agent with a floating HUD, offline voice tools, a resident
+ daemon, and an MCP server for OpenCode/Basalt/Claude Code. It is still a work in progress; use the
+verification notes in [HANDOFF.md](HANDOFF.md) before treating it as production ready.
+
+## 1. Install build requirements
+
+Use a C11 compiler, `pkg-config`, and the native development packages for X11, Xtst, Xext,
+Wayland-client, D-Bus, and libdrm. On Debian/Ubuntu:
+
+```sh
+sudo apt-get update
+sudo apt-get install -y build-essential pkg-config \
+  libx11-dev libxtst-dev libxext-dev libwayland-dev libdbus-1-dev libdrm-dev
+```
+
+Install Blood **0.0.28**, which is the version pinned by `package.blood`:
+
+```sh
+curl -fsSL https://blood-lang.org/install.sh | sh -s -- --version 0.0.28
+export PATH="$HOME/.blood/bin:$PATH"
+blood --version
+```
+
+GNOME portal capture additionally uses PipeWire and GStreamer's PipeWire plugin. The installer
+reports optional GNOME and offline-voice tools without preventing installation of a prebuilt binary.
+
+## 2. Build and install
+
+From this repository:
+
+```sh
+blood check --all-errors
+BLOOD_NO_VERDICT_CACHE=1 blood test
+blood lint
+blood build blooddrive.main --release -o blooddrive
+./install.sh install
+```
+
+Or let the installer run the same checks and build for you:
+
+```sh
+./install.sh install --build
+```
+
+The installer writes the executable to `$HOME/.local/bin/blooddrive`, installs the user systemd
+unit and desktop launcher, and backs up the existing BloodDrive configuration before changing it.
+Configuration, credentials, memory, voice models, and portal restore state are preserved.
+
+## 3. Open the floating controller
+
+```sh
+blooddrive hud
+```
+
+The pill supports dragging, microphone input, pause/resume, and Stop. Expand it for the 11-tab
+control panel. The expanded prompt editor takes keyboard focus; other panel content remains
+click-through. Use **Ctrl+Alt+S** for the global emergency stop. Stop exits the HUD and stops the
+user service; it does not stop the Basalt inference server.
+
+## 4. Run a desktop task
+
+A positional prompt is required; `--prompt` is not used:
+
+```sh
+blooddrive run --text-only "Open Steam and show me the profile page"
+blooddrive plan --text-only "Inspect the current editor without changing anything"
+blooddrive guide --text-only "Explain what I should click next"
+```
+
+Sensitive actions require genuine local confirmation. Plan and Guide record proposed actions
+without applying them. Use `blooddrive stop` or the HUD Stop button to interrupt active work.
+
+## 5. Connect an MCP client
+
+Print an OpenCode-compatible server snippet:
+
+```sh
+blooddrive mcp --print-config
+```
+
+Then start the server for a client that supports stdio MCP:
+
+```sh
+blooddrive mcp
+```
+
+The server exposes desktop capture, pointer, keyboard, window, URL, session, and annotation tools.
+Existing normalized MCP actions remain available. Sensitive mutations still pass through the same
+policy and confirmation engine as CLI and HUD actions.
+
+## 6. Use offline voice
+
+Install the voice environment and models using the project's voice setup instructions, then run:
+
+```sh
+export PATH="$HOME/.local/share/blooddrive/voice-venv/bin:$PATH"
+blooddrive run --voice --transcript
+```
+
+Speak a task, or say `stop`, `quit`, or `exit` to end the session. Conversation history is retained
+across turns, and playback uses a persistent ALSA process where supported. Physical microphone,
+speaker quality, reconnects, and spoken barge-in still require hardware acceptance.
+
+## 7. Configure providers without losing Basalt
+
+The active profile uses Basalt at `http://127.0.0.1:8081/v1` with the discovered `mistral` model.
+You can add an optional Ollama provider without changing that route:
+
+```sh
+blooddrive provider add ollama-local --kind ollama --model qwen3.5:2b
+blooddrive provider models ollama-local
+blooddrive provider test ollama-local
+```
+
+Use `blooddrive provider route <role> <provider>` only when you intentionally want to switch a role.
+Model downloads are never implicit; select and test a provider before routing work to it.
+
+## 8. Review and troubleshooting
+
+- `blooddrive doctor` checks desktop capture, audio tools, and model configuration.
+- `blooddrive self-check` performs a local desktop/capture smoke check.
+- `blooddrive session status` shows the active session state.
+- `systemctl --user status blooddrive.service` shows the resident daemon.
+- `journalctl --user -u blooddrive.service -b` shows daemon logs.
+
+The current 0.0.28 review has **529 passed, 0 failed, 6 refused** uncached tests; all six refusals
+are caused by the voice watcher compatibility errors. Native C/event, Xvfb, and installer checks
+pass. The final release build and installation are deferred until compiler, test, and lint gates
+pass. See [HANDOFF.md](HANDOFF.md) for the complete evidence and remaining hardware blockers.

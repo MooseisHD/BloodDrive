@@ -1318,6 +1318,15 @@ fn serve_line(mut session: mcp.Session, line: [u8], cfg: blooddrive.config.AppCo
     true
 }
 
+/// Session configuration with the pre-0.0.27 4 MiB transport limit retained.
+/// Blood 0.0.28 otherwise defaults to 16 MiB.
+priv fn server_session_config() -> mcp.Session.Config {
+    mcp.Session.Config {
+        max_message_bytes: 4_194_304,
+        ..mcp.Session.Config.new("blooddrive", "0.1.0")
+    }
+}
+
 /// Runs the BloodDrive MCP server on stdio until end of input.
 ///
 /// Loads the settings with `blooddrive.config.load_config` (the configured monitor feeds
@@ -1331,8 +1340,8 @@ pub fn run_mcp_server(headless: bool, cfg_path: Option<str>) needs { std.sys.Std
     let _ = headless
     let cfg = blooddrive.config.load_config(cfg_path) catch { e => fail McpError.Config { detail: std.text.show(e) } }
     let tools = tool_catalog()?
-    let catalog = mcp.Catalog.new(mcp.Catalog.Spec { tools }) catch { e => fail McpError.Transport { detail: e.message } }
-    let session = mcp.Session.new(mcp.Session.Config.new("blooddrive", "0.1.0"), catalog) catch { e => fail McpError.Transport { detail: e.message } }
+    let catalog = mcp.Catalog.new(mcp.Catalog.Spec { tools, tools_page_size: .None }) catch { e => fail McpError.Transport { detail: e.message } }
+    let session = mcp.Session.new(server_session_config(), catalog) catch { e => fail McpError.Transport { detail: e.message } }
     let framer = mcp.LineFramer.new(session.max_message_bytes()) catch { e => fail McpError.Transport { detail: e.message } }
     let state = ServerState {}
     let read_buf = std.bytes.Bytes.new()

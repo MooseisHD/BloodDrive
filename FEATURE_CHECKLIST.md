@@ -8,7 +8,7 @@ BloodDrive is an **in-progress** port of [lymvista/DeskDive](https://github.com/
 `hardware verified` require the named evidence; `production ready` requires all acceptance gates.
 No subsystem is currently production ready.
 
-The current integrated run for commit `617e1a7` passed `blood check --all-errors`, passed **524/524**
+The last fully verified 0.0.26 integrated run for commit `617e1a7` passed `blood check --all-errors`, passed **524/524**
 uncached project tests, and completed a release build. Targeted acceptance/platform tests passed
 **52/52 harness cases**, including expected explicit failures and hardware-pending results. `blood
 lint` passes with **0 findings** under the documented allowances in `blood-lint.json` (`sleep_in_test`,
@@ -32,7 +32,7 @@ only. Packaging shell and installer checks are recorded in [HANDOFF.md](HANDOFF.
   fails closed on stale answers, Stop, Pause, timeout, and missing runtime state.
 - Stop exits the HUD and service cleanly; persistent ALSA playback and retained conversation history
   support multi-turn voice interaction. Explicit DP-4 targeting fixed Steam profile input.
-- Verification: **524/524** uncached tests, **0** lint findings, clean compiler/native checks,
+- Historical 0.0.26 verification: **524/524** uncached tests, **0** lint findings, clean compiler/native checks,
   release build, installer checks, and **52/52** acceptance/platform harness cases with the documented
   two failures and five hardware-pending entries. Real panel Plan execution completed with
   `applied: 0`; OpenCode shows `blooddrive` and `rea` connected.
@@ -138,7 +138,7 @@ These are release gates, not claims that the current workspace has passed them:
 - [x] Uncached `blood test` passes **493/493**, including pointer-following takeover, config-preservation, profile-directory, MCP stop/resume, confirmation, cross-process authority, daemon reliability, and voice regressions.
 - [x] `blood lint` passes with **0 findings** under the documented allowances in `blood-lint.json`.
 - [x] The integration lead builds the binary successfully with `--release` on commit `2c3f7c0`.
-- [x] CI workflow `dd67909` pins Blood `v0.0.26` and covers check, uncached tests, lint, release build, native C syntax, installer/service verification, and diff hygiene.
+- [x] CI workflow `dd67909` historically pinned Blood `v0.0.26`; the current workflow uses `v0.0.28`, checks for updates, and covers check, uncached tests, lint, release build, native C syntax, installer/service verification, and diff hygiene.
 - [ ] Primary and full-desktop capture performance targets are met consistently: primary median 100.41 ms/p95 146.01 ms; full-desktop median 1665.88 ms/p95 1990.70 ms. A shared-fd persistent GStreamer cache was rejected for protocol/frame safety.
 - [x] `blooddrive self-check` and `blooddrive doctor` capture **1920x1080** successfully on the target desktop; three consecutive cycles passed. Brain-provider configuration and the remaining hardware workflows are still open.
 - [x] MCP emergency stop regression: **100/100** cycles refused click/text/drag/scroll until local Resume; p50 **0.32 ms**, p95 **0.437 ms**, maximum **2.329 ms**.
