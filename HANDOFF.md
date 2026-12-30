@@ -1,9 +1,9 @@
 # BloodDrive handoff: current state and next work
 
-Current integration handoff: 2026-12-30, code milestone `383ee66` (not pushed); this documentation handoff is committed separately.
+Current integration handoff: 2026-12-30, code milestone `d3c4c61` (not pushed); this documentation handoff is committed separately.
 
 **BloodDrive is not production ready.** The current workspace passes `blood check --all-errors`,
-**469/469** uncached tests, a release build, and `blood lint` with **0 findings** under the
+**470/470** uncached tests, a release build, and `blood lint` with **0 findings** under the
 documented allowances in `blood-lint.json`. The targeted acceptance/platform run passes
 **52/52 harness cases**, but its baseline explicitly contains two failures and five hardware-pending
 workflows.
@@ -50,6 +50,15 @@ blanket acceptance evidence for later workspace edits.
   `./install.sh check`, `./install.sh build`, and `./install.sh install --build`.
 
 ## Verification results
+
+### Cancellation propagation increment — commit `d3c4c61`
+
+- MCP primitive execution now receives the real shared control-file path, so stop/pause is checked
+  inside flat tools and `desktop_act`, not only before dispatch. Waits poll the same latch.
+- The regression covers click, text, drag, scroll, and flat-tool calls after `session_stop`; local
+  Resume permits subsequent mutations. `open_url` now requires the exact `xdg-open` argv allowlist.
+- Verification: compiler PASS, uncached tests **470/470 PASS**, lint **0 findings**, release build PASS.
+  The rebuilt self-check/doctor again report GNOME capture unavailable after three attempts.
 
 ### Parity integration milestone — commit `383ee66`
 

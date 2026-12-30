@@ -8,7 +8,7 @@ BloodDrive is an **in-progress** port of [lymvista/DeskDive](https://github.com/
 `hardware verified` require the named evidence; `production ready` requires all acceptance gates.
 No subsystem is currently production ready.
 
-The current integrated run for commit `383ee66` passed `blood check --all-errors`, passed **469/469**
+The current integrated run for commit `d3c4c61` passed `blood check --all-errors`, passed **470/470**
 uncached project tests, and completed a release build. Targeted acceptance/platform tests passed
 **52/52 harness cases**, including expected explicit failures and hardware-pending results. `blood
 lint` passes with **0 findings** under the documented allowances in `blood-lint.json` (`sleep_in_test`,
@@ -104,10 +104,10 @@ below still require current integrated and target-hardware acceptance.
 
 These are release gates, not claims that the current workspace has passed them:
 
-- [x] `blood check --all-errors` passes on commit `383ee66`.
-- [x] Uncached `blood test` passes **469/469**, including pointer-following takeover, config-preservation, profile-directory, and MCP stop/resume regressions.
+- [x] `blood check --all-errors` passes on commit `d3c4c61`.
+- [x] Uncached `blood test` passes **470/470**, including pointer-following takeover, config-preservation, profile-directory, and MCP stop/resume regressions.
 - [x] `blood lint` passes with **0 findings** under the documented allowances in `blood-lint.json`.
-- [x] The integration lead builds the binary successfully with `--release` on commit `383ee66`.
+- [x] The integration lead builds the binary successfully with `--release` on commit `d3c4c61`.
 - [ ] `blooddrive self-check` and `blooddrive doctor` pass on the target desktop — the rebuilt binary reports `capture_ok:false` after three attempts.
 - [ ] GNOME portal capture, reconnect, inhibition cleanup, and every monitor region pass hardware tests.
 - [ ] Real STT/TTS, spoken interruption, local confirmation, and config preservation pass acceptance.
@@ -115,9 +115,11 @@ These are release gates, not claims that the current workspace has passed them:
 
 ## Current integration handoff
 
-- Current integrated code is committed locally as `383ee66`; nothing has been pushed.
+- Current integrated code is committed locally as `d3c4c61`; nothing has been pushed.
 - Control, cancellation, permissions, configuration, voice, daemon, MCP, and OpenCode workstreams
   have integrated changes; the hardware gates below remain open. Lint passes with the documented allowances.
+- Commit `d3c4c61` propagates the shared control latch into MCP primitive execution and waits;
+  `open_url` also enforces the exact `xdg-open` shell allowlist.
 - The OpenCode executable still needs the installed `/home/gumbyj/.local/bin/blooddrive` path after
   the release installation gate; existing providers, model settings, permissions, REA configuration,
   and other MCP servers must be preserved.

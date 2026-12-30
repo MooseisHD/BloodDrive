@@ -20,10 +20,10 @@ hardware verification, and hardware verification is not production readiness.
 
 ## Verification evidence ledger
 
-The current integrated run for commit `383ee66` reports:
+The current integrated run for commit `d3c4c61` reports:
 
 - `blood check --all-errors` passed;
-- uncached `blood test` passed **469/469** project tests;
+- uncached `blood test` passed **470/470** project tests;
 - the release build succeeded (with the existing release `dbg` warning);
 - targeted acceptance/platform tests passed **52/52 harness cases**, including two expected explicit
   failures and five hardware-pending results;
@@ -46,6 +46,8 @@ Additional named integration/hardware evidence from the verification log:
 - at `383ee66`, local memory/reset commands, BloodDrive-specific profile directories, structured
   boundaries/privacy, IPC v2 persistent results, and MCP stop/resume regressions passed in the full
   suite; portal C/fd/region smoke tests and 37 Wayland tests passed without claiming live capture;
+- at `d3c4c61`, shared stop state reaches MCP primitive execution and waits; flat-tool and
+  `desktop_act` refusal/resume regressions pass, and `open_url` enforces the exact shell allowlist;
 - at `b659647`, a temporary DP-4 editor received a normalized click at physical pointer `(5500,899)`
   and AT-SPI text insertion of `BloodDrive X11 acceptance`; the on-disk save remains unverified.
 

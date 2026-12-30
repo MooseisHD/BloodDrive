@@ -31,7 +31,7 @@ Updated 2026-12-30 by the integration lead. Status levels: 0 missing, 1 designed
 | 25 | Reliability and error recovery | 4 | Portal cleanup/retry, fail-closed capture and agent recovery implemented; sustained failure testing remains | Portal and ACP recovery tests pass; SIGKILL recovery passed |
 | 26 | Installation, packaging and documentation | 5 | MIT/Apache notices, voice setup and parity docs added; final notice/release review remains | Isolated install/uninstall and real systemd start/status/stop passed |
 | 27 | Cross-platform parity | 3 | Windows/macOS native backends are not integrated; only contracts and honest unavailable layers exist | 17 platform contract tests pass; no Windows/macOS hardware verification |
-| 28 | End-to-end acceptance testing | 4 | Scripted harness passes its expected baseline; workflow 29 is not accepted by the harness, workflow 30 is unimplemented, and hardware workflows 31-35 remain pending | 52/52 targeted harness cases and 469/469 full project tests pass; 28 scripted Pass, 2 Fail, 5 Pending-Hardware |
+| 28 | End-to-end acceptance testing | 4 | Scripted harness passes its expected baseline; workflow 29 is not accepted by the harness, workflow 30 is unimplemented, and hardware workflows 31-35 remain pending | 52/52 targeted harness cases and 470/470 full project tests pass; 28 scripted Pass, 2 Fail, 5 Pending-Hardware |
 
 ## Active workstreams
 
@@ -43,6 +43,10 @@ Updated 2026-12-30 by the integration lead. Status levels: 0 missing, 1 designed
 
 ## Verification log
 
+- `d3c4c61`: MCP primitive execution and waits now consume the shared stop/pause control path;
+  flat-tool and `desktop_act` stop/resume regressions pass, and `open_url` enforces its shell
+  allowlist. Compiler, **470/470** uncached tests, lint, and release build pass; self-check/doctor
+  still report GNOME capture unavailable after three attempts.
 - `383ee66`: integrated local commands, profile-specific config/credentials/memory directories,
   structured boundaries/privacy, IPC v2/persistent results, portal lifecycle/region fixes, blocked-action
   enforcement, and MCP stop/resume authority. `blood check --all-errors` PASS; uncached `blood test`
