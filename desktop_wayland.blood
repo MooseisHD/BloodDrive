@@ -947,15 +947,15 @@ priv fn x11_monitor_rects() -> Vec<(str, Rect)> needs { std.sys.Process } fails 
 /// Maps a point in the Wayland native monitor grid to the physical X11 root
 /// grid. Monitor order and IDs come from the two independent native queries.
 priv fn x11_fallback_point(x: i32, y: i32) -> (i32, i32) needs { WaylandSys, std.sys.Process } {
-    let logical = shm_monitors() catch { _ => [] }
-    let physical = x11_monitor_rects() catch { _ => [] }
+    let logical = shm_monitors() catch { e => { let _ = dbg(e); [] } }
+    let physical = x11_monitor_rects() catch { e => { let _ = dbg(e); [] } }
     for i in 0..logical.len() {
-        let .Some(m) = logical.get_cloned(i) else { continue }
+        let .Some(m) = logical.get_view(i) else { continue }
         let b = m.bounds
         if x >= b.x && x < b.x + b.width.to_i32() && y >= b.y && y < b.y + b.height.to_i32() {
             let matched: Option<Rect> = .None
             for j in 0..physical.len() {
-                let .Some(pair) = physical.get_cloned(j) else { continue }
+                let .Some(pair) = physical.get_view(j) else { continue }
                 if pair.0 == m.id {
                     matched = .Some(pair.1)
                     break

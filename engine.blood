@@ -532,7 +532,7 @@ pub fn ObservationLedger.issue_captured(mut reg: ObservationLedger, frame: blood
     if b.width == 0 || b.height == 0 || frame.pixels.len() != expected_len {
         fail blooddrive.desktop.DesktopError.InvalidInput { detail: "capture geometry does not match its RGBA buffer" }
     }
-    let hash = observation_frame_hash(frame.pixels.clone())
+    let hash = observation_frame_hash(frame.pixels)
     store_observation_at(mut reg, reg.next_id, b, ttl_ns, std.perf.now_ns(), expected_window, hash)
 }
 
@@ -540,13 +540,13 @@ pub fn ObservationLedger.issue_captured(mut reg: ObservationLedger, frame: blood
 pub fn ObservationLedger.observe_at(mut reg: ObservationLedger, id: u64, cfg: blooddrive.config.AppConfig, bounds: blooddrive.desktop.Rect, ttl_ns: u64, display: Option<str>) -> ObservationEntry needs { blooddrive.desktop.Backend } fails { blooddrive.desktop.DesktopError } {
     let frame = blooddrive.desktop.Backend.capture(bounds)?
     let window = blooddrive.desktop.Backend.foreground_window()?
-    let masked = blooddrive.policy.apply_capture_policy(cfg, frame, bounds, display, window.clone())
+    let masked = blooddrive.policy.apply_capture_policy(cfg, frame, bounds, display, window)
     let b = masked.bounds
     let expected_len = b.width.to_u64() * 4u64 * b.height.to_u64()
     if b != bounds || b.width == 0 || b.height == 0 || masked.pixels.len() != expected_len {
         fail blooddrive.desktop.DesktopError.InvalidInput { detail: "capture geometry changed during observation" }
     }
-    let hash = observation_frame_hash(masked.pixels.clone())
+    let hash = observation_frame_hash(masked.pixels)
     store_observation_at(mut reg, id, b, ttl_ns, std.perf.now_ns(), window, hash)
 }
 
@@ -953,7 +953,7 @@ pub fn validate_primitive_at(p: blooddrive.desktop.Primitive, bounds: blooddrive
     if bounds.width == 0 || bounds.height == 0 {
         return .Err { error: Refusal.InvalidAction { detail: "observation bounds must have positive width and height" } }
     }
-    for point in prim_points(p.clone()) {
+    for point in prim_points(p) {
         if !point.x.is_finite() || !point.y.is_finite() || !blooddrive.desktop.norm_point_valid(point) {
             return .Err { error: Refusal.InvalidAction { detail: "normalized point must be finite and within [0, 1]" } }
         }
@@ -1085,7 +1085,7 @@ pub fn check_cancellation(cancel: std.tasks.CancelSource, control_path: Option<s
 }
 
 priv fn refuse_and_release(refusal: Refusal) -> Result<(), Refusal> needs { blooddrive.desktop.Backend } {
-    blooddrive.desktop.Backend.release_all_inputs() catch { _ => () }
+    blooddrive.desktop.Backend.release_all_inputs() catch { e => { let _ = dbg(e); () } }
     .Err { error: refusal.clone() }
 }
 
@@ -1098,7 +1098,7 @@ pub fn apply_primitive_cancellable(
     cancel: std.tasks.CancelSource,
     control_path: Option<str>,
 ) -> Result<(), Refusal> needs { blooddrive.desktop.Backend, std.sys.Fs } fails { blooddrive.desktop.DesktopError } {
-    errdefer blooddrive.desktop.Backend.release_all_inputs() catch { _ => () }
+    errdefer blooddrive.desktop.Backend.release_all_inputs() catch { e => { let _ = dbg(e); () } }
     match p {
         .Move { point } => {
             if input_interruption(cancel, control_path) is .Some(r) { return refuse_and_release(r) }
@@ -1212,7 +1212,7 @@ priv fn verify_workflow_target(ledger: ObservationLedger, target: WorkflowTarget
     if target.generation != 0 && target.generation != ObservationLedger.generation(ledger) {
         return .Err { error: Refusal.StaleObservation { id: target.observation_id } }
     }
-    let entry = ObservationLedger.entry(ledger.clone(), target.observation_id)
+    let entry = ObservationLedger.entry(ledger, target.observation_id)
     if entry is .None {
         return .Err { error: Refusal.StaleObservation { id: target.observation_id } }
     }
@@ -1222,7 +1222,7 @@ priv fn verify_workflow_target(ledger: ObservationLedger, target: WorkflowTarget
     if observed.bounds != target.bounds {
         return .Err { error: Refusal.StaleObservation { id: target.observation_id } }
     }
-    let checked = validate_action_target(ledger.clone(), target.observation_id, std.perf.now_ns(), focus)?
+    let checked = validate_action_target(ledger, target.observation_id, std.perf.now_ns(), focus)?
     if checked is .Err { error: refusal } {
         return .Err { error: refusal }
     }
@@ -1249,7 +1249,7 @@ priv fn capture_post_observation(mut ledger: ObservationLedger, cfg: blooddrive.
         fail blooddrive.desktop.DesktopError.StaleObservation { observation_id: target.observation_id }
     }
     let window = blooddrive.desktop.Backend.foreground_window()?
-    let masked = blooddrive.policy.apply_capture_policy(cfg, frame, target.bounds, target.display.clone(), window.clone())
+    let masked = blooddrive.policy.apply_capture_policy(cfg, frame, target.bounds, target.display, window)
     ObservationLedger.issue_captured(mut ledger, masked, ttl_ns, window)?
 }
 
@@ -1276,15 +1276,15 @@ pub fn execute_workflow_from(
 ) -> BoundedOutcome needs { blooddrive.desktop.Backend, ConfirmGate, std.sys.Fs } fails { blooddrive.desktop.DesktopError } {
     // Work on an owned target so each post-action frame can become the next
     // primitive's target without mutating the caller's read-only parameter.
-    let target = target.clone()
+    let workflow_target = target.clone()
     if claim.token == 0 {
         return empty_bounded(Refusal.NotOwner, "stopped: the claim token is empty (no engine grant)")
     }
-    if !WorkflowJournal.matches(journal.clone(), plan.clone()) {
+    if !WorkflowJournal.matches(journal, plan) {
         return empty_bounded(Refusal.IdempotencyConflict { detail: "workflow id, plan or generation changed between retries" }, "stopped: idempotency conflict")
     }
-    if plan.generation != ObservationLedger.generation(ledger) || (target.generation != 0 && target.generation != plan.generation) {
-        return empty_bounded(Refusal.StaleObservation { id: target.observation_id }, "stopped: the workflow generation was reset")
+    if plan.generation != ObservationLedger.generation(ledger) || (workflow_target.generation != 0 && workflow_target.generation != plan.generation) {
+        return empty_bounded(Refusal.StaleObservation { id: workflow_target.observation_id }, "stopped: the workflow generation was reset")
     }
     // Validate the complete plan before the first input edge. In particular,
     // a bad coordinate late in a reply cannot leave earlier actions applied.
@@ -1294,15 +1294,15 @@ pub fn execute_workflow_from(
             return empty_bounded(Refusal.InvalidAction { detail: "workflow action IDs must be nonempty and unique" }, "stopped: invalid workflow action ID")
         }
         ids.push(action.action_id.clone())
-        let valid = validate_primitive_at(action.prim.clone(), target.bounds)
+        let valid = validate_primitive_at(action.prim, workflow_target.bounds)
         if valid is .Err { error: refusal } {
-            return empty_bounded(refusal.clone(), "stopped: ${refusal_to_str(refusal)}")
+            return empty_bounded(refusal, "stopped: ${refusal_to_str(refusal)}")
         }
     }
-    let initial_target = verify_workflow_target(ledger.clone(), target.clone(), knobs.focus_policy)?
+    let initial_target = verify_workflow_target(ledger, workflow_target.clone(), knobs.focus_policy)?
     let warning: Option<str> = match initial_target {
         .Ok { value: w } => w,
-        .Err { error: refusal } => return empty_bounded(refusal.clone(), "stopped: ${refusal_to_str(refusal)}"),
+        .Err { error: refusal } => return empty_bounded(refusal, "stopped: ${refusal_to_str(refusal)}"),
     }
     let excerpt = reply_excerpt(reply_text, LINEAGE_EXCERPT_CHARS)
     let applied = Vec.new<blooddrive.desktop.Primitive>()
@@ -1315,7 +1315,7 @@ pub fn execute_workflow_from(
     let observed_after_ns: u64 = 0
     let executed: u64 = 0
     for action in plan.actions.clone() {
-        let previous = ActionLineage.find_action(journal.lineage.clone(), action.action_id.clone())
+        let previous = ActionLineage.find_action(journal.lineage, action.action_id)
         if previous is .Some(old) {
             // A backend error may have happened after only one edge of a
             // gesture. Never guess that it is safe to repeat that gesture.
@@ -1332,7 +1332,7 @@ pub fn execute_workflow_from(
             // The input is already known to have been dispatched. Retry only
             // the observation, never the primitive.
             let post: Result<ObservationEntry, blooddrive.desktop.DesktopError> = try {
-                .Ok { value: capture_post_observation(mut ledger, cfg.clone(), target.clone(), knobs.observation_ttl_ns)? }
+                .Ok { value: capture_post_observation(mut ledger, cfg, workflow_target.clone(), knobs.observation_ttl_ns)? }
             } catch {
                 e => .Err { error: e },
             }
@@ -1342,7 +1342,7 @@ pub fn execute_workflow_from(
                         action_id: action.action_id.clone(),
                         prim: action.prim.clone(),
                         observation_id: entry.id,
-                        source_observation_id: target.observation_id,
+                        source_observation_id: workflow_target.observation_id,
                         turn: turn,
                         reply_excerpt: excerpt.clone(),
                         started_ns: old.started_ns,
@@ -1373,7 +1373,7 @@ pub fn execute_workflow_from(
             note = "stopped: max ${knobs.max_actions_per_turn} actions per turn reached"
             break
         }
-        let live_target = verify_workflow_target(ledger.clone(), target.clone(), knobs.focus_policy)?
+        let live_target = verify_workflow_target(ledger, workflow_target.clone(), knobs.focus_policy)?
         match live_target {
             .Ok { value: w } => {
                 if warning is .None && w is .Some(_) { warning = w }
@@ -1388,17 +1388,17 @@ pub fn execute_workflow_from(
         }
         let p = action.prim.clone()
         let window = blooddrive.desktop.Backend.foreground_window()?
-        let rules = blooddrive.policy.policy_rules_from_config(cfg.clone())
-        if check_task_action(blooddrive.control.TaskKind.Run, p.clone(), rules, window, target.bounds, .None) is .Some(r) {
+        let rules = blooddrive.policy.policy_rules_from_config(cfg)
+        if check_task_action(blooddrive.control.TaskKind.Run, p, rules, window, workflow_target.bounds, .None) is .Some(r) {
             release_holds(mut holds)?
             refusal = .Some(r.clone())
             note = "stopped: ${refusal_to_str(r)}"
             stopped_early = true
             break
         }
-        if knobs.confirm_destructive && prim_is_destructive(p.clone()) {
+        if knobs.confirm_destructive && prim_is_destructive(p) {
             let prompt = "Apply ${describe_prim(p)}?"
-            let approved = if source is .LocalUser { ConfirmGate.confirm(prompt.clone()) } else { false }
+            let approved = if source is .LocalUser { ConfirmGate.confirm(prompt) } else { false }
             if !confirmation_permitted(source, approved) {
                 release_holds(mut holds)?
                 refusal = .Some(Refusal.NotConfirmed { prompt: prompt.clone() })
@@ -1416,7 +1416,7 @@ pub fn execute_workflow_from(
             HoldRegistry.press_key(mut holds, k.clone())
         }
         let input: Result<blooddrive.desktop.Primitive, Refusal> = try {
-            let result = apply_primitive_cancellable(p.clone(), target.bounds, cancel, control_path)?
+            let result = apply_primitive_cancellable(p, workflow_target.bounds, cancel, control_path)?
             match result {
                 .Ok { .. } => .Ok { value: p.clone() },
                 .Err { error } => .Err { error: error },
@@ -1438,7 +1438,7 @@ pub fn execute_workflow_from(
                     action_id: action.action_id.clone(),
                     prim: p.clone(),
                     observation_id: 0,
-                    source_observation_id: target.observation_id,
+                    source_observation_id: workflow_target.observation_id,
                     turn: turn,
                     reply_excerpt: excerpt.clone(),
                     started_ns: started_ns,
@@ -1466,7 +1466,7 @@ pub fn execute_workflow_from(
                 applied.push(applied_prim.clone())
                 executed = executed + 1
                 let post: Result<ObservationEntry, blooddrive.desktop.DesktopError> = try {
-                    .Ok { value: capture_post_observation(mut ledger, cfg.clone(), target.clone(), knobs.observation_ttl_ns)? }
+                    .Ok { value: capture_post_observation(mut ledger, cfg, workflow_target.clone(), knobs.observation_ttl_ns)? }
                 } catch {
                     e => .Err { error: e },
                 }
@@ -1476,7 +1476,7 @@ pub fn execute_workflow_from(
                             action_id: action.action_id.clone(),
                             prim: applied_prim.clone(),
                             observation_id: entry.id,
-                            source_observation_id: target.observation_id,
+                            source_observation_id: workflow_target.observation_id,
                             turn: turn,
                             reply_excerpt: excerpt.clone(),
                             started_ns: started_ns,
@@ -1493,12 +1493,12 @@ pub fn execute_workflow_from(
                         on_action(applied_prim.clone(), entry.id)
                         // The next primitive is grounded in the frame just
                         // captured, not in a frame that predates this input.
-                        target = WorkflowTarget {
+                        workflow_target = WorkflowTarget {
                             observation_id: entry.id,
                             bounds: entry.bounds,
                             expected_window: entry.expected_window,
                             generation: ObservationLedger.generation(ledger),
-                            display: target.display.clone(),
+                            display: workflow_target.display.clone(),
                         }
                     },
                     .Err { error: e } => {
@@ -1508,7 +1508,7 @@ pub fn execute_workflow_from(
                             action_id: action.action_id.clone(),
                             prim: applied_prim.clone(),
                             observation_id: 0,
-                            source_observation_id: target.observation_id,
+                            source_observation_id: workflow_target.observation_id,
                             turn: turn,
                             reply_excerpt: excerpt.clone(),
                             started_ns: started_ns,
@@ -1537,7 +1537,7 @@ pub fn execute_workflow_from(
     }
     let all_captured = true
     for action in plan.actions.clone() {
-        let receipt = ActionLineage.find_action(journal.lineage.clone(), action.action_id.clone())
+        let receipt = ActionLineage.find_action(journal.lineage, action.action_id)
         if receipt is .None || !(receipt is .Some(e) && e.verification is .Captured) {
             all_captured = false
         }
@@ -1585,7 +1585,7 @@ pub fn execute_bounded_from(
         index = index + 1
     }
     let plan = WorkflowPlan { workflow_id: "legacy-${turn}", generation: ObservationLedger.generation(ledger), actions: actions }
-    let journal = WorkflowJournal.new(plan.clone())
+    let journal = WorkflowJournal.new(plan)
     execute_workflow_from(plan, cfg, mut ledger, target, claim, mut holds, knobs, turn, reply_text, on_action, source, cancel, control_path, mut journal, true)?
 }
 
@@ -1654,16 +1654,16 @@ pub fn run_bounded_turn_from(
             completed: false,
         }
     }
-    let knobs = knobs_from_config(cfg.control.clone())
+    let knobs = knobs_from_config(cfg.control)
     // Capture a real target observation. The bounded workflow validates this
     // exact generation, bounds and foreground window before injecting input.
     let ledger = ObservationLedger.new()
-    let observed = ledger.observe_at(observation_id, cfg.clone(), bounds, knobs.observation_ttl_ns, .None)?
+    let observed = ledger.observe_at(observation_id, cfg, bounds, knobs.observation_ttl_ns, .None)?
     // Validate the caller's motion origin as well; normalized coordinates from
     // another surface must not silently become desktop pixels.
     let origin_valid = validate_primitive_at(blooddrive.desktop.Primitive.Move { point: from }, observed.bounds)
     if origin_valid is .Err { error: refusal } {
-        return empty_bounded(refusal.clone(), "stopped: ${refusal_to_str(refusal)}")
+        return empty_bounded(refusal, "stopped: ${refusal_to_str(refusal)}")
     }
     let target = WorkflowTarget {
         observation_id: observed.id,
@@ -1726,7 +1726,7 @@ pub fn check_task_action(
     display: Option<str>,
 ) -> Option<Refusal> {
     let _ = kind
-    match blooddrive.policy.check_app_rules(rules.clone(), window) {
+    match blooddrive.policy.check_app_rules(rules, window) {
         .Allow => { () },
         .Refuse { refusal } => return .Some(engine_policy_refusal(refusal)),
     }
@@ -1739,7 +1739,7 @@ pub fn check_task_action(
         },
         _ => {
             for pt in prim_points(p) {
-                match blooddrive.policy.check_point_rules(rules.clone(), pt, bounds, display) {
+                match blooddrive.policy.check_point_rules(rules, pt, bounds, display) {
                     .Allow => { () },
                     .Refuse { refusal } => return .Some(engine_policy_refusal(refusal)),
                 }
@@ -1930,12 +1930,12 @@ pub layer Standard: Engine needs { blooddrive.desktop.Backend, ConfirmGate, std.
         }
         let allowed = std.sync.Mutex.with(core, |c| c.allowed.clone())
         for p in prims.clone() {
-            if !allowed.contains(class_of_prim(p.clone())) {
-                return .Err { error: Refusal.NoPermission { class: class_of_prim(p.clone()) } }
+            if !allowed.contains(class_of_prim(p)) {
+                return .Err { error: Refusal.NoPermission { class: class_of_prim(p) } }
             }
         }
         let ledger = ObservationLedger.new()
-        let observed = ledger.observe(policy_cfg.clone(), bounds, knobs.observation_ttl_ns, .None)?
+        let observed = ledger.observe(policy_cfg, bounds, knobs.observation_ttl_ns, .None)?
         let target = WorkflowTarget {
             observation_id: observed.id,
             bounds: observed.bounds,
@@ -1977,7 +1977,7 @@ pub layer Permissive: Engine needs { blooddrive.desktop.Backend, ConfirmGate, st
         defer std.tasks.CancelSource.close(move cancel)
         let _ = claim
         let ledger = ObservationLedger.new()
-        let observed = ledger.observe(policy_cfg.clone(), bounds, default_knobs().observation_ttl_ns, .None)?
+        let observed = ledger.observe(policy_cfg, bounds, default_knobs().observation_ttl_ns, .None)?
         let target = WorkflowTarget {
             observation_id: observed.id,
             bounds: observed.bounds,

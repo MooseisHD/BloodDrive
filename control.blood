@@ -263,19 +263,19 @@ priv fn dispatch_prim(
     control_path: Option<str>,
     confirm_destructive: bool,
 ) -> Option<blooddrive.engine.Refusal> needs { blooddrive.desktop.Backend, blooddrive.engine.ConfirmGate, std.sys.Fs } fails { blooddrive.desktop.DesktopError } {
-    if blooddrive.engine.check_task_action(kind, prim.clone(), rules, window, bounds, display) is .Some(r) {
+    if blooddrive.engine.check_task_action(kind, prim, rules, window, bounds, display) is .Some(r) {
         return .Some(r)
     }
     if run && confirm_destructive && blooddrive.engine.prim_is_destructive(prim) {
         let prompt = "Apply ${blooddrive.engine.describe_prim(prim)}?"
-        let approved = blooddrive.engine.ConfirmGate.confirm(prompt.clone())
+        let approved = blooddrive.engine.ConfirmGate.confirm(prompt)
         if !blooddrive.engine.confirmation_permitted(blooddrive.engine.ConfirmationSource.LocalUser, approved) {
-            blooddrive.desktop.Backend.release_all_inputs() catch { _ => () }
+            blooddrive.desktop.Backend.release_all_inputs() catch { e => { let _ = dbg(e); () } }
             return .Some(blooddrive.engine.Refusal.NotConfirmed { prompt: prompt })
         }
     }
     if run {
-        let outcome = blooddrive.engine.apply_primitive_cancellable(prim.clone(), bounds, cancel, control_path)?
+        let outcome = blooddrive.engine.apply_primitive_cancellable(prim, bounds, cancel, control_path)?
         match outcome {
             .Ok { .. } => { () },
             .Err { error } => return .Some(error),
@@ -441,8 +441,8 @@ priv struct StateSnapshot {
 }
 
 priv fn read_state_snapshot(path: str) -> Option<StateSnapshot> needs { std.sys.Fs } {
-    let text = std.sys.Fs.read_text(path) catch { _ => return .None }
-    let decoded = std.json.decode<StateSnapshot>(text) catch { _ => return .None }
+    let text = std.sys.Fs.read_text(path) catch { e => { let _ = dbg(e); return .None } }
+    let decoded = std.json.decode<StateSnapshot>(text) catch { e => { let _ = dbg(e); return .None } }
     .Some(decoded)
 }
 
@@ -613,7 +613,7 @@ priv fn role_unavailable(p: blooddrive.models.ResolvedProvider) -> bool {
 }
 
 priv fn decide_or_fallback(bundle: blooddrive.models.ModelBundle, messages: Vec<blooddrive.models.BrainMessage>) -> blooddrive.models.BrainReply needs { http.Client, std.tasks.Tasks } fails { blooddrive.models.ModelError } {
-    let provider = blooddrive.models.role_provider(bundle.clone(), "decide")
+    let provider = blooddrive.models.role_provider(bundle, "decide")
     if role_unavailable(provider) { return deterministic_reply("unavailable") }
     blooddrive.models.decide_chat(bundle, messages) catch {
         blooddrive.models.ModelError.NoProvider { .. } => deterministic_reply("unavailable"),
@@ -622,7 +622,7 @@ priv fn decide_or_fallback(bundle: blooddrive.models.ModelBundle, messages: Vec<
 }
 
 priv fn motor_or_fallback(bundle: blooddrive.models.ModelBundle, messages: Vec<blooddrive.models.BrainMessage>) -> blooddrive.models.BrainReply needs { http.Client, std.tasks.Tasks } fails { blooddrive.models.ModelError } {
-    let provider = blooddrive.models.role_provider(bundle.clone(), "motor")
+    let provider = blooddrive.models.role_provider(bundle, "motor")
     if role_unavailable(provider) { return deterministic_reply("unavailable") }
     blooddrive.models.motor_chat(bundle, messages) catch {
         blooddrive.models.ModelError.NoProvider { .. } => deterministic_reply("unavailable"),
@@ -634,9 +634,9 @@ priv fn motor_or_fallback(bundle: blooddrive.models.ModelBundle, messages: Vec<b
 /// failure or malformed response never turns an applied input into a session
 /// failure. The receipt remains explicitly unavailable/uncertain.
 priv fn verify_or_fallback(bundle: blooddrive.models.ModelBundle, messages: Vec<blooddrive.models.BrainMessage>) -> blooddrive.models.BrainReply needs { http.Client, std.tasks.Tasks } {
-    let provider = blooddrive.models.role_provider(bundle.clone(), "verify")
+    let provider = blooddrive.models.role_provider(bundle, "verify")
     if role_unavailable(provider) { return deterministic_reply("unavailable") }
-    blooddrive.models.verify_chat(bundle, messages) catch { _ => deterministic_reply("unavailable") }
+    blooddrive.models.verify_chat(bundle, messages) catch { e => { let _ = dbg(e); deterministic_reply("unavailable") } }
 }
 
 priv fn verification_disposition(reply: blooddrive.models.BrainReply) -> blooddrive.engine.VerificationDisposition {
@@ -661,8 +661,8 @@ priv fn verify_action_receipt(
     let content = Vec.new<blooddrive.models.BrainContent>()
     content.push(blooddrive.models.BrainContent.Text { text: "Verify the post-action desktop effect. Reply confirmed, contradicted, uncertain or unavailable. Actions: ${std.text.join(descriptions, "; ")}; decide: $decision; motor: $motor" })
     if !text_only {
-        let before_png = blooddrive.models.frame_to_png_bytes(before) catch { _ => Vec.new<u8>() }
-        let after_png = blooddrive.models.frame_to_png_bytes(after) catch { _ => Vec.new<u8>() }
+        let before_png = blooddrive.models.frame_to_png_bytes(before) catch { e => { let _ = dbg(e); Vec.new<u8>() } }
+        let after_png = blooddrive.models.frame_to_png_bytes(after) catch { e => { let _ = dbg(e); Vec.new<u8>() } }
         if before_png.len() > 0 { content.push(blooddrive.models.BrainContent.ImagePng { bytes: before_png }) }
         if after_png.len() > 0 { content.push(blooddrive.models.BrainContent.ImagePng { bytes: after_png }) }
     }
@@ -694,14 +694,14 @@ priv fn control_event_journal(opts: SessionOptions) -> Option<blooddrive.session
             .None => return .None,
         },
     }
-    let parent = std.path.parent(path) catch { _ => return .None }
+    let parent = std.path.parent(path) catch { e => { let _ = dbg(e); return .None } }
     if parent.len() == 0 { return .None }
     .Some(blooddrive.session.EventJournal.at(parent, "default", "control-session"))
 }
 
 priv fn emit_control_event(journal: Option<blooddrive.session.EventJournal>, fact: blooddrive.session.SessionEventFact) needs { std.sys.Fs } {
     if journal is .Some(j) {
-        blooddrive.session.append_session_event(j, fact) catch { _ => () }
+        blooddrive.session.append_session_event(j, fact) catch { e => { let _ = dbg(e); () } }
     }
 }
 
@@ -710,7 +710,7 @@ priv fn emit_control_event(journal: Option<blooddrive.session.EventJournal>, fac
 priv fn record_explicit_frame() needs { std.sys.Env, std.sys.Fs, blooddrive.desktop.Backend } {
     let status = blooddrive.session.recording_status()
     if status.state is .Recording {
-        let _ = blooddrive.session.record_frame() catch { _ => 0 }
+        let _ = blooddrive.session.record_frame() catch { e => { let _ = dbg(e); 0u64 } }
     }
 }
 
@@ -767,7 +767,7 @@ pub fn run_session_with_records_cancellable(opts: SessionOptions, cfg: blooddriv
     // the turn (phase-2 engine seam): keys and buttons recorded per action.
     let holds = blooddrive.engine.HoldRegistry.new()
     let observation_ledger = blooddrive.engine.ObservationLedger.new()
-    let event_journal = control_event_journal(opts.clone())
+    let event_journal = control_event_journal(opts)
     let all_receipts = Vec.new<blooddrive.engine.LineageEntry>()
     let stopped_by_user = false
     let finished_by_model = false
@@ -780,7 +780,7 @@ pub fn run_session_with_records_cancellable(opts: SessionOptions, cfg: blooddriv
     let usage_completion: u64 = 0
     // Defect 4: the session lifecycle state (the control plane's view).
     let state = ControlState.Running
-    let engine_knobs = blooddrive.engine.knobs_from_config(cfg.control.clone())
+    let engine_knobs = blooddrive.engine.knobs_from_config(cfg.control)
 
     loop {
         // Defect 12: limits are checked at every turn boundary.
@@ -891,7 +891,7 @@ pub fn run_session_with_records_cancellable(opts: SessionOptions, cfg: blooddriv
         }
 
         turn = turn + 1
-        emit_control_event(event_journal.clone(), .TurnOpened { turn: turn, origin: "control" })
+        emit_control_event(event_journal, .TurnOpened { turn: turn, origin: "control" })
 
         // Defect 8: the foreground window is policy-checked BEFORE any
         // capture or action.
@@ -906,7 +906,7 @@ pub fn run_session_with_records_cancellable(opts: SessionOptions, cfg: blooddriv
                 applied: false,
                 note: "refused: $refusal",
             })
-            emit_control_event(event_journal.clone(), .TurnClosed { turn: turn, outcome: blooddrive.session.SessionOutcome.Blocked })
+            emit_control_event(event_journal, .TurnClosed { turn: turn, outcome: blooddrive.session.SessionOutcome.Blocked })
             if opts.prompt is .Some(_) {
                 // One-shot: a blocked foreground app ends the session.
                 status = FinishDisposition.Blocked
@@ -933,14 +933,14 @@ pub fn run_session_with_records_cancellable(opts: SessionOptions, cfg: blooddriv
         }
         let bounds = blooddrive.desktop.capture_bounds(req, monitors)
         let frame = blooddrive.desktop.Backend.capture(bounds)?
-        let frame = blooddrive.policy.apply_capture_policy(cfg, frame, bounds, display.clone(), window.clone())
+        let frame = blooddrive.policy.apply_capture_policy(cfg, frame, bounds, display, window)
         // HANDOFF fix 2: an all-black frame means the capture sees nothing
         // (e.g. X11-root capture on GNOME misses native Wayland windows).
         // Input injection is refused on it: the actions are recorded but
         // never executed, so a blind agent cannot act.
         let frame_black = blooddrive.doctor.black_pixel_fraction(frame.pixels) >= 0.999
         observations = observations + 1
-        let observed = observation_ledger.issue_captured(frame.clone(), engine_knobs.observation_ttl_ns, window.clone())?
+        let observed = observation_ledger.issue_captured(frame, engine_knobs.observation_ttl_ns, window.clone())?
         let target = blooddrive.engine.WorkflowTarget {
             observation_id: observed.id,
             bounds: observed.bounds,
@@ -948,7 +948,7 @@ pub fn run_session_with_records_cancellable(opts: SessionOptions, cfg: blooddriv
             generation: blooddrive.engine.ObservationLedger.generation(observation_ledger),
             display: display.clone(),
         }
-        emit_control_event(event_journal.clone(), .ObservationPublished { observation_id: observed.id, after_resume_of: .None })
+        emit_control_event(event_journal, .ObservationPublished { observation_id: observed.id, after_resume_of: .None })
         record_explicit_frame()
 
         // Ask the brain: system prompt, kept history, then this turn's user
@@ -956,7 +956,7 @@ pub fn run_session_with_records_cancellable(opts: SessionOptions, cfg: blooddriv
         let content = Vec.new<blooddrive.models.BrainContent>()
         content.push(blooddrive.models.BrainContent.Text { text: prompt.clone() })
         if !opts.text_only {
-            let png = blooddrive.models.frame_to_png_bytes(frame.clone())?
+            let png = blooddrive.models.frame_to_png_bytes(frame)?
             content.push(blooddrive.models.BrainContent.ImagePng { bytes: png })
         }
         let messages = Vec.new<blooddrive.models.BrainMessage>()
@@ -970,14 +970,14 @@ pub fn run_session_with_records_cancellable(opts: SessionOptions, cfg: blooddriv
         // user's (the agent acts only after the reply); the agent's own
         // moves (applied after the compare below) and mouse use between
         // prompts (the baseline is re-taken every turn) never false-trigger.
-        let decision = decide_or_fallback(bundle.clone(), messages.clone())?
-        let motor = motor_or_fallback(bundle.clone(), messages.clone())?
+        let decision = decide_or_fallback(bundle, messages)?
+        let motor = motor_or_fallback(bundle, messages)?
         let ptr_baseline = blooddrive.desktop.Backend.pointer()?
         let reply = if opts.stream_replies {
             let token = std.tasks.CancelSource.token(cancel)
-            blooddrive.models.brain_chat_stream_cancellable(bundle.brain.clone(), messages.clone(), |_delta: str| -> bool { true }, token)?
+            blooddrive.models.brain_chat_stream_cancellable(bundle.brain, messages.clone(), |_delta: str| -> bool { true }, token)?
         } else {
-            blooddrive.models.brain_chat(bundle.brain.clone(), messages.clone())?
+            blooddrive.models.brain_chat(bundle.brain, messages)?
         }
         usage_prompt = usage_prompt + reply.prompt_tokens
         usage_completion = usage_completion + reply.completion_tokens
@@ -1049,7 +1049,7 @@ pub fn run_session_with_records_cancellable(opts: SessionOptions, cfg: blooddriv
         let refusals: Vec<str> = Vec.new<str>()
         let stop_during_wait = false
         let action_interrupt: Option<blooddrive.engine.Refusal> = .None
-        let rules = blooddrive.policy.policy_rules_from_config(cfg.clone())
+        let rules = blooddrive.policy.policy_rules_from_config(cfg)
         let confirm_destructive = cfg.control.confirm_destructive ?? true
         let turn_receipts = Vec.new<blooddrive.engine.LineageEntry>()
         let engine_run = is_run && execute_actions
@@ -1082,7 +1082,7 @@ pub fn run_session_with_records_cancellable(opts: SessionOptions, cfg: blooddriv
                     }
                 }
                 waits = waits + 1
-                emit_control_event(event_journal.clone(), .ActionProposed { step: action_index + 1, action: blooddrive.session.SessionAction.Wait, applied: is_run && secs > 0.0 })
+                emit_control_event(event_journal, .ActionProposed { step: action_index + 1, action: blooddrive.session.SessionAction.Wait, applied: is_run && secs > 0.0 })
                 action_index = action_index + 1
                 continue
             }
@@ -1111,11 +1111,11 @@ pub fn run_session_with_records_cancellable(opts: SessionOptions, cfg: blooddriv
                     }
                     if prim is .Some(p) {
                         let window_now = blooddrive.desktop.Backend.foreground_window()?
-                        let dispatch_refusal = dispatch_prim(p.clone(), bounds, false, mut turn_prims, kind, rules.clone(), window_now, display.clone(), cancel, opts.control_path, confirm_destructive)?
+                        let dispatch_refusal = dispatch_prim(p.clone(), bounds, false, mut turn_prims, kind, rules, window_now, display, cancel, opts.control_path, confirm_destructive)?
                         match dispatch_refusal {
                             .Some(r) => {
-                                refusals.push(blooddrive.engine.refusal_to_str(r.clone()))
-                                emit_control_event(event_journal.clone(), .ActionProposed { step: first_index + i + 1, action: session_action(p.clone()), applied: false })
+                                refusals.push(blooddrive.engine.refusal_to_str(r))
+                                emit_control_event(event_journal, .ActionProposed { step: first_index + i + 1, action: session_action(p.clone()), applied: false })
                                 match r {
                                     blooddrive.engine.Refusal.ResetRequested | blooddrive.engine.Refusal.Cancelled { .. } | blooddrive.engine.Refusal.Paused => {
                                         action_interrupt = .Some(r)
@@ -1133,7 +1133,7 @@ pub fn run_session_with_records_cancellable(opts: SessionOptions, cfg: blooddriv
                                     .Release { button } => blooddrive.engine.HoldRegistry.release_button(mut holds, button),
                                     _ => { () }
                                 }
-                                emit_control_event(event_journal.clone(), .ActionProposed { step: first_index + i + 1, action: session_action(p.clone()), applied: false })
+                                emit_control_event(event_journal, .ActionProposed { step: first_index + i + 1, action: session_action(p.clone()), applied: false })
                             },
                         }
                     }
@@ -1163,34 +1163,34 @@ pub fn run_session_with_records_cancellable(opts: SessionOptions, cfg: blooddriv
                         generation: blooddrive.engine.ObservationLedger.generation(observation_ledger),
                         actions: workflow_actions,
                     }
-                    let journal = blooddrive.engine.WorkflowJournal.new(plan.clone())
+                    let journal = blooddrive.engine.WorkflowJournal.new(plan)
                     let outcome = blooddrive.engine.execute_workflow_from(
                         plan,
-                        cfg.clone(),
+                        cfg,
                         mut observation_ledger,
                         target.clone(),
                         blooddrive.engine.Claim { token: 1, holder: "control-session" },
                         mut holds,
                         engine_knobs,
                         turn,
-                        reply.text.clone(),
+                        reply.text,
                         { (p, id) -> () => { let _ = (describe_primitive(p), id) } },
                         blooddrive.engine.ConfirmationSource.LocalUser,
                         cancel,
-                        opts.control_path.clone(),
+                        opts.control_path,
                         mut journal,
                         false,
                     )?
                     for i in 0..outcome.applied.len() {
                         let p = outcome.applied[i].clone()
                         turn_prims.push(p.clone())
-                        emit_control_event(event_journal.clone(), .ActionProposed { step: first_index + i + 1, action: session_action(p.clone()), applied: true })
+                        emit_control_event(event_journal, .ActionProposed { step: first_index + i + 1, action: session_action(p), applied: true })
                     }
                     for receipt in outcome.lineage.entries() {
                         turn_receipts.push(receipt.clone())
                     }
                     if outcome.refusal is .Some(r) {
-                        refusals.push(blooddrive.engine.refusal_to_str(r.clone()))
+                        refusals.push(blooddrive.engine.refusal_to_str(r))
                         match r {
                             blooddrive.engine.Refusal.ResetRequested | blooddrive.engine.Refusal.Cancelled { .. } | blooddrive.engine.Refusal.Paused => {
                                 action_interrupt = .Some(r)
@@ -1202,7 +1202,7 @@ pub fn run_session_with_records_cancellable(opts: SessionOptions, cfg: blooddriv
                         refusals.push(outcome.note.clone())
                     }
                     if outcome.last_observation_id > 0 {
-                        let latest = blooddrive.engine.ObservationLedger.entry(observation_ledger.clone(), outcome.last_observation_id)
+                        let latest = blooddrive.engine.ObservationLedger.entry(observation_ledger, outcome.last_observation_id)
                         if latest is .Some(entry) {
                             target = blooddrive.engine.WorkflowTarget {
                                 observation_id: entry.id,
@@ -1226,8 +1226,8 @@ pub fn run_session_with_records_cancellable(opts: SessionOptions, cfg: blooddriv
             holds = next_holds
             stdin_lines = next_stdin
             history = Vec.new<blooddrive.models.BrainMessage>()
-            emit_control_event(event_journal.clone(), .Intervention { kind: blooddrive.session.SessionInterventionKind.Reset, prior_observation: .Some(observed.id) })
-            emit_control_event(event_journal.clone(), .TurnClosed { turn: turn, outcome: blooddrive.session.SessionOutcome.Stopped })
+            emit_control_event(event_journal, .Intervention { kind: blooddrive.session.SessionInterventionKind.Reset, prior_observation: .Some(observed.id) })
+            emit_control_event(event_journal, .TurnClosed { turn: turn, outcome: blooddrive.session.SessionOutcome.Stopped })
             write_state_snapshot(opts.state_path, "running", turn, "conversation reset")
             continue
         }
@@ -1279,7 +1279,7 @@ pub fn run_session_with_records_cancellable(opts: SessionOptions, cfg: blooddriv
                 e => .Err { error: e },
             }
             let disposition = match post_capture {
-                .Ok { value: after } => verify_action_receipt(bundle.clone(), frame.clone(), after, turn_prims.clone(), decision.text.clone(), motor.text.clone(), opts.text_only),
+                .Ok { value: after } => verify_action_receipt(bundle, frame, after, turn_prims, decision.text, motor.text, opts.text_only),
                 .Err { .. } => blooddrive.engine.VerificationDisposition.Unavailable,
             }
             record_explicit_frame()
@@ -1293,7 +1293,7 @@ pub fn run_session_with_records_cancellable(opts: SessionOptions, cfg: blooddriv
                 if turn_receipts[i].verification is .Captured {
                     turn_receipts[i].verification = disposition
                 }
-                emit_control_event(event_journal.clone(), .VerificationSettled { step: i + 1, disposition: session_disposition })
+                emit_control_event(event_journal, .VerificationSettled { step: i + 1, disposition: session_disposition })
             }
         }
 
@@ -1342,7 +1342,7 @@ pub fn run_session_with_records_cancellable(opts: SessionOptions, cfg: blooddriv
         } else {
             blooddrive.session.SessionOutcome.Completed
         }
-        emit_control_event(event_journal.clone(), .TurnClosed { turn: turn, outcome: turn_outcome })
+        emit_control_event(event_journal, .TurnClosed { turn: turn, outcome: turn_outcome })
         records.push(TurnRecord {
             turn: turn,
             observation_id: observed.id,

@@ -162,7 +162,7 @@ pub fn run_cli(c: cli.Cli, detected: session.Session) -> u8 needs { std.sys.Env,
     logging.emit(logger, logging.LogLevel.Info, "cli", "blooddrive starting")
 
     let cfg = config.load_config(c.config)?
-    for key in config.unknown_keys(cfg.clone()) {
+    for key in config.unknown_keys(cfg) {
         std.sys.Stdio.eprintln("warning: unknown config key '$key'; preserving it")
     }
     let config_dir = config.config_dir() ?? "."
@@ -517,8 +517,8 @@ priv fn voice_loop(json: bool, cfg: config.AppConfig, detected: session.Session,
         empty_cycles = 0
         if cfg.control.push_to_talk {
             // Dictation is literal editor input, never a desktop command.
-            blooddrive.desktop.Backend.type_text(text.clone()) catch { e => std.sys.Stdio.eprintln("dictation failed: ${std.text.show(e)}") }
-            let _ = voice.speak_response(mut p, "dictation typed") catch { _ => () }
+            blooddrive.desktop.Backend.type_text(text) catch { e => std.sys.Stdio.eprintln("dictation failed: ${std.text.show(e)}") }
+            let _ = voice.speak_response(mut p, "dictation typed") catch { e => { let _ = dbg(e); () } }
             continue
         }
         if text == "quit" || text == "exit" {
@@ -640,8 +640,8 @@ priv fn task_command(json: bool, cfg: config.AppConfig, detected: session.Sessio
                         .None => cfg.control.monitor_id.clone(),
                     },
                 }
-                let _ = overlay.Hud.show(hud_opts) catch { _ => () }
-                defer overlay.Hud.hide() catch { _ => () }
+                let _ = overlay.Hud.show(hud_opts) catch { e => { let _ = dbg(e); () } }
+                defer overlay.Hud.hide() catch { e => { let _ = dbg(e); () } }
             },
         }
     }

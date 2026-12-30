@@ -52,7 +52,7 @@ pub struct PlatformContract {
 }
 
 /// Declares the Windows Graphics Capture, Win32 SendInput and UI Automation seam.
-pub fn windows_platform_contract() -> PlatformContract {
+priv fn windows_platform_contract() -> PlatformContract {
     PlatformContract {
         platform: .Windows,
         primary_capture: .WindowsGraphicsCapture,
@@ -64,7 +64,7 @@ pub fn windows_platform_contract() -> PlatformContract {
 
 /// Declares ScreenCaptureKit with a Quartz Display fallback, Quartz events and
 /// the macOS Accessibility seam.
-pub fn macos_platform_contract() -> PlatformContract {
+priv fn macos_platform_contract() -> PlatformContract {
     PlatformContract {
         platform: .MacOs,
         primary_capture: .ScreenCaptureKit,
@@ -116,7 +116,7 @@ pub struct PlatformCapabilities {
 
 /// Converts actual Windows probe results into runtime capabilities without
 /// inferring one facility from another.
-pub fn windows_capabilities(probe: WindowsCapabilityProbe) -> PlatformCapabilities {
+priv fn windows_capabilities(probe: WindowsCapabilityProbe) -> PlatformCapabilities {
     PlatformCapabilities {
         capture: probe.graphics_capture,
         input_injection: probe.send_input,
@@ -129,7 +129,7 @@ pub fn windows_capabilities(probe: WindowsCapabilityProbe) -> PlatformCapabiliti
 /// Converts actual macOS probe results into runtime capabilities.
 ///
 /// Capture exclusion is never inferred from ScreenCaptureKit or Quartz alone.
-pub fn macos_capabilities(probe: MacOsCapabilityProbe) -> PlatformCapabilities {
+priv fn macos_capabilities(probe: MacOsCapabilityProbe) -> PlatformCapabilities {
     PlatformCapabilities {
         capture: probe.screen_capture_kit || probe.quartz_display_capture,
         input_injection: probe.quartz_post_event_access,
@@ -140,7 +140,7 @@ pub fn macos_capabilities(probe: MacOsCapabilityProbe) -> PlatformCapabilities {
 }
 
 /// Returns the all-false runtime capability report used by unavailable layers.
-pub fn unavailable_platform_capabilities() -> PlatformCapabilities {
+priv fn unavailable_platform_capabilities() -> PlatformCapabilities {
     PlatformCapabilities {
         capture: false,
         input_injection: false,
@@ -152,7 +152,7 @@ pub fn unavailable_platform_capabilities() -> PlatformCapabilities {
 
 /// Projects platform-neutral capabilities onto the frozen shared desktop
 /// capability contract. Keyboard confirmation remains unsupported.
-pub fn desktop_capabilities(capabilities: PlatformCapabilities) -> blooddrive.desktop.Capabilities {
+priv fn desktop_capabilities(capabilities: PlatformCapabilities) -> blooddrive.desktop.Capabilities {
     blooddrive.desktop.Capabilities {
         capture: capabilities.capture,
         input_injection: capabilities.input_injection,
@@ -162,19 +162,19 @@ pub fn desktop_capabilities(capabilities: PlatformCapabilities) -> blooddrive.de
 }
 
 /// Returns the shared all-false capability report for an unavailable backend.
-pub fn unavailable_desktop_capabilities() -> blooddrive.desktop.Capabilities {
+priv fn unavailable_desktop_capabilities() -> blooddrive.desktop.Capabilities {
     desktop_capabilities(unavailable_platform_capabilities())
 }
 
 /// Builds an honest unavailable error for a Windows backend operation.
-pub fn windows_unavailable(operation: str) -> blooddrive.desktop.DesktopError {
+priv fn windows_unavailable(operation: str) -> blooddrive.desktop.DesktopError {
     blooddrive.desktop.DesktopError.Unavailable {
         detail: "Windows Graphics Capture/UI Automation native backend is not integrated; $operation is unavailable",
     }
 }
 
 /// Builds an honest unavailable error for a macOS backend operation.
-pub fn macos_unavailable(operation: str) -> blooddrive.desktop.DesktopError {
+priv fn macos_unavailable(operation: str) -> blooddrive.desktop.DesktopError {
     blooddrive.desktop.DesktopError.Unavailable {
         detail: "ScreenCaptureKit/Quartz/Accessibility native backend is not integrated; $operation is unavailable",
     }
@@ -212,7 +212,7 @@ pub struct DisplayGeometry {
 
 /// Validates and constructs display geometry from a shared monitor record and
 /// the native logical-point origin.
-pub fn geometry_for_monitor(monitor: blooddrive.desktop.MonitorInfo, logical_origin: LogicalPoint) -> DisplayGeometry fails { blooddrive.desktop.DesktopError } {
+priv fn geometry_for_monitor(monitor: blooddrive.desktop.MonitorInfo, logical_origin: LogicalPoint) -> DisplayGeometry fails { blooddrive.desktop.DesktopError } {
     if monitor.bounds.width == 0 || monitor.bounds.height == 0 {
         fail blooddrive.desktop.DesktopError.InvalidInput { detail: "display has empty physical bounds" }
     }
@@ -398,7 +398,7 @@ pub layer MacOsSemanticsUnavailable: SemanticAccessibility {
 ///
 /// The result aims at the center of an addressable pixel. `origin` may be
 /// negative. The accepted extent is 1 through 65536 physical pixels.
-pub fn windows_absolute_coordinate(pixel: i32, origin: i32, extent: u32) -> i32 fails { blooddrive.desktop.DesktopError } {
+priv fn windows_absolute_coordinate(pixel: i32, origin: i32, extent: u32) -> i32 fails { blooddrive.desktop.DesktopError } {
     if extent == 0 || extent > 65536 {
         fail blooddrive.desktop.DesktopError.InvalidInput { detail: "SendInput axis extent must be in 1..=65536" }
     }
@@ -447,7 +447,7 @@ priv fn logical_axis_to_pixel(value: f64, logical_origin: f64, pixel_origin: i32
 
 /// Converts a global Quartz/AX logical point to a physical desktop pixel.
 /// Fractional scale is applied only to the display-local offset.
-pub fn logical_to_pixel(point: LogicalPoint, geometry: DisplayGeometry) -> (i32, i32) fails { blooddrive.desktop.DesktopError } {
+priv fn logical_to_pixel(point: LogicalPoint, geometry: DisplayGeometry) -> (i32, i32) fails { blooddrive.desktop.DesktopError } {
     if !geometry_valid(geometry) || !std.f64.is_finite(point.x) || !std.f64.is_finite(point.y) {
         fail invalid_coordinate("logical point or display geometry is invalid")
     }
@@ -458,7 +458,7 @@ pub fn logical_to_pixel(point: LogicalPoint, geometry: DisplayGeometry) -> (i32,
 
 /// Converts a physical desktop pixel to a global Quartz/AX logical point.
 /// Pixels use half-open display bounds, so the right and bottom edges are excluded.
-pub fn pixel_to_logical(x: i32, y: i32, geometry: DisplayGeometry) -> LogicalPoint fails { blooddrive.desktop.DesktopError } {
+priv fn pixel_to_logical(x: i32, y: i32, geometry: DisplayGeometry) -> LogicalPoint fails { blooddrive.desktop.DesktopError } {
     if !geometry_valid(geometry) {
         fail invalid_coordinate("display geometry is invalid")
     }
@@ -475,7 +475,7 @@ pub fn pixel_to_logical(x: i32, y: i32, geometry: DisplayGeometry) -> LogicalPoi
 
 /// Converts a logical Quartz/AX rectangle to physical pixels by mapping both
 /// edges independently. This preserves nonzero origins and fractional scales.
-pub fn logical_rect_to_pixel(rect: LogicalRect, geometry: DisplayGeometry) -> blooddrive.desktop.Rect fails { blooddrive.desktop.DesktopError } {
+priv fn logical_rect_to_pixel(rect: LogicalRect, geometry: DisplayGeometry) -> blooddrive.desktop.Rect fails { blooddrive.desktop.DesktopError } {
     if !geometry_valid(geometry)
         || !std.f64.is_finite(rect.x)
         || !std.f64.is_finite(rect.y)
@@ -508,7 +508,7 @@ pub fn logical_rect_to_pixel(rect: LogicalRect, geometry: DisplayGeometry) -> bl
 
 /// Maps a normalized observation point into global Quartz/AX logical points.
 /// Endpoints denote the logical display's right and bottom boundaries.
-pub fn normalized_to_logical(point: blooddrive.desktop.NormPoint, geometry: DisplayGeometry) -> LogicalPoint fails { blooddrive.desktop.DesktopError } {
+priv fn normalized_to_logical(point: blooddrive.desktop.NormPoint, geometry: DisplayGeometry) -> LogicalPoint fails { blooddrive.desktop.DesktopError } {
     if !geometry_valid(geometry) || !blooddrive.desktop.norm_point_valid(point) {
         fail invalid_coordinate("normalized point or display geometry is invalid")
     }

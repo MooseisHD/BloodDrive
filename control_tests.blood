@@ -679,7 +679,7 @@ pub layer StopOnReplyPointerFake: blooddrive.desktop.Backend needs { std.sys.Fs 
     fn pointer() -> Option<blooddrive.desktop.PointerState> fails { blooddrive.desktop.DesktopError } {
         let n = pointer_calls.fetch_add(1u64, std.sync.Ordering.SeqCst)
         if n == 1 {
-            blooddrive.policy.write_control_command(.Some("/run/control"), blooddrive.policy.ControlCommand.Stop) catch { std.sys.IoError { .. } => () }
+            blooddrive.policy.write_control_command(.Some("/run/control"), blooddrive.policy.ControlCommand.Stop) catch { e => { let _ = dbg(e); () } }
         }
         let r = blooddrive.desktop.default_headless_rect()
         .Some(blooddrive.desktop.PointerState { x: r.x + r.width.to_i32() / 2, y: r.y + r.height.to_i32() / 2, left: false, right: false })
@@ -769,8 +769,8 @@ test "role providers have deterministic no-provider fallbacks" {
     provide { http.Client.Stub(.empty()), std.tasks.Tasks.Deterministic } {
         let bundle = stub_bundle()
         let messages = Vec.new<blooddrive.models.BrainMessage>()
-        let decision = decide_or_fallback(bundle.clone(), messages.clone())?
-        let motor = motor_or_fallback(bundle.clone(), messages.clone())?
+        let decision = decide_or_fallback(bundle, messages)?
+        let motor = motor_or_fallback(bundle, messages)?
         let verification = verify_or_fallback(bundle, messages)
         assert decision.text == "unavailable" && motor.text == "unavailable"
         assert verification_disposition(verification) is .Unavailable
@@ -820,7 +820,7 @@ test "reset retires observations holds and pending prompts" {
         let holds = blooddrive.engine.HoldRegistry.new()
         holds.press_button(blooddrive.desktop.MouseButton.Left)
         let (next_ledger, next_holds, next_stdin) = reset_execution(mut ledger, mut holds, mut ["stale"])?
-        assert blooddrive.engine.ObservationLedger.generation(next_ledger.clone()) == 2
+        assert blooddrive.engine.ObservationLedger.generation(next_ledger) == 2
         assert next_ledger.check(1, std.perf.now_ns()) is .Unknown
         assert next_holds.is_empty()
         assert next_stdin.len() == 0

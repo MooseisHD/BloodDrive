@@ -53,7 +53,7 @@ pub layer RecordingFake: blooddrive.desktop.Backend needs { std.sys.Stdio } {
 
 /// Counts input and capture calls and can fail the next post-action capture.
 /// This is a fake only: it proves retry behavior, not hardware verification.
-@derive(std.Eq, std.Show)
+@derive(Copy, std.Eq, std.Show)
 priv struct RetryState {
     moves: u64,
     captures: u64,
@@ -62,7 +62,7 @@ priv struct RetryState {
     fail_next_button: bool,
 }
 
-@derive(std.Eq, std.Show)
+@derive(Copy, std.Eq, std.Show)
 priv struct RetrySample {
     count: u64,
     should_fail: bool,
@@ -631,7 +631,7 @@ test "task authorization checks the complete drag path in every mode" {
         button: blooddrive.desktop.MouseButton.Left,
     }
     for kind in [blooddrive.control.TaskKind.Run, blooddrive.control.TaskKind.Plan, blooddrive.control.TaskKind.Guide] {
-        assert check_task_action(kind, drag.clone(), rules.clone(), .None, bounds, .Some("DP-1")) is .Some(Refusal.Policy { code: blooddrive.policy.RefusalCode.DragPath, .. })
+        assert check_task_action(kind, drag, rules, .None, bounds, .Some("DP-1")) is .Some(Refusal.Policy { code: blooddrive.policy.RefusalCode.DragPath, .. })
     }
 }
 
@@ -653,7 +653,7 @@ pub layer StopDuringDragFake: blooddrive.desktop.Backend needs { std.sys.Fs, std
         let _ = (x, y)
         let n = moves.fetch_add(1u64, std.sync.Ordering.SeqCst)
         if n == 0 {
-            blooddrive.policy.write_control_command(.Some("/run/control"), blooddrive.policy.ControlCommand.Stop) catch { std.sys.IoError { .. } => () }
+            blooddrive.policy.write_control_command(.Some("/run/control"), blooddrive.policy.ControlCommand.Stop) catch { e => { let _ = dbg(e); () } }
         }
     }
     fn button(button: blooddrive.desktop.MouseButton, pressed: bool) fails { blooddrive.desktop.DesktopError } { let _ = (button, pressed) }
@@ -731,7 +731,7 @@ test "workflow retry skips captured actions and resumes the remainder" {
                 WorkflowAction { action_id: "b", prim: blooddrive.desktop.Primitive.Move { point: blooddrive.desktop.NormPoint { x: 0.4, y: 0.4 } } },
             ],
         }
-        let journal = WorkflowJournal.new(plan.clone())
+        let journal = WorkflowJournal.new(plan)
         let holds = HoldRegistry.new()
         let cancel = std.tasks.CancelSource.new()
         defer std.tasks.CancelSource.close(move cancel)
@@ -742,7 +742,7 @@ test "workflow retry skips captured actions and resumes the remainder" {
         assert second.applied.len() == 1 && second.replayed == 1 && second.completed
         let third = execute_workflow_from(plan, blooddrive.config.default_config(), mut ledger, target, Claim { token: 1, holder: "test" }, mut holds, knobs, 1, "reply", { (p, id) -> () => { let _ = (describe_prim(p), id) } }, ConfirmationSource.LocalUser, cancel, .None, mut journal, false)?
         assert third.applied.len() == 0 && third.replayed == 2 && third.completed
-        let err = std.sys.Stdio.Capture.stderr_text() catch { std.Malformed { .. } => "" }
+        let err = std.sys.Stdio.Capture.stderr_text() catch { e => { let _ = dbg(e); "" } }
         assert err.contains("move:2") && !err.contains("move:3")
     }
 }
@@ -764,14 +764,14 @@ test "workflow coordinate preflight prevents partial execution" {
                 WorkflowAction { action_id: "bad", prim: blooddrive.desktop.Primitive.Move { point: blooddrive.desktop.NormPoint { x: 1.5, y: 0.2 } } },
             ],
         }
-        let journal = WorkflowJournal.new(plan.clone())
+        let journal = WorkflowJournal.new(plan)
         let holds = HoldRegistry.new()
         let cancel = std.tasks.CancelSource.new()
         defer std.tasks.CancelSource.close(move cancel)
         let outcome = execute_workflow_from(plan, blooddrive.config.default_config(), mut ledger, target, Claim { token: 1, holder: "test" }, mut holds, default_knobs(), 1, "reply", { (p, id) -> () => { let _ = (describe_prim(p), id) } }, ConfirmationSource.LocalUser, cancel, .None, mut journal, false)?
         assert outcome.refusal is .Some(Refusal.InvalidAction { .. })
         assert outcome.applied.len() == 0
-        let err = std.sys.Stdio.Capture.stderr_text() catch { std.Malformed { .. } => "" }
+        let err = std.sys.Stdio.Capture.stderr_text() catch { e => { let _ = dbg(e); "" } }
         assert !err.contains("move:")
     }
 }
@@ -790,7 +790,7 @@ test "capture failure retries observation without repeating input" {
             generation: generation,
             actions: [WorkflowAction { action_id: "move", prim: blooddrive.desktop.Primitive.Move { point: blooddrive.desktop.NormPoint { x: 0.5, y: 0.5 } } }],
         }
-        let journal = WorkflowJournal.new(plan.clone())
+        let journal = WorkflowJournal.new(plan)
         let holds = HoldRegistry.new()
         let cancel = std.tasks.CancelSource.new()
         defer std.tasks.CancelSource.close(move cancel)
@@ -799,7 +799,7 @@ test "capture failure retries observation without repeating input" {
         assert first.applied.len() == 1 && first.refusal is .Some(Refusal.Backend { .. })
         let retry = execute_workflow_from(plan, blooddrive.config.default_config(), mut ledger, target, Claim { token: 1, holder: "test" }, mut holds, default_knobs(), 1, "reply", { (p, id) -> () => { let _ = (describe_prim(p), id) } }, ConfirmationSource.LocalUser, cancel, .None, mut journal, false)?
         assert retry.applied.len() == 0 && retry.replayed == 1 && retry.completed
-        let err = std.sys.Stdio.Capture.stderr_text() catch { std.Malformed { .. } => "" }
+        let err = std.sys.Stdio.Capture.stderr_text() catch { e => { let _ = dbg(e); "" } }
         assert err.contains("move:1") && !err.contains("move:2")
         assert err.contains("capture:2")
     }
@@ -819,7 +819,7 @@ test "uncertain dispatch is never executed twice" {
             generation: generation,
             actions: [WorkflowAction { action_id: "click", prim: blooddrive.desktop.Primitive.Click { point: blooddrive.desktop.NormPoint { x: 0.5, y: 0.5 }, button: blooddrive.desktop.MouseButton.Left, count: 1 } }],
         }
-        let journal = WorkflowJournal.new(plan.clone())
+        let journal = WorkflowJournal.new(plan)
         let holds = HoldRegistry.new()
         let cancel = std.tasks.CancelSource.new()
         defer std.tasks.CancelSource.close(move cancel)
@@ -829,7 +829,7 @@ test "uncertain dispatch is never executed twice" {
         let retry = execute_workflow_from(plan, blooddrive.config.default_config(), mut ledger, target, Claim { token: 1, holder: "test" }, mut holds, default_knobs(), 1, "reply", { (p, id) -> () => { let _ = (describe_prim(p), id) } }, ConfirmationSource.LocalUser, cancel, .None, mut journal, false)?
         assert retry.refusal is .Some(Refusal.Backend { .. })
         assert retry.applied.len() == 0
-        let err = std.sys.Stdio.Capture.stderr_text() catch { std.Malformed { .. } => "" }
+        let err = std.sys.Stdio.Capture.stderr_text() catch { e => { let _ = dbg(e); "" } }
         assert err.contains("button:1") && !err.contains("button:2")
     }
 }
@@ -838,7 +838,7 @@ test "observation reset retires generation without reusing ids" {
     let bounds = blooddrive.desktop.default_headless_rect()
     let ledger = ObservationLedger.new()
     let first = ledger.issue_at(1, bounds, 1_000, 10, .None)
-    assert first.id == 1 && ObservationEntry.captured_at_ns(first.clone()) == 10
+    assert first.id == 1 && ObservationEntry.captured_at_ns(first) == 10
     ledger.reset()
     assert ledger.check(1, 11) is .Unknown
     let second = ledger.issue_next_at(bounds, 1_000, 20, .None)

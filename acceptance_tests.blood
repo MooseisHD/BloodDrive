@@ -125,7 +125,7 @@ layer AcceptanceFakeEncoder: blooddrive.session.RecordingEncoder needs { std.sys
             std.sys.IoError { .. } => fail blooddrive.telemetry.TelemetryError.Io { detail: "acceptance encoder cannot read raw frames" },
         }
         if bytes.len() == 0 { fail blooddrive.telemetry.TelemetryError.Bad { detail: "acceptance encoder received no frames" } }
-        std.sys.Fs.write(output_path.clone(), bytes) catch {
+        std.sys.Fs.write(output_path, bytes) catch {
             std.sys.IoError { .. } => fail blooddrive.telemetry.TelemetryError.Io { detail: "acceptance encoder cannot publish output" },
         }
         output_path.clone()
@@ -176,7 +176,7 @@ test "01 PASS config.round-trip-and-preservation" {
     let ok = try {
         provide { std.sys.MemFs() } {
             let cfg = blooddrive.config.default_config()
-            let decoded: blooddrive.config.AppConfig = blooddrive.config.decode_config(toml.parse(blooddrive.config.encode_config(cfg.clone()))?)?
+            let decoded: blooddrive.config.AppConfig = blooddrive.config.decode_config(toml.parse(blooddrive.config.encode_config(cfg))?)?
             assert decoded == cfg && decoded.control.task_kind == "run"
             let source = "# keep this header\nfuture_setting = 'preserve-me'\nblocked_apps = ['code']\n[ui]\nlocale = 'en'\nshare_annotations = true\n"
             std.sys.Fs.make_dir_all("/acceptance")?
@@ -191,7 +191,7 @@ test "01 PASS config.round-trip-and-preservation" {
             assert reloaded.ui.share_annotations == .Some(false)
             true
         }
-    } catch { _ => false }
+    } catch { e => { let _ = dbg(e); false } }
     accept_result(evaluate(1, ok, "default encode/decode and source-preserving save/reload passed"))
 }
 
@@ -225,18 +225,18 @@ test "02 PASS providers.routes-models-vision" {
             }
             let bundle = blooddrive.models.build_models(cfg, .None)?
             for role in ["brain", "decide", "motor", "verify", "speech"] {
-                assert blooddrive.models.role_provider(bundle.clone(), role).name == "fake"
+                assert blooddrive.models.role_provider(bundle, role).name == "fake"
             }
             http.ClientStubCtrl.on_post("/v1/chat/completions", 200, r#"{"choices":[{"message":{"content":"fake reply"}}],"usage":{"prompt_tokens":3,"completion_tokens":2}}"#)
-            let reply = blooddrive.models.brain_chat(bundle.brain.clone(), [blooddrive.models.BrainMessage { role: "user", content: [blooddrive.models.BrainContent.Text { text: "hello" }] }])?
+            let reply = blooddrive.models.brain_chat(bundle.brain, [blooddrive.models.BrainMessage { role: "user", content: [blooddrive.models.BrainContent.Text { text: "hello" }] }])?
             assert reply.text == "fake reply" && reply.prompt_tokens == 3 && reply.completion_tokens == 2
             http.ClientStubCtrl.on_get("/v1/models", 200, r#"{"data":[{"id":"fake-model","meta":{"n_ctx":4096}}]}"#)
-            assert blooddrive.models.list_models(bundle.brain.clone())? == ["fake-model"]
+            assert blooddrive.models.list_models(bundle.brain)? == ["fake-model"]
             assert blooddrive.models.probe_caps(bundle.brain).context_tokens >= 4096
             assert blooddrive.models.resize_max_edge(4000, 2000, 1000) == (1000, 500)
             true
         }
-    } catch { _ => false }
+    } catch { e => { let _ = dbg(e); false } }
     accept_result(evaluate(2, ok, "five role routes, stub chat/discovery and vision resize passed"))
 }
 
@@ -255,7 +255,7 @@ test "03 PASS credentials.memory-round-trip" {
             assert blooddrive.config.load_memory("/acceptance/config")?.len() == 0
             true
         }
-    } catch { _ => false }
+    } catch { e => { let _ = dbg(e); false } }
     accept_result(evaluate(3, ok, "credential resolve/remove and memory save/reload/clear passed"))
 }
 
@@ -282,7 +282,7 @@ test "04 PASS desktop.capture-input-black-frame" {
             assert result.applied.len() == 0 && records.len() == 1 && !records[0].applied
             true
         }
-    } catch { _ => false }
+    } catch { e => { let _ = dbg(e); false } }
     accept_result(evaluate(4, ok, "Fake capture/input succeeded and all-black Run injected nothing"))
 }
 
@@ -292,9 +292,9 @@ test "05 PASS policy.blocked-and-private-apps" {
         let cfg = blooddrive.config.default_config()
         cfg.blocked_apps = ["fake"]
         cfg.private_apps = ["fake"]
-        assert blooddrive.policy.check_app(cfg.clone(), .Some(fake_window("fake"))) is .Refuse
+        assert blooddrive.policy.check_app(cfg, .Some(fake_window("fake"))) is .Refuse
         assert blooddrive.policy.check_app(blooddrive.config.default_config(), .Some(fake_window("other"))) is .Allow
-        assert blooddrive.policy.is_private_app(cfg.clone(), .Some(fake_window("fake")))
+        assert blooddrive.policy.is_private_app(cfg, .Some(fake_window("fake")))
         let bounds = blooddrive.desktop.Rect { x: 0, y: 0, width: 2, height: 1 }
         let frame = blooddrive.desktop.Frame { bounds, pixels: [0x80u8, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80] }
         let masked = blooddrive.policy.apply_capture_policy(cfg, frame, bounds, .None, .Some(fake_window("fake")))
@@ -313,9 +313,9 @@ test "06 PASS policy.blocked-regions" {
         let bounds = blooddrive.desktop.Rect { x: 0, y: 0, width: 100, height: 100 }
         let cfg = blooddrive.config.default_config()
         cfg.blocked_regions = [blooddrive.config.BlockedRegion { display: "*", x: 0, y: 0, width: 50, height: 50 }]
-        assert blooddrive.policy.check_point(cfg.clone(), blooddrive.desktop.NormPoint { x: 0.25, y: 0.25 }, bounds, .None) is .Refuse
-        assert blooddrive.policy.check_point(cfg.clone(), blooddrive.desktop.NormPoint { x: 0.75, y: 0.75 }, bounds, .None) is .Allow
-        let rules = blooddrive.policy.policy_rules_from_config(cfg.clone())
+        assert blooddrive.policy.check_point(cfg, blooddrive.desktop.NormPoint { x: 0.25, y: 0.25 }, bounds, .None) is .Refuse
+        assert blooddrive.policy.check_point(cfg, blooddrive.desktop.NormPoint { x: 0.75, y: 0.75 }, bounds, .None) is .Allow
+        let rules = blooddrive.policy.policy_rules_from_config(cfg)
         assert blooddrive.policy.check_drag_path(rules, blooddrive.desktop.NormPoint { x: 0.75, y: 0.75 }, blooddrive.desktop.NormPoint { x: 0.25, y: 0.25 }, bounds, .None) is .Refuse
         let frame = blooddrive.desktop.Frame { bounds, pixels: Vec.filled<u8>(100 * 100 * 4, 0x80) }
         let masked = blooddrive.policy.apply_capture_policy(cfg, frame, bounds, .None, .None)
@@ -334,7 +334,7 @@ test "07 PASS task.run" {
             assert result.turns == 1 && result.applied.len() == 1 && records[0].applied
             true
         }
-    } catch { _ => false }
+    } catch { e => { let _ = dbg(e); false } }
     accept_result(evaluate(7, ok, "Run applied one canned model action"))
 }
 
@@ -347,7 +347,7 @@ test "08 PASS task.plan" {
             assert result.applied.len() == 0 && records.len() == 1 && records[0].actions.len() == 1 && !records[0].applied
             true
         }
-    } catch { _ => false }
+    } catch { e => { let _ = dbg(e); false } }
     accept_result(evaluate(8, ok, "Plan retained the proposal without desktop input"))
 }
 
@@ -360,7 +360,7 @@ test "09 PASS task.guide" {
             assert result.applied.len() == 0 && records.len() == 1 && records[0].actions.len() == 1 && !records[0].applied
             true
         }
-    } catch { _ => false }
+    } catch { e => { let _ = dbg(e); false } }
     accept_result(evaluate(9, ok, "Guide retained suggestions without desktop input"))
 }
 
@@ -374,7 +374,7 @@ test "10 PASS task.blocked-model-reply" {
             assert records.len() == 1 && records[0].actions.len() == 2 && !records[0].applied
             true
         }
-    } catch { _ => false }
+    } catch { e => { let _ = dbg(e); false } }
     accept_result(evaluate(10, ok, "blocked reply recorded two actions and applied none"))
 }
 
@@ -398,7 +398,7 @@ test "11 PASS confirmation.local-accept-decline" {
             assert declined.applied.len() == 0 && records[0].note.contains("confirmation declined")
             true
         }
-    } catch { _ => false }
+    } catch { e => { let _ = dbg(e); false } }
     accept_result(evaluate(11, ok, "console yes/no, local accept and decline all behaved fail-closed"))
 }
 
@@ -411,7 +411,7 @@ test "12 PASS stop.pointer-takeover" {
             assert result.stopped_by_user && result.stop_reason == "user_pointer"
             true
         }
-    } catch { _ => false }
+    } catch { e => { let _ = dbg(e); false } }
     accept_result(evaluate(12, ok, "moving fake pointer stopped the session as user takeover"))
 }
 
@@ -430,7 +430,7 @@ test "13 PASS stop.control-file-and-cancel-token" {
             assert cancelled.stopped_by_user && cancelled.turns == 0 && cancelled.observations == 0 && records.len() == 0
             true
         }
-    } catch { _ => false }
+    } catch { e => { let _ = dbg(e); false } }
     accept_result(evaluate(13, ok, "control-file stop and pre-cancelled token stopped before capture"))
 }
 
@@ -446,7 +446,7 @@ test "14 PASS stop.release-held-inputs" {
             assert std.sys.Fs.read_text("/acceptance-inputs-released")? == "yes"
             true
         }
-    } catch { _ => false }
+    } catch { e => { let _ = dbg(e); false } }
     accept_result(evaluate(14, ok, "hold registry released all keys/buttons through Backend"))
 }
 
@@ -467,7 +467,7 @@ test "15 PASS recording.start-frame-stop" {
             assert history.len() == 1 && history[0].frames == 1 && history[0].redacted
             true
         }
-    } catch { _ => false }
+    } catch { e => { let _ = dbg(e); false } }
     accept_result(evaluate(15, ok, "one fake RGBA frame was encoded and bounded history was persisted"))
 }
 
@@ -482,7 +482,7 @@ test "16 PASS recording.empty-refusal" {
                 false
             } catch {
                 blooddrive.telemetry.TelemetryError.Bad { .. } => true,
-                _ => false,
+                e => { let _ = dbg(e); false },
             }
             assert refused
             let entries = std.sys.Fs.list("/empty-recordings")?
@@ -490,7 +490,7 @@ test "16 PASS recording.empty-refusal" {
             assert std.sys.Fs.exists("/empty-recordings/.recording.part.rgba")?
             true
         }
-    } catch { _ => false }
+    } catch { e => { let _ = dbg(e); false } }
     accept_result(evaluate(16, ok, "zero-frame stop refused and no MP4 was fabricated"))
 }
 
@@ -500,9 +500,9 @@ test "17 PASS recording.screenshot-exports" {
         let env = acceptance_env("/home/acceptance-exports")?
         provide { std.sys.Env.Fixed(move env), std.sys.MemFs, std.sys.Clock.Fixed, AcceptanceSmallBackend } {
             let cfg = blooddrive.config.default_config()
-            let screen = blooddrive.session.export_screenshot(blooddrive.session.ExportRequest { kind: .Screen, output_dir: .Some("/exports"), area: .None, window_id: .None, redact: true }, cfg.clone())?
+            let screen = blooddrive.session.export_screenshot(blooddrive.session.ExportRequest { kind: .Screen, output_dir: .Some("/exports"), area: .None, window_id: .None, redact: true }, cfg)?
             assert screen.width == 4 && screen.height == 2 && std.sys.Fs.exists(screen.path)?
-            let region_export = blooddrive.session.export_screenshot(blooddrive.session.ExportRequest { kind: .Region, output_dir: .Some("/exports"), area: .Some(blooddrive.desktop.Rect { x: 1, y: 0, width: 2, height: 1 }), window_id: .None, redact: true }, cfg.clone())?
+            let region_export = blooddrive.session.export_screenshot(blooddrive.session.ExportRequest { kind: .Region, output_dir: .Some("/exports"), area: .Some(blooddrive.desktop.Rect { x: 1, y: 0, width: 2, height: 1 }), window_id: .None, redact: true }, cfg)?
             assert region_export.width == 2 && region_export.height == 1 && std.sys.Fs.exists(region_export.path)?
             let window = blooddrive.session.export_screenshot(blooddrive.session.ExportRequest { kind: .Window, output_dir: .Some("/exports"), area: .None, window_id: .Some("small-1"), redact: true }, cfg)?
             assert window.width == 2 && window.height == 2 && std.sys.Fs.exists(window.path)?
@@ -512,7 +512,7 @@ test "17 PASS recording.screenshot-exports" {
             assert blooddrive.session.export_intersection(blooddrive.desktop.Rect { x: 0, y: 0, width: 2, height: 2 }, blooddrive.desktop.Rect { x: 5, y: 5, width: 1, height: 1 }) is .None
             true
         }
-    } catch { _ => false }
+    } catch { e => { let _ = dbg(e); false } }
     accept_result(evaluate(17, ok, "screen/region/window PNG exports and redacted history passed"))
 }
 
@@ -530,7 +530,7 @@ test "18 PASS mcp.catalog-and-config" {
         let doc = std.json.Value.parse(registration)?
         assert doc.is_object() && registration.contains("blooddrive") && registration.contains("/opt/blood drive/blooddrive")
         true
-    } catch { _ => false }
+    } catch { e => { let _ = dbg(e); false } }
     accept_result(evaluate(18, ok, "14-tool catalog and escaped MCP registration passed"))
 }
 
@@ -539,15 +539,15 @@ test "19 PASS mcp.desktop-tools-policy" {
     let ok = try {
         provide { blooddrive.desktop.Fake, std.sys.MemFs } {
             let cfg = blooddrive.config.default_config()
-            let captured = blooddrive.mcp_server.capture_screen(true, cfg.clone())?
+            let captured = blooddrive.mcp_server.capture_screen(true, cfg)?
             assert !mcp.Tool.Result.is_error(captured) && captured.content.len() == 1
             let active = blooddrive.mcp_server.active_window()?
             assert !mcp.Tool.Result.is_error(active)
-            assert !mcp.Tool.Result.is_error(blooddrive.mcp_server.move_cursor(blooddrive.mcp_server.PointArgs { x: 0.25, y: 0.75 }, cfg.clone())?)
-            assert !mcp.Tool.Result.is_error(blooddrive.mcp_server.click_point(blooddrive.mcp_server.ClickArgs { x: 0.5, y: 0.5, button: "left", count: 1 }, cfg.clone())?)
-            assert !mcp.Tool.Result.is_error(blooddrive.mcp_server.type_text("hello", cfg.clone())?)
-            assert !mcp.Tool.Result.is_error(blooddrive.mcp_server.press_chord(blooddrive.mcp_server.PressKeyArgs { keys: .Some(["ctrl", "s"]), chord: .None }, cfg.clone())?)
-            assert !mcp.Tool.Result.is_error(blooddrive.mcp_server.scroll_point(blooddrive.mcp_server.ScrollArgs { x: 0.5, y: 0.5, delta: -2 }, cfg.clone())?)
+            assert !mcp.Tool.Result.is_error(blooddrive.mcp_server.move_cursor(blooddrive.mcp_server.PointArgs { x: 0.25, y: 0.75 }, cfg)?)
+            assert !mcp.Tool.Result.is_error(blooddrive.mcp_server.click_point(blooddrive.mcp_server.ClickArgs { x: 0.5, y: 0.5, button: "left", count: 1 }, cfg)?)
+            assert !mcp.Tool.Result.is_error(blooddrive.mcp_server.type_text("hello", cfg)?)
+            assert !mcp.Tool.Result.is_error(blooddrive.mcp_server.press_chord(blooddrive.mcp_server.PressKeyArgs { keys: .Some(["ctrl", "s"]), chord: .None }, cfg)?)
+            assert !mcp.Tool.Result.is_error(blooddrive.mcp_server.scroll_point(blooddrive.mcp_server.ScrollArgs { x: 0.5, y: 0.5, delta: -2 }, cfg)?)
             let blocked_app = blooddrive.config.AppConfig { blocked_apps: ["fake"], ..cfg.clone() }
             assert mcp.Tool.Result.is_error(blooddrive.mcp_server.type_text("must not type", blocked_app)?)
             let blocked_region = blooddrive.config.AppConfig {
@@ -559,7 +559,7 @@ test "19 PASS mcp.desktop-tools-policy" {
             assert mcp.Tool.Result.is_error(blooddrive.mcp_server.move_cursor(blooddrive.mcp_server.PointArgs { x: 0.5, y: 0.5 }, plan_cfg)?)
             true
         }
-    } catch { _ => false }
+    } catch { e => { let _ = dbg(e); false } }
     accept_result(evaluate(19, ok, "MCP capture/input/window tools passed and policy refused mutations"))
 }
 
@@ -578,7 +578,7 @@ test "20 PASS mcp.stdio-and-session-stop" {
             assert std.sys.Fs.read_text("/home/acceptance-mcp/.local/share/blooddrive/run/control")? == "stop"
             true
         }
-    } catch { _ => false }
+    } catch { e => { let _ = dbg(e); false } }
     accept_result(evaluate(20, ok, "stdio initialize/tools-list/tools-call and session stop passed"))
 }
 
@@ -591,6 +591,9 @@ test "21 PASS daemon.in-process-ipc-memory-record" {
             let decoded: blooddrive.daemon.IpcRequest = std.json.decode(std.json.encode(request.clone()))?
             assert decoded == request
             let envelope = blooddrive.daemon.IpcEnvelope { version: 1, token: "never-print-this", client_id: "acceptance-client", request: request.clone() }
+            let envelope_text = std.json.encode(envelope)
+            let decoded_envelope: blooddrive.daemon.IpcEnvelope = std.json.decode(envelope_text)?
+            assert decoded_envelope.version == 1 && decoded_envelope.token == "never-print-this" && decoded_envelope.client_id == "acceptance-client"
             let reply = blooddrive.daemon.IpcReply { version: 1, client_id: "acceptance-client", connection_id: 1, peer_pid: .Some(42), peer_uid: 1000, peer_gid: 1000, response: blooddrive.daemon.IpcResponse.Ok { detail: "paused" } }
             let reply_text = std.json.encode(reply)
             assert !reply_text.contains("never-print-this")
@@ -622,7 +625,7 @@ test "21 PASS daemon.in-process-ipc-memory-record" {
             assert std.sys.Fs.read_text("/home/acceptance-daemon/.local/share/blooddrive/run/control")? == "reset"
             true
         }
-    } catch { _ => false }
+    } catch { e => { let _ = dbg(e); false } }
     accept_result(evaluate(21, ok, "IPC envelopes and lifecycle/memory/record requests passed; unavailable encoder stayed an error"))
 }
 
@@ -636,19 +639,19 @@ test "22 PASS daemon.logs-status-command" {
             let initial = blooddrive.daemon.daemon_status()
             if initial is .Status { daemon } { assert daemon == "not running" } else { assert false }
             let run = "/home/acceptance-daemon-status/.local/share/blooddrive/run"
-            std.sys.Fs.make_dir_all(run.clone())?
+            std.sys.Fs.make_dir_all(run)?
             std.sys.write_text("$run/daemon.json", std.json.encode(blooddrive.daemon.DaemonProcess { pid: 999999999, started_ns: 1, state: "running" }))?
             let dead = blooddrive.daemon.daemon_status()
             if dead is .Status { daemon } { assert daemon.contains("dead") } else { assert false }
             let logs = "/home/acceptance-daemon-status/.local/share/blooddrive/logs"
-            std.sys.Fs.make_dir_all(logs.clone())?
+            std.sys.Fs.make_dir_all(logs)?
             std.sys.write_text("$logs/daemon.log", "one\ntwo\nthree\n")?
             let tail = blooddrive.daemon.daemon_logs(2)
             assert tail == ["two", "three"]
             assert blooddrive.daemon.daemon_logs(10) == ["one", "two", "three"]
             true
         }
-    } catch { _ => false }
+    } catch { e => { let _ = dbg(e); false } }
     accept_result(evaluate(22, ok, "daemon argv, dead-marker status and log tails passed without claiming process lifecycle"))
 }
 
@@ -666,7 +669,7 @@ test "23 PASS voice.local-stt" {
             assert transcript.text == "click save" && transcript.final && transcript.language == .Some("en")
             true
         }
-    } catch { _ => false }
+    } catch { e => { let _ = dbg(e); false } }
     accept_result(evaluate(23, ok, "fake microphone PCM transcribed through the local STT contract"))
 }
 
@@ -684,14 +687,14 @@ test "24 PASS voice.local-tts" {
             assert outputs.len() == 1 && outputs[0].id == "fake-speaker"
             true
         }
-    } catch { _ => false }
+    } catch { e => { let _ = dbg(e); false } }
     accept_result(evaluate(24, ok, "local TTS synthesized PCM and played it through fake audio"))
 }
 
 // 25 — wake/VAD, PTT dictation, spoken stop and half-duplex cancellation.
 test "25 PASS voice.wake-vad-ptt-stop" {
     let wake = blooddrive.audio.WakeSettings { enabled: true, words: ["hey"], early_asr_ms: 250, min_silence_ms: 600, min_speech_ms: 100 }
-    assert blooddrive.audio.detect_wake("Hey, stop", wake.clone()) == .Some("hey")
+    assert blooddrive.audio.detect_wake("Hey, stop", wake) == .Some("hey")
     assert blooddrive.voice.strip_wake_word("hey stop", "hey").contains("stop")
     let speech = blooddrive.audio.AudioFrame { samples: Vec.filled<f64>(320, 0.2), sample_rate: 16000 }
     let silence = blooddrive.audio.AudioFrame { samples: Vec.filled<f64>(320, 0.0), sample_rate: 16000 }
@@ -723,7 +726,7 @@ test "25 PASS voice.wake-vad-ptt-stop" {
                 false
             } catch {
                 blooddrive.voice.VoiceError.Cancelled => true,
-                _ => false,
+                e => { let _ = dbg(e); false },
             }
             assert cancelled
             true
@@ -732,7 +735,7 @@ test "25 PASS voice.wake-vad-ptt-stop" {
             assert !blooddrive.voice.poll_emergency_stop(1)?
             true
         }
-    } catch { _ => false }
+    } catch { e => { let _ = dbg(e); false } }
     accept_result(evaluate(25, ok, "wake/VAD/PTT/spoken stop, ambient rejection and cancellation passed"))
 }
 
@@ -746,16 +749,16 @@ test "26 PASS hosts.connect-disconnect" {
             let registered = blooddrive.connect.connect(blooddrive.connect.HostKind.Cursor, "/opt/blood drive/blooddrive", .None)?
             assert registered is .Registered
             let text = std.sys.Fs.read_text("/home/acceptance-host/.cursor/mcp.json")?
-            let _doc = std.json.Value.parse(text.clone())?
+            let _doc = std.json.Value.parse(text)?
             assert text.contains("dark") && text.contains("existing") && text.contains("blooddrive") && text.contains("/opt/blood drive/blooddrive")
             let removed = blooddrive.connect.disconnect(blooddrive.connect.HostKind.Cursor, .None)?
             assert removed is .Removed
             let after = std.sys.Fs.read_text("/home/acceptance-host/.cursor/mcp.json")?
-            let _doc2 = std.json.Value.parse(after.clone())?
+            let _doc2 = std.json.Value.parse(after)?
             assert after.contains("dark") && after.contains("existing") && !after.contains("blooddrive")
             true
         }
-    } catch { _ => false }
+    } catch { e => { let _ = dbg(e); false } }
     accept_result(evaluate(26, ok, "host JSON registration/removal preserved unrelated settings"))
 }
 
@@ -767,7 +770,7 @@ test "27 PASS agents.foreground-supervision-handoff" {
         provide { AcceptanceAgentRunner, std.sys.Env.Fixed(move env) } {
             let cancel = std.tasks.CancelSource.new()
             defer std.tasks.CancelSource.close(move cancel)
-            let request = blooddrive.host.agent_request(profile.clone(), "inspect the desktop", "/workspace")
+            let request = blooddrive.host.agent_request(profile, "inspect the desktop", "/workspace")
             let reply = blooddrive.host.run_foreground_agent(request, cancel)?
             assert reply.text.contains("fake agent reply")
             let cancelled = std.tasks.CancelSource.new()
@@ -778,7 +781,7 @@ test "27 PASS agents.foreground-supervision-handoff" {
                 false
             } catch {
                 blooddrive.host.AgentError.Cancelled => true,
-                _ => false,
+                e => { let _ = dbg(e); false },
             }
             assert refused
         }
@@ -788,7 +791,7 @@ test "27 PASS agents.foreground-supervision-handoff" {
         let parsed = blooddrive.host.parse_text_agent_reply("plain agent reply")?
         assert parsed.text == "plain agent reply"
         true
-    } catch { _ => false }
+    } catch { e => { let _ = dbg(e); false } }
     accept_result(evaluate(27, ok, "fake agent reply, cancellation and context handoff passed"))
 }
 
@@ -797,12 +800,12 @@ test "28 PASS telemetry.events-memory-ui" {
     let ok = try {
         provide { std.sys.MemFs } {
             let journal = blooddrive.session.EventJournal.at("/acceptance-events", "session-1", "instance-1")
-            blooddrive.session.append_session_event(journal.clone(), .TurnOpened { turn: 1, origin: "acceptance" })?
-            blooddrive.session.append_session_event(journal.clone(), .ActionProposed { step: 1, action: .Move, applied: true })?
-            blooddrive.session.append_session_event(journal.clone(), .TurnClosed { turn: 1, outcome: .Completed })?
-            let events = blooddrive.session.read_session_events(journal.clone())?
+            blooddrive.session.append_session_event(journal, .TurnOpened { turn: 1, origin: "acceptance" })?
+            blooddrive.session.append_session_event(journal, .ActionProposed { step: 1, action: .Move, applied: true })?
+            blooddrive.session.append_session_event(journal, .TurnClosed { turn: 1, outcome: .Completed })?
+            let events = blooddrive.session.read_session_events(journal)?
             assert events.len() == 3 && events[0].stamp.sequence == 1 && events[2].stamp.sequence == 3
-            assert blooddrive.session.read_session_events_after(journal.clone(), 1)?.len() == 2
+            assert blooddrive.session.read_session_events_after(journal, 1)?.len() == 2
             assert blooddrive.session.next_event_cursor(events, 0) == 3
             let encoded = std.json.encode(events[0].clone())
             let decoded: blooddrive.session.SessionEvent = std.json.decode(encoded)?
@@ -811,24 +814,24 @@ test "28 PASS telemetry.events-memory-ui" {
         let env = acceptance_env("/home/acceptance-telemetry")?
         provide { std.sys.Env.Fixed(move env), std.sys.MemFs, std.sys.Clock.Fixed } {
             let ledger = blooddrive.telemetry.JsonlLedger { base_dir: "/acceptance-telemetry" }
-            blooddrive.telemetry.record_memory(ledger.clone(), .Some("work"), "remember alice@example.com api_key=abc123", 10, 200)?
-            let memory = blooddrive.telemetry.memory_records(ledger.clone(), .Some("work"), 10)?
+            blooddrive.telemetry.record_memory(ledger, .Some("work"), "remember alice@example.com api_key=abc123", 10, 200)?
+            let memory = blooddrive.telemetry.memory_records(ledger, .Some("work"), 10)?
             assert memory.len() == 1 && !memory[0].text.contains("alice@example.com") && !memory[0].text.contains("abc123")
-            let forgotten = blooddrive.telemetry.forget_memory(ledger.clone(), 0)?
+            let forgotten = blooddrive.telemetry.forget_memory(ledger, 0)?
             assert forgotten
-            assert blooddrive.telemetry.memory_records(ledger.clone(), .None, 10)?.len() == 0
+            assert blooddrive.telemetry.memory_records(ledger, .None, 10)?.len() == 0
             let usage = blooddrive.telemetry.UsageEvent { ts: blooddrive.telemetry.now_rfc3339(), role: "brain", provider: "fake", model: "fake-model", prompt_tokens: 7, completion_tokens: 3, cost_usd: 0.0 }
-            blooddrive.telemetry.record_usage(ledger.clone(), usage)?
-            let summary = blooddrive.telemetry.usage_summary(ledger.clone(), 1)?
+            blooddrive.telemetry.record_usage(ledger, usage)?
+            let summary = blooddrive.telemetry.usage_summary(ledger, 1)?
             assert summary.events == 1 && summary.total_prompt_tokens == 7 && summary.total_completion_tokens == 3
-            blooddrive.telemetry.record_history(ledger.clone(), blooddrive.telemetry.HistoryRecord { ts: blooddrive.telemetry.now_rfc3339(), task: "acceptance", status: "completed", turns: 1 })?
+            blooddrive.telemetry.record_history(ledger, blooddrive.telemetry.HistoryRecord { ts: blooddrive.telemetry.now_rfc3339(), task: "acceptance", status: "completed", turns: 1 })?
             assert blooddrive.telemetry.history_records(ledger, 1)?.len() == 1
         }
 
         let actions: Vec<blooddrive.desktop.Primitive> = [blooddrive.desktop.Primitive.Move { point: blooddrive.desktop.NormPoint { x: 0.5, y: 0.5 } }]
         let preview = blooddrive.overlay.plan_preview_from_actions(actions)
         assert preview.steps.len() == 1 && preview.highlights.len() == 1
-        let annotations = blooddrive.overlay.annotation_layer_for_preview(preview.clone(), blooddrive.desktop.default_headless_rect())
+        let annotations = blooddrive.overlay.annotation_layer_for_preview(preview, blooddrive.desktop.default_headless_rect())
         assert annotations.annotations.len() == 1
         let recorder = blooddrive.overlay.HudRecorder.new()
         let recorder = blooddrive.overlay.HudRecorder.show(recorder, blooddrive.overlay.default_hud_options())
@@ -843,8 +846,8 @@ test "28 PASS telemetry.events-memory-ui" {
 
         let console = blooddrive.tui.ConsoleSession.new(.Session)
         let console = blooddrive.tui.ConsoleSession.handle(console, "memory acceptance note")
-        assert !blooddrive.tui.ConsoleSession.should_quit(console.clone())
-        assert blooddrive.tui.ConsoleSession.render(console.clone(), 80, 24).len() == 24
+        assert !blooddrive.tui.ConsoleSession.should_quit(console)
+        assert blooddrive.tui.ConsoleSession.render(console, 80, 24).len() == 24
         let quit = blooddrive.tui.ConsoleSession.handle(console, "q")
         assert blooddrive.tui.ConsoleSession.should_quit(quit)
         let first = blooddrive.tui.ConsoleSession.first_run(.En)
@@ -862,7 +865,7 @@ test "28 PASS telemetry.events-memory-ui" {
             assert blooddrive.i18n.ascii_text(blooddrive.i18n.MsgKey.StatusReady, locale).trim().len() > 0
         }
         true
-    } catch { _ => false }
+    } catch { e => { let _ = dbg(e); false } }
     accept_result(evaluate(28, ok, "events/telemetry/memory/HUD/TUI/i18n scripted workflows passed"))
 }
 
@@ -880,7 +883,7 @@ test "30 FAIL platform.windows-macos" {
             false
         } catch {
             blooddrive.desktop.DesktopError.Unavailable { .. } => true,
-            _ => false,
+            e => { let _ = dbg(e); false },
         }
         assert unavailable
     }
@@ -890,7 +893,7 @@ test "30 FAIL platform.windows-macos" {
             false
         } catch {
             blooddrive.desktop.DesktopError.Unavailable { .. } => true,
-            _ => false,
+            e => { let _ = dbg(e); false },
         }
         assert unavailable
     }
