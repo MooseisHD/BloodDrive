@@ -20,7 +20,7 @@ hardware verification, and hardware verification is not production readiness.
 
 ## Verification evidence ledger
 
-The current integrated run for commit `507077c` reports:
+The current integrated run for commit `617e1a7` reports:
 
 - `blood check --all-errors` passed;
 - uncached `blood test` passed **524/524** project tests;
@@ -39,6 +39,10 @@ installer, and unit-file checks in `HANDOFF.md`.
 
 Additional named integration/hardware evidence from the verification log:
 
+- at `56c46f1` / `617e1a7`, Stop exits the HUD and service without a shutdown crash. Persistent
+  ALSA playback removes per-chunk gaps, and voice turns retain conversation history with a longer
+  idle window. Live speech was transcribed and multiple desktop turns completed before a clean stop.
+  Explicit DP-4 targeting fixed Steam profile input; 524/524 tests and lint remain green.
 - at `519785c`, the native pill/panel provides real expand, microphone, pause/resume, stop, tab,
   prompt, approval, and drag intents. The 500x90 pill and 780x960 panel were captured on GNOME;
   dragging persisted `(100,1400)` on DP-5 across restart. XRandR placement now honors actual X11

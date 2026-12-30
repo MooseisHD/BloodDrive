@@ -8,7 +8,7 @@ BloodDrive is an **in-progress** port of [lymvista/DeskDive](https://github.com/
 `hardware verified` require the named evidence; `production ready` requires all acceptance gates.
 No subsystem is currently production ready.
 
-The current integrated run for commit `507077c` passed `blood check --all-errors`, passed **524/524**
+The current integrated run for commit `617e1a7` passed `blood check --all-errors`, passed **524/524**
 uncached project tests, and completed a release build. Targeted acceptance/platform tests passed
 **52/52 harness cases**, including expected explicit failures and hardware-pending results. `blood
 lint` passes with **0 findings** under the documented allowances in `blood-lint.json` (`sleep_in_test`,
@@ -17,7 +17,7 @@ successfully in three consecutive cycles; real MCP full-desktop and per-monitor 
 The earlier `7dd0be3` run (383/383) is historical evidence
 only. Packaging shell and installer checks are recorded in [HANDOFF.md](HANDOFF.md).
 
-## Native controller milestone — `519785c` / `507077c`
+## Native controller milestone — `519785c` / `507077c` / `56c46f1` / `617e1a7`
 
 - Real interactive pill and 11-tab panel are implemented in X11/XWayland with Xft bold text and an
   Xlib fallback. Buttons emit intents to the shared execution/control plane; no control is a mock.
@@ -30,6 +30,8 @@ only. Packaging shell and installer checks are recorded in [HANDOFF.md](HANDOFF.
   tests pass, provider renames preserve routes, and bound providers cannot be removed.
 - Daemon IPC v2 adds typed desktop operations and prompt-scoped local approval. Native confirmation
   fails closed on stale answers, Stop, Pause, timeout, and missing runtime state.
+- Stop exits the HUD and service cleanly; persistent ALSA playback and retained conversation history
+  support multi-turn voice interaction. Explicit DP-4 targeting fixed Steam profile input.
 - Verification: **524/524** uncached tests, **0** lint findings, clean compiler/native checks,
   release build, installer checks, and **52/52** acceptance/platform harness cases with the documented
   two failures and five hardware-pending entries. Real panel Plan execution completed with

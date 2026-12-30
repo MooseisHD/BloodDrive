@@ -14,11 +14,13 @@ with small C shims for the native desktop APIs.
 
 ## Current verification snapshot
 
-The current integrated run for commit `507077c` passed `blood check --all-errors`, passed
+The current integrated run for commit `617e1a7` passed `blood check --all-errors`, passed
 **524/524** uncached project tests, completed a release build, and reported **0 lint findings**.
 The acceptance/platform harness remains **52/52** with its documented two explicit failures and
 five hardware-pending entries. Native pill/panel controls, persistent dragging, focus restoration,
-Basalt discovery/setup, and a real panel Plan task were also verified on GNOME. These results do
+Basalt discovery/setup, and a real panel Plan task were also verified on GNOME. Emergency Stop now
+exits the HUD and service cleanly, and persistent ALSA playback plus retained conversation history
+support multi-turn voice interaction. These results do
 not make the remaining hardware or reliability workflows production ready. See
 [HANDOFF.md](HANDOFF.md) for the current evidence and blockers.
 

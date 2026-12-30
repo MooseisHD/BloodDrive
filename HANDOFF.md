@@ -1,6 +1,6 @@
 # BloodDrive handoff: current state and next work
 
-Current integration handoff: 2026-12-30, code milestone `507077c` (committed locally; not pushed); this documentation handoff is committed separately.
+Current integration handoff: 2026-12-30, code milestones `56c46f1` and `617e1a7` (committed locally; not pushed); this documentation handoff is committed separately.
 
 **BloodDrive is not production ready.** The current workspace passes `blood check --all-errors`,
 **524/524** uncached tests, a release build, and `blood lint` with **0 findings** under the
@@ -56,6 +56,21 @@ hardware workflows are not verified.
   three-monitor capture optimization, resident task/voice executors, sustained stress/soak tests,
   and Windows/macOS backends. BloodDrive remains a PC-control function for OpenCode/Basalt/Claude
   Code; it does not stop or replace the running Basalt inference server.
+
+## Stop, voice, and conversation — commits `56c46f1` / `617e1a7`
+
+- Emergency Stop now exits the floating HUD and stops `blooddrive.service`; the service reports
+  **inactive** and shutdown no longer segfaults. Xft cleanup was corrected and simplified for process
+  exit. Basalt inference remains running.
+- Playback now keeps one `aplay` process open across the response instead of spawning one per 20 ms
+  chunk. Simple backends retain the cancellable chunk path, while ALSA uses persistent playback.
+- Voice turns retain up to eight conversation exchanges and remain open through normal inference and
+  playback pauses. A live loop transcribed “Hi blood drive, can you open steam for me?” and continued
+  through multiple model/desktop turns before a clean stop.
+- Explicit `control.monitor_id = "DP-4"` fixed foreground-display targeting. BloodDrive’s MCP move and
+  click reached the Steam profile control on DP-4; the profile URL was also opened through the
+  allowlisted `xdg-open` action.
+- Final uncached tests remain **524/524 PASS**, lint **0 findings**, and the release build passes.
 
 ## CHUNK 26 packaging delivered (historical `7dd0be3` review)
 

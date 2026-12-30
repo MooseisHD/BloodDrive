@@ -43,6 +43,10 @@ Updated 2026-12-30 by the integration lead. Status levels: 0 missing, 1 designed
 
 ## Verification log
 
+- `56c46f1`: Emergency Stop now exits the HUD and stops the user service cleanly; Xft shutdown no
+  longer segfaults. `617e1a7`: persistent ALSA playback removes per-chunk process gaps, and voice
+  turns retain conversation history with a longer idle window. Live transcription and multi-turn
+  desktop conversation passed; full uncached tests **524/524 PASS**, lint **0 findings**.
 - `507077c`: increased the expanded panel to 780x960 and added a smaller bold tab font plus a
   shortened prompt hint. All tab labels and the full prompt instruction are readable in the installed
   panel. Full uncached tests **524/524 PASS**, lint **0 findings**, native event tests and release
