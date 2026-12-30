@@ -960,3 +960,267 @@ test "a frame whose pixels do not match its bounds fails BadResponse" {
     }
     assert err2 == "frame pixel count does not match its bounds"
 }
+
+// --- CHUNK 09-11 regression tests ---
+
+/// A provider with no fallback chain and no protocol override.
+priv fn test_adapter_provider(kind: str, endpoint: str, model: str) -> ResolvedProvider {
+    ResolvedProvider {
+        name: "adapter",
+        kind: kind.clone(),
+        endpoint: .Some(endpoint.clone()),
+        model: model.clone(),
+        api_key: .None,
+        thinking: false,
+        timeout_secs: .None,
+        vision_max_edge: .None,
+    }
+}
+
+/// A four-by-two RGBA fixture used to prove request-time resizing.
+priv fn test_vision_frame() -> blooddrive.desktop.Frame {
+    blooddrive.desktop.Frame {
+        bounds: blooddrive.desktop.Rect { x: 0, y: 0, width: 4, height: 2 },
+        pixels: [
+            0xffu8, 0x00, 0x00, 0xff, 0x00, 0xff, 0x00, 0xff, 0x00, 0x00, 0xff, 0xff, 0xff, 0xff, 0x00, 0xff,
+            0xffu8, 0x00, 0x00, 0xff, 0x00, 0xff, 0x00, 0xff, 0x00, 0x00, 0xff, 0xff, 0xff, 0xff, 0x00, 0xff,
+        ],
+    }
+}
+
+test "outgoing brain request applies vision_max_edge and preserves coordinate mapping" {
+    provide { http.Client.Stub(.empty()), std.tasks.Tasks.Deterministic } {
+        http.ClientStubCtrl.on_post("/v1/chat/completions", 200, "{\"choices\":[{\"message\":{\"content\":\"ok\"}}]}")
+        let p = test_basalt_provider()
+        p.vision_max_edge = .Some(2)
+        let png = frame_to_png_bytes(test_vision_frame())?
+        let msgs: Vec<BrainMessage> = [BrainMessage { role: "user", content: [BrainContent.Text { text: "look" }, BrainContent.ImagePng { bytes: png }] }]
+        let _reply = brain_chat(p, msgs)?
+        let reqs = http.ClientStubCtrl.requests()
+        assert reqs.len() == 1
+        let body_text = match reqs[0].body {
+            http.ClientBody.Json { data: d } => d,
+            _ => "",
+        }
+        let wire = std.json.decode<WireRequest>(body_text)?
+        let image_part = wire.messages[0].content[1]
+        let .Some(image_url) = image_part.image_url else { assert false; return }
+        let prefix = "data:image/png;base64,"
+        assert image_url.url.starts_with(prefix)
+        let encoded = image_url.url[prefix.len()..].clone()
+        let decoded = std.enc.base64_decode_vec(std.bytes.of_str(encoded), .Standard)?
+        let resized = image.decode(decoded, image.Caps.default())?
+        assert resized.w == 2 && resized.h == 1
+
+        let source = blooddrive.desktop.Rect { x: -1920, y: 100, width: 1920, height: 1080 }
+        let point = blooddrive.desktop.NormPoint { x: 0.5, y: 0.25 }
+        let (ix, iy) = vision_image_point(point, source, 1280)?
+        assert ix == 640 && iy == 180
+        let (dx, dy) = vision_desktop_point(point, source, 1280)?
+        assert dx == -960 && dy == 370
+    }
+}
+
+test "Responses adapter sends instructions and decodes output and cached usage" {
+    provide { http.Client.Stub(.empty()), std.tasks.Tasks.Deterministic } {
+        http.ClientStubCtrl.on_post("/v1/responses", 200, "{\"output_text\":\"hello\",\"output\":[{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"hello\"}]}],\"usage\":{\"input_tokens\":100,\"output_tokens\":20,\"input_tokens_details\":{\"cached_tokens\":10}},\"model\":\"responses-model\",\"status\":\"completed\"}")
+        let p = test_adapter_provider("openai-responses", "https://api.example.com/v1/responses", "gpt-4o")
+        let msgs: Vec<BrainMessage> = [
+            BrainMessage { role: "system", content: [BrainContent.Text { text: "be precise" }] },
+            BrainMessage { role: "user", content: [BrainContent.Text { text: "hello" }] },
+        ]
+        let reply = brain_chat(p, msgs)?
+        assert reply.text == "hello"
+        assert reply.model == "responses-model"
+        assert reply.prompt_tokens == 100 && reply.completion_tokens == 20
+        assert reply.cached_prompt_tokens == 10
+        assert reply.cost_known && reply.cost_usd > 0.0004 && reply.cost_usd < 0.0005
+        let reqs = http.ClientStubCtrl.requests()
+        let body_text = match reqs[0].body {
+            http.ClientBody.Json { data: d } => d,
+            _ => "",
+        }
+        let wire = std.json.decode<WireResponsesRequest>(body_text)?
+        assert wire.instructions == .Some("be precise")
+        assert wire.input[0].content[0].type == "input_text"
+        assert wire.store == false && wire.stream == false
+        assert reqs[0].url == "https://api.example.com/v1/responses"
+    }
+}
+
+test "Anthropic adapter sends messages API shape and usage" {
+    provide { http.Client.Stub(.empty()), std.tasks.Tasks.Deterministic } {
+        http.ClientStubCtrl.on_post("/v1/messages", 200, "{\"content\":[{\"type\":\"text\",\"text\":\"verified\"}],\"model\":\"claude-test\",\"usage\":{\"input_tokens\":8,\"output_tokens\":3,\"cache_read_input_tokens\":2,\"cache_creation_input_tokens\":1},\"stop_reason\":\"end_turn\"}")
+        let p = test_adapter_provider("anthropic", "https://api.example.com/v1/messages", "claude-test")
+        p.api_key = .Some("sk-anthropic")
+        let msgs: Vec<BrainMessage> = [BrainMessage { role: "user", content: [BrainContent.Text { text: "check" }] }]
+        let reply = brain_chat(p, msgs)?
+        assert reply.text == "verified"
+        assert reply.prompt_tokens == 11 && reply.completion_tokens == 3
+        assert reply.cached_prompt_tokens == 2
+        let reqs = http.ClientStubCtrl.requests()
+        assert reqs[0].headers.get("x-api-key") == .Some("sk-anthropic")
+        assert reqs[0].headers.get("anthropic-version") == .Some("2023-06-01")
+        let body_text = match reqs[0].body {
+            http.ClientBody.Json { data: d } => d,
+            _ => "",
+        }
+        let wire = std.json.decode<WireAnthropicRequest>(body_text)?
+        assert wire.max_tokens == 4096 && wire.stream == false
+        assert wire.messages[0].content[0].type == "text"
+    }
+}
+
+test "provider failover tries the backup after transient primary failures" {
+    provide { http.Client.Stub(.empty()), std.tasks.Tasks.Deterministic } {
+        http.ClientStubCtrl.on_post("/primary/chat", 503, "busy")
+        http.ClientStubCtrl.on_post("/backup/chat", 200, "{\"choices\":[{\"message\":{\"content\":\"backup ok\"}}]}")
+        let primary = test_adapter_provider("openai-compatible", "https://primary.example/primary/chat", "primary-model")
+        let backup = test_adapter_provider("openai-compatible", "https://backup.example/backup/chat", "backup-model")
+        let msgs: Vec<BrainMessage> = [BrainMessage { role: "user", content: [BrainContent.Text { text: "hi" }] }]
+        let reply = brain_chat_failover([primary, backup], msgs)?
+        assert reply.text == "backup ok"
+        assert reply.model == "backup-model"
+        assert http.ClientStubCtrl.request_count() == 4
+    }
+}
+
+test "brain decide motor and verify roles dispatch to their own routes" {
+    provide { http.Client.Stub(.empty()), std.tasks.Tasks.Deterministic } {
+        http.ClientStubCtrl.on_post("/brain", 200, "{\"choices\":[{\"message\":{\"content\":\"brain\"}}]}")
+        http.ClientStubCtrl.on_post("/decide", 200, "{\"choices\":[{\"message\":{\"content\":\"decide\"}}]}")
+        http.ClientStubCtrl.on_post("/motor", 200, "{\"choices\":[{\"message\":{\"content\":\"motor\"}}]}")
+        let bundle = ModelBundle {
+            brain: test_adapter_provider("openai-compatible", "https://brain.example/brain", "brain-model"),
+            decide: test_adapter_provider("openai-compatible", "https://decide.example/decide", "decide-model"),
+            motor: test_adapter_provider("openai-compatible", "https://motor.example/motor", "motor-model"),
+            verify: test_adapter_provider("openai-compatible", "https://verify.example/verify", "verify-model"),
+            speech: test_adapter_provider("openai-compatible", "https://speech.example/speech", "speech-model"),
+        }
+        let msgs: Vec<BrainMessage> = [BrainMessage { role: "user", content: [BrainContent.Text { text: "act" }] }]
+        let brain = role_chat(bundle.clone(), "brain", msgs.clone())?
+        let decided = decide_chat(bundle.clone(), msgs.clone())?
+        let motored = motor_chat(bundle.clone(), msgs.clone())?
+        http.ClientStubCtrl.on_post("/verify", 200, "{\"choices\":[{\"message\":{\"content\":\"verify\"}}]}")
+        let verified = verify_chat(bundle, msgs)?
+        assert brain.text == "brain" && decided.text == "decide" && motored.text == "motor" && verified.text == "verify"
+        let reqs = http.ClientStubCtrl.requests()
+        assert reqs.len() == 4
+        assert reqs[0].url.contains("/brain") && reqs[1].url.contains("/decide")
+        assert reqs[2].url.contains("/motor") && reqs[3].url.contains("/verify")
+    }
+}
+
+test "usage meter tracks priced and unpriced replies" {
+    let p = test_adapter_provider("openai-compatible", "https://api.example.com/v1/chat/completions", "gpt-4o")
+    let cost = estimate_cost_usd(p, 100, 10, 20) ?? 0.0
+    assert cost > 0.0004 && cost < 0.0005
+    let reply = BrainReply {
+        text: "ok",
+        model: "gpt-4o",
+        prompt_tokens: 100,
+        completion_tokens: 20,
+        cached_prompt_tokens: 10,
+        cost_usd: cost,
+        cost_known: true,
+    }
+    let initial = model_usage_new()
+    let usage = record_reply(mut initial, p, reply)
+    assert usage.requests == 1 && usage.prompt_tokens == 100
+    assert usage.completion_tokens == 20 && usage.cached_prompt_tokens == 10
+    assert usage.cost_usd == cost && usage.unpriced_requests == 0
+    let unknown = test_adapter_provider("openai-compatible", "https://unknown.example/v1/chat/completions", "unknown-model")
+    assert estimate_cost_usd(unknown, 1, 0, 1) is .None
+}
+
+test "realtime adapter normalizes route and round-trips events" {
+    let p = test_adapter_provider("openai-realtime", "wss://api.openai.com/v1", "gpt-realtime")
+    assert realtime_route(p)? == "wss://api.openai.com/v1/realtime?model=gpt-realtime"
+    let msgs: Vec<BrainMessage> = [
+        BrainMessage { role: "system", content: [BrainContent.Text { text: "speak" }] },
+        BrainMessage { role: "user", content: [BrainContent.Text { text: "hello" }] },
+    ]
+    let events = realtime_encode_events(p, msgs)?
+    assert events.len() == 3
+    assert events[0].contains("session.update") && events[1].contains("conversation.item.create")
+    assert events[2].contains("response.create") && events[1].contains("input_text")
+    let text = realtime_decode_event("{\"type\":\"response.output_text.delta\",\"delta\":\"hello\"}")?
+    assert text is .Text { text: "hello" }
+    let audio = realtime_decode_event("{\"type\":\"response.output_audio.delta\",\"delta\":\"AQID\"}")?
+    let .AudioPcm16 { bytes: audio_bytes } = audio else { assert false; return }
+    assert audio_bytes.len() == 3 && audio_bytes[0] == 1 && audio_bytes[1] == 2 && audio_bytes[2] == 3
+    let done = realtime_decode_event("{\"type\":\"response.done\",\"response\":{\"status\":\"cancelled\"}}")?
+    assert done is .Cancelled
+}
+
+test "incremental streaming honors cancellation between deltas" {
+    provide { http.Client.Stub(.empty()), std.tasks.Tasks.Deterministic } {
+        let sse = "data: {\"choices\":[{\"delta\":{\"content\":\"one\"}}]}\n\ndata: {\"choices\":[{\"delta\":{\"content\":\"two\"}}]}\n\n"
+        http.ClientStubCtrl.on_post("/v1/chat/completions", 200, sse)
+        http.ClientStubCtrl.set_chunk_size(1)
+        let p = test_basalt_provider()
+        let msgs: Vec<BrainMessage> = [BrainMessage { role: "user", content: [BrainContent.Text { text: "hi" }] }]
+        let source = std.tasks.CancelSource.new()
+        let token = std.tasks.CancelSource.token(source)
+        let seen: Vec<str> = Vec.new()
+        let err = try {
+            let _reply = brain_chat_stream_cancellable(p, msgs, |d: str| -> bool {
+                seen.push(d.clone())
+                token.cancel()
+                true
+            }, token)?
+            "ok"
+        } catch {
+            ModelError.Http { detail: d } => d,
+            e => std.text.show(e),
+        }
+        assert err.contains("cancelled")
+        assert seen.len() == 1
+        std.tasks.CancelSource.close(source)
+    }
+}
+
+test "Responses SSE adapter accumulates deltas and final usage" {
+    provide { http.Client.Stub(.empty()), std.tasks.Tasks.Deterministic } {
+        let sse = "data: {\"type\":\"response.output_text.delta\",\"delta\":\"Hello\"}\n\ndata: {\"type\":\"response.completed\",\"response\":{\"output_text\":\"Hello\",\"status\":\"completed\",\"model\":\"responses-model\",\"usage\":{\"input_tokens\":5,\"output_tokens\":2,\"input_tokens_details\":{\"cached_tokens\":1}}}}\n\n"
+        http.ClientStubCtrl.on_post("/v1/responses", 200, sse)
+        let p = test_adapter_provider("openai-responses", "https://api.example.com/v1/responses", "gpt-test")
+        let msgs: Vec<BrainMessage> = [BrainMessage { role: "user", content: [BrainContent.Text { text: "hi" }] }]
+        let reply = brain_chat_stream(p, msgs, |_d: str| -> bool { true })?
+        assert reply.text == "Hello"
+        assert reply.prompt_tokens == 5 && reply.completion_tokens == 2
+        assert reply.cached_prompt_tokens == 1 && reply.model == "responses-model"
+    }
+}
+
+test "role routes resolve failover chains and protocol overrides" {
+    provide { std.sys.Env.Test, std.sys.MemFs } {
+        std.sys.Env.Test.set("DSK_TEST_KEY", "sk-test-123")
+        let cfg = test_cfg(
+            [
+                ("primary", blooddrive.config.ProviderConfig { kind: "basalt", endpoint: .None, model: .Some("primary-model"), api_key_env: .None, credential_name: .None, thinking: .None, timeout_secs: .None, vision_max_edge: .None }),
+                ("backup", blooddrive.config.ProviderConfig { kind: "basalt", endpoint: .None, model: .Some("backup-model"), api_key_env: .None, credential_name: .None, thinking: .None, timeout_secs: .None, vision_max_edge: .None }),
+                ("responses", blooddrive.config.ProviderConfig { kind: "openai-compatible", protocol: .Some("responses"), endpoint: .Some("https://api.example.com/v1"), model: .Some("gpt-4o"), api_key_env: .Some("DSK_TEST_KEY"), credential_name: .None, thinking: .None, timeout_secs: .None, vision_max_edge: .None }),
+            ],
+            test_routes("primary,backup"),
+        )
+        let bundle = build_models(cfg.clone(), .None)?
+        assert bundle.brain.name == "primary"
+        assert bundle.brain.fallbacks.len() == 1
+        assert bundle.brain.fallbacks[0].name == "backup"
+        assert bundle.brain.fallbacks[0].model == "backup-model"
+        let resolved = resolve_role("brain", blooddrive.config.RoleRoute { provider: "responses", model: .None }, cfg, .None)?
+        assert resolved.endpoint == .Some("https://api.example.com/v1/responses")
+        assert resolved.protocol == .Some("responses")
+        assert resolved.api_key == .Some("sk-test-123")
+    }
+}
+
+test "model discovery derives the correct URL for each HTTP adapter" {
+    let responses = test_adapter_provider("openai-responses", "https://api.example.com/v1/responses", "gpt-4o")
+    assert provider_models_url(responses)? == "https://api.example.com/v1/models"
+    let anthropic = test_adapter_provider("anthropic", "https://api.example.com/v1/messages", "claude-test")
+    assert provider_models_url(anthropic)? == "https://api.example.com/v1/models"
+    let basalt = test_basalt_provider()
+    assert provider_models_url(basalt)? == "http://127.0.0.1:8081/v1/models"
+}

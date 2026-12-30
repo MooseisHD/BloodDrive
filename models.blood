@@ -57,6 +57,12 @@ pub struct BrainReply {
     model: str,
     prompt_tokens: u64,
     completion_tokens: u64,
+    /// Cached input tokens reported by Responses/Anthropic providers.
+    cached_prompt_tokens: u64 = 0,
+    /// Estimated USD cost. `cost_known` distinguishes a free/unknown tariff
+    /// from a provider whose price could not be determined.
+    cost_usd: f64 = 0.0,
+    cost_known: bool = false,
 }
 
 /// A role resolved against the config. `endpoint` is the full chat-completions
@@ -74,6 +80,11 @@ pub struct ResolvedProvider {
     thinking: bool,
     timeout_secs: Option<u64>,
     vision_max_edge: Option<u32>,
+    /// Optional wire-protocol override from `ProviderConfig.protocol`.
+    protocol: Option<str> = .None,
+    /// Ordered backups for a comma-separated role route (`primary,backup`).
+    /// Existing single-provider config and struct literals remain valid.
+    fallbacks: Vec<ResolvedProvider> = [],
 }
 
 /// The five resolved roles a session runs with.
@@ -84,6 +95,41 @@ pub struct ModelBundle {
     motor: ResolvedProvider,
     verify: ResolvedProvider,
     speech: ResolvedProvider,
+}
+
+/// Accumulates token usage and estimated spend across all five roles. Unknown
+/// tariffs are counted separately instead of being silently treated as free.
+@derive(Copy, std.Eq, std.Show)
+pub struct ModelUsage {
+    requests: u64,
+    prompt_tokens: u64,
+    completion_tokens: u64,
+    cached_prompt_tokens: u64,
+    cost_usd: f64,
+    unpriced_requests: u64,
+}
+
+/// An empty usage accumulator for a new session.
+pub fn model_usage_new() -> ModelUsage {
+    ModelUsage {
+        requests: 0,
+        prompt_tokens: 0,
+        completion_tokens: 0,
+        cached_prompt_tokens: 0,
+        cost_usd: 0.0,
+        unpriced_requests: 0,
+    }
+}
+
+/// Decoded OpenAI-compatible realtime event. Audio deltas are base64-decoded
+/// PCM16 bytes; text deltas are already UTF-8 strings.
+@derive(std.Eq, std.Show)
+pub enum RealtimeEvent {
+    Text { text: str },
+    AudioPcm16 { bytes: Vec<u8> },
+    Done { status: str },
+    Cancelled,
+    Ignored,
 }
 
 /// Negotiated capabilities of one model (wave 3). Probed from the server's
@@ -156,6 +202,294 @@ priv struct WireResponse {
     choices: Vec<WireChoice>,
     usage: Option<WireUsage>,
     model: Option<str>,
+}
+
+// --- Responses, Anthropic, Gemini and realtime wire types ---
+
+/// One Responses API input/output content part. The same shape also carries
+/// realtime `input_text`, `input_image` and `output_text` items.
+@derive(std.Eq, std.Show, std.Json)
+priv struct WireResponsesContent {
+    type: str,
+    text: Option<str>,
+    image_url: Option<str>,
+    detail: Option<str>,
+}
+
+/// One Responses API message item.
+@derive(std.Eq, std.Show, std.Json)
+priv struct WireResponsesMessage {
+    role: Option<str>,
+    type: Option<str>,
+    content: Vec<WireResponsesContent>,
+}
+
+/// Non-streaming and streaming Responses API request body.
+@derive(std.Eq, std.Show, std.Json)
+priv struct WireResponsesRequest {
+    model: str,
+    instructions: Option<str>,
+    input: Vec<WireResponsesMessage>,
+    max_output_tokens: Option<u64>,
+    stream: bool,
+    store: bool,
+    prompt_cache_key: Option<str>,
+}
+
+/// Cached-token details used by Responses usage accounting.
+@derive(Copy, std.Eq, std.Show, std.Json)
+priv struct WireResponsesTokenDetails {
+    cached_tokens: Option<u64>,
+}
+
+/// Responses API usage block.
+@derive(Copy, std.Eq, std.Show, std.Json)
+priv struct WireResponsesUsage {
+    input_tokens: Option<u64>,
+    output_tokens: Option<u64>,
+    input_tokens_details: Option<WireResponsesTokenDetails>,
+}
+
+/// One output item in a Responses API response.
+@derive(std.Eq, std.Show, std.Json)
+priv struct WireResponsesOutput {
+    type: Option<str>,
+    role: Option<str>,
+    content: Option<Vec<WireResponsesContent>>,
+}
+
+/// Responses API response (also nested in `response.completed` SSE events).
+@derive(std.Eq, std.Show, std.Json)
+priv struct WireResponsesResponse {
+    output: Option<Vec<WireResponsesOutput>>,
+    output_text: Option<str>,
+    usage: Option<WireResponsesUsage>,
+    model: Option<str>,
+    status: Option<str>,
+}
+
+/// One Responses API SSE event.
+@derive(std.Eq, std.Show, std.Json)
+priv struct WireResponsesEvent {
+    type: Option<str>,
+    delta: Option<str>,
+    response: Option<WireResponsesResponse>,
+}
+
+/// Anthropic base64 image source.
+@derive(std.Eq, std.Show, std.Json)
+priv struct WireAnthropicImageSource {
+    type: str,
+    media_type: str,
+    data: str,
+}
+
+/// One Anthropic request content block.
+@derive(std.Eq, std.Show, std.Json)
+priv struct WireAnthropicContent {
+    type: str,
+    text: Option<str>,
+    source: Option<WireAnthropicImageSource>,
+}
+
+/// One Anthropic user/assistant message.
+@derive(std.Eq, std.Show, std.Json)
+priv struct WireAnthropicMessage {
+    role: str,
+    content: Vec<WireAnthropicContent>,
+}
+
+/// Anthropic thinking configuration.
+@derive(std.Eq, std.Show, std.Json)
+priv struct WireAnthropicThinking {
+    type: str,
+    budget_tokens: Option<u64>,
+}
+
+/// Anthropic Messages API request body.
+@derive(std.Eq, std.Show, std.Json)
+priv struct WireAnthropicRequest {
+    model: str,
+    system: Option<str>,
+    messages: Vec<WireAnthropicMessage>,
+    max_tokens: u64,
+    stream: bool,
+    thinking: Option<WireAnthropicThinking>,
+}
+
+/// One Anthropic response content block.
+@derive(std.Eq, std.Show, std.Json)
+priv struct WireAnthropicBlock {
+    type: Option<str>,
+    text: Option<str>,
+}
+
+/// Anthropic usage block. Cache creation is charged as fresh input below.
+@derive(Copy, std.Eq, std.Show, std.Json)
+priv struct WireAnthropicUsage {
+    input_tokens: Option<u64>,
+    output_tokens: Option<u64>,
+    cache_read_input_tokens: Option<u64>,
+    cache_creation_input_tokens: Option<u64>,
+}
+
+/// Anthropic Messages API response.
+@derive(std.Eq, std.Show, std.Json)
+priv struct WireAnthropicResponse {
+    content: Vec<WireAnthropicBlock>,
+    model: Option<str>,
+    usage: Option<WireAnthropicUsage>,
+    stop_reason: Option<str>,
+}
+
+/// One Anthropic text delta.
+@derive(std.Eq, std.Show, std.Json)
+priv struct WireAnthropicDelta {
+    type: Option<str>,
+    text: Option<str>,
+}
+
+/// One Anthropic Messages API SSE event.
+@derive(std.Eq, std.Show, std.Json)
+priv struct WireAnthropicEvent {
+    type: Option<str>,
+    delta: Option<WireAnthropicDelta>,
+    message: Option<WireAnthropicResponse>,
+    usage: Option<WireAnthropicUsage>,
+}
+
+/// Gemini inline image data.
+@derive(std.Eq, std.Show, std.Json)
+priv struct WireGeminiInlineData {
+    mimeType: str,
+    data: str,
+}
+
+/// One Gemini content part.
+@derive(std.Eq, std.Show, std.Json)
+priv struct WireGeminiPart {
+    text: Option<str>,
+    inlineData: Option<WireGeminiInlineData>,
+    thought: Option<bool>,
+}
+
+/// One Gemini user/model message.
+@derive(std.Eq, std.Show, std.Json)
+priv struct WireGeminiMessage {
+    role: str,
+    parts: Vec<WireGeminiPart>,
+}
+
+/// Gemini generation controls.
+@derive(Copy, std.Eq, std.Show, std.Json)
+priv struct WireGeminiGeneration {
+    maxOutputTokens: Option<u64>,
+    thinkingBudget: Option<i64>,
+}
+
+/// Gemini system instruction.
+@derive(std.Eq, std.Show, std.Json)
+priv struct WireGeminiSystem {
+    parts: Vec<WireGeminiPart>,
+}
+
+/// Gemini generateContent request body.
+@derive(std.Eq, std.Show, std.Json)
+priv struct WireGeminiRequest {
+    contents: Vec<WireGeminiMessage>,
+    systemInstruction: Option<WireGeminiSystem>,
+    generationConfig: Option<WireGeminiGeneration>,
+}
+
+/// Gemini usage metadata.
+@derive(Copy, std.Eq, std.Show, std.Json)
+priv struct WireGeminiUsage {
+    promptTokenCount: Option<u64>,
+    candidatesTokenCount: Option<u64>,
+    thoughtsTokenCount: Option<u64>,
+}
+
+/// One Gemini candidate.
+@derive(std.Eq, std.Show, std.Json)
+priv struct WireGeminiCandidate {
+    content: Option<WireGeminiMessage>,
+    finishReason: Option<str>,
+}
+
+/// Gemini generateContent response.
+@derive(std.Eq, std.Show, std.Json)
+priv struct WireGeminiResponse {
+    candidates: Vec<WireGeminiCandidate>,
+    usageMetadata: Option<WireGeminiUsage>,
+}
+
+/// One OpenAI-compatible realtime WebSocket event.
+@derive(std.Eq, std.Show, std.Json)
+priv struct WireRealtimeEvent {
+    type: Option<str>,
+    delta: Option<str>,
+    transcript: Option<str>,
+    response: Option<WireResponsesResponse>,
+}
+
+/// Realtime PCM format and manual turn-detection configuration.
+@derive(std.Eq, std.Show, std.Json)
+priv struct WireRealtimeAudioFormat {
+    type: str,
+    rate: u64,
+}
+
+@derive(std.Eq, std.Show, std.Json)
+priv struct WireRealtimeTurnDetection {
+    type: str,
+    create_response: bool,
+    interrupt_response: bool,
+}
+
+@derive(std.Eq, std.Show, std.Json)
+priv struct WireRealtimeAudioInput {
+    format: WireRealtimeAudioFormat,
+    turn_detection: WireRealtimeTurnDetection,
+}
+
+@derive(std.Eq, std.Show, std.Json)
+priv struct WireRealtimeAudioOutput {
+    format: WireRealtimeAudioFormat,
+}
+
+@derive(std.Eq, std.Show, std.Json)
+priv struct WireRealtimeAudio {
+    input: WireRealtimeAudioInput,
+    output: WireRealtimeAudioOutput,
+}
+
+/// Realtime session payload nested inside `session.update`.
+@derive(std.Eq, std.Show, std.Json)
+priv struct WireRealtimeSession {
+    type: str,
+    instructions: str,
+    output_modalities: Vec<str>,
+    audio: WireRealtimeAudio,
+}
+
+/// Initial realtime session update.
+@derive(std.Eq, std.Show, std.Json)
+priv struct WireRealtimeSessionUpdate {
+    type: str,
+    session: WireRealtimeSession,
+}
+
+/// A conversation item creation event.
+@derive(std.Eq, std.Show, std.Json)
+priv struct WireRealtimeItem {
+    type: str,
+    item: WireResponsesMessage,
+}
+
+/// A response creation event.
+@derive(std.Eq, std.Show, std.Json)
+priv struct WireRealtimeResponseCreate {
+    type: str,
 }
 
 // --- Streaming wire types (SSE `data:` payloads) ---
@@ -272,6 +606,55 @@ pub fn normalize_models_endpoint(endpoint: str) -> str {
     normalize_endpoint(endpoint, "/models")
 }
 
+/// The Responses API URL for an OpenAI-compatible endpoint base.
+pub fn normalize_responses_endpoint(endpoint: str) -> str {
+    normalize_endpoint(endpoint, "/responses")
+}
+
+/// The Anthropic Messages API URL for an endpoint base.
+pub fn normalize_anthropic_endpoint(endpoint: str) -> str {
+    normalize_endpoint(endpoint, "/messages")
+}
+
+/// The Gemini `generateContent` URL, including the selected model. Existing
+/// `/v1` and `/v1beta` API versions are preserved; bare hosts use `/v1beta`.
+pub fn normalize_gemini_endpoint(endpoint: str, model: str) -> str {
+    let base = endpoint.trim()
+    if base.contains(":generateContent") {
+        return base.clone()
+    }
+    let model_name = if model.starts_with("models/") { model[7..].clone() } else { model.clone() }
+    let version = if base.ends_with("/v1") || base.ends_with("/v1beta") { "" } else { "/v1beta" }
+    "$base$version/models/$model_name:generateContent"
+}
+
+/// Normalizes an OpenAI Realtime WebSocket URL. `https` becomes `wss`,
+/// `http` becomes `ws`, and a bare `/v1` base gains `/realtime`.
+pub fn normalize_realtime_endpoint(endpoint: str) -> str {
+    let base = endpoint.trim()
+    let ws = if base.starts_with("https://") {
+        let tail = base[8..].clone()
+        "wss://$tail"
+    } else if base.starts_with("http://") {
+        let tail = base[7..].clone()
+        "ws://$tail"
+    } else {
+        base.clone()
+    }
+    if ws.ends_with("/v1/realtime") {
+        return ws
+    }
+    if ws.ends_with("/v1") {
+        return "$ws/realtime"
+    }
+    if ws.ends_with("/realtime") {
+        return ws
+    }
+    let rest = if ws.starts_with("wss://") { ws[6..].clone() } else if ws.starts_with("ws://") { ws[5..].clone() } else { ws.clone() }
+    let slash = rest.find("/") catch { std.NotFound {} => std.u64.MAX }
+    if slash == std.u64.MAX { "$ws/v1/realtime" } else { ws.clone() }
+}
+
 /// The host part of an endpoint URL: scheme stripped, port and path removed,
 /// IPv6 brackets unwrapped, lowercased.
 priv fn endpoint_host(endpoint: str) -> str {
@@ -304,8 +687,13 @@ priv fn is_loopback_host(host: str) -> bool {
 /// re-normalized for another suffix (the models list). An endpoint without
 /// that suffix is its own base.
 priv fn strip_chat_suffix(endpoint: str) -> str {
-    if endpoint.ends_with("/chat/completions") {
-        let cut = endpoint.len() - "/chat/completions".len()
+    strip_endpoint_suffix(endpoint, "/chat/completions")
+}
+
+/// Removes one known adapter suffix without changing unrelated custom paths.
+priv fn strip_endpoint_suffix(endpoint: str, suffix: str) -> str {
+    if endpoint.ends_with(suffix) {
+        let cut = endpoint.len() - suffix.len()
         endpoint[0..cut].clone()
     } else {
         endpoint.clone()
@@ -313,6 +701,30 @@ priv fn strip_chat_suffix(endpoint: str) -> str {
 }
 
 // --- Resolution ---
+
+/// Resolves the wire adapter from the provider kind and optional protocol
+/// override. Basalt and the existing compatible kinds always take the chat
+/// path unless a caller explicitly selects another protocol.
+priv fn adapter_for(kind: str, protocol: Option<str>) -> str {
+    let hint = match protocol {
+        .Some(p) => p.trim().clone(),
+        .None => "",
+    }
+    let selected = if hint.len() > 0 { hint } else { kind.trim().clone() }
+    if selected == "openai-responses" || selected == "responses" {
+        return "responses"
+    }
+    if selected == "anthropic" || selected == "anthropic-messages" || selected == "messages" {
+        return "anthropic"
+    }
+    if selected == "gemini" || selected == "gemini-http" {
+        return "gemini"
+    }
+    if selected == "openai-realtime" || selected == "realtime" || selected == "qwen-omni-realtime" || selected == "dashscope-realtime" || selected == "gemini-live" {
+        return "realtime"
+    }
+    "chat"
+}
 
 /// The default model for a kind when neither the route nor the provider sets
 /// one (mirrors the Rust `Catalog::effective_model` defaults this port needs).
@@ -343,6 +755,24 @@ priv fn default_endpoint(kind: str) -> Option<str> {
     }
     if kind == "lmstudio" {
         return .Some("http://127.0.0.1:1234/v1")
+    }
+    if kind == "openai-responses" || kind == "responses" {
+        return .Some("https://api.openai.com/v1")
+    }
+    if kind == "anthropic" || kind == "anthropic-messages" {
+        return .Some("https://api.anthropic.com/v1")
+    }
+    if kind == "gemini-http" {
+        return .Some("https://generativelanguage.googleapis.com")
+    }
+    if kind == "gemini-live" {
+        return .Some("wss://generativelanguage.googleapis.com")
+    }
+    if kind == "openai-realtime" || kind == "realtime" {
+        return .Some("wss://api.openai.com/v1/realtime")
+    }
+    if kind == "qwen-omni-realtime" || kind == "dashscope-realtime" {
+        return .Some("wss://dashscope.aliyuncs.com")
     }
     .None
 }
@@ -379,6 +809,25 @@ priv fn resolve_role(
     dir: Option<str>,
 ) -> ResolvedProvider needs { std.sys.Env, std.sys.Fs } fails { ModelError } {
     let name = route.provider.clone()
+    // A role route may name an ordered failover chain. Each entry resolves
+    // independently so credentials and per-provider limits stay isolated.
+    if name.contains(",") {
+        let names = name.split(",")
+        let primary_route = route.clone()
+        primary_route.provider = names[0].trim().clone()
+        let primary = resolve_role(role, primary_route, cfg, dir)?
+        for i in 1..names.len() {
+            let backup_name = names[i].trim()
+            if backup_name.len() == 0 {
+                fail ModelError.NoProvider { role: role.clone() }
+            }
+            let backup_route = route.clone()
+            backup_route.provider = backup_name.clone()
+            backup_route.model = .None
+            primary.fallbacks.push(resolve_role(role, backup_route, cfg, dir)?)
+        }
+        return primary
+    }
     if name == "disabled" || name == "passthrough" || name == "local" || name == "direct" || name == "os" {
         return ResolvedProvider {
             name: name.clone(),
@@ -402,7 +851,11 @@ priv fn resolve_role(
         && kind != "basalt"
         && kind != "llama.cpp" && kind != "llama-cpp" && kind != "llamacpp"
         && kind != "lmstudio"
-        && kind != "gemini" && kind != "gemini-live" {
+        && kind != "gemini" && kind != "gemini-live" && kind != "gemini-http"
+        && kind != "openai-responses" && kind != "responses"
+        && kind != "anthropic" && kind != "anthropic-messages"
+        && kind != "openai-realtime" && kind != "realtime"
+        && kind != "qwen-omni-realtime" && kind != "dashscope-realtime" {
         fail ModelError.Unsupported { kind: kind }
     }
     // Model: the per-role override wins, then the provider's own, then the kind default.
@@ -424,6 +877,14 @@ priv fn resolve_role(
     let .Some(base) = base else {
         fail ModelError.Unsupported { kind: kind }
     }
+    let adapter = adapter_for(kind, provider.protocol)
+    let resolved_endpoint = match adapter {
+        "responses" => normalize_responses_endpoint(base),
+        "anthropic" => normalize_anthropic_endpoint(base),
+        "gemini" => normalize_gemini_endpoint(base, model),
+        "realtime" => normalize_realtime_endpoint(base),
+        _ => normalize_chat_endpoint(base),
+    }
     // API key: env var, then the env file, then the credentials file. Keyless
     // local kinds and loopback hosts work without one (defect 14); a
     // non-loopback provider flagged `keyless = true` is keyless too; every
@@ -443,12 +904,13 @@ priv fn resolve_role(
     ResolvedProvider {
         name: name,
         kind: kind,
-        endpoint: .Some(normalize_chat_endpoint(base)),
+        endpoint: .Some(resolved_endpoint),
         model: model,
         api_key: final_key,
         thinking: provider.thinking ?? false,
         timeout_secs: provider.timeout_secs,
         vision_max_edge: provider.vision_max_edge,
+        protocol: provider.protocol,
     }
 }
 
@@ -469,18 +931,48 @@ pub fn build_models(cfg: blooddrive.config.AppConfig, dir: Option<str>) -> Model
 
 // --- Chat ---
 
+/// Applies a provider's edge limit to an already encoded PNG. This is the
+/// actual outgoing-request seam: callers that encode a capture first still get
+/// the resized image, and normalized action coordinates remain unchanged because
+/// resizing is uniform on both axes.
+priv fn png_with_max_edge(move bytes: Vec<u8>, max_edge: Option<u32>) -> Vec<u8> fails { ModelError } {
+    let .Some(limit) = max_edge else {
+        return bytes
+    }
+    let img = image.decode(bytes.clone(), image.Caps.default()) catch {
+        e => fail ModelError.BadResponse { detail: "cannot decode outgoing PNG: ${std.text.show(e)}" },
+    }
+    let (tw, th) = resize_max_edge(img.w, img.h, limit)
+    if tw == img.w && th == img.h {
+        return bytes
+    }
+    let resized = image.resize(img, tw, th) catch {
+        e => fail ModelError.BadResponse { detail: "cannot resize outgoing PNG: ${std.text.show(e)}" },
+    }
+    image.png_encode(resized) catch {
+        e => fail ModelError.BadResponse { detail: "cannot encode resized PNG: ${std.text.show(e)}" },
+    }
+}
+
+/// Encodes a PNG as a data URL after applying the provider's edge limit.
+priv fn png_data_url(move bytes: Vec<u8>, max_edge: Option<u32>) -> str fails { ModelError } {
+    let resized = png_with_max_edge(move bytes, max_edge)?
+    let b64 = std.enc.base64_str(resized, .Standard)
+    "data:image/png;base64,$b64"
+}
+
 /// Maps one `BrainContent` to its OpenAI-style wire part: `{"type":"text",
 /// "text":...}` or `{"type":"image_url","image_url":{"url":"data:image/png;
 /// base64,..."}}`.
-priv fn content_to_wire(c: BrainContent) -> WireContent {
+priv fn content_to_wire(c: BrainContent, max_edge: Option<u32>) -> WireContent fails { ModelError } {
     match c {
         .Text { text: t } => WireContent { type: "text", text: .Some(t.clone()), image_url: .None },
         .ImagePng { bytes: b } => {
-            let b64 = std.enc.base64_str(b, .Standard)
+            let url = png_data_url(b.clone(), max_edge)?
             WireContent {
                 type: "image_url",
                 text: .None,
-                image_url: .Some(WireImageUrl { url: "data:image/png;base64,$b64" }),
+                image_url: .Some(WireImageUrl { url: url }),
             }
         }
     }
@@ -499,6 +991,7 @@ pub fn fnv1a64(s: str) -> u64 {
 /// Kinds whose servers honour (or harmlessly ignore) a prompt cache key.
 priv fn kind_supports_cache(kind: str) -> bool {
     kind == "openai-compatible" || kind == "openai-compat" || kind == "openai" || kind == "basalt"
+        || kind == "openai-responses" || kind == "responses" || kind == "anthropic" || kind == "anthropic-messages" || kind == "gemini" || kind == "gemini-http"
 }
 
 /// All system-prompt text joined with newlines. The control loop rebuilds the
@@ -506,9 +999,9 @@ priv fn kind_supports_cache(kind: str) -> bool {
 /// rewards (the cached prefix is matched byte-for-byte).
 priv fn system_prompt_text(messages: Vec<BrainMessage>) -> str {
     let parts: Vec<str> = Vec.new()
-    for m in messages {
+    for m in messages.clone() {
         if m.role == "system" {
-            for c in m.content {
+            for c in m.content.clone() {
                 if c is .Text { text: t } {
                     parts.push(t.clone())
                 }
@@ -530,43 +1023,262 @@ priv fn prompt_cache_key(p: ResolvedProvider, messages: Vec<BrainMessage>) -> Op
     .Some("${p.name}-$hash")
 }
 
-/// Builds the chat-completions request for one provider: the full endpoint
-/// URL, bearer auth when a non-blank key resolved, the JSON body from the
-/// contract (with `stream` and `prompt_cache_key`), and the provider's
-/// `timeout_secs` as the request's total timeout (the http package supports
-/// per-phase timeouts, so the provider budget maps onto `ClientTimeout.total_ms`).
-priv fn chat_request_with_stream(p: ResolvedProvider, messages: Vec<BrainMessage>, stream: bool) -> http.ClientRequest fails { ModelError } {
-    let .Some(url) = p.endpoint else {
-        fail ModelError.Http { detail: "provider '${p.name}' has no chat endpoint (built-in roles do not chat)" }
+/// Selects the wire adapter without changing the public provider shape.
+priv fn provider_adapter(p: ResolvedProvider) -> str {
+    adapter_for(p.kind, p.protocol.clone())
+}
+
+/// Derives the discovery URL for the selected protocol. Basalt and compatible
+/// chat providers retain their original `/v1/models` behavior.
+priv fn provider_models_url(p: ResolvedProvider) -> str fails { ModelError } {
+    let .Some(base) = p.endpoint.clone() else {
+        fail ModelError.Http { detail: "provider '${p.name}' has no endpoint" }
     }
-    let cache_key = prompt_cache_key(p, messages)
-    let wire_messages = Vec.new<WireMessage>()
-    for m in messages {
-        let contents = Vec.new<WireContent>()
-        for c in m.content {
-            contents.push(content_to_wire(c))
+    let adapter = provider_adapter(p)
+    if adapter == "realtime" {
+        fail ModelError.Unsupported { kind: p.kind.clone() }
+    }
+    if adapter == "responses" {
+        return normalize_models_endpoint(strip_endpoint_suffix(base, "/responses"))
+    }
+    if adapter == "anthropic" {
+        return normalize_models_endpoint(strip_endpoint_suffix(base, "/messages"))
+    }
+    if adapter == "gemini" {
+        let marker = "/models/"
+        let at = base.find(marker) catch { std.NotFound {} => std.u64.MAX }
+        if at != std.u64.MAX {
+            let prefix = base[0..at].clone()
+            return "$prefix/models"
         }
-        wire_messages.push(WireMessage { role: m.role.clone(), content: contents })
     }
-    let body = WireRequest {
+    normalize_models_endpoint(strip_chat_suffix(base))
+}
+
+/// Builds the Responses API input array, moving system prompts into
+/// `instructions` as required by the protocol.
+priv fn responses_request(p: ResolvedProvider, messages: Vec<BrainMessage>, stream: bool) -> http.ClientRequest fails { ModelError } {
+    let .Some(url) = p.endpoint.clone() else {
+        fail ModelError.Http { detail: "provider '${p.name}' has no Responses endpoint" }
+    }
+    let instructions = system_prompt_text(messages.clone())
+    let cache_key = prompt_cache_key(p, messages.clone())
+    let input = Vec.new<WireResponsesMessage>()
+    for m in messages.clone() {
+        if m.role == "system" {
+            continue
+        }
+        let parts = Vec.new<WireResponsesContent>()
+        for c in m.content.clone() {
+            match c {
+                .Text { text: t } => parts.push(WireResponsesContent {
+                    type: if m.role == "assistant" { "output_text" } else { "input_text" },
+                    text: .Some(t.clone()),
+                    image_url: .None,
+                    detail: .None,
+                }),
+                .ImagePng { bytes: b } => {
+                    let url = png_data_url(b.clone(), p.vision_max_edge)?
+                    parts.push(WireResponsesContent {
+                        type: "input_image",
+                        text: .None,
+                        image_url: .Some(url),
+                        detail: .Some("auto"),
+                    })
+                },
+            }
+        }
+        input.push(WireResponsesMessage { role: .Some(m.role.clone()), type: .Some("message"), content: parts.clone() })
+    }
+    let body = WireResponsesRequest {
         model: p.model.clone(),
-        messages: wire_messages,
-        max_tokens: .None,
+        instructions: if instructions.len() > 0 { .Some(instructions) } else { .None },
+        input: input.clone(),
+        max_output_tokens: .None,
         stream: stream,
+        store: false,
         prompt_cache_key: cache_key,
     }
-    let req = http.ClientRequest.post(url).with_json(body)
-    // Bearer auth only for a present, non-blank key (defect 14: keyless
-    // loopback providers emit no Authorization header).
-    if p.api_key is .Some(key) && key.trim().len() > 0 {
-        req = req.with_bearer(key) catch {
-            _ => fail ModelError.Http { detail: "cannot set the Authorization header" },
+    http.ClientRequest.post(url).with_json(body)
+}
+
+/// Builds an Anthropic Messages API request, including base64 image sources
+/// and the required `max_tokens` field.
+priv fn anthropic_request(p: ResolvedProvider, messages: Vec<BrainMessage>, stream: bool) -> http.ClientRequest fails { ModelError } {
+    let .Some(url) = p.endpoint.clone() else {
+        fail ModelError.Http { detail: "provider '${p.name}' has no Anthropic endpoint" }
+    }
+    let system = system_prompt_text(messages.clone())
+    let wire_messages = Vec.new<WireAnthropicMessage>()
+    for m in messages.clone() {
+        if m.role == "system" {
+            continue
         }
+        let contents = Vec.new<WireAnthropicContent>()
+        for c in m.content.clone() {
+            match c {
+                .Text { text: t } => contents.push(WireAnthropicContent { type: "text", text: .Some(t.clone()), source: .None }),
+                .ImagePng { bytes: b } => {
+                    let url = png_data_url(b.clone(), p.vision_max_edge)?
+                    let prefix = "data:image/png;base64,"
+                    let data = url[prefix.len()..].clone()
+                    contents.push(WireAnthropicContent {
+                        type: "image",
+                        text: .None,
+                        source: .Some(WireAnthropicImageSource { type: "base64", media_type: "image/png", data: data }),
+                    })
+                },
+            }
+        }
+        wire_messages.push(WireAnthropicMessage { role: m.role.clone(), content: contents.clone() })
+    }
+    let thinking: Option<WireAnthropicThinking> = if p.thinking {
+        Option.Some(WireAnthropicThinking { type: "enabled", budget_tokens: Option.Some(4096) })
+    } else {
+        Option.None
+    }
+    let max_tokens = if p.thinking { 8192u64 } else { 4096u64 }
+    let body = WireAnthropicRequest {
+        model: p.model.clone(),
+        system: if system.len() > 0 { .Some(system) } else { .None },
+        messages: wire_messages.clone(),
+        max_tokens: max_tokens,
+        stream: stream,
+        thinking: thinking,
+    }
+    let req = http.ClientRequest.post(url).with_json(body)
+    req.with_header("anthropic-version", "2023-06-01") catch {
+        _ => fail ModelError.Http { detail: "cannot set anthropic-version" },
+    }
+}
+
+/// Builds a Gemini generateContent request with ordered text/image parts.
+priv fn gemini_request(p: ResolvedProvider, messages: Vec<BrainMessage>) -> http.ClientRequest fails { ModelError } {
+    let .Some(url) = p.endpoint.clone() else {
+        fail ModelError.Http { detail: "provider '${p.name}' has no Gemini endpoint" }
+    }
+    let system = system_prompt_text(messages.clone())
+    let contents = Vec.new<WireGeminiMessage>()
+    for m in messages.clone() {
+        if m.role == "system" {
+            continue
+        }
+        let parts = Vec.new<WireGeminiPart>()
+        for c in m.content.clone() {
+            match c {
+                .Text { text: t } => parts.push(WireGeminiPart { text: .Some(t.clone()), inlineData: .None, thought: .None }),
+                .ImagePng { bytes: b } => {
+                    let url = png_data_url(b.clone(), p.vision_max_edge)?
+                    let prefix = "data:image/png;base64,"
+                    let data = url[prefix.len()..].clone()
+                    parts.push(WireGeminiPart {
+                        text: .None,
+                        inlineData: .Some(WireGeminiInlineData { mimeType: "image/png", data: data }),
+                        thought: .None,
+                    })
+                },
+            }
+        }
+        let role = if m.role == "assistant" { "model" } else { "user" }
+        contents.push(WireGeminiMessage { role: role, parts: parts.clone() })
+    }
+    let system_instruction: Option<WireGeminiSystem> = if system.len() > 0 {
+        Option.Some(WireGeminiSystem { parts: [WireGeminiPart { text: Option.Some(system.clone()), inlineData: Option.None, thought: Option.None }] })
+    } else {
+        Option.None
+    }
+    let generation: Option<WireGeminiGeneration> = if p.thinking {
+        Option.Some(WireGeminiGeneration { maxOutputTokens: Option.None, thinkingBudget: Option.Some(-1) })
+    } else {
+        Option.None
+    }
+    let body = WireGeminiRequest { contents: contents.clone(), systemInstruction: system_instruction, generationConfig: generation }
+    http.ClientRequest.post(url).with_json(body)
+}
+
+/// Applies provider-specific authentication and the common timeout budget.
+priv fn apply_provider_auth(move req: http.ClientRequest, p: ResolvedProvider, adapter: str) -> http.ClientRequest fails { ModelError } {
+    let authenticated = if p.api_key is .Some(key) && key.trim().len() > 0 {
+        if adapter == "anthropic" {
+            req.with_header("x-api-key", key) catch {
+                _ => fail ModelError.Http { detail: "cannot set x-api-key" },
+            }
+        } else if adapter == "gemini" {
+            req.with_header("x-goog-api-key", key) catch {
+                _ => fail ModelError.Http { detail: "cannot set x-goog-api-key" },
+            }
+        } else {
+            req.with_bearer(key) catch {
+                _ => fail ModelError.Http { detail: "cannot set the Authorization header" },
+            }
+        }
+    } else {
+        req
     }
     if p.timeout_secs is .Some(secs) {
-        req = req.with_timeout(http.ClientTimeout { total_ms: secs * 1000 })
+        authenticated.with_timeout(http.ClientTimeout { total_ms: secs * 1000 })
+    } else {
+        authenticated
     }
-    req
+}
+
+/// Builds the request for the selected adapter. Basalt and all existing
+/// OpenAI-compatible providers retain their original chat-completions body.
+priv fn chat_request_with_stream(p: ResolvedProvider, messages: Vec<BrainMessage>, stream: bool) -> http.ClientRequest fails { ModelError } {
+    let adapter = provider_adapter(p)
+    if adapter == "realtime" {
+        fail ModelError.Unsupported { kind: p.kind.clone() }
+    }
+    let .Some(url) = p.endpoint.clone() else {
+        fail ModelError.Http { detail: "provider '${p.name}' has no chat endpoint (built-in roles do not chat)" }
+    }
+    let endpoint = if adapter == "responses" {
+        normalize_responses_endpoint(url.clone())
+    } else if adapter == "anthropic" {
+        normalize_anthropic_endpoint(url.clone())
+    } else if adapter == "gemini" {
+        normalize_gemini_endpoint(url.clone(), p.model.clone())
+    } else {
+        normalize_chat_endpoint(url.clone())
+    }
+    let request_provider = ResolvedProvider {
+        name: p.name.clone(),
+        kind: p.kind.clone(),
+        endpoint: .Some(endpoint),
+        model: p.model.clone(),
+        api_key: p.api_key.clone(),
+        thinking: p.thinking,
+        timeout_secs: p.timeout_secs,
+        vision_max_edge: p.vision_max_edge,
+        protocol: p.protocol.clone(),
+        fallbacks: p.fallbacks.clone(),
+    }
+    let req = if adapter == "responses" {
+        responses_request(request_provider.clone(), messages, stream)?
+    } else if adapter == "anthropic" {
+        anthropic_request(request_provider.clone(), messages, stream)?
+    } else if adapter == "gemini" {
+        gemini_request(request_provider.clone(), messages)?
+    } else {
+        let cache_key = prompt_cache_key(request_provider, messages.clone())
+        let wire_messages = Vec.new<WireMessage>()
+        for m in messages.clone() {
+            let contents = Vec.new<WireContent>()
+            for c in m.content.clone() {
+                contents.push(content_to_wire(c, request_provider.vision_max_edge)?)
+            }
+            wire_messages.push(WireMessage { role: m.role.clone(), content: contents })
+        }
+        let body = WireRequest {
+            model: request_provider.model.clone(),
+            messages: wire_messages.clone(),
+            max_tokens: .None,
+            stream: stream,
+            prompt_cache_key: cache_key,
+        }
+        http.ClientRequest.post(request_provider.endpoint.clone() ?? "").with_json(body)
+    }
+    apply_provider_auth(move req, request_provider, adapter)?
 }
 
 /// The non-streaming chat request (contract A's `chat_request`).
@@ -684,9 +1396,7 @@ priv fn send_attempt(p: ResolvedProvider, req: http.ClientRequest) -> AttemptOut
     exec
 }
 
-/// Builds a `BrainReply` from a decoded chat-completions wire response:
-/// `choices[0].message.content`, the response's `model` when present (else
-/// the provider's), and the usage block (missing usage counts as 0).
+/// Builds a `BrainReply` from a decoded chat-completions wire response.
 priv fn chat_reply_from_wire(wire: WireResponse, p: ResolvedProvider) -> BrainReply fails { ModelError } {
     let text = match wire.choices.get_cloned(0) {
         .Some(choice) => choice.message.content.clone(),
@@ -708,28 +1418,156 @@ priv fn chat_reply_from_wire(wire: WireResponse, p: ResolvedProvider) -> BrainRe
     }
 }
 
-/// One OpenAI-style chat completion against a resolved provider: `POST
-/// <endpoint>` with bearer auth when a non-blank key resolved, body
-/// `{"model":...,"messages":[...],"max_tokens":null,"stream":false,"prompt_cache_key":...}`.
-/// Timeouts: the provider's `timeout_secs` bounds the call at the http level
-/// and via `std.tasks.with_timeout`. Retries: transient failures (HTTP 5xx,
-/// 429, timeouts, connection errors) retry up to 2 times with a small
-/// backoff; non-transient 4xx (except 429) fail immediately. The reply takes
-/// `choices[0].message.content` and the usage block (missing usage counts as
-/// 0); the reply model is the response's `model` when present, else the
-/// provider's.
-pub fn brain_chat(p: ResolvedProvider, messages: Vec<BrainMessage>) -> BrainReply needs { http.Client, std.tasks.Tasks } fails { ModelError } {
+/// Extracts text from Responses output items without depending on a provider's
+/// optional `output_text` convenience field.
+priv fn responses_reply_text(wire: WireResponsesResponse) -> str {
+    if wire.output_text is .Some(text) && text.len() > 0 {
+        return text.clone()
+    }
+    let parts: Vec<str> = Vec.new()
+    let outputs = match wire.output {
+        .Some(items) => items,
+        .None => Vec.new<WireResponsesOutput>(),
+    }
+    for item in outputs {
+        let contents = match item.content.clone() {
+            .Some(items) => items,
+            .None => Vec.new<WireResponsesContent>(),
+        }
+        for part in contents {
+            if part.text is .Some(text) {
+                parts.push(text.clone())
+            }
+        }
+    }
+    std.text.join(parts, "")
+}
+
+/// Normalizes Responses usage into prompt, completion and cached-input counts.
+priv fn responses_usage(usage: Option<WireResponsesUsage>) -> (u64, u64, u64) {
+    let .Some(u) = usage else {
+        return (0u64, 0u64, 0u64)
+    }
+    let cached = match u.input_tokens_details {
+        .Some(details) => details.cached_tokens ?? 0,
+        .None => 0,
+    }
+    (u.input_tokens ?? 0, u.output_tokens ?? 0, cached)
+}
+
+/// Builds a reply from the Responses API shape.
+priv fn responses_reply_from_wire(wire: WireResponsesResponse, p: ResolvedProvider) -> BrainReply fails { ModelError } {
+    if wire.status is .Some(status) && status != "completed" {
+        fail ModelError.BadResponse { detail: "Responses status is $status" }
+    }
+    let text = responses_reply_text(wire.clone())
+    if text.len() == 0 {
+        fail ModelError.BadResponse { detail: "Responses response has no output text" }
+    }
+    let (pt, ct, cached) = responses_usage(wire.usage)
+    let model = wire.model.clone() ?? p.model.clone()
+    BrainReply { text: text.clone(), model: model, prompt_tokens: pt, completion_tokens: ct, cached_prompt_tokens: cached }
+}
+
+/// Builds a reply from Anthropic's content blocks and usage block.
+priv fn anthropic_reply_from_wire(wire: WireAnthropicResponse, p: ResolvedProvider) -> BrainReply fails { ModelError } {
+    let parts: Vec<str> = Vec.new()
+    for block in wire.content.clone() {
+        if block.text is .Some(text) {
+            parts.push(text.clone())
+        }
+    }
+    let text = std.text.join(parts, "")
+    if text.len() == 0 {
+        fail ModelError.BadResponse { detail: "Anthropic response has no text content" }
+    }
+    let (pt, ct, cached) = match wire.usage {
+        .Some(u) => {
+            let read = u.cache_read_input_tokens ?? 0
+            let created = u.cache_creation_input_tokens ?? 0
+            ((u.input_tokens ?? 0) + read + created, u.output_tokens ?? 0, read)
+        },
+        .None => (0u64, 0u64, 0u64),
+    }
+    BrainReply {
+        text: text.clone(),
+        model: wire.model.clone() ?? p.model.clone(),
+        prompt_tokens: pt,
+        completion_tokens: ct,
+        cached_prompt_tokens: cached,
+    }
+}
+
+/// Builds a reply from Gemini candidates, ignoring thought-only parts.
+priv fn gemini_reply_from_wire(wire: WireGeminiResponse, p: ResolvedProvider) -> BrainReply fails { ModelError } {
+    let .Some(candidate) = wire.candidates.get_cloned(0) else {
+        fail ModelError.BadResponse { detail: "Gemini response has no candidates" }
+    }
+    let parts: Vec<str> = Vec.new()
+    let message = match candidate.content {
+        .Some(m) => m,
+        .None => fail ModelError.BadResponse { detail: "Gemini candidate has no content" },
+    }
+    for part in message.parts {
+        if part.thought != .Some(true) && part.text is .Some(text) {
+            parts.push(text.clone())
+        }
+    }
+    let text = std.text.join(parts, "")
+    if text.len() == 0 {
+        fail ModelError.BadResponse { detail: "Gemini response has no text" }
+    }
+    let (pt, ct) = match wire.usageMetadata {
+        .Some(u) => {
+            let candidates = u.candidatesTokenCount ?? 0
+            let thoughts = u.thoughtsTokenCount ?? 0
+            (u.promptTokenCount ?? 0, candidates + thoughts)
+        },
+        .None => (0u64, 0u64),
+    }
+    BrainReply { text: text, model: p.model.clone(), prompt_tokens: pt, completion_tokens: ct }
+}
+
+/// Decodes whichever non-streaming protocol the resolved provider selected.
+priv fn reply_from_http(r: http.ClientResponse, p: ResolvedProvider) -> BrainReply fails { ModelError } {
+    let body = r.text() catch {
+        e => fail ModelError.BadResponse { detail: e.describe() },
+    }
+    let adapter = provider_adapter(p)
+    if adapter == "responses" {
+        let wire = std.json.decode<WireResponsesResponse>(body) catch {
+            std.json.Bad { field: f, .. } => fail ModelError.BadResponse { detail: "Responses JSON error at field '$f'" },
+        }
+        return responses_reply_from_wire(wire, p)?
+    }
+    if adapter == "anthropic" {
+        let wire = std.json.decode<WireAnthropicResponse>(body) catch {
+            std.json.Bad { field: f, .. } => fail ModelError.BadResponse { detail: "Anthropic JSON error at field '$f'" },
+        }
+        return anthropic_reply_from_wire(wire, p)?
+    }
+    if adapter == "gemini" {
+        let wire = std.json.decode<WireGeminiResponse>(body) catch {
+            std.json.Bad { field: f, .. } => fail ModelError.BadResponse { detail: "Gemini JSON error at field '$f'" },
+        }
+        return gemini_reply_from_wire(wire, p)?
+    }
+    let wire = std.json.decode<WireResponse>(body) catch {
+        std.json.Bad { field: f, .. } => fail ModelError.BadResponse { detail: "chat JSON error at field '$f'" },
+    }
+    chat_reply_from_wire(wire, p)?
+}
+
+/// One non-streaming attempt against the selected wire adapter. Retries are
+/// transient HTTP 5xx/429, timeouts and transport errors, with at most two
+/// backoff retries; permanent 4xx responses fail immediately.
+priv fn brain_chat_single(p: ResolvedProvider, messages: Vec<BrainMessage>) -> BrainReply needs { http.Client, std.tasks.Tasks } fails { ModelError } {
     let req = chat_request(p, messages)?
     let attempt: u64 = 0
     loop {
         let outcome = send_attempt(p, req)
         match outcome {
-            .Sent { resp: r } => {
-                let wire = r.json<WireResponse>() catch {
-                    e => fail ModelError.BadResponse { detail: e.describe() },
-                }
-                return chat_reply_from_wire(wire, p)?
-            },
+            .Sent { resp: r } => return reply_from_http(r, p)?,
             .Transient { timeout: to, detail: d } => {
                 if attempt >= 2 {
                     if to {
@@ -743,6 +1581,177 @@ pub fn brain_chat(p: ResolvedProvider, messages: Vec<BrainMessage>) -> BrainRepl
             .Permanent { err: e } => fail e,
         }
     }
+}
+
+/// Estimates USD cost using the small built-in tariff table. Local and
+/// loopback providers are explicitly free; unknown cloud models return `None`
+/// so callers can report an unpriced request rather than inventing a cost.
+pub fn estimate_cost_usd(p: ResolvedProvider, prompt_tokens: u64, cached_prompt_tokens: u64, completion_tokens: u64) -> Option<f64> {
+    if keyless_kind(p.kind) {
+        return .Some(0.0)
+    }
+    let host = match p.endpoint.clone() {
+        .Some(endpoint) => endpoint_host(endpoint),
+        .None => "",
+    }
+    if is_loopback_host(host) {
+        return .Some(0.0)
+    }
+    let model = p.model.clone()
+    let (input_rate, cached_rate, output_rate): (f64, f64, f64) = if model == "gpt-4o" {
+        (2.5, 1.25, 10.0)
+    } else if model == "gpt-5" {
+        (1.25, 0.125, 10.0)
+    } else if model == "deepseek-chat" || model == "deepseek-reasoner" {
+        (0.3, 0.006, 1.2)
+    } else {
+        return .None
+    }
+    let fresh = if cached_prompt_tokens > prompt_tokens { 0u64 } else { prompt_tokens - cached_prompt_tokens }
+    let usd = (fresh.to_f64() * input_rate + cached_prompt_tokens.to_f64() * cached_rate + completion_tokens.to_f64() * output_rate) / 1000000.0
+    .Some(usd)
+}
+
+/// Adds tariff information to a reply after any provider failover succeeds.
+priv fn finalize_reply(p: ResolvedProvider, reply: BrainReply) -> BrainReply {
+    let cost = estimate_cost_usd(p, reply.prompt_tokens, reply.cached_prompt_tokens, reply.completion_tokens)
+    BrainReply {
+        text: reply.text.clone(),
+        model: reply.model.clone(),
+        prompt_tokens: reply.prompt_tokens,
+        completion_tokens: reply.completion_tokens,
+        cached_prompt_tokens: reply.cached_prompt_tokens,
+        cost_usd: cost ?? 0.0,
+        cost_known: cost is .Some(_),
+    }
+}
+
+/// Records one successful reply in a session usage accumulator.
+pub fn record_reply(mut usage: ModelUsage, p: ResolvedProvider, reply: BrainReply) -> ModelUsage {
+    usage.requests = usage.requests + 1
+    usage.prompt_tokens = usage.prompt_tokens + reply.prompt_tokens
+    usage.completion_tokens = usage.completion_tokens + reply.completion_tokens
+    usage.cached_prompt_tokens = usage.cached_prompt_tokens + reply.cached_prompt_tokens
+    if reply.cost_known {
+        usage.cost_usd = usage.cost_usd + reply.cost_usd
+    } else {
+        usage.unpriced_requests = usage.unpriced_requests + 1
+    }
+    usage
+}
+
+/// Whether a failed candidate may be replaced by the next configured provider.
+priv fn failover_error(e: ModelError) -> bool {
+    match e {
+        ModelError.Timeout { .. } => true,
+        ModelError.Http { detail: d } => {
+            if d.contains("HTTP 429") {
+                return true
+            }
+            if d.starts_with("HTTP 4") {
+                return false
+            }
+            true
+        },
+        _ => false,
+    }
+}
+
+/// Tries candidates in order, stopping at the first successful reply. Each
+/// candidate keeps its own two-retry policy; a permanent 4xx does not trigger
+/// failover, while timeouts and transient transport/5xx failures do.
+priv fn chat_candidates(candidates: Vec<ResolvedProvider>, messages: Vec<BrainMessage>) -> BrainReply needs { http.Client, std.tasks.Tasks } fails { ModelError } {
+    if candidates.len() == 0 {
+        fail ModelError.NoProvider { role: "brain" }
+    }
+    let last_error: Option<ModelError> = .None
+    for candidate in candidates {
+        let outcome: Result<BrainReply, ModelError> = try {
+            Result.Ok(brain_chat_single(candidate.clone(), messages.clone())?)
+        } catch {
+            e => Result.Err(e),
+        }
+        match outcome {
+            Result.Ok(reply) => return finalize_reply(candidate, reply),
+            Result.Err(e) => {
+                if !failover_error(e) {
+                    fail e
+                }
+                last_error = .Some(e)
+            },
+        }
+    }
+    match last_error {
+        .Some(e) => fail e,
+        .None => fail ModelError.NoProvider { role: "brain" },
+    }
+}
+
+/// Chat completion with optional ordered provider failover. A route written as
+/// `provider = "primary,backup"` populates `fallbacks` during resolution.
+pub fn brain_chat(p: ResolvedProvider, messages: Vec<BrainMessage>) -> BrainReply needs { http.Client, std.tasks.Tasks } fails { ModelError } {
+    let candidates = Vec.new<ResolvedProvider>()
+    candidates.push(p.clone())
+    for backup in p.fallbacks {
+        candidates.push(backup.clone())
+    }
+    chat_candidates(candidates, messages)?
+}
+
+/// Explicit failover entry point for callers constructing a role chain.
+pub fn brain_chat_failover(candidates: Vec<ResolvedProvider>, messages: Vec<BrainMessage>) -> BrainReply needs { http.Client, std.tasks.Tasks } fails { ModelError } {
+    chat_candidates(candidates, messages)?
+}
+
+/// Runs a chat and atomically folds its tokens and cost into `usage`.
+pub fn brain_chat_metered(p: ResolvedProvider, messages: Vec<BrainMessage>, mut usage: ModelUsage) -> (BrainReply, ModelUsage) needs { http.Client, std.tasks.Tasks } fails { ModelError } {
+    let reply = brain_chat(p.clone(), messages)?
+    let next_usage = record_reply(mut usage, p, reply.clone())
+    (reply, next_usage)
+}
+
+/// Selects one of the five resolved roles without changing `ModelBundle`.
+pub fn role_provider(bundle: ModelBundle, role: str) -> ResolvedProvider {
+    if role == "brain" { return bundle.brain.clone() }
+    if role == "decide" { return bundle.decide.clone() }
+    if role == "motor" { return bundle.motor.clone() }
+    if role == "verify" { return bundle.verify.clone() }
+    if role == "speech" { return bundle.speech.clone() }
+    ResolvedProvider {
+        name: "disabled",
+        kind: "disabled",
+        endpoint: .None,
+        model: "",
+        api_key: .None,
+        thinking: false,
+        timeout_secs: .None,
+        vision_max_edge: .None,
+    }
+}
+
+/// Dispatches a model call for brain, decide, motor or verify. Built-in
+/// non-model roles fail `NoProvider` instead of issuing an HTTP request.
+pub fn role_chat(bundle: ModelBundle, role: str, messages: Vec<BrainMessage>) -> BrainReply needs { http.Client, std.tasks.Tasks } fails { ModelError } {
+    let provider = role_provider(bundle, role)
+    if provider.kind == "disabled" || provider.kind == "passthrough" || provider.kind == "local" || provider.kind == "direct" || provider.kind == "os" {
+        fail ModelError.NoProvider { role: role.clone() }
+    }
+    brain_chat(provider, messages)?
+}
+
+/// Decider-role convenience wrapper; the prompt remains the model JSON contract.
+pub fn decide_chat(bundle: ModelBundle, messages: Vec<BrainMessage>) -> BrainReply needs { http.Client, std.tasks.Tasks } fails { ModelError } {
+    role_chat(bundle, "decide", messages)?
+}
+
+/// Motor-role convenience wrapper for grounded visual replies.
+pub fn motor_chat(bundle: ModelBundle, messages: Vec<BrainMessage>) -> BrainReply needs { http.Client, std.tasks.Tasks } fails { ModelError } {
+    role_chat(bundle, "motor", messages)?
+}
+
+/// Verification-role convenience wrapper for before/after visual checks.
+pub fn verify_chat(bundle: ModelBundle, messages: Vec<BrainMessage>) -> BrainReply needs { http.Client, std.tasks.Tasks } fails { ModelError } {
+    role_chat(bundle, "verify", messages)?
 }
 
 // --- Streaming (wave 3 seam) ---
@@ -767,6 +1776,167 @@ priv fn parse_sse_data(body: str) -> Vec<str> fails { ModelError } {
     data
 }
 
+/// Mutable state accumulated while decoding one SSE response.
+priv struct StreamState {
+    deltas: Vec<str>,
+    prompt_tokens: u64,
+    completion_tokens: u64,
+    cached_prompt_tokens: u64,
+    reply_model: Option<str>,
+    events: u64,
+    stopped: bool,
+}
+
+/// Creates an empty stream accumulator.
+priv fn stream_state_new() -> StreamState {
+    StreamState {
+        deltas: Vec.new(),
+        prompt_tokens: 0,
+        completion_tokens: 0,
+        cached_prompt_tokens: 0,
+        reply_model: .None,
+        events: 0,
+        stopped: false,
+    }
+}
+
+/// Emits one non-empty text delta and remembers whether the caller stopped.
+priv fn stream_emit(mut state: StreamState, text: str, on_delta: |str| -> bool) -> bool {
+    if text.len() == 0 {
+        return true
+    }
+    state.deltas.push(text.clone())
+    if on_delta(text) {
+        true
+    } else {
+        state.stopped = true
+        false
+    }
+}
+
+/// Absorbs one Responses API SSE event.
+priv fn absorb_responses_stream(mut state: StreamState, event: WireResponsesEvent, on_delta: |str| -> bool) -> bool fails { ModelError } {
+    let kind = event.type ?? ""
+    if kind == "response.output_text.delta" || kind == "response.refusal.delta" {
+        if event.delta is .Some(text) {
+            return stream_emit(mut state, text.clone(), on_delta)
+        }
+    }
+    if kind == "response.failed" {
+        fail ModelError.BadResponse { detail: "Responses stream failed" }
+    }
+    if kind == "response.completed" || kind == "response.incomplete" {
+        let .Some(response) = event.response else {
+            return true
+        }
+        if state.deltas.len() == 0 {
+            let text = responses_reply_text(response.clone())
+            if text.len() > 0 {
+                if !stream_emit(mut state, text, on_delta) {
+                    return false
+                }
+            }
+        }
+        let (pt, ct, cached) = responses_usage(response.usage)
+        state.prompt_tokens = pt
+        state.completion_tokens = ct
+        state.cached_prompt_tokens = cached
+        if response.model is .Some(model) {
+            state.reply_model = .Some(model.clone())
+        }
+    }
+    true
+}
+
+/// Absorbs one Anthropic Messages API SSE event.
+priv fn absorb_anthropic_stream(mut state: StreamState, event: WireAnthropicEvent, on_delta: |str| -> bool) -> bool {
+    let kind = event.type ?? ""
+    if kind == "message_start" {
+        if event.message is .Some(message) {
+            if message.model is .Some(model) {
+                state.reply_model = .Some(model.clone())
+            }
+            if message.usage is .Some(usage) {
+                let read = usage.cache_read_input_tokens ?? 0
+                let created = usage.cache_creation_input_tokens ?? 0
+                state.prompt_tokens = (usage.input_tokens ?? 0) + read + created
+                state.cached_prompt_tokens = read
+            }
+        }
+    }
+    if kind == "content_block_delta" {
+        if event.delta is .Some(delta) && delta.type == .Some("text_delta") {
+            if delta.text is .Some(text) {
+                return stream_emit(mut state, text.clone(), on_delta)
+            }
+        }
+    }
+    if kind == "message_delta" {
+        if event.usage is .Some(usage) {
+            state.completion_tokens = usage.output_tokens ?? 0
+        }
+    }
+    true
+}
+
+/// Decodes and accumulates one SSE `data:` payload for the selected adapter.
+priv fn absorb_stream_data(mut state: StreamState, adapter: str, data: str, on_delta: |str| -> bool) -> bool fails { ModelError } {
+    state.events = state.events + 1
+    if data == "[DONE]" {
+        return true
+    }
+    if adapter == "responses" {
+        let event = std.json.decode<WireResponsesEvent>(data) catch {
+            std.json.Bad { field: f, .. } => fail ModelError.BadResponse { detail: "Responses stream JSON error at field '$f'" },
+        }
+        return absorb_responses_stream(mut state, event, on_delta)?
+    }
+    if adapter == "anthropic" {
+        let event = std.json.decode<WireAnthropicEvent>(data) catch {
+            std.json.Bad { field: f, .. } => fail ModelError.BadResponse { detail: "Anthropic stream JSON error at field '$f'" },
+        }
+        return absorb_anthropic_stream(mut state, event, on_delta)
+    }
+    let chunk = std.json.decode<WireStreamChunk>(data) catch {
+        std.json.Bad { field: f, .. } => fail ModelError.BadResponse { detail: "stream chunk JSON error at field '$f'" },
+    }
+    let delta_text = match chunk.choices.get_cloned(0) {
+        .Some(c) => match c.delta {
+            .Some(d) => d.content ?? "",
+            .None => match c.message {
+                .Some(m) => m.content ?? "",
+                .None => "",
+            },
+        },
+        .None => "",
+    }
+    // Chat deltas need the callback too; absorb the metadata first, then emit
+    // the text without decoding the chunk twice.
+    if chunk.usage is .Some(u) {
+        state.prompt_tokens = u.prompt_tokens ?? 0
+        state.completion_tokens = u.completion_tokens ?? 0
+    }
+    if chunk.model is .Some(m) {
+        state.reply_model = .Some(m.clone())
+    }
+    stream_emit(mut state, delta_text, on_delta)
+}
+
+/// Converts an accumulated stream into the common reply shape.
+priv fn stream_state_reply(state: StreamState, p: ResolvedProvider) -> BrainReply fails { ModelError } {
+    if state.events == 0 {
+        fail ModelError.BadResponse { detail: "streaming response had no SSE events" }
+    }
+    let model = state.reply_model.clone() ?? p.model.clone()
+    BrainReply {
+        text: std.text.join(state.deltas.clone(), ""),
+        model: model,
+        prompt_tokens: state.prompt_tokens,
+        completion_tokens: state.completion_tokens,
+        cached_prompt_tokens: state.cached_prompt_tokens,
+    }
+}
+
 /// Streaming chat completion: sends `"stream": true` with
 /// `Accept: text/event-stream`, parses the SSE `data: {...}` lines (OpenAI
 /// style: `choices[0].delta.content`, falling back to `message`), accumulates
@@ -776,6 +1946,7 @@ priv fn parse_sse_data(body: str) -> Vec<str> fails { ModelError } {
 /// `data: [DONE]` and empty payloads are skipped. Same timeout/retry policy
 /// as `brain_chat` (buffered-body limitation documented on `parse_sse_data`).
 pub fn brain_chat_stream(p: ResolvedProvider, messages: Vec<BrainMessage>, on_delta: |str| -> bool) -> BrainReply needs { http.Client, std.tasks.Tasks } fails { ModelError } {
+    let adapter = provider_adapter(p)
     let req = stream_chat_request(p, messages)?
     let attempt: u64 = 0
     loop {
@@ -786,57 +1957,14 @@ pub fn brain_chat_stream(p: ResolvedProvider, messages: Vec<BrainMessage>, on_de
                     e => fail ModelError.BadResponse { detail: e.describe() },
                 }
                 let chunks = parse_sse_data(body)?
-                if chunks.len() == 0 {
-                    fail ModelError.BadResponse { detail: "streaming response had no SSE events" }
-                }
-                let deltas: Vec<str> = Vec.new()
-                let usage: Option<WireUsage> = .None
-                let reply_model: Option<str> = .None
+                let state = stream_state_new()
                 for data in chunks {
-                    if data == "[DONE]" {
-                        continue
-                    }
-                    let chunk = std.json.decode<WireStreamChunk>(data) catch {
-                        std.json.Bad { field: f, .. } => fail ModelError.BadResponse { detail: "stream chunk JSON error at field '$f'" },
-                    }
-                    let delta_text = match chunk.choices.get_cloned(0) {
-                        .Some(c) => match c.delta {
-                            .Some(d) => d.content ?? "",
-                            .None => match c.message {
-                                .Some(m) => m.content ?? "",
-                                .None => "",
-                            },
-                        },
-                        .None => "",
-                    }
-                    if delta_text.len() > 0 {
-                        deltas.push(delta_text.clone())
-                        if !on_delta(delta_text) {
-                            break
-                        }
-                    }
-                    if chunk.usage is .Some(u) {
-                        usage = .Some(u)
-                    }
-                    if chunk.model is .Some(m) {
-                        reply_model = .Some(m.clone())
+                    if !absorb_stream_data(mut state, adapter, data, on_delta)? {
+                        break
                     }
                 }
-                let final_text = std.text.join(deltas, "")
-                let model = match reply_model {
-                    .Some(m) => m,
-                    .None => p.model.clone(),
-                }
-                let (pt, ct) = match usage {
-                    .Some(u) => (u.prompt_tokens ?? 0, u.completion_tokens ?? 0),
-                    .None => (0u64, 0u64),
-                }
-                return BrainReply {
-                    text: final_text,
-                    model: model,
-                    prompt_tokens: pt,
-                    completion_tokens: ct,
-                }
+                let reply = stream_state_reply(state, p)?
+                return finalize_reply(p, reply)
             },
             .Transient { timeout: to, detail: d } => {
                 if attempt >= 2 {
@@ -853,6 +1981,188 @@ pub fn brain_chat_stream(p: ResolvedProvider, messages: Vec<BrainMessage>, on_de
     }
 }
 
+/// Converts an HTTP client failure to the public model error without hiding
+/// timeout classification.
+priv fn client_error_model(e: http.ClientError, p: ResolvedProvider) -> ModelError {
+    match classify_client_error(e) {
+        .Transient { timeout: true, .. } => ModelError.Timeout { role: p.name.clone() },
+        .Transient { detail: d, .. } => ModelError.Http { detail: d.clone() },
+        .Permanent { err: err } => err.clone(),
+        .Sent { .. } => ModelError.Http { detail: "unexpected successful HTTP attempt" },
+    }
+}
+
+/// Reads and parses an SSE body incrementally. The body handle is always
+/// closed, including callback cancellation and malformed-event exits.
+priv fn read_stream_body(p: ResolvedProvider, req: http.ClientRequest, mut state: StreamState, on_delta: |str| -> bool, cancel: std.tasks.CancelToken) -> BrainReply needs { http.Client, std.tasks.Tasks } fails { ModelError } {
+    let adapter = provider_adapter(p)
+    let opened = http.Client.open(req) catch {
+        e => fail client_error_model(e, p),
+    }
+    let (status, _headers, body) = http.OpenedResponse.into_parts(move opened)
+    defer http.Client.close_body_quiet(move body)
+    if status < 200 || status >= 300 {
+        fail ModelError.Http { detail: "HTTP $status from provider" }
+    }
+    let parser: http.SseParser = http.SseParser.new()
+    loop {
+        if cancel.is_cancelled() {
+            fail ModelError.Http { detail: "model stream cancelled" }
+        }
+        let chunk = http.Client.read_body(mut body, 16384) catch {
+            e => fail client_error_model(e, p),
+        }
+        let done = chunk.done
+        let bytes: std.bytes.Bytes = std.bytes.Bytes.from_vec(chunk.data)
+        let at: u64 = 0
+        loop {
+            let next = parser.step(bytes.view_of(), mut at) catch {
+                http.BadReply { at: a } => fail ModelError.BadResponse { detail: "SSE parse error at byte $a" },
+            }
+            match next {
+                .Some(event) => {
+                    if event.data.len() > 0 && !absorb_stream_data(mut state, adapter, event.data, on_delta)? {
+                        break
+                    }
+                },
+                .None => break,
+            }
+        }
+        if done || state.stopped {
+            break
+        }
+    }
+    stream_state_reply(state, p)?
+}
+
+/// Cancellation-aware incremental streaming. Unlike `brain_chat_stream`, this
+/// emits deltas as each HTTP body chunk arrives and checks the token between
+/// reads and SSE events. The HTTP package still requires task-scope cancellation
+/// for preemption while a single transport read is blocked.
+pub fn brain_chat_stream_cancellable(p: ResolvedProvider, messages: Vec<BrainMessage>, on_delta: |str| -> bool, cancel: std.tasks.CancelToken) -> BrainReply needs { http.Client, std.tasks.Tasks } fails { ModelError } {
+    let req = stream_chat_request(p, messages)?
+    let state = stream_state_new()
+    let reply = read_stream_body(p, req, mut state, on_delta, cancel)?
+    finalize_reply(p, reply)
+}
+
+// --- Realtime WebSocket adapter ---
+
+/// Builds the WebSocket route for an OpenAI-realtime provider. The model is
+/// sent as a query parameter when one is configured.
+pub fn realtime_route(p: ResolvedProvider) -> str fails { ModelError } {
+    if provider_adapter(p) != "realtime" {
+        fail ModelError.Unsupported { kind: p.kind.clone() }
+    }
+    let .Some(endpoint) = p.endpoint.clone() else {
+        fail ModelError.Unsupported { kind: p.kind.clone() }
+    }
+    let base = normalize_realtime_endpoint(endpoint)
+    if p.model.len() == 0 || base.contains("model=") {
+        return base
+    }
+    let separator = if base.contains("?") { "&" } else { "?" }
+    "$base${separator}model=${p.model}"
+}
+
+/// Encodes one realtime turn as JSON WebSocket frames: session.update,
+/// conversation.item.create for each non-system message, then response.create.
+pub fn realtime_encode_events(p: ResolvedProvider, messages: Vec<BrainMessage>) -> Vec<str> fails { ModelError } {
+    if provider_adapter(p) != "realtime" {
+        fail ModelError.Unsupported { kind: p.kind.clone() }
+    }
+    let instructions = system_prompt_text(messages.clone())
+    let format = WireRealtimeAudioFormat { type: "audio/pcm", rate: 24000 }
+    let session = WireRealtimeSessionUpdate {
+        type: "session.update",
+        session: WireRealtimeSession {
+            type: "realtime",
+            instructions: instructions,
+            output_modalities: ["audio"],
+            audio: WireRealtimeAudio {
+                input: WireRealtimeAudioInput {
+                    format: format.clone(),
+                    turn_detection: WireRealtimeTurnDetection {
+                        type: "server_vad",
+                        create_response: false,
+                        interrupt_response: false,
+                    },
+                },
+                output: WireRealtimeAudioOutput { format: format },
+            },
+        },
+    }
+    let events = Vec.new<str>()
+    events.push(std.json.encode(session))
+    for m in messages.clone() {
+        if m.role == "system" {
+            continue
+        }
+        let content = Vec.new<WireResponsesContent>()
+        for c in m.content.clone() {
+            match c {
+                .Text { text: t } => content.push(WireResponsesContent {
+                    type: if m.role == "assistant" { "output_text" } else { "input_text" },
+                    text: .Some(t.clone()),
+                    image_url: .None,
+                    detail: .None,
+                }),
+                .ImagePng { bytes: b } => {
+                    let url = png_data_url(b.clone(), p.vision_max_edge)?
+                    content.push(WireResponsesContent {
+                        type: "input_image",
+                        text: .None,
+                        image_url: .Some(url),
+                        detail: .None,
+                    })
+                },
+            }
+        }
+        let item = WireResponsesMessage { role: .Some(m.role.clone()), type: .Some("message"), content: content.clone() }
+        events.push(std.json.encode(WireRealtimeItem { type: "conversation.item.create", item: item }))
+    }
+    events.push(std.json.encode(WireRealtimeResponseCreate { type: "response.create" }))
+    events
+}
+
+/// Decodes one realtime WebSocket JSON event. Unknown event types are ignored
+/// so audio-only peers can share the same adapter without breaking text turns.
+pub fn realtime_decode_event(data: str) -> RealtimeEvent fails { ModelError } {
+    let event = std.json.decode<WireRealtimeEvent>(data) catch {
+        std.json.Bad { field: f, .. } => fail ModelError.BadResponse { detail: "realtime JSON error at field '$f'" },
+    }
+    let kind = event.type ?? ""
+    if kind == "response.output_text.delta" || kind == "response.output_audio_transcript.delta" || kind == "response.audio_transcript.delta" || kind == "response.text.delta" {
+        let text = event.delta ?? event.transcript ?? ""
+        return RealtimeEvent.Text { text: text }
+    }
+    if kind == "conversation.item.input_audio_transcription.completed" {
+        let text = event.transcript ?? ""
+        return RealtimeEvent.Text { text: text }
+    }
+    if kind == "response.output_audio.delta" || kind == "response.audio.delta" {
+        let encoded = event.delta ?? ""
+        let bytes = std.enc.base64_decode_vec(std.bytes.of_str(encoded), .Standard) catch {
+            _ => fail ModelError.BadResponse { detail: "realtime audio delta is not base64" },
+        }
+        return RealtimeEvent.AudioPcm16 { bytes: bytes }
+    }
+    if kind == "response.done" {
+        let status = match event.response {
+            .Some(response) => response.status ?? "completed",
+            .None => "completed",
+        }
+        if status == "cancelled" {
+            return RealtimeEvent.Cancelled
+        }
+        return RealtimeEvent.Done { status: status }
+    }
+    if kind == "response.cancelled" {
+        return RealtimeEvent.Cancelled
+    }
+    RealtimeEvent.Ignored
+}
+
 // --- Discovery + capabilities (wave 3) ---
 
 /// Discovers the model ids a provider serves: `GET` the provider's models
@@ -862,10 +2172,7 @@ pub fn brain_chat_stream(p: ResolvedProvider, messages: Vec<BrainMessage>, on_de
 /// lists both work). Transient failures retry like chat calls. Used by the
 /// doctor and provider-test.
 pub fn list_models(p: ResolvedProvider) -> Vec<str> needs { http.Client, std.tasks.Tasks } fails { ModelError } {
-    let .Some(base) = p.endpoint else {
-        fail ModelError.Http { detail: "provider '${p.name}' has no endpoint (built-in roles do not list models)" }
-    }
-    let url = normalize_models_endpoint(strip_chat_suffix(base))
+    let url = provider_models_url(p)?
     let req = get_request(url, p)?
     let attempt: u64 = 0
     loop {
@@ -906,7 +2213,8 @@ pub fn list_models(p: ResolvedProvider) -> Vec<str> needs { http.Client, std.tas
 /// modality metadata: Google's Gemini models are multimodal by default; every
 /// other kind starts vision-less until `/models` says otherwise.
 priv fn kind_suggests_vision(kind: str) -> bool {
-    kind == "gemini" || kind == "gemini-live"
+    kind == "gemini" || kind == "gemini-live" || kind == "gemini-http"
+        || kind == "openai-responses" || kind == "responses" || kind == "anthropic" || kind == "anthropic-messages"
 }
 
 /// The model entry's declared input modalities: Basalt puts them under
@@ -965,10 +2273,10 @@ pub fn probe_caps(p: ResolvedProvider) -> ModelCaps needs { http.Client } {
         streaming: true,
         context_tokens: 8192,
     }
-    let .Some(base) = p.endpoint else {
-        return defaults
+    let url = provider_models_url(p) catch {
+        ModelError.NoProvider { .. } | ModelError.MissingCredential { .. } | ModelError.Http { .. }
+            | ModelError.BadResponse { .. } | ModelError.Timeout { .. } | ModelError.Unsupported { .. } => return defaults,
     }
-    let url = normalize_models_endpoint(strip_chat_suffix(base))
     let req = get_request(url, p) catch {
         ModelError.NoProvider { .. } | ModelError.MissingCredential { .. } | ModelError.Http { .. }
             | ModelError.BadResponse { .. } | ModelError.Timeout { .. } | ModelError.Unsupported { .. } => return defaults,
@@ -1016,6 +2324,30 @@ priv fn context_budget(caps: ModelCaps) -> u64 {
 }
 
 // --- Frames (defect 13) ---
+
+/// Maps a normalized model coordinate into the resized PNG's pixel grid. The
+/// capture origin is intentionally zero here; the PNG contains only the cropped
+/// observation, not the desktop's absolute origin.
+pub fn vision_image_point(point: blooddrive.desktop.NormPoint, source: blooddrive.desktop.Rect, max_edge: u32) -> (i32, i32) fails { ModelError } {
+    if !blooddrive.desktop.norm_point_valid(point) || source.width == 0 || source.height == 0 || max_edge == 0 {
+        fail ModelError.BadResponse { detail: "invalid vision coordinate or dimensions" }
+    }
+    let (width, height) = resize_max_edge(source.width, source.height, max_edge)
+    let image_bounds = blooddrive.desktop.Rect { x: 0, y: 0, width: width, height: height }
+    blooddrive.desktop.norm_to_pixel(point, image_bounds)
+}
+
+/// Maps the same normalized coordinate back to the original desktop. Uniform
+/// aspect-preserving resize leaves normalized coordinates invariant, so this
+/// deliberately avoids a second integer rounding step and preserves negative
+/// or multi-monitor origins.
+pub fn vision_desktop_point(point: blooddrive.desktop.NormPoint, source: blooddrive.desktop.Rect, max_edge: u32) -> (i32, i32) fails { ModelError } {
+    if !blooddrive.desktop.norm_point_valid(point) || source.width == 0 || source.height == 0 || max_edge == 0 {
+        fail ModelError.BadResponse { detail: "invalid vision coordinate or dimensions" }
+    }
+    let _ = resize_max_edge(source.width, source.height, max_edge)
+    blooddrive.desktop.norm_to_pixel(point, source)
+}
 
 /// Pure resize math for `vision_max_edge`: scales (width, height) so the
 /// longest edge is at most `max_edge`, aspect preserved (one scale factor for
