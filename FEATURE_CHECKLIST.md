@@ -8,12 +8,13 @@ BloodDrive is an **in-progress** port of [lymvista/DeskDive](https://github.com/
 `hardware verified` require the named evidence; `production ready` requires all acceptance gates.
 No subsystem is currently production ready.
 
-The current integrated run for commit `b659647` passed `blood check --all-errors`, passed **450/450**
+The current integrated run for commit `383ee66` passed `blood check --all-errors`, passed **469/469**
 uncached project tests, and completed a release build. Targeted acceptance/platform tests passed
 **52/52 harness cases**, including expected explicit failures and hardware-pending results. `blood
 lint` passes with **0 findings** under the documented allowances in `blood-lint.json` (`sleep_in_test`,
-`swappable_str_params`, and `unwired_export`). The earlier `7dd0be3` run (383/383) is historical
-evidence only. Packaging shell and installer checks are recorded in [HANDOFF.md](HANDOFF.md).
+`swappable_str_params`, and `unwired_export`). The rebuilt self-check/doctor still report GNOME
+capture unavailable after three attempts. The earlier `7dd0be3` run (383/383) is historical evidence
+only. Packaging shell and installer checks are recorded in [HANDOFF.md](HANDOFF.md).
 
 ## Core agent loop
 
@@ -22,10 +23,10 @@ evidence only. Packaging shell and installer checks are recorded in [HANDOFF.md]
 | `desktop/` types and geometry | `desktop.blood` | Implemented | Historical unit coverage; current compile/test status must be re-established for later edits |
 | `desktop/x11/` capture and input | `desktop_x11.blood`, `blooddrive_x11.c` | Implemented | Historical X11 hardware smoke; native Wayland-window limitation remains |
 | `desktop/fake/` | `desktop_fake.blood` | Implemented | Historical deterministic tests; pointer-takeover regression must remain current |
-| `config/` schema, persistence, migration | `config.blood`, `credentials.blood` | Implemented/partial | Atomic preservation changes exist; unknown-key and migration review remains |
+| `config/` schema, persistence, migration | `config.blood`, `credentials.blood` | Implemented/partial | BloodDrive profile directories, boundaries/privacy preservation, and memory/credential regressions pass; migration review remains |
 | `models/` routing and brain chat | `models.blood` | Implemented/partial | Basalt smoke history; role use, streaming, failover, and provider acceptance remain |
 | `control/` task kinds and agent loop | `control.blood` | Implemented | Historical plan/guide regressions; current multi-step acceptance remains |
-| `control/owner`, `authority`, `gate`, `hold`, `motion`, `block`, `lineage`, `policy`, `validation`, `claim`, `instant`, `canvas`, `native`, `execution`, `work` | `control.blood`, `engine.blood`, `policy.blood` | Implemented/partial | Connect all MCP/daemon mutations; genuine local confirmation and fail-closed identity remain |
+| `control/owner`, `authority`, `gate`, `hold`, `motion`, `block`, `lineage`, `policy`, `validation`, `claim`, `instant`, `canvas`, `native`, `execution`, `work` | `control.blood`, `engine.blood`, `policy.blood`, `mcp_server.blood` | Implemented/partial | MCP stop/resume and blocked-action regressions pass; shared engine authority, genuine local confirmation, and fail-closed identity remain |
 | `cli/` | `cli.blood` | Implemented | Positional prompt syntax documented; current parser/integration tests need a fresh run |
 | `doctor.rs`, `diagnostics.rs` | `doctor.blood` | Implemented/partial | Re-run real desktop and provider diagnostics |
 | `main.rs` dispatch | `main.blood` | Implemented | Verify the integrated dispatch before release; no source edit was made in the packaging pass |
@@ -39,7 +40,7 @@ evidence only. Packaging shell and installer checks are recorded in [HANDOFF.md]
 | `overlay/` | `overlay.blood` | Domain implemented; native X11/XWayland HUD integration exists | Native HUD window was observed during a real Basalt plan and hidden on exit; tray, native `wl_surface`, and visible Guide annotations remain |
 | `tui/` | `tui.blood` | Core/static frame and retained interactive console exist | Scripted first-run/normal consoles accepted `q` and exited 0; full interactive settings acceptance remains |
 | `audio/` | `audio.blood`, `voice.blood` | Implemented/partial | Real offline Piper synthesis and faster-whisper transcription were verified; physical microphone/speaker and mid-task interruption acceptance remain |
-| `mcp/`, `mcp.rs` | `mcp_server.blood` | Implemented/partial | Historical 14-tool and capture smoke; full protocol parity remains |
+| `mcp/`, `mcp.rs` | `mcp_server.blood` | Implemented/partial | 14-tool catalog, IPC/idempotency tests, and stop refusal regression pass; full protocol parity remains |
 | `connect/` | `connect.blood` | Implemented/partial | OpenCode 2.7.0 showed live registration/discovery; backup/rollback and remaining host presets need verification |
 | Linux session detection | `session.blood` | Implemented | Current X11/Wayland/headless integration check pending |
 
@@ -76,8 +77,9 @@ evidence only. Packaging shell and installer checks are recorded in [HANDOFF.md]
 - Independent clicks, movement, dragging, scrolling, and typing still need acceptance on every
   scaled or rotated monitor.
 - Portal denial, closure, stale restore tokens, and reconnection need failure-path testing.
-- The latest self-check before the input fix reported `capture_ok:false` after three attempts;
-  the 36-byte mode-`0600` restore token was preserved. GNOME was left unlocked at the user's request.
+- The rebuilt `383ee66` self-check also reported `capture_ok:false` after three attempts;
+  the 36-byte mode-`0600` restore token was preserved with unchanged SHA-256. GNOME lock state was
+  not toggled by this milestone.
 - DP-4 pointer and AT-SPI editor-buffer acceptance passed at `b659647`; native Wayland focus,
   other monitors, and the editor's on-disk save remain unverified.
 
@@ -102,20 +104,23 @@ below still require current integrated and target-hardware acceptance.
 
 These are release gates, not claims that the current workspace has passed them:
 
-- [x] `blood check --all-errors` passes on commit `b659647`.
-- [x] Uncached `blood test` passes **450/450**, including pointer-following takeover and config-preservation regressions.
+- [x] `blood check --all-errors` passes on commit `383ee66`.
+- [x] Uncached `blood test` passes **469/469**, including pointer-following takeover, config-preservation, profile-directory, and MCP stop/resume regressions.
 - [x] `blood lint` passes with **0 findings** under the documented allowances in `blood-lint.json`.
-- [x] The integration lead builds the binary successfully with `--release` on commit `b659647`.
-- [ ] `blooddrive self-check` and `blooddrive doctor` pass on the target desktop — the latest capture attempt remains blocked by portal availability.
+- [x] The integration lead builds the binary successfully with `--release` on commit `383ee66`.
+- [ ] `blooddrive self-check` and `blooddrive doctor` pass on the target desktop — the rebuilt binary reports `capture_ok:false` after three attempts.
 - [ ] GNOME portal capture, reconnect, inhibition cleanup, and every monitor region pass hardware tests.
 - [ ] Real STT/TTS, spoken interruption, local confirmation, and config preservation pass acceptance.
 - [ ] Release packaging, installer/uninstall behavior, and third-party notices are reviewed.
 
 ## Current integration handoff
 
-- Current integrated code is committed locally as `b659647`; nothing has been pushed.
+- Current integrated code is committed locally as `383ee66`; nothing has been pushed.
 - Control, cancellation, permissions, configuration, voice, daemon, MCP, and OpenCode workstreams
   have integrated changes; the hardware gates below remain open. Lint passes with the documented allowances.
+- The OpenCode executable still needs the installed `/home/gumbyj/.local/bin/blooddrive` path after
+  the release installation gate; existing providers, model settings, permissions, REA configuration,
+  and other MCP servers must be preserved.
 - EchoSTT/EchoTTS are test stand-ins, not real speech recognition or synthesis.
 - The native X11/XWayland HUD, OpenCode connection/tool calls, and offline Piper/faster-whisper
   round trip are named verified results. Tray/native `wl_surface` and full Guide annotation rendering

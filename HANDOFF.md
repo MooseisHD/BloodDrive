@@ -1,17 +1,19 @@
 # BloodDrive handoff: current state and next work
 
-Current integration handoff: 2026-12-30, code milestone `b659647` (not pushed); this documentation handoff is committed separately.
+Current integration handoff: 2026-12-30, code milestone `383ee66` (not pushed); this documentation handoff is committed separately.
 
 **BloodDrive is not production ready.** The current workspace passes `blood check --all-errors`,
-**450/450** uncached tests, and a release build. The targeted acceptance/platform run passes
+**469/469** uncached tests, a release build, and `blood lint` with **0 findings** under the
+documented allowances in `blood-lint.json`. The targeted acceptance/platform run passes
 **52/52 harness cases**, but its baseline explicitly contains two failures and five hardware-pending
-workflows. `blood lint` passes with **0 findings** under the documented allowances in `blood-lint.json`.
+workflows.
 
-The latest self-check before the input fix returned `capture_ok:false` after three attempts.
-The 36-byte portal restore token remains mode `0600` and was preserved. GNOME was left unlocked
-at the user's request after the acceptance runs. DP-4 pointer movement and AT-SPI editor-buffer
-text insertion are verified; on-disk editor save, GNOME region capture, physical audio,
-Windows/macOS native backends, and the remaining hardware workflows are not verified.
+The rebuilt binary's latest self-check returned `capture_ok:false` after three attempts; doctor
+reported `config_ok:true` but no configured brain provider. The 36-byte portal restore token remains
+mode `0600` with unchanged SHA-256. GNOME was not locked or unlocked by this milestone. DP-4 pointer
+movement and AT-SPI editor-buffer text insertion remain verified historically; on-disk editor save,
+GNOME region capture, physical audio, Windows/macOS native backends, and the remaining hardware
+workflows are not verified.
 
 ## CHUNK 26 packaging delivered (historical `7dd0be3` review)
 
@@ -48,6 +50,28 @@ blanket acceptance evidence for later workspace edits.
   `./install.sh check`, `./install.sh build`, and `./install.sh install --build`.
 
 ## Verification results
+
+### Parity integration milestone — commit `383ee66`
+
+- Local `remember`, `write memory.md`, `append memory.md`, and reset commands persist or reset
+  execution state without calling the model; memory and task kind survive reset.
+- `profile_config_dir()` now centralizes the BloodDrive-specific settings/credentials/memory
+  directory. CLI, daemon, model credential resolution, doctor, and local commands use it; the XDG
+  root remains the parent for the portal restore token.
+- `[boundaries]`/`[privacy]` decoding and preservation, fail-closed app identity and password-manager
+  protection, IPC v2 envelopes, persistent result replay, idempotency, and foreground-agent lifecycle
+  changes are integrated.
+- Portal fd ownership, cleanup/reconnect, region-origin arithmetic, RGBA rescaling, and monitor
+  layout pairing are implemented. C/fd/region smoke tests and 37 Wayland tests pass; real consent-driven
+  multi-monitor capture remains hardware-unverified.
+- MCP flat mutations and `desktop_act` now peek the shared control latch. Stop refuses subsequent
+  click/text/drag/scroll actions, releases inputs, interrupts waits, and requires local Resume.
+  Engine task authorization also enforces `blocked_actions` before dispatch.
+- Verification on this source: `blood check --all-errors` PASS; uncached `blood test` **469/469 PASS**;
+  `blood lint` **0 findings**; release build PASS (the existing release `dbg` warning remains);
+  acceptance/platform harness **52/52** with the documented expected failures/pending hardware.
+- `bash -n install.sh` and `shellcheck -x install.sh` PASS. The rebuilt `self-check` and `doctor`
+  both report GNOME capture failure after three attempts; no hardware success is claimed.
 
 ### Current integrated run — commit `b659647`
 

@@ -20,14 +20,16 @@ hardware verification, and hardware verification is not production readiness.
 
 ## Verification evidence ledger
 
-The current integrated run for commit `b659647` reports:
+The current integrated run for commit `383ee66` reports:
 
 - `blood check --all-errors` passed;
-- uncached `blood test` passed **450/450** project tests;
-- the release build succeeded;
+- uncached `blood test` passed **469/469** project tests;
+- the release build succeeded (with the existing release `dbg` warning);
 - targeted acceptance/platform tests passed **52/52 harness cases**, including two expected explicit
   failures and five hardware-pending results;
-- `blood lint` **passed with 0 findings** under the documented allowances in `blood-lint.json`.
+- `blood lint` **passed with 0 findings** under the documented allowances in `blood-lint.json`;
+- the rebuilt self-check/doctor both report GNOME capture unavailable after three attempts; this is
+  a failed hardware check, not a passing capture result.
 
 The earlier `7dd0be3` run reported 383/383 tests and a successful build; it remains historical
 evidence, not proof for the current workspace. The packaging pass separately records shell syntax,
@@ -41,6 +43,9 @@ Additional named integration/hardware evidence from the verification log:
 - real Piper synthesis and faster-whisper transcription completed the offline voice round trip
   `Hello Blood Drive`;
 - scripted first-run and retained `blooddrive ui` consoles accepted `q` and exited successfully;
+- at `383ee66`, local memory/reset commands, BloodDrive-specific profile directories, structured
+  boundaries/privacy, IPC v2 persistent results, and MCP stop/resume regressions passed in the full
+  suite; portal C/fd/region smoke tests and 37 Wayland tests passed without claiming live capture;
 - at `b659647`, a temporary DP-4 editor received a normalized click at physical pointer `(5500,899)`
   and AT-SPI text insertion of `BloodDrive X11 acceptance`; the on-disk save remains unverified.
 
@@ -74,11 +79,11 @@ claim is made from the tests or smoke tests above.
 | Run/plan/guide task kinds | `control.blood` | Implemented; historical regression and Basalt plan smoke tests | Current end-to-end acceptance |
 | Capture → brain → act loop | `control.blood` | Implemented; historical model smoke tests | Multi-step real-desktop task |
 | Plan/Guide never inject input | `control.blood` | Implemented with regression coverage reported | Re-run against current integration |
-| Ownership, claims, holds, permissions, confirmation gates | `engine.blood`, `control.blood` | Implemented; historical unit/regression coverage | Route every MCP/daemon mutation through the engine; genuine local approval remains to be accepted |
-| Blocked/private apps and regions | `policy.blood` | Implemented; historical policy regression tests | Fail-closed window identity and live region enforcement |
-| Pointer/user takeover | `control.blood`, `engine.blood` | Implemented; pointer-takeover fix and regression coverage are in progress | Add/run the pointer-following fake regression and verify actual GNOME takeover, including mid-task stopping |
+| Ownership, claims, holds, permissions, confirmation gates | `engine.blood`, `control.blood`, `mcp_server.blood` | Implemented/partial; MCP stop latch and blocked-action dispatch regressions pass | Route every MCP/daemon mutation through the shared engine; genuine local approval and cross-process claims remain |
+| Blocked/private apps and regions | `policy.blood` | Implemented; structured boundaries/privacy and fail-closed policy tests pass | Live region enforcement and native identity acceptance remain |
+| Pointer/user takeover | `control.blood`, `engine.blood`, `mcp_server.blood` | Implemented; pointer-takeover and MCP stop/resume regressions pass | Verify actual GNOME takeover, including mid-task stopping and latency |
 | Semantic actions and receipts | `mcp_server.blood`, `control.blood` | Partial tool/action support | In-session semantic actions and rich receipts |
-| Local `/remember` and `/reset_session` commands | — | Missing | Control-gate command handling |
+| Local `/remember` and `/reset_session` commands | `control.blood`, `credentials.blood` | Implemented; one-shot persistence and reset regressions pass | Trusted-origin gating when remote prompts are connected |
 | Full session lifecycle and reset taxonomy | `control.blood` | Partial state machine | Align lifecycle, pause causes, and full reset semantics with upstream |
 
 ## Models, voice, and local AI
@@ -102,7 +107,7 @@ claim is made from the tests or smoke tests above.
 | Stdio MCP server and desktop tools | `mcp_server.blood` | Implemented; historical `tools/list` and capture smoke tests | Full response-envelope and workflow parity |
 | Host registration | `connect.blood` | Implemented; historical registration tests; OpenCode 2.7.0 live discovery/registration reported | Backup/rollback and live discovery verification for remaining hosts/presets |
 | Resident daemon start/stop/status/logs | `daemon.blood`, `main.blood` | Implemented; historical isolated-data-directory smoke test | Current integration and sustained-session testing |
-| Unix-socket IPC and multi-client behavior | `daemon.blood`, `host.blood` | Implemented/partial; protocol work remains in progress | Multiple clients, persistent sessions, crash recovery, runtime locks |
+| Unix-socket IPC and multi-client behavior | `daemon.blood`, `host.blood` | IPC v2 envelopes, persistent results, idempotency, and lifecycle regressions pass | Sustained multiple clients, instance-scoped replay, crash recovery, and runtime locks remain |
 | Foreground agent shell and subprocess supervision | `host.blood`, `main.blood` | Implemented ACP/Codex/custom presets, supervision and handoff; host and live ACP tests reported | Sustained CLI selection and multi-agent acceptance remain |
 | Session events and persistent memory | `telemetry.blood`, `credentials.blood` | Partial scaffolding | Event projection, retention, pricing, and live event streaming |
 

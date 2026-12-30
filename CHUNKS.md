@@ -7,7 +7,7 @@ Updated 2026-12-30 by the integration lead. Status levels: 0 missing, 1 designed
 | 01 | Emergency stop and cancellation | 4 | Shared stop integration across CLI/MCP/voice/daemon remains; live latency unverified | Control regressions and scripted stop/cancellation cases pass |
 | 02 | Unified desktop permission engine | 4 | Allow-list schema and daemon target checks need final review | Plan/Guide/app/region/MCP tests pass |
 | 03 | Privacy and local confirmation | 4 | Genuine local console approval wired; hardware dialog verification pending | Confirmation and privacy regressions pass |
-| 04 | Configuration and data preservation | 4 | Unknown-key warning and live CLI round-trip remain | 7 config tests plus full suite pass |
+| 04 | Configuration and data preservation | 4 | Live CLI round-trip and migration review remain | 12 config tests pass; BloodDrive profile directories, boundaries/privacy, memory and credentials regressions pass |
 | 05 | GNOME Wayland screen capture | 5 | Native portal descriptor fix works in one historical live run; reconnect and current region acceptance remain | Real 3-stream frames consumed; full-desktop PNGs 7680x2560, non-black and changing; final self-check capture remains blocked by the active lock screen |
 | 06 | Multi-monitor and input control | 5 | XWarpPointer fixes pointer motion; DP-4 normalized click and AT-SPI text insertion verified in a temporary editor. Other monitors, native Wayland focus, and on-disk save remain pending | Current xrandr reports DP-3/DP-4/DP-5; DP-4 pointer reached (5500,899) and the editor buffer contained `BloodDrive X11 acceptance` |
 | 07 | Window intelligence and semantic control | 4 | Native AT-SPI tree/focus implemented; OCR, aliases and semantic discovery integration remain | AT-SPI parser/tests pass; live semantic acceptance pending |
@@ -18,8 +18,8 @@ Updated 2026-12-30 by the integration lead. Status levels: 0 missing, 1 designed
 | 12 | Real local speech recognition | 4 | Resident faster-whisper/whisper.cpp and service fallback implemented; real microphone verification pending | Voice/audio mock and process tests pass |
 | 13 | Real local text-to-speech | 4 | Resident Piper/Kokoro/Flite fallback and 20 ms cancellation implemented; speaker verification pending | Voice tests pass |
 | 14 | Natural conversational voice | 4 | Shared playback gate, PTT dictation, command/dictation mode selection and concurrent stop watcher wired; live conversation pending | Scripted voice cases pass; no physical microphone/speaker verification |
-| 15 | Production daemon and IPC | 5 | Authenticated Unix sockets, multiple clients and recovery implemented; sustained multi-client acceptance remains | Real systemd start/status/stop and SIGKILL recovery passed; daemon/IPC regressions pass |
-| 16 | Complete MCP feature parity | 4 | Shared engine mutations and JSON-RPC-only stdout implemented; full field audit remains | 14 tools discovered; MCP tests pass |
+| 15 | Production daemon and IPC | 5 | IPC v2 envelopes, persistent results and idempotency implemented; sustained multi-client/instance-scoped replay acceptance remains | Real systemd start/status/stop and SIGKILL recovery passed; daemon/IPC regressions pass |
+| 16 | Complete MCP feature parity | 4 | Shared engine mutations and JSON-RPC-only stdout implemented; full field audit remains | 14 tools discovered; MCP tests and stop/refusal regression pass |
 | 17 | OpenCode and coding-agent integration | 5 | Backup/preservation and live registration verified; remaining host presets need CLI wiring | opencode mcp list shows blooddrive and rea; move_cursor/screen_capture called |
 | 18 | Foreground agents and automation | 4 | ACP/Codex/custom presets, supervision and handoff implemented; CLI selection integration remains | 12 host tests and live ACP test pass |
 | 19 | Native floating HUD and tray | 5 | X11/XWayland HUD window presented and hidden correctly; tray and native wl_surface remain | Real Basalt plan showed BloodDrive HUD window |
@@ -31,7 +31,7 @@ Updated 2026-12-30 by the integration lead. Status levels: 0 missing, 1 designed
 | 25 | Reliability and error recovery | 4 | Portal cleanup/retry, fail-closed capture and agent recovery implemented; sustained failure testing remains | Portal and ACP recovery tests pass; SIGKILL recovery passed |
 | 26 | Installation, packaging and documentation | 5 | MIT/Apache notices, voice setup and parity docs added; final notice/release review remains | Isolated install/uninstall and real systemd start/status/stop passed |
 | 27 | Cross-platform parity | 3 | Windows/macOS native backends are not integrated; only contracts and honest unavailable layers exist | 17 platform contract tests pass; no Windows/macOS hardware verification |
-| 28 | End-to-end acceptance testing | 4 | Scripted harness passes its expected baseline; workflow 29 is not accepted by the harness, workflow 30 is unimplemented, and hardware workflows 31-35 remain pending | 52/52 targeted harness cases and 450/450 full project tests pass; 28 scripted Pass, 2 Fail, 5 Pending-Hardware |
+| 28 | End-to-end acceptance testing | 4 | Scripted harness passes its expected baseline; workflow 29 is not accepted by the harness, workflow 30 is unimplemented, and hardware workflows 31-35 remain pending | 52/52 targeted harness cases and 469/469 full project tests pass; 28 scripted Pass, 2 Fail, 5 Pending-Hardware |
 
 ## Active workstreams
 
@@ -43,6 +43,12 @@ Updated 2026-12-30 by the integration lead. Status levels: 0 missing, 1 designed
 
 ## Verification log
 
+- `383ee66`: integrated local commands, profile-specific config/credentials/memory directories,
+  structured boundaries/privacy, IPC v2/persistent results, portal lifecycle/region fixes, blocked-action
+  enforcement, and MCP stop/resume authority. `blood check --all-errors` PASS; uncached `blood test`
+  **469/469 PASS**; `blood lint` **0 findings**; release build PASS. Acceptance/platform harness remains
+  **52/52** with two explicit failures and five hardware-pending cases. Rebuilt self-check/doctor still
+  report GNOME capture unavailable after three attempts; no live region-capture claim is made.
 - `0a69199`: portal/input/takeover/black-frame refusal committed locally; not pushed.
 - Restore-token file persistence implemented with user-only mode `0600`; live token file created and rewritten.
 - Authorized `OpenPipeWireRemote` fd is retained and passed to `pipewiresrc fd=0`; `target-object=<pipewire-serial>` is parsed from each stream. Portal handle tokens are process/sequence-unique.
@@ -50,7 +56,7 @@ Updated 2026-12-30 by the integration lead. Status levels: 0 missing, 1 designed
 - Live `self-check` (before the region refactor): three portal streams consumed 8,294,400 / 21,233,664 / 14,745,600 bytes; `capture: ok`.
 - Two real MCP `screen_capture` calls returned 7680x2560 PNGs with non-black content and different frame hashes.
 - Historical integrated verification at `77af487`: `blood check --all-errors` passes; uncached `blood test` passes 400/400; release build succeeds.
-- Current integrated verification at `b659647`: `blood check --all-errors` passes; uncached `blood test` passes **450/450**; release build succeeds. `blood lint` passes with **0 findings** under the documented allowances in `blood-lint.json`.
+- Historical integrated verification at `b659647`: `blood check --all-errors` passes; uncached `blood test` passes 450/450; release build succeeds. `blood lint` passes with **0 findings** under the documented allowances in `blood-lint.json`.
 - Targeted `acceptance_tests.blood` + `desktop_platform_tests.blood`: **52/52 harness cases pass**. This includes the expected explicit `FAIL` results for workflows 29-30 and five `PENDING-HARDWARE` results for workflows 31-35; it is not a claim that all user workflows passed.
 - Native X11/XWayland HUD window was observed during a real Basalt plan and hidden on exit.
 - OpenCode 2.7.0 shows both `blooddrive` and `rea` connected; `move_cursor` and `screen_capture` were called through OpenCode.
