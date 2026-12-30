@@ -1,9 +1,9 @@
 # BloodDrive handoff: current state and next work
 
-Current integration handoff: 2026-12-30, code milestone `cfeef73` (not pushed); this documentation handoff is committed separately.
+Current integration handoff: 2026-12-30, code milestone `2c3f7c0` (not pushed); this documentation handoff is committed separately.
 
 **BloodDrive is not production ready.** The current workspace passes `blood check --all-errors`,
-**474/474** uncached tests, a release build, and `blood lint` with **0 findings** under the
+**493/493** uncached tests, a release build, and `blood lint` with **0 findings** under the
 documented allowances in `blood-lint.json`. The targeted acceptance/platform run passes
 **52/52 harness cases**, but its baseline explicitly contains two failures and five hardware-pending
 workflows.
@@ -53,6 +53,33 @@ blanket acceptance evidence for later workspace edits.
 
 ## Verification results
 
+### Integrated reliability milestone — commit `2c3f7c0`
+
+- Daemon IPC now services stalled clients independently, scopes persistent replay by daemon instance,
+  enforces per-client request watermarks, and rejects invalid scopes before mutation. Full uncached
+  tests: **493/493 PASS**; full lint: **0 findings**.
+- Offline voice composition rejects Echo engines, routes selected ALSA devices, retries microphone
+  reconnects with diagnostics, and records monotonic latency samples. Voice/audio: **71/71 PASS**.
+  Physical microphone/speaker verification remains hardware-pending.
+- Native HUD states, model/task/confirmation content, and Guide canvas were captured on GNOME;
+  Wayland capture exclusion remains `unknown`.
+- The first-stop portal-delay fix avoids creating a session during input release. A 100-cycle MCP
+  stop→click→text→drag→scroll regression passed with every mutation refused and local Resume between
+  cycles: **p50 0.32 ms, p95 0.437 ms, maximum 2.329 ms**.
+- Updated installation matches SHA-256 `b6b40603c0f11c6b496bb9843573030df0d49039eb6191e07fc44be17532788d`;
+  OpenCode remains connected and SIGKILL recovery replaced PID `71181` with `71210`.
+
+### Native HUD acceptance — agent-verified workstream
+
+- Native HUD captures verified **Listening, Thinking, Working, Paused, and Stopped**, retained
+  model/task text, `CONFIRM` / `Delete this file?`, and the Guide annotation canvas after the
+  map-order fix. Evidence: `/tmp/opencode/hud-states.png`, `hud-window-working.png`,
+  `hud-window-confirm.png`, and `hud-window-guide.png`.
+- HUD state/content tests: **27/27 overlay** and **18/18 TUI** tests passed; acceptance tests
+  **35/35** passed. C syntax and owned lint checks passed.
+- The capture probe returned `unknown` on Wayland and root capture was black. Capture exclusion is
+  therefore **not verified** and is not claimed as production ready.
+
 ### CI and capture performance — commit `dd67909`
 
 - Added `.github/workflows/blooddrive.yml`, pinned to Blood `v0.0.26`, covering compiler checks,
@@ -66,6 +93,9 @@ blanket acceptance evidence for later workspace edits.
 - The first interactive stop test exposed portal session creation during input release. A
   side-effect-free live-session query and best-effort X11 release are implemented and native-smoke
   tested; integrated stop-latency verification is pending the current agent edits settling.
+- A persistent per-stream GStreamer cache was reviewed and rejected: all children would share one
+  PipeWire connection, risking protocol/frame interleaving. The proven one-shot capture path remains
+  in place; full-desktop optimization is still open.
 
 ### Installation and OpenCode acceptance — commit `cfeef73`
 

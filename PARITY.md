@@ -20,10 +20,10 @@ hardware verification, and hardware verification is not production readiness.
 
 ## Verification evidence ledger
 
-The current integrated run for commit `cfeef73` reports:
+The current integrated run for commit `2c3f7c0` reports:
 
 - `blood check --all-errors` passed;
-- uncached `blood test` passed **474/474** project tests;
+- uncached `blood test` passed **493/493** project tests;
 - the release build succeeded (with the existing release `dbg` warning);
 - targeted acceptance/platform tests passed **52/52 harness cases**, including two expected explicit
   failures and five hardware-pending results;
@@ -39,13 +39,20 @@ installer, and unit-file checks in `HANDOFF.md`.
 
 Additional named integration/hardware evidence from the verification log:
 
+- at `2c3f7c0`, daemon stalled-client isolation, instance-scoped replay, request watermarks, offline
+  voice device routing/reconnect, and native HUD states are integrated. The 100-cycle MCP stop regression
+  passed with p50 **0.32 ms**, p95 **0.437 ms**, and maximum **2.329 ms**; every mutation was refused
+  until local Resume. Physical audio and Wayland capture exclusion remain unverified.
 - CI workflow `dd67909` pins Blood `v0.0.26` and covers check, uncached tests, lint, release build,
   native C syntax, installer/service verification, and diff hygiene.
 - Primary Wayland capture benchmark (20 samples): median **100.41 ms**, p95 **146.01 ms**, maximum
   **206.27 ms**. Full-three-monitor observation benchmark: median **1665.88 ms**, p95 **1990.70 ms**,
-  maximum **7215.14 ms**. Full-desktop optimization remains open.
+  maximum **7215.14 ms**. Full-desktop optimization remains open; a persistent GStreamer cache was
+  rejected because its children shared one PipeWire connection.
 
-- the native X11/XWayland HUD was presented during a real Basalt plan and hidden on exit;
+- the native X11/XWayland HUD was presented during a real Basalt plan and hidden on exit; native
+  Listening/Thinking/Working/Paused/Stopped, confirmation, and Guide states were also captured on
+  GNOME (`/tmp/opencode/hud-states.png` and related images); capture exclusion remains unverified;
 - OpenCode 2.7.0 listed `blooddrive` and `rea` as connected, and `move_cursor` and
   `screen_capture` were called through OpenCode;
 - real Piper synthesis and faster-whisper transcription completed the offline voice round trip
@@ -129,7 +136,7 @@ claim is made from the tests or smoke tests above.
 | Stdio MCP server and desktop tools | `mcp_server.blood` | Implemented; historical `tools/list` and capture smoke tests | Full response-envelope and workflow parity |
 | Host registration | `connect.blood` | Implemented; OpenCode now shows `blooddrive` and `rea` connected using `/home/gumbyj/.local/bin/blooddrive`; installed MCP capture passed | App-level MCP Apps permission remains disabled; remaining host presets/backup rollback need verification |
 | Resident daemon start/stop/status/logs | `daemon.blood`, `main.blood` | Implemented; historical isolated-data-directory smoke test | Current integration and sustained-session testing |
-| Unix-socket IPC and multi-client behavior | `daemon.blood`, `host.blood` | IPC v2 envelopes, persistent results, idempotency, and lifecycle regressions pass | Sustained multiple clients, instance-scoped replay, crash recovery, and runtime locks remain |
+| Unix-socket IPC and multi-client behavior | `daemon.blood`, `host.blood` | IPC v2, stalled-client isolation, instance-scoped replay, request watermarks, and invalid-scope regressions pass | Sustained multi-client soak, sleep/wake reconnect, and runtime-lock acceptance remain |
 | Foreground agent shell and subprocess supervision | `host.blood`, `main.blood` | Implemented ACP/Codex/custom presets, supervision and handoff; host and live ACP tests reported | Sustained CLI selection and multi-agent acceptance remain |
 | Session events and persistent memory | `telemetry.blood`, `credentials.blood` | Partial scaffolding | Event projection, retention, pricing, and live event streaming |
 
@@ -137,7 +144,7 @@ claim is made from the tests or smoke tests above.
 
 | Feature | Blood home | Current status | Remaining gap |
 |---|---|---|---|
-| HUD domain and layout | `overlay.blood` | Domain/layout implemented; native X11/XWayland HUD integration and hardware smoke verified during a real Basalt plan | Tray and native `wl_surface` remain; re-check after later edits |
+| HUD domain and layout | `overlay.blood`, `blooddrive_hud.c`, `tui.blood` | Native Listening/Thinking/Working/Paused/Stopped, model/task/confirmation text, and Guide canvas captured on GNOME; 27 overlay + 18 TUI tests passed | Wayland capture exclusion remains `unknown`/unverified; native tray and `wl_surface` remain |
 | Guide annotations and visible HUD states | `overlay.blood` | Domain implemented; visible rendering missing | Hardware-verified annotations and exclusion |
 | Interactive TUI console | `tui.blood` | Core/static frame and scripted first-run/retained-console smoke tests | Full interactive terminal loop, wizard, and settings acceptance |
 | i18n catalog | `i18n.blood` | Implemented catalog; historical unit tests | Complete translations and localized CLI output |

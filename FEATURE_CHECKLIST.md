@@ -8,7 +8,7 @@ BloodDrive is an **in-progress** port of [lymvista/DeskDive](https://github.com/
 `hardware verified` require the named evidence; `production ready` requires all acceptance gates.
 No subsystem is currently production ready.
 
-The current integrated run for commit `cfeef73` passed `blood check --all-errors`, passed **474/474**
+The current integrated run for commit `2c3f7c0` passed `blood check --all-errors`, passed **493/493**
 uncached project tests, and completed a release build. Targeted acceptance/platform tests passed
 **52/52 harness cases**, including expected explicit failures and hardware-pending results. `blood
 lint` passes with **0 findings** under the documented allowances in `blood-lint.json` (`sleep_in_test`,
@@ -38,7 +38,7 @@ only. Packaging shell and installer checks are recorded in [HANDOFF.md](HANDOFF.
 
 | DeskDive module | BloodDrive home | Implementation state | Verification / remaining work |
 |---|---|---|---|
-| `overlay/` | `overlay.blood` | Domain implemented; native X11/XWayland HUD integration exists | Native HUD window was observed during a real Basalt plan and hidden on exit; tray, native `wl_surface`, and visible Guide annotations remain |
+| `overlay/` | `overlay.blood`, `blooddrive_hud.c`, `tui.blood` | Native HUD states, model/task/confirmation content, and Guide canvas captured on GNOME; 27 overlay + 18 TUI tests passed | Tray, native `wl_surface`, and Wayland capture exclusion remain unverified |
 | `tui/` | `tui.blood` | Core/static frame and retained interactive console exist | Scripted first-run/normal consoles accepted `q` and exited 0; full interactive settings acceptance remains |
 | `audio/` | `audio.blood`, `voice.blood` | Implemented/partial | Real offline Piper synthesis and faster-whisper transcription were verified; physical microphone/speaker and mid-task interruption acceptance remain |
 | `mcp/`, `mcp.rs` | `mcp_server.blood` | Implemented/partial | 14-tool catalog, IPC/idempotency tests, and stop refusal regression pass; full protocol parity remains |
@@ -112,22 +112,30 @@ below still require current integrated and target-hardware acceptance.
 
 These are release gates, not claims that the current workspace has passed them:
 
-- [x] `blood check --all-errors` passes on commit `cfeef73`.
-- [x] Uncached `blood test` passes **474/474**, including pointer-following takeover, config-preservation, profile-directory, MCP stop/resume, confirmation, and cross-process authority regressions.
+- [x] `blood check --all-errors` passes on commit `2c3f7c0`.
+- [x] Uncached `blood test` passes **493/493**, including pointer-following takeover, config-preservation, profile-directory, MCP stop/resume, confirmation, cross-process authority, daemon reliability, and voice regressions.
 - [x] `blood lint` passes with **0 findings** under the documented allowances in `blood-lint.json`.
-- [x] The integration lead builds the binary successfully with `--release` on commit `cfeef73`.
+- [x] The integration lead builds the binary successfully with `--release` on commit `2c3f7c0`.
 - [x] CI workflow `dd67909` pins Blood `v0.0.26` and covers check, uncached tests, lint, release build, native C syntax, installer/service verification, and diff hygiene.
-- [ ] Primary and full-desktop capture performance targets are met consistently: primary median 100.41 ms/p95 146.01 ms; full-desktop median 1665.88 ms/p95 1990.70 ms.
+- [ ] Primary and full-desktop capture performance targets are met consistently: primary median 100.41 ms/p95 146.01 ms; full-desktop median 1665.88 ms/p95 1990.70 ms. A shared-fd persistent GStreamer cache was rejected for protocol/frame safety.
 - [x] `blooddrive self-check` and `blooddrive doctor` capture **1920x1080** successfully on the target desktop; three consecutive cycles passed. Brain-provider configuration and the remaining hardware workflows are still open.
+- [x] MCP emergency stop regression: **100/100** cycles refused click/text/drag/scroll until local Resume; p50 **0.32 ms**, p95 **0.437 ms**, maximum **2.329 ms**.
 - [ ] GNOME portal capture, reconnect, inhibition cleanup, and every monitor region pass hardware tests.
 - [ ] Real STT/TTS, spoken interruption, local confirmation, and config preservation pass acceptance.
 - [ ] Release packaging, installer/uninstall behavior, and third-party notices are reviewed.
 
 ## Current integration handoff
 
-- Current integrated code is committed locally as `cfeef73`; nothing has been pushed.
+- Current integrated code is committed locally as `2c3f7c0`; nothing has been pushed.
 - Control, cancellation, permissions, configuration, voice, daemon, MCP, and OpenCode workstreams
   have integrated changes; the hardware gates below remain open. Lint passes with the documented allowances.
+- Commit `2c3f7c0` integrates daemon stalled-client isolation, instance-scoped replay and request
+  watermarks, offline voice device routing/reconnect, native HUD states, and the portal stop-delay fix.
+  Full uncached tests are **493/493** with **0 lint findings**; physical audio and Wayland capture
+  exclusion remain unverified.
+- Native HUD acceptance captured Listening, Thinking, Working, Paused, Stopped, confirmation text,
+  and Guide annotations on GNOME (`/tmp/opencode/hud-states.png` and related images); 27 overlay and
+  18 TUI tests passed. Wayland capture exclusion remains `unknown` and is not claimed verified.
 - Real MCP input acceptance at `cfeef73` verified exact pointer centers, left/right clicks, and
   scrolling on DP-4, DP-5, and rotated HDMI-3. Drag selection and per-monitor typing remain open.
 - Commit `cfeef73` adds native AT-SPI Ctrl+A replacement and editable focus. The disposable editor

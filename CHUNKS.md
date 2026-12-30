@@ -4,7 +4,7 @@ Updated 2026-12-30 by the integration lead. Status levels: 0 missing, 1 designed
 
 | Chunk | Scope | Status | Dependencies / remaining issues | Verification |
 |---|---|---:|---|---|
-| 01 | Emergency stop and cancellation | 4 | Shared stop integration across CLI/MCP/voice/daemon remains; live latency unverified | Control regressions and scripted stop/cancellation cases pass |
+| 01 | Emergency stop and cancellation | 5 | Physical pointer/keyboard takeover and spoken-stop hardware acceptance remain | 100/100 MCP stop→click→text→drag→scroll cycles refused until local Resume; p50 0.32 ms, p95 0.437 ms, max 2.329 ms |
 | 02 | Unified desktop permission engine | 4 | Allow-list schema and daemon target checks need final review | Plan/Guide/app/region/MCP tests pass |
 | 03 | Privacy and local confirmation | 4 | Genuine local console approval wired; hardware dialog verification pending | Confirmation and privacy regressions pass |
 | 04 | Configuration and data preservation | 4 | Live CLI round-trip and migration review remain | 12 config tests pass; BloodDrive profile directories, boundaries/privacy, memory and credentials regressions pass |
@@ -15,14 +15,14 @@ Updated 2026-12-30 by the integration lead. Status levels: 0 missing, 1 designed
 | 09 | Screenshot and vision optimization | 4 | vision_max_edge is applied in outgoing model requests; production latency/coordinate acceptance remains | Model resize tests pass |
 | 10 | Basalt and local model integration | 4 | Role routing, failover, streaming and metered usage implemented; live multi-role task remains | Basalt plan smoke test and model tests pass |
 | 11 | Advanced model providers | 4 | Responses, Anthropic, Gemini and realtime codecs implemented; realtime WebSocket transport remains | Adapter tests pass |
-| 12 | Real local speech recognition | 4 | Resident faster-whisper/whisper.cpp and service fallback implemented; real microphone verification pending | Voice/audio mock and process tests pass |
-| 13 | Real local text-to-speech | 4 | Resident Piper/Kokoro/Flite fallback and 20 ms cancellation implemented; speaker verification pending | Voice tests pass |
-| 14 | Natural conversational voice | 4 | Shared playback gate, PTT dictation, command/dictation mode selection and concurrent stop watcher wired; live conversation pending | Scripted voice cases pass; no physical microphone/speaker verification |
-| 15 | Production daemon and IPC | 5 | IPC v2 envelopes, persistent results and idempotency implemented; sustained multi-client/instance-scoped replay acceptance remains | Real systemd start/status/stop and SIGKILL recovery passed; daemon/IPC regressions pass |
+| 12 | Real local speech recognition | 4 | Resident faster-whisper/whisper.cpp, device routing and reconnect diagnostics implemented; physical microphone verification pending | Voice/audio 71/71 tests pass; physical audio hardware-pending |
+| 13 | Real local text-to-speech | 4 | Resident Piper/Kokoro/Flite fallback, selected-output routing and 20 ms cancellation implemented; speaker verification pending | Voice/audio 71/71 tests pass; physical speaker hardware-pending |
+| 14 | Natural conversational voice | 4 | Shared playback gate, PTT dictation, device routing, echo suppression and concurrent stop watcher wired; physical conversation pending | Voice/audio 71/71 tests pass; no physical microphone/speaker verification |
+| 15 | Production daemon and IPC | 5 | Sustained multi-client soak, sleep/wake reconnect, and runtime-lock acceptance remain | Stalled-client isolation, instance-scoped replay, request watermarks, invalid scopes, and SIGKILL recovery passed |
 | 16 | Complete MCP feature parity | 4 | Shared engine mutations and JSON-RPC-only stdout implemented; full field audit remains | 14 tools discovered; MCP tests and stop/refusal regression pass |
 | 17 | OpenCode and coding-agent integration | 5 | Installed path configured; remaining host presets and app-level MCP Apps permission need review | opencode mcp list shows blooddrive and rea connected; installed-binary screen_capture returned 1920x1080 |
 | 18 | Foreground agents and automation | 4 | ACP/Codex/custom presets, supervision and handoff implemented; CLI selection integration remains | 12 host tests and live ACP test pass |
-| 19 | Native floating HUD and tray | 5 | X11/XWayland HUD window presented and hidden correctly; tray and native wl_surface remain | Real Basalt plan showed BloodDrive HUD window |
+| 19 | Native floating HUD and tray | 5 | Native states/model/task/confirmation and Guide canvas captured; tray and native wl_surface remain; Wayland capture exclusion unknown | 27 overlay + 18 TUI tests passed; GNOME HUD state screenshots in /tmp/opencode/hud-*.png |
 | 20 | Guide mode and visual annotations | 4 | Annotation rasterization and Guide rendering implemented; native annotation acceptance remains | Overlay tests pass; draw mocks only |
 | 21 | Interactive terminal UI and settings | 5 | Retained interactive console and 453-key/nine-locale catalogs implemented; full settings acceptance remains | Scripted first-run and normal consoles accepted q and exited 0 |
 | 22 | Session events, memory and telemetry | 4 | Structural JSONL events, cursors, metrics and redacted memory implemented; production emission audit remains | Event/telemetry tests pass |
@@ -31,7 +31,7 @@ Updated 2026-12-30 by the integration lead. Status levels: 0 missing, 1 designed
 | 25 | Reliability and error recovery | 4 | Portal cleanup/retry, fail-closed capture and agent recovery implemented; sustained failure testing remains | Portal and ACP recovery tests pass; SIGKILL recovery passed |
 | 26 | Installation, packaging and documentation | 5 | MIT/Apache notices, voice setup and parity docs added; final notice/release review remains | User install preserved config; checksum-matched binary/service installed; OpenCode connected; SIGKILL recovery and clean stop passed |
 | 27 | Cross-platform parity | 3 | Windows/macOS native backends are not integrated; only contracts and honest unavailable layers exist | 17 platform contract tests pass; no Windows/macOS hardware verification |
-| 28 | End-to-end acceptance testing | 4 | Scripted harness passes its expected baseline; workflow 29 is not accepted by the harness, workflow 30 is unimplemented, and hardware workflows 31-35 remain pending | 52/52 targeted harness cases and 474/474 full project tests pass; 28 scripted Pass, 2 Fail, 5 Pending-Hardware |
+| 28 | End-to-end acceptance testing | 4 | Scripted harness passes its expected baseline; workflow 29 is not accepted by the harness, workflow 30 is unimplemented, and hardware workflows 31-35 remain pending | 52/52 targeted harness cases and 493/493 full project tests pass; 28 scripted Pass, 2 Fail, 5 Pending-Hardware |
 
 ## Active workstreams
 
@@ -43,9 +43,18 @@ Updated 2026-12-30 by the integration lead. Status levels: 0 missing, 1 designed
 
 ## Verification log
 
+- `2c3f7c0`: integrated daemon stalled-client isolation, instance-scoped replay and request
+  watermarks, offline voice device routing/reconnect and Echo rejection, native HUD states, and the
+  portal stop-delay fix. Full uncached tests **493/493 PASS**, lint **0 findings**, release build PASS.
+  The 100-cycle MCP stop regression passed with p50 **0.32 ms**, p95 **0.437 ms**, max **2.329 ms**.
+  Updated install matches SHA-256 `b6b40603…`; OpenCode remains connected and SIGKILL recovery passed.
+- Native HUD workstream: GNOME captures verified Listening, Thinking, Working, Paused, Stopped,
+  model/task/confirmation text, and Guide canvas (`/tmp/opencode/hud-states.png` and related images).
+  Overlay 27/27 and TUI 18/18 tests passed; Wayland capture exclusion remains unknown.
 - `dd67909`: added pinned Blood v0.0.26 CI workflow for check/test/lint/build/C syntax/packaging.
   Primary Wayland benchmark: median 100.41 ms, p95 146.01 ms, max 206.27 ms. Full-three-monitor
   observation benchmark: median 1665.88 ms, p95 1990.70 ms, max 7215.14 ms; optimization remains open.
+  A shared-fd persistent GStreamer cache was rejected for protocol/frame safety.
 - `cfeef73` installation: config backup and checksum-matched install succeeded at
   `/home/gumbyj/.local/bin/blooddrive`; OpenCode shows blooddrive and rea connected; installed MCP
   capture returned 1920x1080. systemd start/status/stop and SIGKILL recovery (PID 47212 -> 47239)
