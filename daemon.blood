@@ -280,7 +280,7 @@ pub fn cleanup_orphans() -> bool needs { std.sys.Fs, std.sys.Env } {
 
 /// Creates a fresh per-daemon bearer token from OS entropy.
 fn new_ipc_token() -> Option<str> needs { std.sys.Random } {
-    let random = std.sys.Random.bytes(32) catch { _ => return .None }
+    let random = std.sys.Random.bytes(32) catch { e => { let _ = dbg(e); return .None } }
     if random.len() < 32 { return .None }
     .Some(std.enc.base64_str(random.view_of(), std.enc.Base64.Standard))
 }
@@ -299,7 +299,7 @@ fn read_ipc_auth() -> Option<str> needs { std.sys.Fs, std.sys.Env } {
 /// Reads one bounded request/response frame through EOF. Non-blocking reads
 /// bound a stalled peer to two seconds instead of wedging all other clients.
 fn read_socket_message(fd: std.os.Fd) -> Option<str> needs { std.sys.Net, std.sys.Clock } {
-    std.sys.Net.set_nonblocking(fd, true) catch { _ => return .None }
+    std.sys.Net.set_nonblocking(fd, true) catch { e => { let _ = dbg(e); return .None } }
     let buffer = std.bytes.Bytes.with_capacity(4096)
     let started = std.perf.now_ns()
     loop {
@@ -310,7 +310,7 @@ fn read_socket_message(fd: std.os.Fd) -> Option<str> needs { std.sys.Net, std.sy
                 let i: u64 = 0
                 while i < buffer.len() {
                     if buffer.byte(i) == '\n' {
-                        let text = buffer.to_str_range(0, i + 1) catch { _ => return .None }
+                        let text = buffer.to_str_range(0, i + 1) catch { e => { let _ = dbg(e); return .None } }
                         return .Some(text)
                     }
                     i = i + 1
@@ -324,7 +324,7 @@ fn read_socket_message(fd: std.os.Fd) -> Option<str> needs { std.sys.Net, std.sy
             .Err(_) => return .None,
         }
     }
-    let text = buffer.to_str() catch { _ => return .None }
+    let text = buffer.to_str() catch { e => { let _ = dbg(e); return .None } }
     .Some(text)
 }
 
@@ -333,10 +333,10 @@ fn send_ipc_envelope(fd: std.os.Fd, envelope: IpcEnvelope) -> bool needs { std.s
     let bytes = std.bytes.Bytes.new()
     bytes.push_str(std.json.encode(envelope))
     bytes.push_byte('\n')
-    if !try { std.sys.Net.send(fd, bytes.view_of())?; true } catch { _ => false } {
+    if !try { std.sys.Net.send(fd, bytes.view_of())?; true } catch { e => { let _ = dbg(e); false } } {
         return false
     }
-    try { std.sys.Net.shutdown_write(fd)?; true } catch { _ => false }
+    try { std.sys.Net.shutdown_write(fd)?; true } catch { e => { let _ = dbg(e); false } }
 }
 
 /// Sends one response envelope. The caller closes the connection after this.
@@ -344,13 +344,13 @@ fn send_ipc_reply(fd: std.os.Fd, reply: IpcReply) -> bool needs { std.sys.Net } 
     let bytes = std.bytes.Bytes.new()
     bytes.push_str(std.json.encode(reply))
     bytes.push_byte('\n')
-    try { std.sys.Net.send(fd, bytes.view_of())?; true } catch { _ => false }
+    try { std.sys.Net.send(fd, bytes.view_of())?; true } catch { e => { let _ = dbg(e); false } }
 }
 
 /// Reads and validates a reply's protocol version and independent client id.
 fn read_ipc_reply(fd: std.os.Fd, expected_client: str) -> Option<IpcReply> needs { std.sys.Net, std.sys.Clock } {
     let .Some(text) = read_socket_message(fd) else { return .None }
-    let reply = std.json.decode<IpcReply>(text) catch { _ => return .None }
+    let reply = std.json.decode<IpcReply>(text) catch { e => { let _ = dbg(e); return .None } }
     if reply.version != 1 || reply.client_id != expected_client { return .None }
     .Some(reply)
 }
@@ -363,7 +363,7 @@ pub fn ipc_request(client_id: str, req: IpcRequest) -> IpcResponse needs { std.s
     if client_id.len() == 0 || client_id.len() > 256 {
         return IpcResponse.Error { detail: "client_id must contain 1..256 characters" }
     }
-    let fd = std.sys.Unix.connect(socket) catch { _ => return IpcResponse.Error { detail: "daemon IPC socket unavailable" } }
+    let fd = std.sys.Unix.connect(socket) catch { e => { let _ = dbg(e); return IpcResponse.Error { detail: "daemon IPC socket unavailable" } } }
     defer std.sys.Net.close_quiet(move fd)
     let envelope = IpcEnvelope { version: 1, token: token, client_id: client_id.clone(), request: req.clone() }
     if !send_ipc_envelope(fd, envelope) {
@@ -379,7 +379,7 @@ pub fn ipc_request(client_id: str, req: IpcRequest) -> IpcResponse needs { std.s
 /// token with kernel peer credentials; replies carry both the caller's client
 /// id and a daemon-assigned connection id. Returns true for a graceful Stop.
 fn serve_ipc_client(fd: std.os.Fd, token: str, mut connection_id: u64) -> bool needs { std.sys.Unix, std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, blooddrive.desktop.Backend } {
-    let peer = std.sys.Unix.peer(fd) catch { _ => return false }
+    let peer = std.sys.Unix.peer(fd) catch { e => { let _ = dbg(e); return false } }
     let peer_pid = peer.pid()
     let peer_uid = peer.uid()
     let peer_gid = peer.gid()
@@ -388,11 +388,11 @@ fn serve_ipc_client(fd: std.os.Fd, token: str, mut connection_id: u64) -> bool n
         let _ = send_ipc_reply(fd, reply)
         return false
     }
-    let envelope = std.json.decode<IpcEnvelope>(text) catch { _ => {
+    let envelope = std.json.decode<IpcEnvelope>(text) catch { e => { let _ = dbg(e); {
         let reply = IpcReply { version: 1, client_id: "", connection_id: connection_id, peer_pid: peer_pid, peer_uid: peer_uid, peer_gid: peer_gid, response: IpcResponse.Error { detail: "bad IPC request envelope" } }
         let _ = send_ipc_reply(fd, reply)
         return false
-    } }
+    } } }
     connection_id = connection_id + 1
     let authenticated = envelope.version == 1 && envelope.token == token && envelope.client_id.len() > 0
     let (response, stop) = if authenticated {
@@ -502,13 +502,13 @@ pub fn handle_request(req: IpcRequest) -> IpcResponse needs { std.sys.Fs, std.sy
         }
         .RecordStart => {
             let status = blooddrive.session.recording_start(.None, .None) catch {
-                _ => return IpcResponse.Error { detail: "recording start failed" }
+                e => { let _ = dbg(e); return IpcResponse.Error { detail: "recording start failed" } }
             }
             IpcResponse.Record { recording: true, detail: "recording started: ${std.text.show(status.state)}" }
         }
         .RecordStop => {
             let status = provide { blooddrive.session.FfmpegEncoder } {
-                blooddrive.session.recording_stop() catch { _ => return IpcResponse.Error { detail: "recording stop failed" } }
+                blooddrive.session.recording_stop() catch { e => { let _ = dbg(e); return IpcResponse.Error { detail: "recording stop failed" } } }
             }
             IpcResponse.Record { recording: false, detail: "recording stopped: ${status.last_file ?? "none"}" }
         }
@@ -629,7 +629,7 @@ fn serve_legacy_ipc() -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Clock, st
 }
 
 priv fn daemon_signal_requested(watcher: std.sys.SignalWatcher) -> bool needs { std.sys.Signals } {
-    let signal = std.sys.Signals.try_recv(watcher) catch { _ => return true }
+    let signal = std.sys.Signals.try_recv(watcher) catch { e => { let _ = dbg(e); return true } }
     signal is .Some
 }
 
@@ -759,7 +759,7 @@ priv fn daemon_run_signalled() needs { std.sys.Fs, std.sys.Env, std.sys.Clock, s
         }
         let accepted: Option<std.os.Fd> = try { .Some(std.sys.Unix.accept(listener)?) } catch {
             std.sys.IoError { kind: .WouldBlock, .. } => .None,
-            _ => .None,
+            e => { let _ = dbg(e); .None },
         }
         match accepted {
             .Some(client) => {
@@ -811,7 +811,7 @@ priv enum DaemonStartWait {
 priv fn wait_for_daemon_start(mut child: std.sys.IoChild, pid: u64) -> DaemonStartWait needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Unix, std.sys.Net, std.sys.Clock } {
     let began = std.perf.now_ns()
     loop {
-        let exited = std.sys.IoChild.try_wait(mut child) catch { _ => return DaemonStartWait.Exited }
+        let exited = std.sys.IoChild.try_wait(mut child) catch { e => { let _ = dbg(e); return DaemonStartWait.Exited } }
         if exited is .Some { return DaemonStartWait.Exited }
         match read_daemon_process() {
             .Some(current) => {
@@ -1306,8 +1306,8 @@ test "SIGKILL recovery removes socket auth marker and releases the runtime lock"
     let root = "/tmp/opencode/dd daemon kill ${std.os.current_pid().to_u64()}"
     let env: std.sys.EnvMap = std.sys.EnvMap.from([("HOME", root.clone())])?
     provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Env.Fixed(move env), std.sys.Clock.Live } {
-        let _ = std.sys.Fs.remove_tree(root) catch { _ => () }
-        defer { let _ = std.sys.Fs.remove_tree(root) catch { _ => () } }
+        let _ = std.sys.Fs.remove_tree(root) catch { e => { let _ = dbg(e); () } }
+        defer { let _ = std.sys.Fs.remove_tree(root) catch { e => { let _ = dbg(e); () } } }
         let run = "$root/.local/share/blooddrive/run"
         std.sys.Fs.make_dir_all("$run/ipc/requests")?
         std.sys.Fs.make_dir_all("$run/ipc/responses")?
@@ -1354,8 +1354,8 @@ test "failed start reaps the process group and supports spaced paths" {
     let root = "/tmp/opencode/dd daemon recovery ${std.os.current_pid().to_u64()}"
     let env: std.sys.EnvMap = std.sys.EnvMap.from([("HOME", root.clone())])?
     provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemStdio, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Env.Fixed(move env), std.sys.Clock.Live } {
-        let _ = std.sys.Fs.remove_tree(root) catch { _ => () }
-        defer { let _ = std.sys.Fs.remove_tree(root) catch { _ => () } }
+        let _ = std.sys.Fs.remove_tree(root) catch { e => { let _ = dbg(e); () } }
+        defer { let _ = std.sys.Fs.remove_tree(root) catch { e => { let _ = dbg(e); () } } }
         std.sys.Fs.make_dir_all(root)?
         let script = "$root/fake daemon.sh"
         let descendants = "$root/descendant.pid"
@@ -1367,8 +1367,8 @@ test "failed start reaps the process group and supports spaced paths" {
         assert started is .Error
         let descendant = std.num.parse_u64(std.sys.Fs.read_text(descendants)?.trim())?
         let leader = std.num.parse_u64(std.sys.Fs.read_text(leaders)?.trim())?
-        defer { std.sys.Process.kill(descendant, 9) catch { _ => () } }
-        defer { std.sys.Process.kill(leader, 9) catch { _ => () } }
+        defer { std.sys.Process.kill(descendant, 9) catch { e => { let _ = dbg(e); () } } }
+        defer { std.sys.Process.kill(leader, 9) catch { e => { let _ = dbg(e); () } } }
         let descendant_gone = false
         let leader_gone = false
         for _ in 0..200 {
@@ -1395,8 +1395,8 @@ test "unix ipc serves multiple clients with independent ids and authentication" 
     let root = "/tmp/opencode/dd-ipc-${std.os.current_pid().to_u64()}"
     let env: std.sys.EnvMap = std.sys.EnvMap.from([("HOME", root.clone())])?
     provide { std.os.Libc, std.sys.Unix.Live, std.sys.Net.Live, std.sys.SystemFs, std.sys.Env.Fixed(move env), std.sys.Clock.Live, std.sys.Process.Test, blooddrive.desktop.Fake } {
-        let _ = std.sys.Fs.remove_tree(root) catch { _ => () }
-        defer { let _ = std.sys.Fs.remove_tree(root) catch { _ => () } }
+        let _ = std.sys.Fs.remove_tree(root) catch { e => { let _ = dbg(e); () } }
+        defer { let _ = std.sys.Fs.remove_tree(root) catch { e => { let _ = dbg(e); () } } }
         let run = "$root/.local/share/blooddrive/run"
         std.sys.Fs.make_dir_all("$run/ipc")?
         let socket = "$run/ipc/daemon.sock"

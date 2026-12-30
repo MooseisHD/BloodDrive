@@ -2034,10 +2034,10 @@ priv fn watch_stop(move cancel: std.tasks.CancelSource, max_cycles: u64) needs {
     defer std.tasks.CancelSource.close(move cancel)
     let cycles: u64 = 0
     while cycles < max_cycles && !std.tasks.CancelSource.is_cancelled(cancel) {
-        let stopped = poll_emergency_stop(5) catch { _ => false }
+        let stopped = poll_emergency_stop(5) catch { e => { let _ = dbg(e); false } }
         if stopped {
             std.tasks.CancelSource.cancel(cancel)
-            let _ = blooddrive.audio.Audio.cancel() catch { _ => () }
+            let _ = blooddrive.audio.Audio.cancel() catch { e => { let _ = dbg(e); () } }
             break
         }
         cycles = cycles + 1
@@ -2054,12 +2054,12 @@ pub fn watch_loop(cfg: blooddrive.config.AppConfig) needs { blooddrive.audio.Aud
         Option.None => Option.None,
     }
     loop {
-        let stopped = poll_emergency_stop(5) catch { _ => false }
+        let stopped = poll_emergency_stop(5) catch { e => { let _ = dbg(e); false } }
         if stopped {
             if control_path is .Some(path) {
-                blooddrive.policy.write_control_command(.Some(path), blooddrive.policy.ControlCommand.Stop) catch { _ => () }
+                blooddrive.policy.write_control_command(.Some(path), blooddrive.policy.ControlCommand.Stop) catch { e => { let _ = dbg(e); () } }
             }
-            blooddrive.desktop.Backend.release_all_inputs() catch { _ => () }
+            blooddrive.desktop.Backend.release_all_inputs() catch { e => { let _ = dbg(e); () } }
             // Interrupt the parent's active playback/capture child as well.
             let me = std.os.current_pid().to_u64()
             let ps = std.sys.command("ps")
@@ -2068,14 +2068,14 @@ pub fn watch_loop(cfg: blooddrive.config.AppConfig) needs { blooddrive.audio.Aud
             std.sys.arg(mut ps, "-p")
             std.sys.arg(mut ps, "$me")
             let parent_out = std.sys.Process.run(ps) catch {
-                _ => std.sys.Output { status: std.sys.Exit.Code { code: 0 }, stdout: "", stderr: "" },
+                _e => { let _ = dbg("process inspection failed"); std.sys.Output { status: std.sys.Exit.Code { code: 0 }, stdout: "", stderr: "" } },
             }
             let parent_pid = parent_out.stdout.trim()
             if parent_pid.len() > 0 {
                 let kill = std.sys.command("pkill")
                 std.sys.arg(mut kill, "-P")
                 std.sys.arg(mut kill, parent_pid)
-                let _ = try { std.sys.Process.run(kill)?; true } catch { _ => false }
+                let _ = try { std.sys.Process.run(kill)?; true } catch { _e => { let _ = dbg("voice watcher kill failed"); false } }
             }
             return
         }
@@ -2097,7 +2097,7 @@ pub fn run_session_with_watch(opts: blooddrive.control.SessionOptions, cfg: bloo
     defer std.sys.IoChild.abort(move child)
     let result = blooddrive.control.run_session_with_records_cancellable(opts, cfg, bundle, memory, cancel)?
     std.tasks.CancelSource.cancel(cancel)
-    let _ = blooddrive.audio.Audio.cancel() catch { _ => () }
+    let _ = blooddrive.audio.Audio.cancel() catch { e => { let _ = dbg(e); () } }
     result.0
 }
 

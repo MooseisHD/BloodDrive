@@ -388,7 +388,7 @@ pub fn validate_agent_profile(profile: AgentProfile) fails { AgentError } {
         if agent_word_has_control(profile.executable) || sensitive_agent_word(profile.executable) {
             fail AgentError.InvalidProfile { detail: "invalid custom agent executable" }
         }
-        let filename: str = std.path.file_name(profile.executable) catch { std.NotFound => "" }
+        let filename: str = std.path.file_name(profile.executable) catch { e => { let _ = dbg(e); "" } }
         if filename == "sh" || filename == "bash" || filename == "dash" || filename == "zsh" || filename == "ksh" || filename == "fish" || filename == "cmd" || filename == "powershell" || filename == "pwsh" || filename == "npx" || filename.ends_with(".bat") || filename.ends_with(".cmd") {
             fail AgentError.InvalidProfile { detail: "choose an installed agent executable, not a shell or package runner" }
         }
@@ -560,7 +560,7 @@ pub fn agent_command(request: AgentRequest) -> std.sys.Command needs { std.sys.E
     if request.profile.preset is .Codex {
         // Insert resume immediately before Codex's final stdin marker.
         if request.context.conversation_id is .Some(id) {
-            let _ = cmd.args.pop() catch { std.NotFound => "" }
+            let _ = cmd.args.pop() catch { e => { let _ = dbg(e); "" } }
             std.sys.arg(mut cmd, "resume")
             std.sys.arg(mut cmd, id)
             std.sys.arg(mut cmd, "-")

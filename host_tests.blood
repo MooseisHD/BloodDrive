@@ -192,7 +192,7 @@ test "custom commands validate argv and substitute one whole prompt" {
         false
     } catch {
         AgentError.InvalidProfile { .. } => true,
-        _ => false,
+        e => { let _ = dbg(e); false },
     }
     assert bad
     let shell = try {
@@ -200,7 +200,7 @@ test "custom commands validate argv and substitute one whole prompt" {
         false
     } catch {
         AgentError.InvalidProfile { .. } => true,
-        _ => false,
+        e => { let _ = dbg(e); false },
     }
     assert shell
     let dangerous = try {
@@ -208,7 +208,7 @@ test "custom commands validate argv and substitute one whole prompt" {
         false
     } catch {
         AgentError.InvalidProfile { .. } => true,
-        _ => false,
+        e => { let _ = dbg(e); false },
     }
     assert dangerous
 }
@@ -228,7 +228,7 @@ test "context handoff is JSON framed and reusable" {
         false
     } catch {
         AgentError.InvalidProfile { .. } => true,
-        _ => false,
+        e => { let _ = dbg(e); false },
     }
     assert rejected
     let large_bytes: Vec<u8> = Vec.filled<u8>(70000, 'x')
@@ -329,7 +329,7 @@ test "nonzero exits classify login recovery and malformed protocols" {
             false
         } catch {
             AgentError.LoginRequired { .. } => true,
-            _ => false,
+            e => { let _ = dbg(e); false },
         }
         assert failed
     }
@@ -338,7 +338,7 @@ test "nonzero exits classify login recovery and malformed protocols" {
         false
     } catch {
         AgentError.Protocol { .. } => true,
-        _ => false,
+        e => { let _ = dbg(e); false },
     }
     assert malformed
 }
@@ -358,7 +358,7 @@ test "timeouts and pre-cancelled sources are not converted into replies" {
             false
         } catch {
             AgentError.Timeout { timeout_ms } => timeout_ms == 25,
-            _ => false,
+            e => { let _ = dbg(e); false },
         }
         assert timed_out
     }
@@ -375,7 +375,7 @@ test "timeouts and pre-cancelled sources are not converted into replies" {
             false
         } catch {
             AgentError.Cancelled => true,
-            _ => false,
+            e => { let _ = dbg(e); false },
         }
         assert cancelled
     }
@@ -389,7 +389,7 @@ test "reply limit and invalid resume handles fail closed" {
         false
     } catch {
         AgentError.OutputLimit { .. } => true,
-        _ => false,
+        e => { let _ = dbg(e); false },
     }
     assert limited
     let bad_resume = try {
@@ -397,7 +397,7 @@ test "reply limit and invalid resume handles fail closed" {
         false
     } catch {
         AgentError.ResumeUnavailable { .. } => true,
-        _ => false,
+        e => { let _ = dbg(e); false },
     }
     assert bad_resume
 }
@@ -411,7 +411,7 @@ test "live runner captures output and kills a timed-out process group" {
     let pid_path = "/tmp/opencode/dd-agent-tree-${std.os.current_pid()}.pid"
     provide { std.sys.Host, Live } {
         defer {
-            let _ = std.sys.Fs.remove(pid_path) catch { _ => () }
+            let _ = std.sys.Fs.remove(pid_path) catch { e => { let _ = dbg(e); () } }
         }
         let echo = std.sys.command("/bin/sh")
         std.sys.arg(mut echo, "-c")
@@ -428,7 +428,7 @@ test "live runner captures output and kills a timed-out process group" {
             false
         } catch {
             AgentError.Timeout { .. } => true,
-            _ => false,
+            e => { let _ = dbg(e); false },
         }
         assert timed_out
         let pid_text = std.sys.Fs.read_text(pid_path)?
@@ -460,7 +460,7 @@ test "live ACP runner drives initialize session and prompt" {
     defer std.tasks.CancelSource.close(move cancel)
     provide { std.sys.Host, Live } {
         defer {
-            let _ = std.sys.Fs.remove(script) catch { _ => () }
+            let _ = std.sys.Fs.remove(script) catch { e => { let _ = dbg(e); () } }
         }
         std.sys.write_text(script, ACP_LIVE_SCRIPT)?
         let cmd = std.sys.command("/bin/sh")

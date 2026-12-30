@@ -590,7 +590,7 @@ pub struct SessionStatusJson {
 /// Encodes an action receipt as both JSON text and MCP `structuredContent`.
 /// Errors retain `isError` while the JSON fallback remains machine-readable.
 priv fn receipt_result(receipt: ActReceipt, is_error: bool) -> mcp.Tool.Result {
-    let result = mcp.Tool.Result.structured(receipt) catch { _ => return mcp.Tool.Result.error("cannot encode the action receipt") }
+    let result = mcp.Tool.Result.structured(receipt) catch { e => { let _ = dbg(e); return mcp.Tool.Result.error("cannot encode the action receipt") } }
     if is_error {
         result.status = mcp.Tool.Status.Error
     }
@@ -895,7 +895,7 @@ pub fn act_desktop(args: ActArgs, cfg: blooddrive.config.AppConfig, mut state: S
         // Replaying never captures or injects input a second time.
         for item in result.content.view_of() {
             if item is .Text { text: text } {
-                let decoded = std.json.decode<ActReceipt>(text.clone()) catch { _ => continue }
+                let decoded = std.json.decode<ActReceipt>(text.clone()) catch { e => { let _ = dbg(e); continue } }
                 if decoded.ok {
                     state.completed_commands.push((id.clone(), decoded))
                 }

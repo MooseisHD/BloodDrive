@@ -699,7 +699,7 @@ priv fn read_recording_status() -> RecordingStatus needs { std.sys.Env, std.sys.
     }
     if text.trim().len() == 0 { return RecordingStatus.idle() }
     std.json.decode<RecordingStatus>(text) catch {
-        _ => RecordingStatus { state: .Failed, started_ns: .None, elapsed_secs: .None, output_dir: .None, last_file: .None, frames: 0, width: 0, height: 0, include_hud: false, error_detail: .Some("recording state is not valid JSON") },
+        e => { let _ = dbg(e); RecordingStatus { state: .Failed, started_ns: .None, elapsed_secs: .None, output_dir: .None, last_file: .None, frames: 0, width: 0, height: 0, include_hud: false, error_detail: .Some("recording state is not valid JSON") } },
     }
 }
 
@@ -873,7 +873,7 @@ pub fn recording_stop() -> RecordingStatus needs { std.sys.Env, std.sys.Fs, std.
     let encoded = RecordingEncoder.encode(raw, file, status.width, status.height, 2)?
     let exists = std.sys.Fs.exists(encoded) catch { std.sys.IoError { .. } => false }
     if !exists { fail blooddrive.telemetry.TelemetryError.Bad { detail: "encoder did not publish the recording" } }
-    let _ = std.sys.Fs.remove(raw) catch { std.sys.IoError { .. } => () }
+    let _ = std.sys.Fs.remove(raw) catch { e => { let _ = dbg(e); () } }
     let elapsed = std.perf.now_ns().saturating_sub(started) / 1_000_000_000
     let recorded_frames = status.frames
     let idle = RecordingStatus { state: .Idle, started_ns: .None, elapsed_secs: .None, output_dir: .Some(output), last_file: .Some(encoded.clone()), include_hud: false, error_detail: .None, ..status }
