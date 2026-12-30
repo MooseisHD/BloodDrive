@@ -381,7 +381,7 @@ pub fn append_session_event(journal: EventJournal, fact: SessionEventFact) needs
     }
     let stamp = EventStamp { schema: SESSION_EVENT_SCHEMA, instance_id: journal.instance_id.clone(), sequence: sequence, mono_us: std.perf.now_ns() / 1000 }
     let event = SessionEvent { stamp: stamp, session_id: journal.session_id.clone(), fact: fact.clone() }
-    blooddrive.telemetry.append_jsonl_row(event_path(journal.clone()), std.json.encode(event.clone()))?
+    blooddrive.telemetry.append_jsonl_row_bounded(event_path(journal.clone()), std.json.encode(event.clone()), SESSION_EVENT_RETENTION, blooddrive.telemetry.JSONL_ROW_BYTE_LIMIT)?
     if events.len() >= SESSION_EVENT_RETENTION {
         events.push(event)
         while events.len() > SESSION_EVENT_RETENTION {
@@ -423,6 +423,203 @@ pub fn next_event_cursor(events: Vec<SessionEvent>, after: u64) -> u64 {
     cursor
 }
 
+// --- Capture measurement and recovery ---
+
+/// Hard ceilings keep retries and oversized backend frames bounded even when
+/// a caller supplies an excessive limit or malformed geometry.
+pub const MAX_CAPTURE_ATTEMPTS: u64 = 3
+pub const MAX_CAPTURE_PIXEL_BYTES: u64 = 536_870_912
+
+/// Measurements for one complete capture operation, including failed attempts.
+@derive(std.Json, std.Eq, std.Show)
+pub struct CaptureMeasurement {
+    latency_ms: Option<f64>,
+    attempts: u64,
+    failures: u64,
+    retries: u64,
+    recovered: bool,
+    stale_frames: u64,
+    memory: Option<blooddrive.telemetry.ResourceMetric>,
+}
+
+/// A valid captured frame and its operation metadata. Pixel data is returned
+/// to the caller and is never embedded in telemetry.
+@derive(std.Show)
+pub struct CapturedFrame {
+    frame: blooddrive.desktop.Frame,
+    measurement: CaptureMeasurement,
+}
+
+/// The final backend failure plus measurements from all bounded attempts.
+@derive(std.Eq, std.Show)
+pub struct CaptureFailure {
+    error: blooddrive.desktop.DesktopError,
+    measurement: CaptureMeasurement,
+}
+
+priv fn expected_capture_bytes(bounds: blooddrive.desktop.Rect) -> Option<u64> {
+    if bounds.width == 0 || bounds.height == 0 { return .None }
+    let width = bounds.width.to_u64()
+    let height = bounds.height.to_u64()
+    if width > std.u64.MAX / height { return .None }
+    let pixels = width * height
+    if pixels > MAX_CAPTURE_PIXEL_BYTES / 4 { return .None }
+    .Some(pixels * 4)
+}
+
+priv fn capture_attempt(bounds: blooddrive.desktop.Rect) -> Result<blooddrive.desktop.Frame, blooddrive.desktop.DesktopError> needs { blooddrive.desktop.Backend } {
+    let .Some(expected) = expected_capture_bytes(bounds) else {
+        return .Err { error: blooddrive.desktop.DesktopError.Backend { detail: "capture geometry is empty, overflowing, or above the byte ceiling" } }
+    }
+    try {
+        let frame = blooddrive.desktop.Backend.capture(bounds)?
+        if frame.bounds != bounds {
+            fail blooddrive.desktop.DesktopError.Backend { detail: "capture bounds changed during the operation" }
+        }
+        if frame.pixels.len() != expected {
+            fail blooddrive.desktop.DesktopError.Backend { detail: "capture did not return tightly packed RGBA8 pixels for the requested bounds" }
+        }
+        .Ok { value: frame }
+    } catch {
+        e => .Err { error: e },
+    }
+}
+
+priv fn finish_capture(move timer: blooddrive.telemetry.OperationTimer, attempts: u64, failures: u64, stale_frames: u64, captured: bool) -> CaptureMeasurement {
+    let measured = timer.finish()
+    CaptureMeasurement {
+        latency_ms: measured.elapsed_ms,
+        attempts: attempts,
+        failures: failures,
+        retries: attempts.saturating_sub(1),
+        recovered: captured && attempts > 1,
+        stale_frames: stale_frames,
+        memory: .Some(measured.memory),
+    }
+}
+
+/// Captures one valid frame with bounded recovery. Unavailable, backend,
+/// stale-observation and malformed-frame failures are retried; cancellation
+/// and invalid input fail immediately. At most `MAX_CAPTURE_ATTEMPTS` backend
+/// calls are made, and only one candidate frame is retained at a time.
+pub fn capture_with_recovery(bounds: blooddrive.desktop.Rect, max_attempts: u64) -> Result<CapturedFrame, CaptureFailure> needs { blooddrive.desktop.Backend } {
+    let timer = blooddrive.telemetry.OperationTimer.start()
+    let limit = std.num.min<u64>(max_attempts, MAX_CAPTURE_ATTEMPTS)
+    if limit == 0 {
+        let measurement = finish_capture(timer.clone(), 0, 0, 0, false)
+        return .Err { error: CaptureFailure {
+            error: blooddrive.desktop.DesktopError.Unavailable { detail: "capture attempt limit is zero" },
+            measurement: measurement,
+        } }
+    }
+    let attempts: u64 = 0
+    let failures: u64 = 0
+    let stale_frames: u64 = 0
+    while attempts < limit {
+        attempts += 1
+        match capture_attempt(bounds) {
+            .Ok { value: frame } => {
+                let measurement = finish_capture(timer.clone(), attempts, failures, stale_frames, true)
+                return .Ok { value: CapturedFrame { frame: frame, measurement: measurement } }
+            },
+            .Err { error: error } => {
+                failures += 1
+                if error is .StaleObservation { stale_frames += 1 }
+                let retryable = error is .Unavailable { .. } || error is .Backend { .. } || error is .StaleObservation { .. }
+                if !retryable || attempts >= limit {
+                    let measurement = finish_capture(timer.clone(), attempts, failures, stale_frames, false)
+                    return .Err { error: CaptureFailure { error: error, measurement: measurement } }
+                }
+                continue
+            },
+        }
+    }
+    // The loop always returns on its final attempt; this is unreachable but
+    // keeps the result total if the loop bounds are changed later.
+    let measurement = finish_capture(timer.clone(), attempts, failures, stale_frames, false)
+    .Err { error: CaptureFailure {
+        error: blooddrive.desktop.DesktopError.Unavailable { detail: "capture recovery ended without a frame" },
+        measurement: measurement,
+    } }
+}
+
+/// Converts capture recovery metadata into the shared telemetry schema.
+/// `frames` and `bytes` describe only valid frames retained by the caller.
+pub fn capture_metric_event(ts: str, role: str, provider: str, move measurement: CaptureMeasurement, frames: u64, bytes: u64) -> blooddrive.telemetry.MetricEvent {
+    let event = blooddrive.telemetry.MetricEvent.new(ts, role, provider, "desktop-capture")
+    event.captures.frames = .Some(frames)
+    event.captures.bytes = .Some(bytes)
+    event.captures.failures = .Some(measurement.failures)
+    event.captures.latency_ms = measurement.latency_ms
+    event.captures.stale_frames = .Some(measurement.stale_frames)
+    event.captures.retries = .Some(measurement.retries)
+    event.captures.recovered = .Some(measurement.recovered)
+    event.memory = measurement.memory
+    event
+}
+
+// --- Repeated-frame freshness ---
+
+/// Tracks the last observed pixel fingerprint and the last actual change.
+/// Identical frames become stale only after `stale_after_ns`; a static desktop
+/// is therefore not declared stale merely because two captures match.
+@derive(std.Json, std.Eq, std.Show)
+pub struct FrameFreshness {
+    last_hash: Option<u64> = .None,
+    last_change_ns: Option<u64> = .None,
+    stale_after_ns: u64,
+}
+
+/// One freshness observation. `age_ns == None` means the monotonic clock
+/// went backwards or no previous change timestamp was available.
+@derive(std.Json, std.Eq, std.Show)
+pub struct FrameFreshnessReport {
+    hash: u64,
+    changed: bool,
+    stale: bool,
+    age_ns: Option<u64>,
+}
+
+pub fn FrameFreshness.new(stale_after_ns: u64) -> FrameFreshness {
+    FrameFreshness { last_hash: .None, last_change_ns: .None, stale_after_ns: stale_after_ns }
+}
+
+/// FNV-1a over the complete RGBA buffer, with no pixel copy or allocation.
+/// This is a freshness fingerprint, not a security hash.
+pub fn frame_fingerprint(pixels: [u8]) -> u64 {
+    let hash: u64 = 0xcbf2_9ce4_8422_2325
+    for i in 0..pixels.len() {
+        hash = std.u64.wrapping_mul(hash ^ pixels[i].to_u64(), 0x0000_0100_0000_01b3)
+    }
+    std.u64.wrapping_mul(hash ^ pixels.len(), 0x0000_0100_0000_01b3)
+}
+
+/// Observes an already computed fingerprint and updates the freshness state.
+pub fn FrameFreshness.observe_hash(mut state: FrameFreshness, hash: u64, now_ns: u64) -> FrameFreshnessReport {
+    if state.last_hash != .Some(hash) {
+        state.last_hash = .Some(hash)
+        state.last_change_ns = .Some(now_ns)
+        return FrameFreshnessReport { hash: hash, changed: true, stale: false, age_ns: .Some(0) }
+    }
+    if state.last_change_ns is .None {
+        state.last_change_ns = .Some(now_ns)
+        return FrameFreshnessReport { hash: hash, changed: false, stale: false, age_ns: .None }
+    }
+    let .Some(changed) = state.last_change_ns else {
+        return FrameFreshnessReport { hash: hash, changed: false, stale: false, age_ns: .None }
+    }
+    if now_ns < changed {
+        return FrameFreshnessReport { hash: hash, changed: false, stale: false, age_ns: .None }
+    }
+    let age = now_ns - changed
+    FrameFreshnessReport { hash: hash, changed: false, stale: age >= state.stale_after_ns, age_ns: .Some(age) }
+}
+
+/// Observes a complete frame without copying its pixels.
+pub fn FrameFreshness.observe(mut state: FrameFreshness, pixels: [u8], now_ns: u64) -> FrameFreshnessReport {
+    state.observe_hash(frame_fingerprint(pixels), now_ns)
+}
+
 // --- Explicit opt-in recording ---
 
 /// Recording is idle until `recording_start` is called explicitly. No status
@@ -446,6 +643,16 @@ pub struct RecordingStatus {
     origin_y: i32 = 0,
     include_hud: bool,
     error_detail: Option<str>,
+    last_capture_latency_ms: Option<f64> = .None,
+    last_capture_memory: Option<blooddrive.telemetry.ResourceMetric> = .None,
+    last_capture_attempts: u64 = 0,
+    last_capture_recovered: bool = false,
+    capture_failures: u64 = 0,
+    capture_retries: u64 = 0,
+    stale_frames: u64 = 0,
+    last_frame_hash: Option<u64> = .None,
+    last_frame_change_ns: Option<u64> = .None,
+    last_frame_stale: bool = false,
 }
 
 /// The default idle status; it does not create a state file.
@@ -564,7 +771,7 @@ pub fn recording_status() -> RecordingStatus needs { std.sys.Env, std.sys.Fs } {
     if status.state != .Recording && status.state != .ProtectedPaused && status.state != .Stopping { return status }
     if status.started_ns is .Some(started) {
         let elapsed = std.perf.now_ns().saturating_sub(started) / 1_000_000_000
-        RecordingStatus { state: status.state, started_ns: status.started_ns, elapsed_secs: .Some(elapsed), output_dir: status.output_dir, last_file: status.last_file, frames: status.frames, width: status.width, height: status.height, origin_x: status.origin_x, origin_y: status.origin_y, include_hud: status.include_hud, error_detail: status.error_detail }
+        RecordingStatus { elapsed_secs: .Some(elapsed), ..status }
     } else { status }
 }
 
@@ -578,23 +785,55 @@ pub fn record_frame() -> u64 needs { std.sys.Env, std.sys.Fs, blooddrive.desktop
         fail blooddrive.telemetry.TelemetryError.Bad { detail: "active recording has no output directory" }
     }
     let bounds = blooddrive.desktop.Rect { x: status.origin_x, y: status.origin_y, width: status.width, height: status.height }
-    let frame = blooddrive.desktop.Backend.capture(bounds)?
-    let expected = status.width.to_u64() * status.height.to_u64() * 4
-    if frame.pixels.len() != expected || frame.bounds.width != status.width || frame.bounds.height != status.height {
-        fail blooddrive.telemetry.TelemetryError.Bad { detail: "captured frame dimensions changed during recording" }
+    match capture_with_recovery(bounds, MAX_CAPTURE_ATTEMPTS) {
+        .Err { error: CaptureFailure { error: capture_error, measurement: measurement } } => {
+            let next = RecordingStatus {
+                last_capture_latency_ms: measurement.latency_ms,
+                last_capture_memory: measurement.memory,
+                last_capture_attempts: measurement.attempts,
+                last_capture_recovered: false,
+                capture_failures: status.capture_failures.saturating_add(measurement.failures),
+                capture_retries: status.capture_retries.saturating_add(measurement.retries),
+                stale_frames: status.stale_frames.saturating_add(measurement.stale_frames),
+                ..status
+            }
+            write_recording_status(next)?
+            fail capture_error
+        },
+        .Ok { value: CapturedFrame { frame: frame, measurement: measurement } } => {
+            let freshness = FrameFreshness.new(500_000_000)
+            freshness.last_hash = status.last_frame_hash
+            freshness.last_change_ns = status.last_frame_change_ns
+            let report = freshness.observe(frame.pixels, std.perf.now_ns())
+            let stale = if report.stale { 1 } else { 0 }
+            measurement.stale_frames = measurement.stale_frames.saturating_add(stale)
+            let raw = recording_raw_path(output)
+            let fd = std.sys.Fs.open(raw, .Append) catch {
+                std.sys.IoError { .. } => fail blooddrive.telemetry.TelemetryError.Io { detail: "cannot open the raw recording file" },
+            }
+            defer std.sys.Fs.close_quiet(move fd)
+            std.sys.Fs.write_all(fd, frame.pixels) catch {
+                std.sys.IoError { .. } => fail blooddrive.telemetry.TelemetryError.Io { detail: "cannot append the raw recording frame" },
+            }
+            let frames = status.frames.saturating_add(1)
+            let next = RecordingStatus {
+                frames: frames,
+                last_capture_latency_ms: measurement.latency_ms,
+                last_capture_memory: measurement.memory,
+                last_capture_attempts: measurement.attempts,
+                last_capture_recovered: measurement.recovered,
+                capture_failures: status.capture_failures.saturating_add(measurement.failures),
+                capture_retries: status.capture_retries.saturating_add(measurement.retries),
+                stale_frames: status.stale_frames.saturating_add(measurement.stale_frames),
+                last_frame_hash: freshness.last_hash,
+                last_frame_change_ns: freshness.last_change_ns,
+                last_frame_stale: report.stale,
+                ..status
+            }
+            write_recording_status(next)?
+            frames
+        },
     }
-    let raw = recording_raw_path(output)
-    let fd = std.sys.Fs.open(raw, .Append) catch {
-        std.sys.IoError { .. } => fail blooddrive.telemetry.TelemetryError.Io { detail: "cannot open the raw recording file" },
-    }
-    defer std.sys.Fs.close_quiet(move fd)
-    std.sys.Fs.write_all(fd, frame.pixels) catch {
-        std.sys.IoError { .. } => fail blooddrive.telemetry.TelemetryError.Io { detail: "cannot append the raw recording frame" },
-    }
-    let frames = status.frames + 1
-    let next = RecordingStatus { state: status.state, started_ns: status.started_ns, elapsed_secs: status.elapsed_secs, output_dir: status.output_dir, last_file: status.last_file, frames: frames, width: status.width, height: status.height, origin_x: status.origin_x, origin_y: status.origin_y, include_hud: status.include_hud, error_detail: status.error_detail }
-    write_recording_status(next)?
-    frames
 }
 
 /// One privacy-safe recording history row; no raster or audio payload is
@@ -636,10 +875,11 @@ pub fn recording_stop() -> RecordingStatus needs { std.sys.Env, std.sys.Fs, std.
     if !exists { fail blooddrive.telemetry.TelemetryError.Bad { detail: "encoder did not publish the recording" } }
     let _ = std.sys.Fs.remove(raw) catch { std.sys.IoError { .. } => () }
     let elapsed = std.perf.now_ns().saturating_sub(started) / 1_000_000_000
-    let idle = RecordingStatus { state: .Idle, started_ns: .None, elapsed_secs: .None, output_dir: .Some(output), last_file: .Some(encoded.clone()), frames: status.frames, width: status.width, height: status.height, origin_x: status.origin_x, origin_y: status.origin_y, include_hud: false, error_detail: .None }
+    let recorded_frames = status.frames
+    let idle = RecordingStatus { state: .Idle, started_ns: .None, elapsed_secs: .None, output_dir: .Some(output), last_file: .Some(encoded.clone()), include_hud: false, error_detail: .None, ..status }
     write_recording_status(idle.clone())?
     if recording_history_path() is .Some(path) {
-        blooddrive.telemetry.append_jsonl_row(path, std.json.encode(RecordingHistoryRecord { ts: blooddrive.telemetry.now_rfc3339(), file: encoded, frames: status.frames, elapsed_secs: elapsed, redacted: true }))?
+        blooddrive.telemetry.append_jsonl_row_bounded(path, std.json.encode(RecordingHistoryRecord { ts: blooddrive.telemetry.now_rfc3339(), file: encoded, frames: recorded_frames, elapsed_secs: elapsed, redacted: true }), 100, blooddrive.telemetry.JSONL_ROW_BYTE_LIMIT)?
         recording_history(100)?
     }
     idle
@@ -647,6 +887,9 @@ pub fn recording_stop() -> RecordingStatus needs { std.sys.Env, std.sys.Fs, std.
 
 /// Reads recording metadata history and compacts it to `max_rows` newest rows.
 pub fn recording_history(max_rows: u64) -> Vec<RecordingHistoryRecord> needs { std.sys.Env, std.sys.Fs } fails { blooddrive.telemetry.TelemetryError } {
+    if max_rows > blooddrive.telemetry.JSONL_RETENTION_LIMIT {
+        fail blooddrive.telemetry.TelemetryError.Bad { detail: "recording history retention exceeds the bounded JSONL ceiling" }
+    }
     let .Some(path) = recording_history_path() else { return [] }
     let rows = Vec.new<RecordingHistoryRecord>()
     for line in blooddrive.telemetry.read_jsonl_rows(path.clone())? {
@@ -704,6 +947,13 @@ pub struct ExportRecord {
     redacted: bool,
     area: ExportRegion,
     window_id_hash: u64,
+    capture_latency_ms: Option<f64> = .None,
+    capture_attempts: u64 = 0,
+    capture_failures: u64 = 0,
+    capture_retries: u64 = 0,
+    capture_recovered: bool = false,
+    stale_frames: u64 = 0,
+    memory: Option<blooddrive.telemetry.ResourceMetric> = .None,
 }
 
 /// Pure half-open rectangle intersection. Negative monitor origins are kept;
@@ -739,6 +989,9 @@ priv fn export_history_path() -> Option<str> needs { std.sys.Env } {
 /// no window titles, application names, commands or pixel buffers in this
 /// history; paths and numeric region references are the only payload.
 pub fn export_history(max_rows: u64) -> Vec<ExportRecord> needs { std.sys.Env, std.sys.Fs } fails { blooddrive.telemetry.TelemetryError } {
+    if max_rows > blooddrive.telemetry.JSONL_RETENTION_LIMIT {
+        fail blooddrive.telemetry.TelemetryError.Bad { detail: "export history retention exceeds the bounded JSONL ceiling" }
+    }
     let .Some(path) = export_history_path() else { return [] }
     let rows = Vec.new<ExportRecord>()
     for line in blooddrive.telemetry.read_jsonl_rows(path.clone())? {
@@ -780,7 +1033,12 @@ priv fn crop_rgba(source: image.Image, x: u32, y: u32, width: u32, height: u32) 
 pub fn export_screenshot(request: ExportRequest, cfg: blooddrive.config.AppConfig) -> ExportRecord needs { std.sys.Env, std.sys.Fs, std.sys.Clock, blooddrive.desktop.Backend } fails { blooddrive.telemetry.TelemetryError, blooddrive.desktop.DesktopError } {
     let monitors = blooddrive.desktop.Backend.monitors()?
     let full = blooddrive.desktop.capture_bounds(blooddrive.desktop.CaptureRequest { monitor_id: .None, max_size: .None, full_desktop: true }, monitors)
-    let frame = blooddrive.desktop.Backend.capture(full)?
+    let captured = match capture_with_recovery(full, MAX_CAPTURE_ATTEMPTS) {
+        .Ok { value: captured } => captured,
+        .Err { error: failure } => fail failure.error,
+    }
+    let frame = captured.frame
+    let measurement = captured.measurement
     let window: Option<blooddrive.desktop.WindowInfo> = .None
     if request.kind is .Window {
         let .Some(found) = blooddrive.desktop.Backend.foreground_window()? else {
@@ -847,12 +1105,19 @@ pub fn export_screenshot(request: ExportRequest, cfg: blooddrive.config.AppConfi
         redacted: request.redact,
         area: export_region(selected),
         window_id_hash: window_hash,
+        capture_latency_ms: measurement.latency_ms,
+        capture_attempts: measurement.attempts,
+        capture_failures: measurement.failures,
+        capture_retries: measurement.retries,
+        capture_recovered: measurement.recovered,
+        stale_frames: measurement.stale_frames,
+        memory: measurement.memory,
     }
     std.sys.Fs.make_dir_all(runtime) catch {
         _ => fail blooddrive.telemetry.TelemetryError.Io { detail: "cannot create the export history directory" },
     }
     if export_history_path() is .Some(history) {
-        blooddrive.telemetry.append_jsonl_row(history, std.json.encode(record.clone()))?
+        blooddrive.telemetry.append_jsonl_row_bounded(history, std.json.encode(record.clone()), 256, blooddrive.telemetry.JSONL_ROW_BYTE_LIMIT)?
         let _ = export_history(256)?
     }
     record
@@ -980,5 +1245,142 @@ test "x11 display normalizes" {
     let none: std.sys.EnvMap = std.sys.EnvMap.from([])?
     provide { std.sys.Env.Fixed(move none) } {
         assert x11_display_name() == .None
+    }
+}
+
+/// Scripted capture backend for deterministic recovery regressions. Mode 0
+/// fails twice and then succeeds; modes 1/2/3 always fail unavailable,
+/// malformed, and cancelled respectively.
+pub layer CaptureRecoveryFake(mode: u64): blooddrive.desktop.Backend {
+    let calls: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+    fn name() -> str { "capture-recovery-fake" }
+    fn capabilities() -> blooddrive.desktop.Capabilities {
+        blooddrive.desktop.Capabilities { capture: true, input_injection: true, physical_input_monitoring: false, keyboard_confirmation: false }
+    }
+    fn monitors() -> Vec<blooddrive.desktop.MonitorInfo> fails { blooddrive.desktop.DesktopError } {
+        [blooddrive.desktop.MonitorInfo { id: "recovery", bounds: blooddrive.desktop.Rect { x: 0, y: 0, width: 2, height: 1 }, scale_factor: 1.0, primary: true }]
+    }
+    fn capture(bounds: blooddrive.desktop.Rect) -> blooddrive.desktop.Frame fails { blooddrive.desktop.DesktopError } {
+        let index = calls.fetch_add(1u64, std.sync.Ordering.SeqCst)
+        if mode == 0 {
+            if index == 0 { fail blooddrive.desktop.DesktopError.Unavailable { detail: "first capture unavailable" } }
+            if index == 1 { fail blooddrive.desktop.DesktopError.StaleObservation { observation_id: 7 } }
+        } else if mode == 1 {
+            fail blooddrive.desktop.DesktopError.Unavailable { detail: "sustained capture failure" }
+        } else if mode == 2 {
+            return blooddrive.desktop.Frame { bounds: bounds, pixels: [] }
+        } else if mode == 3 {
+            fail blooddrive.desktop.DesktopError.Cancelled
+        }
+        blooddrive.desktop.Frame { bounds: bounds, pixels: Vec.filled(bounds.width.to_u64() * bounds.height.to_u64() * 4, 0x80) }
+    }
+    fn move_to(_x: i32, _y: i32) fails { blooddrive.desktop.DesktopError } {}
+    fn button(_button: blooddrive.desktop.MouseButton, _pressed: bool) fails { blooddrive.desktop.DesktopError } {}
+    fn key(_key: str, _pressed: bool) fails { blooddrive.desktop.DesktopError } {}
+    fn type_text(_text: str) fails { blooddrive.desktop.DesktopError } {}
+    fn wheel(_delta: i32) fails { blooddrive.desktop.DesktopError } {}
+    fn release_all_inputs() fails { blooddrive.desktop.DesktopError } {}
+    fn pointer() -> Option<blooddrive.desktop.PointerState> fails { blooddrive.desktop.DesktopError } { .None }
+    fn foreground_window() -> Option<blooddrive.desktop.WindowInfo> fails { blooddrive.desktop.DesktopError } { .None }
+}
+
+priv fn recovery_bounds() -> blooddrive.desktop.Rect {
+    blooddrive.desktop.Rect { x: 0, y: 0, width: 2, height: 1 }
+}
+
+test "capture recovery is bounded and preserves measurements" {
+    let calls: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(0)
+    defer std.sync.Shared.release_mutex<u64>(move calls)
+    provide { CaptureRecoveryFake(0) } {
+        let outcome = capture_with_recovery(recovery_bounds(), 99)
+        match move outcome {
+            .Ok { value: captured } => {
+                let m = captured.measurement
+                assert m.attempts == 3 && m.failures == 2 && m.retries == 2
+                assert m.recovered && m.stale_frames == 1
+                assert m.latency_ms is .Some
+                assert m.memory is .Some
+                let event = capture_metric_event("2026-12-30T00:00:00Z", "brain", "fake", m, 1, 8)
+                assert event.captures.frames == .Some(1)
+                assert event.captures.recovered == .Some(true)
+                assert event.memory is .Some
+            },
+            .Err { .. } => assert false,
+        }
+    }
+}
+
+test "sustained capture failures stop at the hard attempt ceiling" {
+    provide { CaptureRecoveryFake(1) } {
+        let outcome = capture_with_recovery(recovery_bounds(), 99)
+        match move outcome {
+            .Err { error: failure } => {
+                assert failure.measurement.attempts == MAX_CAPTURE_ATTEMPTS
+                assert failure.measurement.failures == MAX_CAPTURE_ATTEMPTS
+                assert failure.measurement.retries == MAX_CAPTURE_ATTEMPTS - 1
+                assert !failure.measurement.recovered
+            },
+            .Ok { .. } => assert false,
+        }
+        let zero = capture_with_recovery(recovery_bounds(), 0)
+        match move zero {
+            .Err { error: failure } => assert failure.measurement.attempts == 0,
+            .Ok { .. } => assert false,
+        }
+    }
+}
+
+test "malformed frames retry and cancellation does not" {
+    provide { CaptureRecoveryFake(2) } {
+        let outcome = capture_with_recovery(recovery_bounds(), 3)
+        match move outcome {
+            .Err { error: failure } => {
+                assert failure.measurement.attempts == 3
+                assert failure.error is .Backend { .. }
+            },
+            .Ok { .. } => assert false,
+        }
+    }
+    provide { CaptureRecoveryFake(3) } {
+        let outcome = capture_with_recovery(recovery_bounds(), 3)
+        match move outcome {
+            .Err { error: failure } => {
+                assert failure.measurement.attempts == 1
+                assert failure.error is .Cancelled
+            },
+            .Ok { .. } => assert false,
+        }
+    }
+}
+
+test "repeated frames become stale only after their change age" {
+    let freshness = FrameFreshness.new(100)
+    let first = freshness.observe([1u8, 2u8, 3u8, 4u8], 1_000)
+    assert first.changed && !first.stale && first.age_ns == .Some(0)
+    let recent = freshness.observe([1u8, 2u8, 3u8, 4u8], 1_050)
+    assert !recent.changed && !recent.stale && recent.age_ns == .Some(50)
+    let stale = freshness.observe([1u8, 2u8, 3u8, 4u8], 1_100)
+    assert stale.stale && stale.age_ns == .Some(100)
+    let changed = freshness.observe([9u8, 2u8, 3u8, 4u8], 1_200)
+    assert changed.changed && !changed.stale && changed.age_ns == .Some(0)
+    let backwards = freshness.observe([9u8, 2u8, 3u8, 4u8], 1_150)
+    assert !backwards.stale && backwards.age_ns is .None
+}
+
+test "recording persists recovered capture metadata" {
+    let calls: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(0)
+    defer std.sync.Shared.release_mutex<u64>(move calls)
+    let env: std.sys.EnvMap = std.sys.EnvMap.from([("HOME", "/home/recovery")])?
+    provide { std.sys.Env.Fixed(move env), std.sys.MemFs, CaptureRecoveryFake(0) } {
+        blooddrive.session.recording_start(.Some("/recordings"), .None)?
+        assert blooddrive.session.record_frame()? == 1
+        let status = blooddrive.session.recording_status()
+        assert status.last_capture_attempts == 3
+        assert status.last_capture_recovered
+        assert status.capture_failures == 2 && status.capture_retries == 2
+        assert status.stale_frames == 1
+        assert status.last_capture_latency_ms is .Some
+        assert status.last_frame_hash is .Some
+        assert status.last_capture_memory is .Some
     }
 }

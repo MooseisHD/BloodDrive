@@ -49,6 +49,7 @@ pub struct SelfCheckResult {
     pointer: Option<str>,
     foreground_window: Option<str>,
     notes: Vec<str>,
+    capture_measurement: Option<blooddrive.session.CaptureMeasurement> = .None,
 }
 
 /// Runs the capture/input self-check against the provided backend. Every
@@ -60,15 +61,23 @@ pub fn self_check() -> SelfCheckResult needs { blooddrive.desktop.Backend } {
     let mons = blooddrive.desktop.Backend.monitors() catch { blooddrive.desktop.DesktopError.Unavailable { .. } | blooddrive.desktop.DesktopError.StaleObservation { .. } | blooddrive.desktop.DesktopError.InvalidInput { .. } | blooddrive.desktop.DesktopError.Cancelled | blooddrive.desktop.DesktopError.Backend { .. } => [] }
     if mons.len() == 0 { notes.push("no displays detected; capture falls back to the headless default") }
     let bounds = blooddrive.desktop.capture_bounds(blooddrive.desktop.CaptureRequest { monitor_id: .None, max_size: .None, full_desktop: false }, mons)
-    let cap: Option<(blooddrive.desktop.Rect, bool)> = try {
-        let f = blooddrive.desktop.Backend.capture(bounds)?
-        // HANDOFF fix 2: an all-black frame means the capture sees nothing
-        // (e.g. X11-root capture on GNOME misses native Wayland windows).
-        // It is reported as `capture: failed`, never as a silent "ok".
-        let all_black = black_pixel_fraction(f.pixels) >= 0.999
-        .Some((f.bounds, all_black))
-    } catch {
-        blooddrive.desktop.DesktopError.Unavailable { .. } | blooddrive.desktop.DesktopError.StaleObservation { .. } | blooddrive.desktop.DesktopError.InvalidInput { .. } | blooddrive.desktop.DesktopError.Cancelled | blooddrive.desktop.DesktopError.Backend { .. } => .None,
+    let capture_measurement: Option<blooddrive.session.CaptureMeasurement> = .None
+    let cap: Option<(blooddrive.desktop.Rect, bool)> = match blooddrive.session.capture_with_recovery(bounds, blooddrive.session.MAX_CAPTURE_ATTEMPTS) {
+        .Ok { value: captured } => {
+            capture_measurement = .Some(captured.measurement.clone())
+            let f = captured.frame
+            // HANDOFF fix 2: an all-black frame means the capture sees nothing
+            // (e.g. X11-root capture on GNOME misses native Wayland windows).
+            // It is reported as `capture: failed`, never as a silent "ok".
+            let all_black = black_pixel_fraction(f.pixels) >= 0.999
+            .Some((f.bounds, all_black))
+        },
+        .Err { error: failure } => {
+            let attempts = failure.measurement.attempts
+            capture_measurement = .Some(failure.measurement)
+            notes.push("capture recovery exhausted after ${attempts} attempt(s)")
+            .None
+        },
     }
     let capture_size: Option<str> = match cap {
         .Some((b, _)) => .Some("${b.width}x${b.height}"),
@@ -84,6 +93,9 @@ pub fn self_check() -> SelfCheckResult needs { blooddrive.desktop.Backend } {
         .None => false,
     } {
         notes.push("capture looks all-black: reported as failed — on XWayland the X11 root may not contain native Wayland windows; the Wayland backend's ScreenCast portal capture is the fix")
+    }
+    if capture_measurement is .Some(m) && m.latency_ms is .None {
+        notes.push("capture latency unavailable: monotonic clock reversed")
     }
     let ptr = blooddrive.desktop.Backend.pointer() catch { blooddrive.desktop.DesktopError.Unavailable { .. } | blooddrive.desktop.DesktopError.StaleObservation { .. } | blooddrive.desktop.DesktopError.InvalidInput { .. } | blooddrive.desktop.DesktopError.Cancelled | blooddrive.desktop.DesktopError.Backend { .. } => .None }
     let pointer_text: Option<str> = match ptr {
@@ -109,6 +121,7 @@ pub fn self_check() -> SelfCheckResult needs { blooddrive.desktop.Backend } {
         pointer: pointer_text,
         foreground_window: win_text,
         notes: notes,
+        capture_measurement: capture_measurement,
     }
 }
 
@@ -128,6 +141,8 @@ pub struct ProviderReport {
     /// Capability negotiation (models.probe_caps) + discovery count
     /// (models.list_models); `.None` for built-in roles without endpoints.
     caps: Option<str>,
+    probe_latency_ms: Option<f64> = .None,
+    probe_memory: Option<blooddrive.telemetry.ResourceMetric> = .None,
 }
 
 /// Audio device summary from the `blooddrive.audio.Audio` service.
@@ -148,6 +163,7 @@ pub struct DoctorReport {
     providers: Vec<ProviderReport>,
     audio: Option<AudioReport>,
     notes: Vec<str>,
+    capture_measurement: Option<blooddrive.session.CaptureMeasurement> = .None,
 }
 
 /// The default OpenAI-compatible probe path.
@@ -178,6 +194,23 @@ pub fn probe_endpoint(url: str, bearer: Option<str>) -> str needs { http.Client 
     } catch {
         e => "unreachable: ${std.text.show(e)}",
     }
+}
+
+/// A provider catalog probe with its local monotonic duration and memory
+/// sample. Transport failures remain soft status text; header failures still
+/// propagate and leave the measurement unknown to the caller.
+@derive(std.Eq, std.Show, std.Json)
+pub struct EndpointProbe {
+    status: str,
+    latency_ms: Option<f64>,
+    memory: Option<blooddrive.telemetry.ResourceMetric>,
+}
+
+pub fn probe_endpoint_measured(url: str, bearer: Option<str>) -> EndpointProbe needs { http.Client } fails { http.InvalidHeader } {
+    let timer = blooddrive.telemetry.OperationTimer.start()
+    let status = probe_endpoint(url, bearer)?
+    let measured = timer.finish()
+    EndpointProbe { status: status, latency_ms: measured.elapsed_ms, memory: .Some(measured.memory) }
 }
 
 /// Finds one provider by name.
@@ -239,17 +272,27 @@ pub fn run_doctor(cfg: blooddrive.config.AppConfig, session_note: str, dir: Opti
     // Desktop capture check.
     let mons = blooddrive.desktop.Backend.monitors() catch { blooddrive.desktop.DesktopError.Unavailable { .. } | blooddrive.desktop.DesktopError.StaleObservation { .. } | blooddrive.desktop.DesktopError.InvalidInput { .. } | blooddrive.desktop.DesktopError.Cancelled | blooddrive.desktop.DesktopError.Backend { .. } => [] }
     let bounds = blooddrive.desktop.capture_bounds(blooddrive.desktop.CaptureRequest { monitor_id: .None, max_size: .None, full_desktop: false }, mons)
-    let cap_note = try {
-        let f = blooddrive.desktop.Backend.capture(bounds)?
-        if black_pixel_fraction(f.pixels) >= 0.999 {
-            "desktop capture returned an all-black frame at ${f.bounds.width}x${f.bounds.height} via ${blooddrive.desktop.Backend.name()}; treating capture as failed"
-        } else {
-            "desktop capture ok at ${f.bounds.width}x${f.bounds.height} via ${blooddrive.desktop.Backend.name()}"
-        }
-    } catch {
-        blooddrive.desktop.DesktopError.Unavailable { .. } | blooddrive.desktop.DesktopError.StaleObservation { .. } | blooddrive.desktop.DesktopError.InvalidInput { .. } | blooddrive.desktop.DesktopError.Cancelled | blooddrive.desktop.DesktopError.Backend { .. } => "desktop capture failed via ${blooddrive.desktop.Backend.name()}",
+    let capture_measurement: Option<blooddrive.session.CaptureMeasurement> = .None
+    let cap_note = match blooddrive.session.capture_with_recovery(bounds, blooddrive.session.MAX_CAPTURE_ATTEMPTS) {
+        .Ok { value: captured } => {
+            capture_measurement = .Some(captured.measurement.clone())
+            let f = captured.frame
+            if black_pixel_fraction(f.pixels) >= 0.999 {
+                "desktop capture returned an all-black frame at ${f.bounds.width}x${f.bounds.height} via ${blooddrive.desktop.Backend.name()}; treating capture as failed"
+            } else {
+                "desktop capture ok at ${f.bounds.width}x${f.bounds.height} via ${blooddrive.desktop.Backend.name()}"
+            }
+        },
+        .Err { error: failure } => {
+            let attempts = failure.measurement.attempts
+            capture_measurement = .Some(failure.measurement)
+            "desktop capture failed via ${blooddrive.desktop.Backend.name()} after ${attempts} attempt(s)"
+        },
     }
     notes.push(cap_note)
+    if capture_measurement is .Some(m) && m.latency_ms is .None {
+        notes.push("capture latency unavailable: monotonic clock reversed")
+    }
 
     // Provider rows.
     let reports = Vec.new<ProviderReport>()
@@ -278,11 +321,25 @@ pub fn run_doctor(cfg: blooddrive.config.AppConfig, session_note: str, dir: Opti
             .Some(p) => blooddrive.config.resolve_provider_key(p.kind, p.api_key_env, p.credential_name, dir) catch { blooddrive.config.ConfigError.Missing { .. } | blooddrive.config.ConfigError.InvalidValue { .. } | blooddrive.config.ConfigError.Parse { .. } | blooddrive.config.ConfigError.Io { .. } => .None },
             .None => .None,
         }
-        let probe_result: Option<str> = match endpoint {
+        let measured_probe: Option<EndpointProbe> = match endpoint {
             .Some(url) => {
-                let r = probe_endpoint(url, if probe.auth { api_key.clone() } else { .None }) catch { http.InvalidHeader.EmptyName | http.InvalidHeader.BadNameByte { .. } | http.InvalidHeader.BadValueByte { .. } | http.InvalidHeader.EmptyBearerToken => "unreachable" }
-                .Some(r)
+                let measured = probe_endpoint_measured(url, if probe.auth { api_key.clone() } else { .None }) catch {
+                    http.InvalidHeader.EmptyName | http.InvalidHeader.BadNameByte { .. } | http.InvalidHeader.BadValueByte { .. } | http.InvalidHeader.EmptyBearerToken => EndpointProbe { status: "unreachable", latency_ms: .None, memory: .None },
+                }
+                .Some(measured)
             }
+            .None => .None,
+        }
+        let probe_result: Option<str> = match measured_probe.clone() {
+            .Some(p) => .Some(p.status),
+            .None => .None,
+        }
+        let probe_latency: Option<f64> = match measured_probe.clone() {
+            .Some(p) => p.latency_ms,
+            .None => .None,
+        }
+        let probe_memory: Option<blooddrive.telemetry.ResourceMetric> = match measured_probe {
+            .Some(p) => p.memory,
             .None => .None,
         }
         let detail = if endpoint is .None { "no endpoint configured" } else { "probed" }
@@ -315,6 +372,8 @@ pub fn run_doctor(cfg: blooddrive.config.AppConfig, session_note: str, dir: Opti
             probe: probe_result,
             detail: detail,
             caps: caps_note,
+            probe_latency_ms: probe_latency,
+            probe_memory: probe_memory,
         })
         if pc is .None && !is_builtin_role(name) { notes.push("role references missing provider '$name'") }
     }
@@ -347,6 +406,7 @@ pub fn run_doctor(cfg: blooddrive.config.AppConfig, session_note: str, dir: Opti
         providers: reports,
         audio: audio_report,
         notes: notes,
+        capture_measurement: capture_measurement,
     }
 }
 
@@ -392,4 +452,31 @@ test "roles_of lists the routing roles" {
 test "find_provider locates by name" {
     let cfg = blooddrive.config.default_config()
     assert find_provider(cfg, "nope") is .None
+}
+
+test "self check recovers and reports capture measurements" {
+    provide { blooddrive.session.CaptureRecoveryFake(0) } {
+        let r = self_check()
+        assert r.capture_ok
+        assert r.capture_size == .Some("2x1")
+        match r.capture_measurement {
+            .Some(m) => {
+                assert m.attempts == 3 && m.failures == 2 && m.retries == 2
+                assert m.recovered && m.stale_frames == 1
+                assert m.latency_ms is .Some && m.memory is .Some
+            },
+            .None => assert false,
+        }
+    }
+}
+
+test "provider probe measures latency without inventing memory" {
+    provide { http.Client.Stub(.empty()) } {
+        let p = probe_endpoint_measured("http://localhost:11434", .None)?
+        assert p.latency_ms is .Some
+        assert p.memory is .Some
+        if p.memory is .Some(m) {
+            assert m.heap_bytes is .Some && m.heap_allocs is .Some
+        }
+    }
 }

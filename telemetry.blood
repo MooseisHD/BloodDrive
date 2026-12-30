@@ -125,24 +125,30 @@ pub fn history_path(ledger: JsonlLedger) -> str {
 /// crashed writer's partial row never concatenates with the new one (the
 /// Rust ledger's partial-line isolation).
 pub fn append_jsonl_row(path: str, row: str) needs { std.sys.Fs } fails { TelemetryError } {
-    let present = std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => false }
-    let existing: str = ""
-    if present {
-        existing = std.sys.Fs.read_text(path) catch {
-            std.sys.IoError { .. } => fail TelemetryError.Io { detail: "cannot read '$path'" },
-            std.Malformed { .. } => fail TelemetryError.Io { detail: "'$path' is not valid UTF-8" },
+    // Stream the append instead of reading and rewriting the whole ledger. The
+    // final byte is inspected only to isolate a writer that crashed after a
+    // partial row. `write_at` writes the complete entry or fails.
+    let fd = std.sys.Fs.open(path, .ReadWriteCreate) catch {
+        std.sys.IoError { .. } => fail TelemetryError.Io { detail: "cannot open '$path'" },
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    let size = std.sys.Fs.size(fd) catch {
+        std.sys.IoError { .. } => fail TelemetryError.Io { detail: "cannot stat '$path'" },
+    }
+    let separator: str = ""
+    if size > 0 {
+        let last = std.bytes.Bytes.new()
+        let count = std.sys.Fs.read_at(fd, size - 1, 1, mut last) catch {
+            std.sys.IoError { .. } => fail TelemetryError.Io { detail: "cannot read the final byte of '$path'" },
         }
+        if count != 1 { fail TelemetryError.Io { detail: "cannot read the final byte of '$path'" } }
+        if last.byte(0) != '\n' { separator = "\n" }
     }
-    let entry = if existing.len() == 0 {
-        "$row\n"
-    } else if existing.ends_with("\n") {
-        "$existing$row\n"
-    } else {
-        "$existing\n$row\n"
+    let entry = "$separator$row\n"
+    let written = std.sys.Fs.write_at(fd, size, entry) catch {
+        std.sys.IoError { .. } => fail TelemetryError.Io { detail: "cannot append '$path'" },
     }
-    std.sys.write_text(path, entry) catch {
-        std.sys.IoError { .. } => fail TelemetryError.Io { detail: "cannot write '$path'" },
-    }
+    if written != entry.len() { fail TelemetryError.Io { detail: "short append to '$path'" } }
 }
 
 /// Reads the non-blank rows of the JSONL file at `path`; a missing file
@@ -179,6 +185,89 @@ pub fn write_jsonl_rows(path: str, rows: Vec<str>) needs { std.sys.Fs } fails { 
     }
 }
 
+/// Hard ceilings for bounded JSONL retention. Callers may request less, never
+/// more. The tail read is capped independently so even a large legacy file
+/// cannot force a correspondingly large allocation during compaction.
+pub const JSONL_RETENTION_LIMIT: u64 = 8192
+pub const JSONL_ROW_BYTE_LIMIT: u64 = 65_536
+pub const JSONL_TAIL_BYTE_LIMIT: u64 = 67_108_864
+
+/// Appends one row and retains at most `max_rows` newest rows. Each retained
+/// row is at most `max_row_bytes`; oversized new rows fail instead of being
+/// silently truncated. Compaction reads only a bounded tail, and may evict
+/// additional old rows when a legacy file contains very large rows.
+pub fn append_jsonl_row_bounded(path: str, row: str, max_rows: u64, max_row_bytes: u64) needs { std.sys.Fs } fails { TelemetryError } {
+    if max_rows > JSONL_RETENTION_LIMIT || max_row_bytes > JSONL_ROW_BYTE_LIMIT {
+        fail TelemetryError.Bad { detail: "JSONL retention or row-size ceiling exceeded" }
+    }
+    if row.len() > max_row_bytes {
+        fail TelemetryError.Bad { detail: "JSONL row exceeds '$max_row_bytes' bytes" }
+    }
+    if max_rows == 0 {
+        write_jsonl_rows(path, [])?
+        return
+    }
+    append_jsonl_row(path.clone(), row)?
+    let tail_bytes = std.u64.saturating_add(
+        std.u64.saturating_mul(max_rows, std.u64.saturating_add(max_row_bytes, 1)),
+        1,
+    )
+    let read_cap = std.num.min<u64>(tail_bytes, JSONL_TAIL_BYTE_LIMIT)
+    let fd = std.sys.Fs.open(path.clone(), .Read) catch {
+        std.sys.IoError { .. } => fail TelemetryError.Io { detail: "cannot open '$path' for compaction" },
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    let size = std.sys.Fs.size(fd) catch {
+        std.sys.IoError { .. } => fail TelemetryError.Io { detail: "cannot stat '$path' for compaction" },
+    }
+    let start = size.saturating_sub(read_cap)
+    let amount = size - start
+    let tail = std.bytes.Bytes.new()
+    tail.reserve(amount)
+    while tail.len() < amount {
+        let count = std.sys.Fs.read_at(fd, start + tail.len(), amount - tail.len(), mut tail) catch {
+            std.sys.IoError { .. } => fail TelemetryError.Io { detail: "cannot read the bounded tail of '$path'" },
+        }
+        if count == 0 { break }
+    }
+    let boundary = start == 0
+    if start > 0 {
+        let previous = std.bytes.Bytes.new()
+        let count = std.sys.Fs.read_at(fd, start - 1, 1, mut previous) catch {
+            std.sys.IoError { .. } => fail TelemetryError.Io { detail: "cannot inspect the tail boundary of '$path'" },
+        }
+        if count != 1 { fail TelemetryError.Io { detail: "cannot inspect the tail boundary of '$path'" } }
+        boundary = previous.byte(0) == '\n'
+    }
+    let text = tail.to_str() catch {
+        std.Malformed { .. } => fail TelemetryError.Io { detail: "'$path' tail is not valid UTF-8" },
+    }
+    let rows = Vec.new<str>()
+    let line_index: u64 = 0
+    for line in text.lines() {
+        // Unless the preceding byte was a newline, the first line is a
+        // partial legacy row and is not a complete retention candidate.
+        if line_index == 0 && !boundary { line_index += 1; continue }
+        line_index += 1
+        let clean = line.trim()
+        if clean.len() == 0 { continue }
+        if clean.len() > max_row_bytes {
+            fail TelemetryError.Bad { detail: "existing JSONL row exceeds '$max_row_bytes' bytes" }
+        }
+        rows.push(clean.clone())
+    }
+    let compacted = start > 0
+    if rows.len() > max_rows {
+        compacted = true
+        let first = rows.len() - max_rows
+        let retained = Vec.new<str>()
+        for i in first..rows.len() { retained.push(rows[i].clone()) }
+        write_jsonl_rows(path, retained)?
+    } else if compacted {
+        write_jsonl_rows(path, rows)?
+    }
+}
+
 /// The oldest instant still inside a `days`-day window ending now. An
 /// absurdly large `days` overflows the subtraction and keeps the whole
 /// window at "now" rather than failing.
@@ -194,7 +283,7 @@ pub fn record_usage(ledger: JsonlLedger, event: UsageEvent) needs { std.sys.Fs }
         _ => fail TelemetryError.Io { detail: "cannot create '${ledger.base_dir}'" },
     }
     let line = std.json.encode(event)
-    append_jsonl_row(usage_path(ledger), line)?
+    append_jsonl_row_bounded(usage_path(ledger), line, 8192, 8192)?
 }
 
 /// Totals over the last `days` UTC days (the Rust semantics: `days == 0`
@@ -244,7 +333,7 @@ pub fn record_history(ledger: JsonlLedger, record: HistoryRecord) needs { std.sy
     }
     let safe = HistoryRecord { ts: record.ts.clone(), task: redact_text(record.task.clone()), status: record.status.clone(), turns: record.turns }
     let line = std.json.encode(safe)
-    append_jsonl_row(history_path(ledger), line)?
+    append_jsonl_row_bounded(history_path(ledger), line, 8192, 8192)?
 }
 
 /// Reads `history.jsonl` rows from the last `days` UTC days (same JSONL
@@ -269,6 +358,74 @@ pub fn history_records(ledger: JsonlLedger, days: u64) -> Vec<HistoryRecord> nee
 
 // --- Optional session metrics ---
 
+/// Process memory and allocator counters. RSS is optional because the host
+/// may not expose it; allocator counters are present only when sampled.
+@derive(std.Json, std.Eq, std.Show)
+pub struct ResourceMetric {
+    rss_bytes: Option<u64> = .None,
+    peak_rss_bytes: Option<u64> = .None,
+    heap_bytes: Option<u64> = .None,
+    heap_allocs: Option<u64> = .None,
+}
+
+/// Samples the current process without turning unavailable RSS into zero.
+pub fn ResourceMetric.sample() -> ResourceMetric {
+    ResourceMetric {
+        rss_bytes: std.perf.rss_bytes(),
+        peak_rss_bytes: std.perf.peak_rss_bytes(),
+        heap_bytes: .Some(std.perf.heap_bytes()),
+        heap_allocs: .Some(std.perf.heap_allocs()),
+    }
+}
+
+/// An operation's monotonic duration and allocator/memory observations.
+@derive(std.Json, std.Eq, std.Show)
+pub struct OperationMetric {
+    elapsed_ms: Option<f64>,
+    allocations: Option<u64>,
+    heap_bytes_before: u64,
+    memory: ResourceMetric,
+}
+
+/// A monotonic operation timer. Start and finish use the same clock source;
+/// a reversed timestamp produces `None`, never a saturated fake duration.
+@derive(Copy, std.Json, std.Eq, std.Show)
+pub struct OperationTimer {
+    started_ns: u64,
+    started_heap_bytes: u64,
+    started_heap_allocs: u64,
+}
+
+/// Validates and converts a monotonic nanosecond interval to milliseconds.
+pub fn elapsed_ms(started_ns: u64, ended_ns: u64) -> Option<f64> {
+    if ended_ns < started_ns { return .None }
+    .Some((ended_ns - started_ns).to_f64() / 1_000_000.0)
+}
+
+pub fn OperationTimer.start() -> OperationTimer {
+    OperationTimer {
+        started_ns: std.perf.now_ns(),
+        started_heap_bytes: std.perf.heap_bytes(),
+        started_heap_allocs: std.perf.heap_allocs(),
+    }
+}
+
+/// Finishes at an explicit monotonic instant (also useful for deterministic
+/// tests). Memory is sampled at finish; no hardware counter is fabricated.
+pub fn OperationTimer.finish_at(move timer: OperationTimer, ended_ns: u64) -> OperationMetric {
+    let ended_allocs = std.perf.heap_allocs()
+    OperationMetric {
+        elapsed_ms: elapsed_ms(timer.started_ns, ended_ns),
+        allocations: if ended_allocs >= timer.started_heap_allocs { .Some(ended_allocs - timer.started_heap_allocs) } else { .None },
+        heap_bytes_before: timer.started_heap_bytes,
+        memory: ResourceMetric.sample(),
+    }
+}
+
+pub fn OperationTimer.finish(move timer: OperationTimer) -> OperationMetric {
+    timer.finish_at(std.perf.now_ns())
+}
+
 /// Token, price and latency measurements. Every field is optional: `None`
 /// means the provider/backend did not supply a measurement, never a fake zero.
 @derive(std.Json, std.Eq, std.Show)
@@ -279,12 +436,17 @@ pub struct TokenMetric {
     latency_ms: Option<f64>,
 }
 
-/// Capture counts and byte totals. Unknown counters remain `None` in JSONL.
+/// Capture counts, byte totals, timing, recovery and stale-frame counts.
+/// New fields default to unknown when reading older metric rows.
 @derive(std.Json, std.Eq, std.Show)
 pub struct CaptureMetric {
     frames: Option<u64>,
     bytes: Option<u64>,
     failures: Option<u64>,
+    latency_ms: Option<f64> = .None,
+    stale_frames: Option<u64> = .None,
+    retries: Option<u64> = .None,
+    recovered: Option<bool> = .None,
 }
 
 /// Proposed/applied/failed action counts, also with explicit unknowns.
@@ -296,7 +458,8 @@ pub struct ActionMetric {
 }
 
 /// One provider call and its desktop side effects. No prompt, reply, window
-/// title or pixel buffer is stored here.
+/// title or pixel buffer is stored here. `memory == None` means no memory
+/// sample was supplied; it is distinct from a sampled zero.
 @derive(std.Json, std.Eq, std.Show)
 pub struct MetricEvent {
     ts: str,
@@ -306,6 +469,7 @@ pub struct MetricEvent {
     tokens: TokenMetric,
     captures: CaptureMetric,
     actions: ActionMetric,
+    memory: Option<ResourceMetric> = .None,
 }
 
 /// Constructs an event whose measurements are all unknown. Callers fill in
@@ -317,9 +481,25 @@ pub fn MetricEvent.new(ts: str, role: str, provider: str, model: str) -> MetricE
         provider: provider.clone(),
         model: model.clone(),
         tokens: TokenMetric { prompt_tokens: .None, completion_tokens: .None, cost_usd: .None, latency_ms: .None },
-        captures: CaptureMetric { frames: .None, bytes: .None, failures: .None },
+        captures: CaptureMetric { frames: .None, bytes: .None, failures: .None, latency_ms: .None, stale_frames: .None, retries: .None, recovered: .None },
         actions: ActionMetric { proposed: .None, applied: .None, failed: .None },
+        memory: .None,
     }
+}
+
+/// Attaches a finished model operation to an event. Token counts and cost
+/// remain unknown unless the provider separately supplied them.
+pub fn MetricEvent.finish_model(move event: MetricEvent, move timer: OperationTimer) -> MetricEvent {
+    let measured = timer.finish()
+    event.tokens.latency_ms = measured.elapsed_ms
+    event.memory = .Some(measured.memory)
+    event
+}
+
+/// Convenience constructor for model integrations that already have a timer.
+pub fn model_metric_event(ts: str, role: str, provider: str, model: str, move timer: OperationTimer) -> MetricEvent {
+    let event = MetricEvent.new(ts, role, provider, model)
+    move event.finish_model(move timer)
 }
 
 /// A local engine has a measured zero price. For hosted models only a small
@@ -353,7 +533,7 @@ pub fn record_metric_event(ledger: JsonlLedger, event: MetricEvent) needs { std.
     std.sys.Fs.make_dir_all(ledger.base_dir) catch {
         _ => fail TelemetryError.Io { detail: "cannot create '${ledger.base_dir}'" },
     }
-    append_jsonl_row("${ledger.base_dir}/metrics.jsonl", std.json.encode(event))?
+    append_jsonl_row_bounded("${ledger.base_dir}/metrics.jsonl", std.json.encode(event), 4096, 32_768)?
 }
 
 /// Aggregate known measurements and count every unknown separately. In
@@ -377,9 +557,33 @@ pub struct MetricSummary {
     captures: u64,
     capture_bytes: u64,
     capture_failures: u64,
+    capture_latency_samples: u64,
+    unknown_capture_latencies: u64,
+    total_capture_latency_ms: f64,
+    average_capture_latency_ms: Option<f64>,
+    capture_stale_frames: u64,
+    unknown_capture_stale_frames: u64,
+    capture_retries: u64,
+    unknown_capture_retries: u64,
+    capture_recovery_samples: u64,
+    recovered_captures: u64,
+    unknown_capture_recovered: u64,
     unknown_capture_metrics: u64,
     unknown_capture_bytes: u64,
     unknown_capture_failures: u64,
+    memory_samples: u64,
+    unknown_memory_metrics: u64,
+    rss_samples: u64,
+    unknown_rss: u64,
+    peak_rss_samples: u64,
+    unknown_peak_rss: u64,
+    heap_samples: u64,
+    unknown_heap: u64,
+    allocator_samples: u64,
+    unknown_allocator: u64,
+    max_rss_bytes: Option<u64>,
+    max_peak_rss_bytes: Option<u64>,
+    max_heap_bytes: Option<u64>,
     actions_proposed: u64,
     actions_applied: u64,
     actions_failed: u64,
@@ -407,9 +611,33 @@ priv fn empty_metric_summary(days: u64) -> MetricSummary {
         captures: 0,
         capture_bytes: 0,
         capture_failures: 0,
+        capture_latency_samples: 0,
+        unknown_capture_latencies: 0,
+        total_capture_latency_ms: 0.0,
+        average_capture_latency_ms: .None,
+        capture_stale_frames: 0,
+        unknown_capture_stale_frames: 0,
+        capture_retries: 0,
+        unknown_capture_retries: 0,
+        capture_recovery_samples: 0,
+        recovered_captures: 0,
+        unknown_capture_recovered: 0,
         unknown_capture_metrics: 0,
         unknown_capture_bytes: 0,
         unknown_capture_failures: 0,
+        memory_samples: 0,
+        unknown_memory_metrics: 0,
+        rss_samples: 0,
+        unknown_rss: 0,
+        peak_rss_samples: 0,
+        unknown_peak_rss: 0,
+        heap_samples: 0,
+        unknown_heap: 0,
+        allocator_samples: 0,
+        unknown_allocator: 0,
+        max_rss_bytes: .None,
+        max_peak_rss_bytes: .None,
+        max_heap_bytes: .None,
         actions_proposed: 0,
         actions_applied: 0,
         actions_failed: 0,
@@ -444,18 +672,57 @@ pub fn metrics_summary(ledger: JsonlLedger, days: u64) -> MetricSummary needs { 
         } else { out.unknown_completion_tokens += 1 }
         if event.tokens.cost_usd is .Some(c) { out.known_cost_usd += c } else { out.unknown_costs += 1 }
         if event.tokens.latency_ms is .Some(ms) {
-            out.total_latency_ms += ms
-            out.latency_samples += 1
+            if ms.is_finite() && ms >= 0.0 {
+                out.total_latency_ms += ms
+                out.latency_samples += 1
+            } else { out.unknown_latencies += 1 }
         } else { out.unknown_latencies += 1 }
         if event.captures.frames is .Some(n) { out.captures += n } else { out.unknown_capture_metrics += 1 }
         if event.captures.bytes is .Some(n) { out.capture_bytes += n } else { out.unknown_capture_bytes += 1 }
         if event.captures.failures is .Some(n) { out.capture_failures += n } else { out.unknown_capture_failures += 1 }
+        if event.captures.latency_ms is .Some(ms) {
+            if ms.is_finite() && ms >= 0.0 {
+                out.total_capture_latency_ms += ms
+                out.capture_latency_samples += 1
+            } else { out.unknown_capture_latencies += 1 }
+        } else { out.unknown_capture_latencies += 1 }
+        if event.captures.stale_frames is .Some(n) { out.capture_stale_frames += n } else { out.unknown_capture_stale_frames += 1 }
+        if event.captures.retries is .Some(n) { out.capture_retries += n } else { out.unknown_capture_retries += 1 }
+        if event.captures.recovered is .Some(recovered) {
+            out.capture_recovery_samples += 1
+            if recovered { out.recovered_captures += 1 }
+        } else { out.unknown_capture_recovered += 1 }
         if event.actions.proposed is .Some(n) { out.actions_proposed += n } else { out.unknown_action_metrics += 1 }
         if event.actions.applied is .Some(n) { out.actions_applied += n } else { out.unknown_actions_applied += 1 }
         if event.actions.failed is .Some(n) { out.actions_failed += n } else { out.unknown_actions_failed += 1 }
+        if event.memory is .Some(memory) {
+            out.memory_samples += 1
+            if memory.rss_bytes is .Some(n) {
+                out.rss_samples += 1
+                out.max_rss_bytes = .Some(if out.max_rss_bytes is .Some(old) { std.num.max(old, n) } else { n })
+            } else { out.unknown_rss += 1 }
+            if memory.peak_rss_bytes is .Some(n) {
+                out.peak_rss_samples += 1
+                out.max_peak_rss_bytes = .Some(if out.max_peak_rss_bytes is .Some(old) { std.num.max(old, n) } else { n })
+            } else { out.unknown_peak_rss += 1 }
+            if memory.heap_bytes is .Some(n) {
+                out.heap_samples += 1
+                out.max_heap_bytes = .Some(if out.max_heap_bytes is .Some(old) { std.num.max(old, n) } else { n })
+            } else { out.unknown_heap += 1 }
+            if memory.heap_allocs is .Some(_) { out.allocator_samples += 1 } else { out.unknown_allocator += 1 }
+        } else {
+            out.unknown_memory_metrics += 1
+            out.unknown_rss += 1
+            out.unknown_peak_rss += 1
+            out.unknown_heap += 1
+            out.unknown_allocator += 1
+        }
     }
     if out.latency_samples > 0 {
         out.average_latency_ms = .Some(out.total_latency_ms / out.latency_samples.to_f64())
+    }
+    if out.capture_latency_samples > 0 {
+        out.average_capture_latency_ms = .Some(out.total_capture_latency_ms / out.capture_latency_samples.to_f64())
     }
     out
 }
@@ -540,6 +807,9 @@ priv fn write_memory_rows(ledger: JsonlLedger, rows: Vec<MemoryRecord>) needs { 
 /// `max_entries == 0` deliberately stores no entries; `max_bytes` bounds each
 /// entry's UTF-8 byte length without splitting a codepoint.
 pub fn record_memory(ledger: JsonlLedger, profile: Option<str>, text: str, max_entries: u64, max_bytes: u64) needs { std.sys.Fs, std.sys.Clock } fails { TelemetryError } {
+    if max_entries > JSONL_RETENTION_LIMIT {
+        fail TelemetryError.Bad { detail: "memory retention exceeds the bounded JSONL ceiling" }
+    }
     let clean = truncate_memory_text(redact_text(text), max_bytes)
     if clean.len() == 0 { return }
     if max_entries == 0 {
@@ -553,7 +823,7 @@ pub fn record_memory(ledger: JsonlLedger, profile: Option<str>, text: str, max_e
         _ => fail TelemetryError.Io { detail: "cannot create '${ledger.base_dir}'" },
     }
     let row = MemoryRecord { ts: now_rfc3339(), profile: profile.clone(), text: clean.clone() }
-    append_jsonl_row(memory_path(ledger), std.json.encode(row))?
+    append_jsonl_row_bounded(memory_path(ledger), std.json.encode(row), max_entries, JSONL_ROW_BYTE_LIMIT)?
     let rows = decode_memory_rows(ledger)?
     while rows.len() > max_entries { let _ = rows.remove(0) catch { std.NotFound { .. } => rows[0].clone() } }
     write_memory_rows(ledger, rows)?
@@ -562,6 +832,9 @@ pub fn record_memory(ledger: JsonlLedger, profile: Option<str>, text: str, max_e
 /// Reads memory for one profile (or all profiles when `profile` is `None`),
 /// newest entries last, with the same redaction and retention guarantees.
 pub fn memory_records(ledger: JsonlLedger, profile: Option<str>, max_entries: u64) -> Vec<MemoryRecord> needs { std.sys.Fs } fails { TelemetryError } {
+    if max_entries > JSONL_RETENTION_LIMIT {
+        fail TelemetryError.Bad { detail: "memory read retention exceeds the bounded JSONL ceiling" }
+    }
     let all = decode_memory_rows(ledger)?
     let rows = Vec.new<MemoryRecord>()
     for row in all {
@@ -672,6 +945,9 @@ pub fn session_history_path(ledger: JsonlLedger) -> str {
 /// Appends one validated metadata-only history record and retains the newest
 /// `max_rows` records. A zero limit stores no history.
 pub fn record_session_history(ledger: JsonlLedger, record: SessionHistoryRecord, max_rows: u64) needs { std.sys.Fs } fails { TelemetryError } {
+    if max_rows > JSONL_RETENTION_LIMIT {
+        fail TelemetryError.Bad { detail: "session history retention exceeds the bounded JSONL ceiling" }
+    }
     validate_history(record.clone())?
     if max_rows == 0 {
         std.sys.Fs.make_dir_all(ledger.base_dir) catch {
@@ -683,7 +959,7 @@ pub fn record_session_history(ledger: JsonlLedger, record: SessionHistoryRecord,
     std.sys.Fs.make_dir_all(ledger.base_dir) catch {
         _ => fail TelemetryError.Io { detail: "cannot create '${ledger.base_dir}'" },
     }
-    append_jsonl_row(session_history_path(ledger), std.json.encode(record.clone()))?
+    append_jsonl_row_bounded(session_history_path(ledger), std.json.encode(record.clone()), max_rows, JSONL_ROW_BYTE_LIMIT)?
     let rows = Vec.new<SessionHistoryRecord>()
     for line in read_jsonl_rows(session_history_path(ledger))? {
         let row: SessionHistoryRecord = std.json.decode(line) catch {
@@ -700,6 +976,9 @@ pub fn record_session_history(ledger: JsonlLedger, record: SessionHistoryRecord,
 
 /// Reads the retained metadata-only history, newest last.
 pub fn session_history(ledger: JsonlLedger, max_rows: u64) -> Vec<SessionHistoryRecord> needs { std.sys.Fs } fails { TelemetryError } {
+    if max_rows > JSONL_RETENTION_LIMIT {
+        fail TelemetryError.Bad { detail: "session history read retention exceeds the bounded JSONL ceiling" }
+    }
     let rows = Vec.new<SessionHistoryRecord>()
     for line in read_jsonl_rows(session_history_path(ledger))? {
         let row: SessionHistoryRecord = std.json.decode(line) catch {
@@ -798,5 +1077,86 @@ test "malformed ledger rows fail Bad" {
             TelemetryError.Io { .. } => "io",
         }
         assert outcome == "bad"
+    }
+}
+
+test "operation timing rejects reversed clocks and samples available memory" {
+    assert elapsed_ms(1_000_000, 3_500_000) == .Some(2.5)
+    assert elapsed_ms(10, 9) is .None
+    let timer = OperationTimer { started_ns: 1_000_000, started_heap_bytes: 10, started_heap_allocs: 20 }
+    let measured = timer.finish_at(3_500_000)
+    assert measured.elapsed_ms == .Some(2.5)
+    assert measured.heap_bytes_before == 10
+    let reversed = OperationTimer { started_ns: 10, started_heap_bytes: 0, started_heap_allocs: 0 }
+    assert reversed.finish_at(9).elapsed_ms is .None
+    let memory = ResourceMetric.sample()
+    assert memory.heap_bytes is .Some
+    assert memory.heap_allocs is .Some
+    if memory.rss_bytes is .Some(bytes) { assert bytes > 0 }
+}
+
+test "performance metrics aggregate known samples and preserve unknowns" {
+    let env: std.sys.EnvMap = std.sys.EnvMap.from([("HOME", "/home/performance")])?
+    provide { std.sys.Env.Fixed(move env), std.sys.MemFs, std.sys.Clock.Fixed } {
+        let led = JsonlLedger { base_dir: "/performance" }
+        let ts = now_rfc3339()
+        let known = MetricEvent.new(ts.clone(), "brain", "basalt", "local-model")
+        known.tokens.latency_ms = .Some(4.0)
+        known.captures.frames = .Some(1)
+        known.captures.bytes = .Some(64)
+        known.captures.failures = .Some(2)
+        known.captures.latency_ms = .Some(2.5)
+        known.captures.stale_frames = .Some(1)
+        known.captures.retries = .Some(2)
+        known.captures.recovered = .Some(true)
+        known.memory = .Some(ResourceMetric { rss_bytes: .Some(100), peak_rss_bytes: .Some(200), heap_bytes: .Some(300), heap_allocs: .Some(4) })
+        let unknown = MetricEvent.new(ts, "brain", "hosted", "unmeasured")
+        record_metric_event(led.clone(), known)?
+        record_metric_event(led.clone(), unknown)?
+        let summary = metrics_summary(led, 1)?
+        assert summary.events == 2
+        assert summary.average_latency_ms == .Some(4.0)
+        assert summary.unknown_latencies == 1
+        assert summary.average_capture_latency_ms == .Some(2.5)
+        assert summary.unknown_capture_latencies == 1
+        assert summary.capture_stale_frames == 1 && summary.unknown_capture_stale_frames == 1
+        assert summary.capture_retries == 2 && summary.unknown_capture_retries == 1
+        assert summary.recovered_captures == 1 && summary.unknown_capture_recovered == 1
+        assert summary.memory_samples == 1 && summary.unknown_memory_metrics == 1
+        assert summary.max_rss_bytes == .Some(100)
+        assert summary.max_peak_rss_bytes == .Some(200)
+        assert summary.max_heap_bytes == .Some(300)
+        assert summary.unknown_rss == 1 && summary.unknown_heap == 1
+    }
+}
+
+test "legacy metric rows decode new measurements as unknown" {
+    let legacy: MetricEvent = std.json.decode(r#"{"ts":"2026-12-30T00:00:00Z","role":"brain","provider":"p","model":"m","tokens":{},"captures":{},"actions":{}}"#)?
+    assert legacy.tokens.latency_ms is .None
+    assert legacy.captures.latency_ms is .None
+    assert legacy.captures.stale_frames is .None
+    assert legacy.captures.retries is .None
+    assert legacy.memory is .None
+}
+
+test "bounded JSONL appends retain newest rows and isolate partial lines" {
+    provide { std.sys.MemFs } {
+        for i in 0..5 {
+            append_jsonl_row_bounded("/bounded.jsonl", "{\"n\":$i}", 2, 100)?
+        }
+        let rows = read_jsonl_rows("/bounded.jsonl")?
+        assert rows.len() == 2
+        assert rows[0] == "{\"n\":3}" && rows[1] == "{\"n\":4}"
+        let oversized: str = try {
+            append_jsonl_row_bounded("/bounded.jsonl", "12345", 1, 4)?
+            "ok"
+        } catch {
+            TelemetryError.Bad { .. } => "bad",
+            TelemetryError.Io { .. } => "io",
+        }
+        assert oversized == "bad"
+        std.sys.write_text("/partial.jsonl", "{\"old\":1}")?
+        append_jsonl_row("/partial.jsonl", "{\"new\":2}")?
+        assert read_jsonl_rows("/partial.jsonl")?.len() == 2
     }
 }
