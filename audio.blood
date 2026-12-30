@@ -387,6 +387,26 @@ pub service Audio {
         Audio.capture_ms(fmt, ms)?
     }
     fn play(fmt: AudioFormat, frame: AudioFrame) fails { AudioError };
+    /// Whether this backend can keep one playback process open across chunks.
+    fn persistent_playback() -> bool { false }
+    /// Plays consecutive frames through one persistent playback process. The
+    /// default preserves the simple one-shot behavior for test backends;
+    /// ALSA backends override this to avoid per-chunk process startup gaps.
+    fn play_chunks(fmt: AudioFormat, chunks: Vec<AudioFrame>) fails { AudioError } {
+        for chunk in chunks {
+            Audio.play(fmt, chunk)?
+        }
+    }
+    /// Plays consecutive frames on a specific ALSA device.
+    fn play_chunks_device(fmt: AudioFormat, chunks: Vec<AudioFrame>, device: str) fails { AudioError } {
+        let id = validate_device_id(device)?
+        if id == "default" {
+            Audio.use_default_output()?
+            return Audio.play_chunks(fmt, chunks)?
+        }
+        Audio.select_output(id)?
+        Audio.play_chunks(fmt, chunks)?
+    }
     /// Plays on a specific ALSA device, with the same explicit-selection rule
     /// as [[capture_device_ms]].
     fn play_device(fmt: AudioFormat, frame: AudioFrame, device: str) fails { AudioError } {
@@ -577,6 +597,22 @@ priv fn capture_live(fmt: AudioFormat, ms: u64, device: Option<str>) -> AudioFra
     }
 }
 
+/// Joins consecutive playback frames without changing their sample rate. The
+/// first non-zero rate wins; silent frames contribute no samples.
+priv fn join_playback_frames(frames: Vec<AudioFrame>) -> AudioFrame {
+    let rate: u64 = 0
+    let samples = Vec.new<f64>()
+    for frame in frames {
+        if rate == 0 && frame.sample_rate > 0 {
+            rate = frame.sample_rate
+        }
+        for sample in frame.samples {
+            samples.push(sample)
+        }
+    }
+    AudioFrame { samples, sample_rate: if rate == 0 { 16000 } else { rate } }
+}
+
 /// Shared non-cancellable ALSA playback core, including optional `-D` routing.
 priv fn play_live(fmt: AudioFormat, frame: AudioFrame, device: Option<str>) needs { std.sys.Process } fails { AudioError } {
     let spec = validate_format(fmt)?
@@ -669,6 +705,17 @@ pub layer Live: Audio needs { std.sys.Process } {
     fn play_device(fmt: AudioFormat, frame: AudioFrame, device: str) fails { AudioError } {
         let id = validate_device_id(device)?
         play_live(fmt, frame, .Some(id))?
+    }
+
+    fn persistent_playback() -> bool { true }
+
+    fn play_chunks(fmt: AudioFormat, chunks: Vec<AudioFrame>) fails { AudioError } {
+        play_live(fmt, join_playback_frames(chunks), .None)?
+    }
+
+    fn play_chunks_device(fmt: AudioFormat, chunks: Vec<AudioFrame>, device: str) fails { AudioError } {
+        let id = validate_device_id(device)?
+        play_live(fmt, join_playback_frames(chunks), .Some(id))?
     }
 
     /// The system default input: ALSA's `default` PCM when enumerated, else the
@@ -901,6 +948,18 @@ pub layer CancellableLive(move control: std.sync.Shared<std.sync.Mutex<AudioCont
         let id = validate_device_id(device)?
         audio_select_output(control, id)?
         play_cancellable(control, fmt, frame)?
+    }
+
+    fn persistent_playback() -> bool { true }
+
+    fn play_chunks(fmt: AudioFormat, chunks: Vec<AudioFrame>) fails { AudioError } {
+        play_cancellable(control, fmt, join_playback_frames(chunks))?
+    }
+
+    fn play_chunks_device(fmt: AudioFormat, chunks: Vec<AudioFrame>, device: str) fails { AudioError } {
+        let id = validate_device_id(device)?
+        audio_select_output(control, id)?
+        play_cancellable(control, fmt, join_playback_frames(chunks))?
     }
 
     fn use_default_input() fails { AudioError } {

@@ -510,6 +510,7 @@ priv fn voice_loop(json: bool, cfg: config.AppConfig, detected: session.Session,
     let cap = cfg.control.max_task_responses ?? 50
     let utterances: u64 = 0
     let last_summary = ""
+    let conversation_history: Vec<models.BrainMessage> = []
     let empty_cycles: u64 = 0
     let voice_running = true
     let stopped_by_user = false
@@ -551,7 +552,9 @@ priv fn voice_loop(json: bool, cfg: config.AppConfig, detected: session.Session,
             // A silent cycle is tolerated a few times (the user may still
             // be approaching the mic).
             empty_cycles = empty_cycles + 1
-            if empty_cycles >= 3 { break }
+            // Keep the conversation open through normal thinking and playback
+            // pauses. A long idle period ends only when the user goes quiet.
+            if empty_cycles >= 600 { break }
             continue
         }
         empty_cycles = 0
@@ -574,13 +577,14 @@ priv fn voice_loop(json: bool, cfg: config.AppConfig, detected: session.Session,
         }
         // One task session for this utterance; failures are spoken, not fatal.
         let wake = audio.wake_settings_from(cfg.control.wake_enabled, cfg.control.wake_words, cfg.control.early_asr_ms, cfg.control.min_silence_ms, cfg.control.min_speech_ms)
-        let task_opts = control.SessionOptions { prompt: .Some(text.clone()), text_only: opts.text_only, transcript: opts.transcript, headless: opts.headless, task_kind: .Some(kind), config_path: .None, wake: wake, control_path: control_path.clone(), state_path: state_path.clone(), claim: .Some(claim.clone()) }
+        let task_opts = control.SessionOptions { prompt: .Some(text.clone()), text_only: opts.text_only, transcript: opts.transcript, headless: opts.headless, task_kind: .Some(kind), config_path: .None, wake: wake, control_path: control_path.clone(), state_path: state_path.clone(), claim: .Some(claim.clone()), history: conversation_history.clone() }
         let outcome = try {
             let result = voice.run_session_with_watch(task_opts, cfg, bundle, memory, session_cancel)?
             if result.stopped_by_user {
                 stopped_by_user = true
                 voice_running = false
             }
+            conversation_history = result.history.clone()
             utterances = utterances + 1
             last_summary = result.summary.clone()
             write_run_state(state_path, "running", utterances, last_summary)?

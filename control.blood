@@ -387,6 +387,8 @@ pub struct SessionResult {
     /// "max_task_secs", "stop_command", "user_pointer", "user_quit",
     /// "stdin_closed" or "blocked_app".
     stop_reason: str = "",
+    /// Conversation messages retained for the next caller-driven turn.
+    history: Vec<blooddrive.models.BrainMessage> = [],
 }
 
 /// How the caller drives a session. `prompt` `.None` means an interactive
@@ -412,6 +414,8 @@ pub struct SessionOptions {
     /// Optional engine-issued ownership claim. Production callers acquire and
     /// release it; scripted callers may omit it for the deterministic fallback.
     claim: Option<blooddrive.engine.Claim> = .None,
+    /// Optional prior conversation messages for caller-driven multi-turn chats.
+    history: Vec<blooddrive.models.BrainMessage> = [],
 }
 
 // --- The session loop ---
@@ -830,7 +834,7 @@ pub fn run_session_with_records_cancellable(opts: SessionOptions, cfg: blooddriv
     let started_ns = std.perf.now_ns()
     let turn: u64 = 0
     let observations: u64 = 0
-    let history: Vec<blooddrive.models.BrainMessage> = Vec.new<blooddrive.models.BrainMessage>()
+    let history: Vec<blooddrive.models.BrainMessage> = opts.history.clone()
     let applied_all: Vec<blooddrive.desktop.Primitive> = Vec.new<blooddrive.desktop.Primitive>()
     let records: Vec<TurnRecord> = Vec.new<TurnRecord>()
     // The held-input registry tracks what automation keeps pressed across
@@ -1527,6 +1531,7 @@ pub fn run_session_with_records_cancellable(opts: SessionOptions, cfg: blooddriv
         completion_tokens: usage_completion,
         receipts: all_receipts,
         stop_reason: stop_reason,
+        history: history,
     }, records)
 }
 

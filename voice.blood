@@ -777,11 +777,10 @@ pub fn join_audio_frames(frames: Vec<blooddrive.audio.AudioFrame>) -> blooddrive
     blooddrive.audio.AudioFrame { samples: samples, sample_rate: final_rate }
 }
 
-/// Plays `frame` through the [[blooddrive.audio.Audio]] service in
-/// `chunk_ms` chunks (20 ms in production), checking the shared [[PlaybackGate]]
-/// between chunks so [[TextToSpeech.stop_speaking]] can interrupt playback at
-/// chunk granularity (a cancelled chunk is skipped, not played). The audio
-/// layer's `cancel` operation interrupts the active child immediately.
+/// Plays `frame` through one persistent [[blooddrive.audio.Audio]] playback
+/// process, split into `chunk_ms` pieces only for frame bookkeeping. The audio
+/// layer's `cancel` operation interrupts the active child immediately, avoiding
+/// the gaps caused by spawning `aplay` for every 20 ms chunk.
 priv fn play_chunked_on(
     gate: std.sync.Shared<std.sync.Mutex<PlaybackGate>>,
     frame: blooddrive.audio.AudioFrame,
@@ -790,6 +789,21 @@ priv fn play_chunked_on(
 ) needs { blooddrive.audio.Audio } fails { blooddrive.audio.AudioError } {
     let fmt = blooddrive.audio.default_audio_format()
     let chunks = split_audio_frame(frame, chunk_ms)
+    if blooddrive.audio.Audio.persistent_playback() {
+        let cancelled: bool = std.sync.Shared.with_mutex<PlaybackGate, bool>(gate, |mut g: PlaybackGate| {
+            g.cancelled
+        })
+        if cancelled {
+            return
+        }
+        if output_device is .Some(id) {
+            blooddrive.audio.Audio.play_chunks_device(fmt, chunks, id)?
+        } else {
+            blooddrive.audio.Audio.use_default_output()?
+            blooddrive.audio.Audio.play_chunks(fmt, chunks)?
+        }
+        return
+    }
     if output_device is .Some(id) {
         for chunk in chunks {
             let cancelled: bool = std.sync.Shared.with_mutex<PlaybackGate, bool>(gate, |mut g: PlaybackGate| {
