@@ -175,7 +175,7 @@ pub fn default_tts_model() -> str {
 
 /// Default local Piper model path used by [[ResidentTextToSpeech]].
 pub fn default_piper_model() -> str {
-    "en_US-lessac-medium.onnx"
+    "/home/gumbyj/.local/share/blooddrive/models/en_US-lessac-medium.onnx"
 }
 
 /// Default local Kokoro model directory/repository used by [[ResidentTextToSpeech]].
@@ -416,7 +416,13 @@ pub fn voice_temp_path(name: str) -> str needs { std.sys.Env } {
 /// Runs `which <name>`: `.Some(trimmed path)` when the binary is on PATH,
 /// `.None` when `which` reports it missing (exit non-zero); a real IO failure
 /// fails [[VoiceError.Unavailable]].
-pub fn which_binary(name: str) -> Option<str> needs { std.sys.Process } fails { VoiceError } {
+pub fn which_binary(name: str) -> Option<str> needs { std.sys.Process, std.sys.Fs } fails { VoiceError } {
+    // The project-owned offline voice environment is preferred over the
+    // system Python, which is externally managed on Ubuntu.
+    let local = "/home/gumbyj/.local/share/blooddrive/voice-venv/bin/$name"
+    if std.sys.Fs.exists(local) catch { std.sys.IoError { .. } => false } {
+        return .Some(local)
+    }
     let cmd = std.sys.command("which")
     std.sys.arg(mut cmd, name)
     let out = std.sys.Process.run(cmd) catch {
@@ -1524,7 +1530,7 @@ pub struct VoiceSettings {
     /// TTS voice name (engine default when `.None`).
     tts_voice: Option<str> = .None,
     /// Local Piper model path used by the resident fallback composition.
-    piper_model: str = "en_US-lessac-medium.onnx",
+    piper_model: str = "/home/gumbyj/.local/share/blooddrive/models/en_US-lessac-medium.onnx",
     /// Local Kokoro model directory/repository used by the resident fallback.
     kokoro_model: str = "hexgrad/Kokoro-82M",
     /// Speech rate multiplier (1.0 = normal).
@@ -2022,6 +2028,77 @@ pub fn poll_emergency_stop(
     }
     let t = SpeechToText.transcribe(join_audio_frames(frames), .None)?
     is_emergency_stop_phrase(t.text)
+}
+
+priv fn watch_stop(move cancel: std.tasks.CancelSource, max_cycles: u64) needs { blooddrive.audio.Audio, SpeechToText, std.sys.Clock } {
+    defer std.tasks.CancelSource.close(move cancel)
+    let cycles: u64 = 0
+    while cycles < max_cycles && !std.tasks.CancelSource.is_cancelled(cancel) {
+        let stopped = poll_emergency_stop(5) catch { _ => false }
+        if stopped {
+            std.tasks.CancelSource.cancel(cancel)
+            let _ = blooddrive.audio.Audio.cancel() catch { _ => () }
+            break
+        }
+        cycles = cycles + 1
+    }
+}
+
+/// Runs one session with a concurrent microphone stop watcher. The watcher
+/// lives in this module so its fork does not capture the CLI's full Host bundle.
+/// Loops in a separate process, watching for a spoken emergency stop while
+/// the parent runs inference and desktop actions.
+pub fn watch_loop(cfg: blooddrive.config.AppConfig) needs { blooddrive.audio.Audio, SpeechToText, blooddrive.desktop.Backend, std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let control_path: Option<str> = match blooddrive.telemetry.runtime_dir() {
+        Option.Some(d) => Option.Some("$d/run/control"),
+        Option.None => Option.None,
+    }
+    loop {
+        let stopped = poll_emergency_stop(5) catch { _ => false }
+        if stopped {
+            if control_path is .Some(path) {
+                blooddrive.policy.write_control_command(.Some(path), blooddrive.policy.ControlCommand.Stop) catch { _ => () }
+            }
+            blooddrive.desktop.Backend.release_all_inputs() catch { _ => () }
+            // Interrupt the parent's active playback/capture child as well.
+            let me = std.os.current_pid().to_u64()
+            let ps = std.sys.command("ps")
+            std.sys.arg(mut ps, "-o")
+            std.sys.arg(mut ps, "ppid=")
+            std.sys.arg(mut ps, "-p")
+            std.sys.arg(mut ps, "$me")
+            let parent_out = std.sys.Process.run(ps) catch {
+                _ => std.sys.Output { status: std.sys.Exit.Code { code: 0 }, stdout: "", stderr: "" },
+            }
+            let parent_pid = parent_out.stdout.trim()
+            if parent_pid.len() > 0 {
+                let kill = std.sys.command("pkill")
+                std.sys.arg(mut kill, "-P")
+                std.sys.arg(mut kill, parent_pid)
+                let _ = try { std.sys.Process.run(kill)?; true } catch { _ => false }
+            }
+            return
+        }
+        std.time.sleep(std.time.millis(50))
+    }
+}
+
+/// Runs one session with a separate-process microphone stop watcher. The
+/// watcher is aborted on every exit path; no host-scope fork is required.
+pub fn run_session_with_watch(opts: blooddrive.control.SessionOptions, cfg: blooddrive.config.AppConfig, bundle: blooddrive.models.ModelBundle, memory: Vec<str>, cancel: std.tasks.CancelSource) -> blooddrive.control.SessionResult needs { blooddrive.desktop.Backend, http.Client, std.sys.Stdio, std.sys.Clock, std.sys.Fs, std.sys.Process, std.tasks.Tasks, blooddrive.engine.ConfirmGate, blooddrive.audio.Audio, SpeechToText } fails { blooddrive.control.ControlError, blooddrive.models.ModelError, blooddrive.desktop.DesktopError, std.sys.IoError } {
+    let binary = std.sys.Process.self_path() catch {
+        e => fail blooddrive.models.ModelError.Http { detail: "cannot locate blooddrive for the voice watcher: ${std.text.show(e)}" },
+    }
+    let cmd = std.sys.command(binary)
+    std.sys.arg(mut cmd, "voice-watch")
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped()) catch {
+        e => fail blooddrive.models.ModelError.Http { detail: "cannot start the voice watcher: ${std.text.show(e)}" },
+    }
+    defer std.sys.IoChild.abort(move child)
+    let result = blooddrive.control.run_session_with_records_cancellable(opts, cfg, bundle, memory, cancel)?
+    std.tasks.CancelSource.cancel(cancel)
+    let _ = blooddrive.audio.Audio.cancel() catch { _ => () }
+    result.0
 }
 
 /// One hands-free command cycle. Noise and incomplete utterances return an

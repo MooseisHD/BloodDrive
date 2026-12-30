@@ -120,6 +120,7 @@ pub struct BlockedRegion {
 pub struct ConfigSource {
     pub text: Option<str> = .None,
     pub path: Option<str> = .None,
+    pub unknown_keys: Vec<str> = [],
 }
 
 impl std.Eq for ConfigSource {
@@ -140,6 +141,11 @@ pub struct AppConfig {
     control: ControlSettings,
     ui: UiSettings,
     blocked_apps: Vec<str>,
+    allowed_apps: Vec<str> = [],
+    allowed_urls: Vec<str> = [],
+    blocked_urls: Vec<str> = [],
+    allowed_shells: Vec<str> = [],
+    blocked_shells: Vec<str> = [],
     private_apps: Vec<str>,
     blocked_regions: Vec<BlockedRegion>,
     pub source: ConfigSource = ConfigSource { text: .None, path: .None },
@@ -183,6 +189,11 @@ pub fn default_config() -> AppConfig {
             hud_monitor: .None,
         },
         blocked_apps: [],
+        allowed_apps: [],
+        allowed_urls: [],
+        blocked_urls: [],
+        allowed_shells: [],
+        blocked_shells: [],
         private_apps: [],
         blocked_regions: [],
     }
@@ -403,6 +414,29 @@ priv fn validate_config(cfg: AppConfig) fails { ConfigError } {
     ()
 }
 
+priv fn known_root_key(key: str) -> bool {
+    for known in ["version", "providers", "routing", "control", "ui", "blocked_apps", "allowed_apps", "allowed_urls", "blocked_urls", "allowed_shells", "blocked_shells", "private_apps", "blocked_regions", "logging", "aliases", "privacy", "voice_output", "shell", "shells", "recording", "http_headers"] {
+        if key == known { return true }
+    }
+    false
+}
+
+priv fn unknown_root_keys(doc: toml.Value) -> Vec<str> {
+    let out = Vec.new<str>()
+    if doc is .Table(entries) {
+        for entry in entries {
+            let key = entry.key.clone()
+            if !known_root_key(key.clone()) { out.push(key) }
+        }
+    }
+    out
+}
+
+/// Unknown root keys are warnings, never a reason to discard user data.
+pub fn unknown_keys(cfg: AppConfig) -> Vec<str> {
+    cfg.source.unknown_keys.clone()
+}
+
 /// Decodes a whole parsed document into an `AppConfig`, applying defaults
 /// for every absent key and rejecting wrong-typed values.
 pub fn decode_config(doc: toml.Value) -> AppConfig fails { ConfigError } {
@@ -558,6 +592,11 @@ pub fn decode_config(doc: toml.Value) -> AppConfig fails { ConfigError } {
         }
         cfg.blocked_apps = apps
     }
+    cfg.allowed_apps = opt_str_list(doc.clone(), "allowed_apps", "root")? ?? []
+    cfg.allowed_urls = opt_str_list(doc.clone(), "allowed_urls", "root")? ?? []
+    cfg.blocked_urls = opt_str_list(doc.clone(), "blocked_urls", "root")? ?? []
+    cfg.allowed_shells = opt_str_list(doc.clone(), "allowed_shells", "root")? ?? []
+    cfg.blocked_shells = opt_str_list(doc.clone(), "blocked_shells", "root")? ?? []
     let pa = optional_array(doc.clone(), "private_apps", "root")?
     if pa is .Some(items) {
         let apps = Vec.new<str>()
@@ -602,6 +641,7 @@ pub fn decode_config(doc: toml.Value) -> AppConfig fails { ConfigError } {
         }
         cfg.blocked_regions = regions
     }
+    cfg.source.unknown_keys = unknown_root_keys(doc.clone())
     validate_config(cfg.clone())?
     cfg
 }
@@ -616,7 +656,8 @@ pub fn load_config_file(path: str) -> AppConfig needs { std.sys.Fs } fails { Con
     }
     let doc = toml.parse_with(text, .V1_0) catch { e => fail ConfigError.Parse { detail: std.text.show(e) } }
     let cfg: AppConfig = decode_config(doc)?
-    cfg.source = ConfigSource { text: .Some(text.clone()), path: .Some(path.clone()) }
+    let unknown_keys = cfg.source.unknown_keys.clone()
+    cfg.source = ConfigSource { text: .Some(text.clone()), path: .Some(path.clone()), unknown_keys: unknown_keys }
     cfg
 }
 

@@ -130,16 +130,16 @@ pub fn main() -> u8 needs { std.sys.Host } {
     // Local-first HTTP: plain http (Basalt/llama.cpp/ollama on the loopback)
     // and private addresses are allowed; every other http default stays
     // fail-closed.
-    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, std.mem.Arena, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, std.mem.Arena, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }), blooddrive.engine.ConsoleConfirm } {
         // Backend selection (phase 4): a Wayland session gets the native
         // Wayland layer (wlr-screencopy capture with portal/KWin seams and
         // XTEST input through XWayland), an X11 session the X11 layer, and
         // headless the simulated Fake backend.
         match desktop.pick_backend(detected) {
-            .Wayland => provide { audio.Live, desktop.Wayland } {
+            .Wayland => provide { audio.CancellableLive(audio.new_audio_control()), desktop.Wayland } {
                 run_cli_mapped(c, detected)
             },
-            .X11 => provide { audio.Live, desktop.X11 } {
+            .X11 => provide { audio.CancellableLive(audio.new_audio_control()), desktop.X11 } {
                 run_cli_mapped(c, detected)
             },
             .Fake => provide { audio.Silent, desktop.Fake } {
@@ -149,7 +149,7 @@ pub fn main() -> u8 needs { std.sys.Host } {
     }
 }
 
-pub fn run_cli(c: cli.Cli, detected: session.Session) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process, http.Client, audio.Audio, desktop.Backend, std.tasks.Tasks } fails { config.ConfigError, desktop.DesktopError, models.ModelError, control.ControlError, connect.ConnectError, mcp_server.McpError, telemetry.TelemetryError, std.sys.IoError, std.sys.Nonzero, std.json.Bad, std.Malformed } {
+pub fn run_cli(c: cli.Cli, detected: session.Session) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Unix, std.sys.Net, http.Client, audio.Audio, desktop.Backend, std.tasks.Tasks, blooddrive.engine.ConfirmGate } fails { config.ConfigError, desktop.DesktopError, models.ModelError, control.ControlError, connect.ConnectError, mcp_server.McpError, telemetry.TelemetryError, std.sys.IoError, std.sys.Nonzero, std.json.Bad, std.Malformed } {
     // Logging: the --log spec and --log-format/--log-file flags override the
     // defaults (the config [logging] section lands with the config phase).
     let log_overrides = match c.log {
@@ -162,6 +162,9 @@ pub fn run_cli(c: cli.Cli, detected: session.Session) -> u8 needs { std.sys.Env,
     logging.emit(logger, logging.LogLevel.Info, "cli", "blooddrive starting")
 
     let cfg = config.load_config(c.config)?
+    for key in config.unknown_keys(cfg.clone()) {
+        std.sys.Stdio.eprintln("warning: unknown config key '$key'; preserving it")
+    }
     let config_dir = config.config_dir() ?? "."
     let dir = telemetry.runtime_dir()
     let outcome = session.detect_session()
@@ -185,6 +188,13 @@ pub fn run_cli(c: cli.Cli, detected: session.Session) -> u8 needs { std.sys.Env,
                 print_line(line)?
             }
             task_command(c.json, cfg, detected, dir, config_dir, .None, cli.TaskOptions { prompt: .None, text_only: false, transcript: false, headless: false, voice: false }, false)?
+        },
+        .VoiceWatch => {
+            let whisper = voice.WhisperOptions { engine: "faster-whisper", model: cfg.control.stt_model.clone() ?? "small.en", language: cfg.control.stt_language.clone(), gpu: false, compute_type: "int8" }
+            provide { voice.ResidentSpeechToText(whisper, voice.default_stt_endpoint(), voice.default_stt_model()) } {
+                voice.watch_loop(cfg)
+            }
+            EXIT_OK
         },
         .SelfCheck => selfcheck_command(detected, c.json)?,
         .Doctor { auth, all_routes, list_microphones, test_microphone } => doctor_command(c.json, cfg, detected, dir, auth, all_routes, list_microphones, test_microphone)?,
@@ -210,7 +220,7 @@ pub fn run_cli(c: cli.Cli, detected: session.Session) -> u8 needs { std.sys.Env,
 
 /// Runs one CLI command and maps every failure to a friendly stderr message
 /// plus the Rust `ExitStatusCode` contract.
-priv fn run_cli_mapped(c: cli.Cli, detected: session.Session) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process, http.Client, audio.Audio, desktop.Backend, std.tasks.Tasks } {
+priv fn run_cli_mapped(c: cli.Cli, detected: session.Session) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Unix, std.sys.Net, http.Client, audio.Audio, desktop.Backend, std.tasks.Tasks, blooddrive.engine.ConfirmGate } {
     try {
         run_cli(c, detected)?
     } catch {
@@ -427,18 +437,27 @@ priv fn push_unique(list: Vec<str>, item: str) -> Vec<str> {
 /// max_task_responses (default 50 utterances), honors the control plane
 /// between utterances, and releases held inputs on stop or a spoken
 /// emergency phrase.
-priv fn voice_loop(json: bool, cfg: config.AppConfig, detected: session.Session, dir: Option<str>, opts: cli.TaskOptions, bundle: models.ModelBundle, memory: Vec<str>, kind: control.TaskKind) -> u8 needs { audio.Audio, voice.SpeechToText, voice.TextToSpeech, desktop.Backend, http.Client, std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, std.tasks.Tasks } fails { telemetry.TelemetryError, std.sys.IoError } {
+priv fn voice_loop(json: bool, cfg: config.AppConfig, detected: session.Session, dir: Option<str>, opts: cli.TaskOptions, bundle: models.ModelBundle, memory: Vec<str>, kind: control.TaskKind, move gate: std.sync.Shared<std.sync.Mutex<voice.PlaybackGate>>) -> u8 needs { audio.Audio, voice.SpeechToText, voice.TextToSpeech, desktop.Backend, http.Client, std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.tasks.Tasks, blooddrive.engine.ConfirmGate } fails { telemetry.TelemetryError, std.sys.IoError } {
+    let p0 = voice.new_voice_pipeline_with_shared_gate(voice.voice_settings_from(cfg), move gate)
+    let p = p0
+    defer voice.release_voice_pipeline(move p)
+    let session_cancel = std.tasks.CancelSource.new()
+    defer std.tasks.CancelSource.close(move session_cancel)
     let state_path = state_file_path(dir)
     let control_path = control_file_path(dir)
     write_run_state(state_path, "running", 0, "")?
+    let _production_voice = voice.production_voice_settings_from(cfg) catch {
+        e => {
+            std.sys.Stdio.eprintln("voice configuration error: ${std.text.show(e)}")
+            return EXIT_UNAVAILABLE
+        }
+    }
     if detected is session.Session.Headless || opts.headless {
         print_line(blooddrive.policy.headless_note())?
     }
     if !json {
         print_line("voice session: speak your task; 'quit'/'exit', an empty transcript or a stop command ends it")?
     }
-    let p0 = voice.voice_services_for(cfg)
-    let p = p0
     // Push-to-talk gating comes straight from the config.
     blooddrive.voice.set_push_to_talk(mut p, cfg.control.push_to_talk)
     let cap = cfg.control.max_task_responses ?? 50
@@ -446,16 +465,24 @@ priv fn voice_loop(json: bool, cfg: config.AppConfig, detected: session.Session,
     let last_summary = ""
     let empty_cycles: u64 = 0
     let voice_running = true
+    let stopped_by_user = false
     while voice_running && utterances < cap {
         // The control plane between utterances: a stop ends the session.
         let ctl = blooddrive.policy.poll_control_command(control_path) catch { std.sys.IoError { .. } => .None }
         if ctl is .Some(blooddrive.policy.ControlCommand.Stop) {
+            stopped_by_user = true
             blooddrive.voice.cancel_speech(mut p)
             blooddrive.desktop.Backend.release_all_inputs() catch { e => std.sys.Stdio.eprintln("warning: input release failed: ${std.text.show(e)}") }
             break
         }
         // One utterance: mic -> VAD -> STT (wake gating per config).
-        let tr = try { voice.listen_cycle(mut p, 60)? } catch {
+        let tr = try {
+            if cfg.control.push_to_talk {
+                voice.dictation_cycle(mut p, 60)?
+            } else {
+                voice.listen_cycle(mut p, 60)?
+            }
+        } catch {
             voice.VoiceError.Unavailable { .. } | voice.VoiceError.Device { .. } | voice.VoiceError.BadResponse { .. } | voice.VoiceError.Http { .. } | voice.VoiceError.Cancelled | audio.AudioError.Unavailable { .. } | audio.AudioError.Device { .. } | audio.AudioError.Format { .. } | audio.AudioError.Busy { .. } => {
                 std.sys.Stdio.eprintln("voice listen failed; ending the voice session")
                 break
@@ -472,19 +499,26 @@ priv fn voice_loop(json: bool, cfg: config.AppConfig, detected: session.Session,
         } else {
             heard
         }
-        if text.len() == 0 || text == "quit" || text == "exit" {
+        if text.len() == 0 {
             // A silent cycle is tolerated a few times (the user may still
-            // be approaching the mic); "quit"/"exit" ends at once.
-            if text.len() == 0 {
-                empty_cycles = empty_cycles + 1
-                if empty_cycles >= 3 { break }
-                continue
-            }
-            break
+            // be approaching the mic).
+            empty_cycles = empty_cycles + 1
+            if empty_cycles >= 3 { break }
+            continue
         }
         empty_cycles = 0
+        if cfg.control.push_to_talk {
+            // Dictation is literal editor input, never a desktop command.
+            blooddrive.desktop.Backend.type_text(text.clone()) catch { e => std.sys.Stdio.eprintln("dictation failed: ${std.text.show(e)}") }
+            let _ = voice.speak_response(mut p, "dictation typed") catch { _ => () }
+            continue
+        }
+        if text == "quit" || text == "exit" {
+            break
+        }
         // Spoken emergency stop: release everything automation holds.
         if text == "stop" || text == "quiet" || text == "cancel" || text == "be quiet" || text == "halt" {
+            stopped_by_user = true
             blooddrive.voice.cancel_speech(mut p)
             blooddrive.desktop.Backend.release_all_inputs() catch { e => std.sys.Stdio.eprintln("warning: input release failed: ${std.text.show(e)}") }
             print_line("emergency stop: held inputs released")?
@@ -494,7 +528,11 @@ priv fn voice_loop(json: bool, cfg: config.AppConfig, detected: session.Session,
         let wake = audio.wake_settings_from(cfg.control.wake_enabled, cfg.control.wake_words, cfg.control.early_asr_ms, cfg.control.min_silence_ms, cfg.control.min_speech_ms)
         let task_opts = control.SessionOptions { prompt: .Some(text.clone()), text_only: opts.text_only, transcript: opts.transcript, headless: opts.headless, task_kind: .Some(kind), config_path: .None, wake: wake, control_path: control_path.clone(), state_path: state_path.clone() }
         let outcome = try {
-            let result = control.run_session(task_opts, cfg, bundle, memory)?
+            let result = voice.run_session_with_watch(task_opts, cfg, bundle, memory, session_cancel)?
+            if result.stopped_by_user {
+                stopped_by_user = true
+                voice_running = false
+            }
             utterances = utterances + 1
             last_summary = result.summary.clone()
             write_run_state(state_path, "running", utterances, last_summary)?
@@ -523,14 +561,14 @@ priv fn voice_loop(json: bool, cfg: config.AppConfig, detected: session.Session,
         }
         let _ = outcome
     }
-    let final_status = if utterances > 0 { "completed" } else { "stopped" }
+    let final_status = if stopped_by_user || utterances == 0 { "stopped" } else { "completed" }
     write_run_state(state_path, final_status, utterances, last_summary)?
     let ledger = telemetry.ledger()
     if ledger is .Some(l) {
         telemetry.record_history(l, telemetry.HistoryRecord { ts: now_ts(), task: control.task_kind_to_str(kind), status: final_status.clone(), turns: utterances })?
     }
     if json {
-        print_line(std.json.encode(TaskOutput { status: final_status, summary: last_summary, turns: utterances, observations: utterances, applied: 0, stopped_by_user: false, stop_reason: "voice_session_end" }))?
+        print_line(std.json.encode(TaskOutput { status: final_status, summary: last_summary, turns: utterances, observations: utterances, applied: 0, stopped_by_user: stopped_by_user, stop_reason: if stopped_by_user { "user_stop" } else { "voice_session_end" } }))?
     } else {
         print_kv("status", final_status)?
         print_kv("utterances", "${utterances}")?
@@ -541,7 +579,7 @@ priv fn voice_loop(json: bool, cfg: config.AppConfig, detected: session.Session,
 
 // --- Task sessions (run / plan / guide / ui) ---
 
-priv fn task_command(json: bool, cfg: config.AppConfig, detected: session.Session, dir: Option<str>, config_dir: str, kind_override: Option<str>, opts: cli.TaskOptions, dev: bool) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, http.Client, audio.Audio, desktop.Backend, std.tasks.Tasks } fails { config.ConfigError, models.ModelError, control.ControlError, desktop.DesktopError, telemetry.TelemetryError, std.sys.IoError } {
+priv fn task_command(json: bool, cfg: config.AppConfig, detected: session.Session, dir: Option<str>, config_dir: str, kind_override: Option<str>, opts: cli.TaskOptions, dev: bool) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, http.Client, audio.Audio, desktop.Backend, std.tasks.Tasks, blooddrive.engine.ConfirmGate } fails { config.ConfigError, models.ModelError, control.ControlError, desktop.DesktopError, telemetry.TelemetryError, std.sys.IoError } {
     let kind = match kind_override {
         .Some(s) => {
             let parsed = control.task_kind_from_str(s)
@@ -603,25 +641,34 @@ priv fn task_command(json: bool, cfg: config.AppConfig, detected: session.Sessio
     // the configured STT/TTS engines (stt_engine x tts_engine, 12 combos).
     if opts.voice {
         let whisper = voice.WhisperOptions { engine: "faster-whisper", model: cfg.control.stt_model.clone() ?? "small.en", language: cfg.control.stt_language.clone(), gpu: false, compute_type: "int8" }
-        let piper_model = cfg.control.tts_voice.clone() ?? voice.default_tts_model()
+        let piper_model = cfg.control.tts_voice.clone() ?? voice.default_piper_model()
+        let kokoro_model = voice.default_kokoro_model()
+        let stt_endpoint = voice.default_stt_endpoint()
+        let stt_model = voice.default_stt_model()
+        let tts_endpoint = voice.default_tts_endpoint()
+        let tts_model = voice.default_tts_model()
+        let voice_gate = voice.new_shared_gate()
         return match cfg.control.stt_engine {
             "bundled" => match cfg.control.tts_engine {
-                "local" => provide { voice.BundledWhisper(whisper), voice.LocalTts(voice.default_tts_endpoint(), voice.default_tts_model(), voice.new_shared_gate()) } { voice_loop(json, cfg, detected, dir, opts, bundle, memory, kind)? },
-                "piper" => provide { voice.BundledWhisper(whisper), voice.PiperTts(piper_model, voice.new_shared_gate()) } { voice_loop(json, cfg, detected, dir, opts, bundle, memory, kind)? },
-                "echo" => provide { voice.BundledWhisper(whisper), voice.EchoTTS(voice.new_shared_gate(), std.sync.Shared.new_mutex(Vec.new<str>())) } { voice_loop(json, cfg, detected, dir, opts, bundle, memory, kind)? },
-                _ => provide { voice.BundledWhisper(whisper), voice.FliteFallback(voice.new_shared_gate()) } { voice_loop(json, cfg, detected, dir, opts, bundle, memory, kind)? },
+                "local" => provide { voice.BundledWhisper(whisper), voice.ResidentTextToSpeech(piper_model, kokoro_model, tts_endpoint, tts_model, std.sync.Shared.share(voice_gate)) } { voice_loop(json, cfg, detected, dir, opts, bundle, memory, kind, voice_gate)? },
+                "piper" => provide { voice.BundledWhisper(whisper), voice.PiperTts(piper_model, std.sync.Shared.share(voice_gate)) } { voice_loop(json, cfg, detected, dir, opts, bundle, memory, kind, voice_gate)? },
+                "kokoro" => provide { voice.BundledWhisper(whisper), voice.KokoroTts(kokoro_model, std.sync.Shared.share(voice_gate)) } { voice_loop(json, cfg, detected, dir, opts, bundle, memory, kind, voice_gate)? },
+                "echo" => provide { voice.BundledWhisper(whisper), voice.EchoTTS(std.sync.Shared.share(voice_gate), std.sync.Shared.new_mutex(Vec.new<str>())) } { voice_loop(json, cfg, detected, dir, opts, bundle, memory, kind, voice_gate)? },
+                _ => provide { voice.BundledWhisper(whisper), voice.FliteFallback(std.sync.Shared.share(voice_gate)) } { voice_loop(json, cfg, detected, dir, opts, bundle, memory, kind, voice_gate)? },
             },
             "echo" => match cfg.control.tts_engine {
-                "local" => provide { voice.EchoSTT, voice.LocalTts(voice.default_tts_endpoint(), voice.default_tts_model(), voice.new_shared_gate()) } { voice_loop(json, cfg, detected, dir, opts, bundle, memory, kind)? },
-                "piper" => provide { voice.EchoSTT, voice.PiperTts(piper_model, voice.new_shared_gate()) } { voice_loop(json, cfg, detected, dir, opts, bundle, memory, kind)? },
-                "echo" => provide { voice.EchoSTT, voice.EchoTTS(voice.new_shared_gate(), std.sync.Shared.new_mutex(Vec.new<str>())) } { voice_loop(json, cfg, detected, dir, opts, bundle, memory, kind)? },
-                _ => provide { voice.EchoSTT, voice.FliteFallback(voice.new_shared_gate()) } { voice_loop(json, cfg, detected, dir, opts, bundle, memory, kind)? },
+                "local" => provide { voice.EchoSTT, voice.ResidentTextToSpeech(piper_model, kokoro_model, tts_endpoint, tts_model, std.sync.Shared.share(voice_gate)) } { voice_loop(json, cfg, detected, dir, opts, bundle, memory, kind, voice_gate)? },
+                "piper" => provide { voice.EchoSTT, voice.PiperTts(piper_model, std.sync.Shared.share(voice_gate)) } { voice_loop(json, cfg, detected, dir, opts, bundle, memory, kind, voice_gate)? },
+                "kokoro" => provide { voice.EchoSTT, voice.KokoroTts(kokoro_model, std.sync.Shared.share(voice_gate)) } { voice_loop(json, cfg, detected, dir, opts, bundle, memory, kind, voice_gate)? },
+                "echo" => provide { voice.EchoSTT, voice.EchoTTS(std.sync.Shared.share(voice_gate), std.sync.Shared.new_mutex(Vec.new<str>())) } { voice_loop(json, cfg, detected, dir, opts, bundle, memory, kind, voice_gate)? },
+                _ => provide { voice.EchoSTT, voice.FliteFallback(std.sync.Shared.share(voice_gate)) } { voice_loop(json, cfg, detected, dir, opts, bundle, memory, kind, voice_gate)? },
             },
             _ => match cfg.control.tts_engine {
-                "local" => provide { voice.LocalService(voice.default_stt_endpoint(), voice.default_stt_model()), voice.LocalTts(voice.default_tts_endpoint(), voice.default_tts_model(), voice.new_shared_gate()) } { voice_loop(json, cfg, detected, dir, opts, bundle, memory, kind)? },
-                "piper" => provide { voice.LocalService(voice.default_stt_endpoint(), voice.default_stt_model()), voice.PiperTts(piper_model, voice.new_shared_gate()) } { voice_loop(json, cfg, detected, dir, opts, bundle, memory, kind)? },
-                "echo" => provide { voice.LocalService(voice.default_stt_endpoint(), voice.default_stt_model()), voice.EchoTTS(voice.new_shared_gate(), std.sync.Shared.new_mutex(Vec.new<str>())) } { voice_loop(json, cfg, detected, dir, opts, bundle, memory, kind)? },
-                _ => provide { voice.LocalService(voice.default_stt_endpoint(), voice.default_stt_model()), voice.FliteFallback(voice.new_shared_gate()) } { voice_loop(json, cfg, detected, dir, opts, bundle, memory, kind)? },
+                "local" => provide { voice.ResidentSpeechToText(whisper, stt_endpoint, stt_model), voice.ResidentTextToSpeech(piper_model, kokoro_model, tts_endpoint, tts_model, std.sync.Shared.share(voice_gate)) } { voice_loop(json, cfg, detected, dir, opts, bundle, memory, kind, voice_gate)? },
+                "piper" => provide { voice.ResidentSpeechToText(whisper, stt_endpoint, stt_model), voice.PiperTts(piper_model, std.sync.Shared.share(voice_gate)) } { voice_loop(json, cfg, detected, dir, opts, bundle, memory, kind, voice_gate)? },
+                "kokoro" => provide { voice.ResidentSpeechToText(whisper, stt_endpoint, stt_model), voice.KokoroTts(kokoro_model, std.sync.Shared.share(voice_gate)) } { voice_loop(json, cfg, detected, dir, opts, bundle, memory, kind, voice_gate)? },
+                "echo" => provide { voice.ResidentSpeechToText(whisper, stt_endpoint, stt_model), voice.EchoTTS(std.sync.Shared.share(voice_gate), std.sync.Shared.new_mutex(Vec.new<str>())) } { voice_loop(json, cfg, detected, dir, opts, bundle, memory, kind, voice_gate)? },
+                _ => provide { voice.ResidentSpeechToText(whisper, stt_endpoint, stt_model), voice.FliteFallback(std.sync.Shared.share(voice_gate)) } { voice_loop(json, cfg, detected, dir, opts, bundle, memory, kind, voice_gate)? },
             },
         }
     }
@@ -651,9 +698,13 @@ priv fn task_command(json: bool, cfg: config.AppConfig, detected: session.Sessio
     }
     if dev { dbg("dev tracing: session finished") }
 
-    let status_str = match result.status {
-        blooddrive.control.FinishDisposition.Completed => "completed",
-        blooddrive.control.FinishDisposition.Blocked => "blocked",
+    let status_str = if result.stopped_by_user {
+        "stopped"
+    } else {
+        match result.status {
+            blooddrive.control.FinishDisposition.Completed => "completed",
+            blooddrive.control.FinishDisposition.Blocked => "blocked",
+        }
     }
     if json {
         print_line(std.json.encode(TaskOutput { status: status_str.clone(), summary: result.summary.clone(), turns: result.turns, observations: result.observations, applied: result.applied.len(), stopped_by_user: result.stopped_by_user, stop_reason: result.stop_reason.clone() }))?
@@ -758,7 +809,8 @@ priv fn mcp_command(detected: session.Session, print_config: bool, headless: boo
         return EXIT_OK
     }
     mcp_server.run_mcp_server(headless, config_path)?
-    print_line("mcp server stopped")?
+    // stdout is the JSON-RPC transport; diagnostics belong on stderr.
+    std.sys.Stdio.eprintln("mcp server stopped")
     EXIT_OK
 }
 
@@ -1349,7 +1401,7 @@ priv fn print_daemon_response(resp: blooddrive.daemon.IpcResponse) -> u8 needs {
     }
 }
 
-pub fn daemon_command(sub: cli.DaemonCommand) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } fails { std.sys.IoError } {
+pub fn daemon_command(sub: cli.DaemonCommand) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Unix, std.sys.Net } fails { std.sys.IoError } {
     match sub {
         .Run => {
             // Foreground resident daemon: serves the IPC slot until a Stop
@@ -1460,7 +1512,7 @@ test "push_unique adds and replaces" {
 /// prints annotations, and headless runs say the backend is simulated.
 test "regression 1/3/15: plan and guide dispatch, headless is explicit" {
     let env: std.sys.EnvMap = std.sys.EnvMap.from([("HOME", "/home/plan"), ("STUB_KEY", "sk-test")])?
-    provide { desktop.Fake, audio.Silent, http.Client.Stub(.empty()), std.tasks.Tasks.Deterministic, std.sys.Stdio.Capture, std.sys.Env.Fixed(move env), std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Process.Test } {
+    provide { desktop.Fake, audio.Silent, http.Client.Stub(.empty()), std.tasks.Tasks.Deterministic, std.sys.Stdio.Capture, std.sys.Env.Fixed(move env), std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Process.Test, std.sys.Random.Fixed, std.sys.Unix.Live, std.sys.Net.Live, blooddrive.engine.ConsoleConfirm } {
         let cfg_text = """
 [providers.stub]
 kind = "openai-compatible"
