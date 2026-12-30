@@ -15,9 +15,9 @@ Updated 2026-12-30 by the integration lead. Status levels: 0 missing, 1 designed
 | 09 | Screenshot and vision optimization | 4 | vision_max_edge is applied in outgoing model requests; production latency/coordinate acceptance remains | Model resize tests pass |
 | 10 | Basalt and local model integration | 4 | Role routing, failover, streaming and metered usage implemented; live multi-role task remains | Basalt plan smoke test and model tests pass |
 | 11 | Advanced model providers | 4 | Responses, Anthropic, Gemini and realtime codecs implemented; realtime WebSocket transport remains | Adapter tests pass |
-| 12 | Real local speech recognition | 5 | Resident faster-whisper/whisper.cpp, device routing and reconnect diagnostics implemented; speaker and mid-task interruption acceptance remain | Physical microphone recording transcribed “Hello blood drive”; doctor captured 1000 ms with nonzero RMS; voice/audio 71/71 tests pass |
-| 13 | Real local text-to-speech | 4 | Resident Piper/Kokoro/Flite fallback, selected-output routing and 20 ms cancellation implemented; speaker verification pending | Voice/audio 71/71 tests pass; physical speaker hardware-pending |
-| 14 | Natural conversational voice | 4 | Shared playback gate, PTT dictation, device routing, echo suppression and concurrent stop watcher wired; physical conversation pending | Voice/audio 71/71 tests pass; no physical microphone/speaker verification |
+| 12 | Real local speech recognition | 6 | Microphone reconnect and mid-task interruption acceptance remain | Physical microphone recording transcribed “Hello blood drive”; live voice loop completed Basalt summary and spoken response; voice/audio 71/71 tests pass |
+| 13 | Real local text-to-speech | 5 | Resident Piper/Kokoro/Flite fallback, selected-output routing and 20 ms cancellation implemented; subjective speaker quality and mid-task interruption remain | Live voice loop completed the spoken-response path; voice/audio 71/71 tests pass |
+| 14 | Natural conversational voice | 5 | Microphone reconnect, spoken barge-in, and sustained conversation acceptance remain | Live user speech transcribed and Basalt summary/spoken response completed; voice/audio 71/71 tests pass |
 | 15 | Production daemon and IPC | 5 | Sustained multi-client soak, sleep/wake reconnect, and runtime-lock acceptance remain | Stalled-client isolation, instance-scoped replay, request watermarks, invalid scopes, and SIGKILL recovery passed |
 | 16 | Complete MCP feature parity | 4 | Shared engine mutations and JSON-RPC-only stdout implemented; full field audit remains | 14 tools discovered; MCP tests and stop/refusal regression pass |
 | 17 | OpenCode and coding-agent integration | 5 | Installed path configured; remaining host presets and app-level MCP Apps permission need review | opencode mcp list shows blooddrive and rea connected; installed-binary screen_capture returned 1920x1080 |
@@ -43,6 +43,11 @@ Updated 2026-12-30 by the integration lead. Status levels: 0 missing, 1 designed
 
 ## Verification log
 
+- Offline voice acceptance: a live interactive loop transcribed the user’s “Hello blood drive,”
+  produced Basalt summary `Hello! How can I help you with a blood drive?`, and completed the
+  spoken-response path with one completed utterance and no feedback errors. Physical microphone
+  input and the offline Piper/faster-whisper path are verified; reconnect and mid-task interruption
+  remain open.
 - `6a174fc`: fixed ALSA sample-count bounds and raw-pipe capture diagnostics. A fresh physical
   recording transcribed “Hello blood drive” repeatedly with faster-whisper; doctor captured 1000 ms
   with nonzero RMS. A live Basalt Plan turn was captured; final spoken-response acceptance remains

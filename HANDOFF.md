@@ -62,8 +62,10 @@ blanket acceptance evidence for later workspace edits.
 - ALSA capture now passes `-s <samples>` in both one-shot and cancellable paths, uses bounded
   `spawn_io` raw-pipe reads, and reports concrete audio diagnostics. Full uncached tests remain
   **493/493 PASS** with **0 lint findings**.
-- A live interactive voice loop captured a Basalt Plan turn; final spoken-response verification is
-  still being completed and is not claimed from the earlier synthetic playback attempts.
+- A live interactive voice loop completed the full workflow: transcription `Hello blood drive`,
+  Basalt summary `Hello! How can I help you with a blood drive?`, one completed utterance, and the
+  spoken-response path without feedback errors. Earlier synthetic playback attempts are not used as
+  evidence for this result.
 
 ### Integrated reliability milestone — commit `2c3f7c0`
 

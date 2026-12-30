@@ -131,8 +131,8 @@ These are release gates, not claims that the current workspace has passed them:
   have integrated changes; the hardware gates below remain open. Lint passes with the documented allowances.
 - Commit `6a174fc` fixes ALSA sample-count bounds and raw-pipe capture diagnostics. A fresh physical
   recording transcribed “Hello blood drive” with faster-whisper, and `doctor --test-microphone default`
-  captured 1000 ms with nonzero RMS. A live Basalt Plan turn was captured; final spoken-response
-  acceptance remains in progress.
+  captured 1000 ms with nonzero RMS. A live interactive loop completed transcription, Basalt summary
+  generation, and the spoken-response path with one completed utterance.
 - Commit `2c3f7c0` integrates daemon stalled-client isolation, instance-scoped replay and request
   watermarks, offline voice device routing/reconnect, native HUD states, and the portal stop-delay fix.
   Full uncached tests are **493/493** with **0 lint findings**; physical audio and Wayland capture

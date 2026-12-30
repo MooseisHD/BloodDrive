@@ -41,8 +41,8 @@ Additional named integration/hardware evidence from the verification log:
 
 - at `6a174fc`, physical ALSA capture and faster-whisper transcription verified the user’s spoken
   “Hello blood drive” phrase; `doctor --test-microphone default` captured 1000 ms with nonzero RMS.
-  ALSA sample-count bounds and raw-pipe diagnostics are fixed; a live Basalt Plan turn was captured,
-  with final spoken-response acceptance still in progress.
+  ALSA sample-count bounds and raw-pipe diagnostics are fixed. A live interactive loop completed
+  transcription, Basalt summary generation, and the spoken-response path with one completed utterance.
 - at `2c3f7c0`, daemon stalled-client isolation, instance-scoped replay, request watermarks, offline
   voice device routing/reconnect, and native HUD states are integrated. The 100-cycle MCP stop regression
   passed with p50 **0.32 ms**, p95 **0.437 ms**, and maximum **2.329 ms**; every mutation was refused
@@ -127,7 +127,7 @@ claim is made from the tests or smoke tests above.
 | OpenAI-compatible, DeepSeek, Ollama, Gemini kinds | `models.blood` | Implemented; historical stub/unit coverage | Live provider acceptance beyond Basalt |
 | Basalt loopback chat, SSE, vision, discovery | `models.blood` | Implemented; historical hardware smoke tests reported | Re-run after current model-loop integration |
 | Vision resizing | `models.blood` | Implemented image/PNG helpers and outgoing-request application | Production latency and coordinate acceptance |
-| Resident local STT/TTS and cancellation seams | `voice.blood`, `audio.blood` | Implemented; offline Piper/faster-whisper round trip and physical microphone transcription verified | Speaker output, microphone reconnect, and mid-task interruption acceptance remain |
+| Resident local STT/TTS and cancellation seams | `voice.blood`, `audio.blood` | Implemented; offline Piper/faster-whisper round trip, physical microphone transcription, and live Basalt spoken-response workflow verified | Microphone reconnect and mid-task interruption acceptance remain |
 | Echo STT/TTS | `voice.blood` | Test stand-in only | Must not be presented as speech recognition or synthesis |
 | VAD, wake words, push-to-talk, emergency phrases | `voice.blood` | Implemented; historical synthetic/unit coverage | Real spoken barge-in and mid-task stop |
 | Realtime and additional provider adapters | — | Missing | Responses, Anthropic, decisions, Gemini Live, OpenAI Realtime, Qwen Omni |
