@@ -1025,7 +1025,7 @@ priv fn prompt_cache_key(p: ResolvedProvider, messages: Vec<BrainMessage>) -> Op
 
 /// Selects the wire adapter without changing the public provider shape.
 priv fn provider_adapter(p: ResolvedProvider) -> str {
-    adapter_for(p.kind, p.protocol.clone())
+    adapter_for(p.kind, p.protocol)
 }
 
 /// Derives the discovery URL for the selected protocol. Basalt and compatible
@@ -1061,8 +1061,8 @@ priv fn responses_request(p: ResolvedProvider, messages: Vec<BrainMessage>, stre
     let .Some(url) = p.endpoint.clone() else {
         fail ModelError.Http { detail: "provider '${p.name}' has no Responses endpoint" }
     }
-    let instructions = system_prompt_text(messages.clone())
-    let cache_key = prompt_cache_key(p, messages.clone())
+    let instructions = system_prompt_text(messages)
+    let cache_key = prompt_cache_key(p, messages)
     let input = Vec.new<WireResponsesMessage>()
     for m in messages.clone() {
         if m.role == "system" {
@@ -1108,7 +1108,7 @@ priv fn anthropic_request(p: ResolvedProvider, messages: Vec<BrainMessage>, stre
     let .Some(url) = p.endpoint.clone() else {
         fail ModelError.Http { detail: "provider '${p.name}' has no Anthropic endpoint" }
     }
-    let system = system_prompt_text(messages.clone())
+    let system = system_prompt_text(messages)
     let wire_messages = Vec.new<WireAnthropicMessage>()
     for m in messages.clone() {
         if m.role == "system" {
@@ -1157,7 +1157,7 @@ priv fn gemini_request(p: ResolvedProvider, messages: Vec<BrainMessage>) -> http
     let .Some(url) = p.endpoint.clone() else {
         fail ModelError.Http { detail: "provider '${p.name}' has no Gemini endpoint" }
     }
-    let system = system_prompt_text(messages.clone())
+    let system = system_prompt_text(messages)
     let contents = Vec.new<WireGeminiMessage>()
     for m in messages.clone() {
         if m.role == "system" {
@@ -1233,13 +1233,13 @@ priv fn chat_request_with_stream(p: ResolvedProvider, messages: Vec<BrainMessage
         fail ModelError.Http { detail: "provider '${p.name}' has no chat endpoint (built-in roles do not chat)" }
     }
     let endpoint = if adapter == "responses" {
-        normalize_responses_endpoint(url.clone())
+        normalize_responses_endpoint(url)
     } else if adapter == "anthropic" {
-        normalize_anthropic_endpoint(url.clone())
+        normalize_anthropic_endpoint(url)
     } else if adapter == "gemini" {
-        normalize_gemini_endpoint(url.clone(), p.model.clone())
+        normalize_gemini_endpoint(url, p.model)
     } else {
-        normalize_chat_endpoint(url.clone())
+        normalize_chat_endpoint(url)
     }
     let request_provider = ResolvedProvider {
         name: p.name.clone(),
@@ -1254,13 +1254,13 @@ priv fn chat_request_with_stream(p: ResolvedProvider, messages: Vec<BrainMessage
         fallbacks: p.fallbacks.clone(),
     }
     let req = if adapter == "responses" {
-        responses_request(request_provider.clone(), messages, stream)?
+        responses_request(request_provider, messages, stream)?
     } else if adapter == "anthropic" {
-        anthropic_request(request_provider.clone(), messages, stream)?
+        anthropic_request(request_provider, messages, stream)?
     } else if adapter == "gemini" {
-        gemini_request(request_provider.clone(), messages)?
+        gemini_request(request_provider, messages)?
     } else {
-        let cache_key = prompt_cache_key(request_provider, messages.clone())
+        let cache_key = prompt_cache_key(request_provider, messages)
         let wire_messages = Vec.new<WireMessage>()
         for m in messages.clone() {
             let contents = Vec.new<WireContent>()
@@ -1460,7 +1460,7 @@ priv fn responses_reply_from_wire(wire: WireResponsesResponse, p: ResolvedProvid
     if wire.status is .Some(status) && status != "completed" {
         fail ModelError.BadResponse { detail: "Responses status is $status" }
     }
-    let text = responses_reply_text(wire.clone())
+    let text = responses_reply_text(wire)
     if text.len() == 0 {
         fail ModelError.BadResponse { detail: "Responses response has no output text" }
     }
@@ -1667,7 +1667,7 @@ priv fn chat_candidates(candidates: Vec<ResolvedProvider>, messages: Vec<BrainMe
     let last_error: Option<ModelError> = .None
     for candidate in candidates {
         let outcome: Result<BrainReply, ModelError> = try {
-            Result.Ok(brain_chat_single(candidate.clone(), messages.clone())?)
+            Result.Ok(brain_chat_single(candidate, messages)?)
         } catch {
             e => Result.Err(e),
         }
@@ -1705,8 +1705,8 @@ pub fn brain_chat_failover(candidates: Vec<ResolvedProvider>, messages: Vec<Brai
 
 /// Runs a chat and atomically folds its tokens and cost into `usage`.
 pub fn brain_chat_metered(p: ResolvedProvider, messages: Vec<BrainMessage>, mut usage: ModelUsage) -> (BrainReply, ModelUsage) needs { http.Client, std.tasks.Tasks } fails { ModelError } {
-    let reply = brain_chat(p.clone(), messages)?
-    let next_usage = record_reply(mut usage, p, reply.clone())
+    let reply = brain_chat(p, messages)?
+    let next_usage = record_reply(mut usage, p, reply)
     (reply, next_usage)
 }
 
@@ -1819,7 +1819,7 @@ priv fn absorb_responses_stream(mut state: StreamState, event: WireResponsesEven
     let kind = event.type ?? ""
     if kind == "response.output_text.delta" || kind == "response.refusal.delta" {
         if event.delta is .Some(text) {
-            return stream_emit(mut state, text.clone(), on_delta)
+            return stream_emit(mut state, text, on_delta)
         }
     }
     if kind == "response.failed" {
@@ -1830,7 +1830,7 @@ priv fn absorb_responses_stream(mut state: StreamState, event: WireResponsesEven
             return true
         }
         if state.deltas.len() == 0 {
-            let text = responses_reply_text(response.clone())
+            let text = responses_reply_text(response)
             if text.len() > 0 {
                 if !stream_emit(mut state, text, on_delta) {
                     return false
@@ -1867,7 +1867,7 @@ priv fn absorb_anthropic_stream(mut state: StreamState, event: WireAnthropicEven
     if kind == "content_block_delta" {
         if event.delta is .Some(delta) && delta.type == .Some("text_delta") {
             if delta.text is .Some(text) {
-                return stream_emit(mut state, text.clone(), on_delta)
+                return stream_emit(mut state, text, on_delta)
             }
         }
     }
@@ -1929,7 +1929,7 @@ priv fn stream_state_reply(state: StreamState, p: ResolvedProvider) -> BrainRepl
     }
     let model = state.reply_model.clone() ?? p.model.clone()
     BrainReply {
-        text: std.text.join(state.deltas.clone(), ""),
+        text: std.text.join(state.deltas, ""),
         model: model,
         prompt_tokens: state.prompt_tokens,
         completion_tokens: state.completion_tokens,
@@ -2071,7 +2071,7 @@ pub fn realtime_encode_events(p: ResolvedProvider, messages: Vec<BrainMessage>) 
     if provider_adapter(p) != "realtime" {
         fail ModelError.Unsupported { kind: p.kind.clone() }
     }
-    let instructions = system_prompt_text(messages.clone())
+    let instructions = system_prompt_text(messages)
     let format = WireRealtimeAudioFormat { type: "audio/pcm", rate: 24000 }
     let session = WireRealtimeSessionUpdate {
         type: "session.update",

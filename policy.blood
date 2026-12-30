@@ -153,10 +153,10 @@ pub fn check_app_rules(rules: PolicyRules, window: Option<blooddrive.desktop.Win
             RuleDecision.Allow
         },
         .Some(name) => {
-            if name_in_list(name.clone(), rules.blocked_apps) {
+            if name_in_list(name, rules.blocked_apps) {
                 return rule_refusal(RefusalCode.BlockedApp, "the foreground app '$name' is on the blocked list")
             }
-            if rules.allowed_apps.len() > 0 && !name_in_list(name.clone(), rules.allowed_apps) {
+            if rules.allowed_apps.len() > 0 && !name_in_list(name, rules.allowed_apps) {
                 return rule_refusal(RefusalCode.AppNotAllowed, "the foreground app '$name' is not on the allowed app list")
             }
             RuleDecision.Allow
@@ -246,7 +246,7 @@ priv fn has_display_specific_regions(list: Vec<blooddrive.config.BlockedRegion>)
 pub fn check_point_rules(rules: PolicyRules, point: blooddrive.desktop.NormPoint, bounds: blooddrive.desktop.Rect, display: Option<str>) -> RuleDecision {
     match display.clone() {
         .None => {
-            if has_display_specific_regions(rules.allowed_regions.clone()) || has_display_specific_regions(rules.blocked_regions.clone()) {
+            if has_display_specific_regions(rules.allowed_regions) || has_display_specific_regions(rules.blocked_regions) {
                 return rule_refusal(RefusalCode.PolicyUnavailable, "display is unknown; display-specific region policy cannot be evaluated")
             }
         },
@@ -285,7 +285,7 @@ pub fn check_drag_path(rules: PolicyRules, from: blooddrive.desktop.NormPoint, t
     while i <= samples {
         let t = i.to_f64() / samples.to_f64()
         let point = blooddrive.desktop.NormPoint { x: from.x + (to.x - from.x) * t, y: from.y + (to.y - from.y) * t }
-        match check_point_rules(rules.clone(), point, bounds, display) {
+        match check_point_rules(rules, point, bounds, display) {
             .Allow => { () },
             .Refuse { refusal } => {
                 return rule_refusal(RefusalCode.DragPath, "drag path crosses a restricted screen region: ${refusal.reason}")
@@ -369,7 +369,7 @@ priv fn valid_shell_program(program: str) -> bool {
 }
 
 priv fn shell_in_list(program: str, list: Vec<str>) -> bool {
-    if name_in_list(program.clone(), list.clone()) { return true }
+    if name_in_list(program, list) { return true }
     name_in_list(shell_basename(program), list)
 }
 
@@ -380,10 +380,10 @@ pub fn check_shell(rules: PolicyRules, program: str, args: Vec<str>) -> RuleDeci
     if !valid_shell_program(program) {
         return rule_refusal(RefusalCode.InvalidShell, "the shell program is empty or contains shell metacharacters")
     }
-    if shell_in_list(program.clone(), rules.blocked_shells) {
+    if shell_in_list(program, rules.blocked_shells) {
         return rule_refusal(RefusalCode.BlockedShell, "the shell program '$program' is on the blocked list")
     }
-    if rules.allowed_shells.len() == 0 || !shell_in_list(program.clone(), rules.allowed_shells) {
+    if rules.allowed_shells.len() == 0 || !shell_in_list(program, rules.allowed_shells) {
         return rule_refusal(RefusalCode.ShellNotAllowed, "the shell program '$program' is not explicitly allowed")
     }
     RuleDecision.Allow
@@ -448,7 +448,7 @@ pub fn apply_capture_policy(
         zero_pixels(mut pixels)
         return blooddrive.desktop.Frame { bounds: frame_bounds, pixels: pixels }
     }
-    if is_private_app(cfg, window.clone()) {
+    if is_private_app(cfg, window) {
         // A private app with a known window masks its intersection with the
         // capture. Missing/outside bounds fail closed with a full mask.
         match window {
@@ -724,17 +724,17 @@ test "authoritative rules enforce app, URL and shell allow/block lists" {
     let editor = blooddrive.desktop.WindowInfo { id: "e", title: "Editor", app: .Some("editor"), bounds: .None }
     let code = blooddrive.desktop.WindowInfo { id: "c", title: "Code", app: .Some("code"), bounds: .None }
     let mail = blooddrive.desktop.WindowInfo { id: "m", title: "Mail", app: .Some("mail"), bounds: .None }
-    assert check_app_rules(rules.clone(), .Some(editor)) is .Allow
-    assert check_app_rules(rules.clone(), .Some(code)) is .Refuse { refusal: PolicyRefusal { code: RefusalCode.BlockedApp, .. } }
-    assert check_app_rules(rules.clone(), .Some(mail)) is .Refuse { refusal: PolicyRefusal { code: RefusalCode.AppNotAllowed, .. } }
-    assert check_app_rules(rules.clone(), .None) is .Refuse { refusal: PolicyRefusal { code: RefusalCode.UnknownApp, .. } }
-    assert check_url(rules.clone(), "https://allowed.example/docs") is .Allow
-    assert check_url(rules.clone(), "https://blocked.example") is .Refuse { refusal: PolicyRefusal { code: RefusalCode.BlockedUrl, .. } }
-    assert check_url(rules.clone(), "https://other.example") is .Refuse { refusal: PolicyRefusal { code: RefusalCode.UrlNotAllowed, .. } }
-    assert check_url(rules.clone(), "file:///tmp/private") is .Refuse { refusal: PolicyRefusal { code: RefusalCode.InvalidUrl, .. } }
-    assert check_shell(rules.clone(), "xdg-open", ["https://allowed.example"]) is .Allow
-    assert check_shell(rules.clone(), "rm", ["-rf", "/tmp"]) is .Refuse { refusal: PolicyRefusal { code: RefusalCode.BlockedShell, .. } }
-    assert check_shell(rules.clone(), "sh", ["-c", "echo unsafe"]) is .Refuse { refusal: PolicyRefusal { code: RefusalCode.ShellNotAllowed, .. } }
+    assert check_app_rules(rules, .Some(editor)) is .Allow
+    assert check_app_rules(rules, .Some(code)) is .Refuse { refusal: PolicyRefusal { code: RefusalCode.BlockedApp, .. } }
+    assert check_app_rules(rules, .Some(mail)) is .Refuse { refusal: PolicyRefusal { code: RefusalCode.AppNotAllowed, .. } }
+    assert check_app_rules(rules, .None) is .Refuse { refusal: PolicyRefusal { code: RefusalCode.UnknownApp, .. } }
+    assert check_url(rules, "https://allowed.example/docs") is .Allow
+    assert check_url(rules, "https://blocked.example") is .Refuse { refusal: PolicyRefusal { code: RefusalCode.BlockedUrl, .. } }
+    assert check_url(rules, "https://other.example") is .Refuse { refusal: PolicyRefusal { code: RefusalCode.UrlNotAllowed, .. } }
+    assert check_url(rules, "file:///tmp/private") is .Refuse { refusal: PolicyRefusal { code: RefusalCode.InvalidUrl, .. } }
+    assert check_shell(rules, "xdg-open", ["https://allowed.example"]) is .Allow
+    assert check_shell(rules, "rm", ["-rf", "/tmp"]) is .Refuse { refusal: PolicyRefusal { code: RefusalCode.BlockedShell, .. } }
+    assert check_shell(rules, "sh", ["-c", "echo unsafe"]) is .Refuse { refusal: PolicyRefusal { code: RefusalCode.ShellNotAllowed, .. } }
     assert check_shell(rules, "xdg-open;rm", []) is .Refuse { refusal: PolicyRefusal { code: RefusalCode.InvalidShell, .. } }
 }
 
@@ -767,7 +767,7 @@ test "private windows mask only their bounds and malformed frames mask everythin
     let cfg = blooddrive.config.default_config()
     cfg.private_apps = ["secret"]
     let frame = blooddrive.desktop.Frame { bounds: bounds, pixels: Vec.filled<u8>(8 * 8 * 4, 0x80) }
-    let masked = apply_capture_policy(cfg.clone(), frame, bounds, .Some("DP-1"), .Some(private_window))
+    let masked = apply_capture_policy(cfg, frame, bounds, .Some("DP-1"), .Some(private_window))
     assert masked.pixels[0] == 0x80
     let inside = (5 * 8 + 5) * 4
     assert masked.pixels[inside] == 0

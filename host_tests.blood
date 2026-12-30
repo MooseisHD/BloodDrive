@@ -152,14 +152,14 @@ test "installed presets build safe fixed commands" {
     let env = test_env()?
     provide { std.sys.Env.Fixed(move env) } {
         let op = require_preset("OPEN-CODE")?
-        validate_agent_profile(op.clone())?
+        validate_agent_profile(op)?
         let op_request = request_for(op)
         let op_cmd = agent_command(op_request)?
         assert op_cmd.program == "opencode"
         assert op_cmd.args == ["acp"]
         assert op_cmd.cwd == "/workspace"
         assert op_cmd.timeout_ns == DEFAULT_AGENT_TIMEOUT_MS * 1000000
-        let spaced = request_for(op.clone())
+        let spaced = request_for(op)
         spaced.mcp_servers_json = " [ ] "
         let _ = agent_command(spaced)?
         let op_env = match op_cmd.env.clone() { .Some(entries) => entries, .None => [] }
@@ -179,7 +179,7 @@ test "installed presets build safe fixed commands" {
 
 test "custom commands validate argv and substitute one whole prompt" {
     let profile = custom_agent_profile("review", "/usr/bin/printf", ["--", "{prompt}"], .Text, .Argument, false)?
-    validate_agent_profile(profile.clone())?
+    validate_agent_profile(profile)?
     let env = test_env()?
     provide { std.sys.Env.Fixed(move env) } {
         let request = request_for(profile)
@@ -411,7 +411,7 @@ test "live runner captures output and kills a timed-out process group" {
     let pid_path = "/tmp/opencode/dd-agent-tree-${std.os.current_pid()}.pid"
     provide { std.sys.Host, Live } {
         defer {
-            let _ = std.sys.Fs.remove(pid_path.clone()) catch { _ => () }
+            let _ = std.sys.Fs.remove(pid_path) catch { _ => () }
         }
         let echo = std.sys.command("/bin/sh")
         std.sys.arg(mut echo, "-c")
@@ -460,11 +460,11 @@ test "live ACP runner drives initialize session and prompt" {
     defer std.tasks.CancelSource.close(move cancel)
     provide { std.sys.Host, Live } {
         defer {
-            let _ = std.sys.Fs.remove(script.clone()) catch { _ => () }
+            let _ = std.sys.Fs.remove(script) catch { _ => () }
         }
-        std.sys.write_text(script.clone(), ACP_LIVE_SCRIPT)?
+        std.sys.write_text(script, ACP_LIVE_SCRIPT)?
         let cmd = std.sys.command("/bin/sh")
-        std.sys.arg(mut cmd, script.clone())
+        std.sys.arg(mut cmd, script)
         let capture = AgentProcessRunner.run(cmd, .Acp, .Stdin, "hello", "/tmp", .None, "[]", 1000000000, cancel)?
         let reply = parse_acp_agent_reply(capture.stdout, .None)?
         assert reply.text == "live ACP"

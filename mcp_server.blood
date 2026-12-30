@@ -283,8 +283,8 @@ priv fn apply_mcp_primitive(p: blooddrive.desktop.Primitive, cfg: blooddrive.con
     let monitors = blooddrive.desktop.Backend.monitors() catch { e => fail McpError.Backend { detail: desktop_detail(e) } }
     let bounds = blooddrive.desktop.capture_bounds(blooddrive.desktop.CaptureRequest { monitor_id: cfg.control.monitor_id.clone(), max_size: .None, full_desktop: false }, monitors)
     let window = blooddrive.desktop.Backend.foreground_window() catch { e => fail McpError.Backend { detail: desktop_detail(e) } }
-    let rules = blooddrive.policy.policy_rules_from_config(cfg.clone())
-    if blooddrive.engine.check_task_action(blooddrive.control.TaskKind.Run, p.clone(), rules, window, bounds, .Some(display_for(cfg, monitors))) is .Some(refusal) {
+    let rules = blooddrive.policy.policy_rules_from_config(cfg)
+    if blooddrive.engine.check_task_action(blooddrive.control.TaskKind.Run, p, rules, window, bounds, .Some(display_for(cfg, monitors))) is .Some(refusal) {
         return .Err { error: "refused: ${blooddrive.engine.refusal_to_str(refusal)}" }
     }
     let cancel = std.tasks.CancelSource.new()
@@ -879,7 +879,7 @@ pub fn act_desktop(args: ActArgs, cfg: blooddrive.config.AppConfig, mut state: S
         }
     }
     let result = act_desktop_once(args, cfg, mut state)?
-    if mcp.Tool.Result.is_error(result.clone()) {
+    if mcp.Tool.Result.is_error(result) {
         let detail = result_error_text(result)
         return receipt_result(ActReceipt {
             ok: false,

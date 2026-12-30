@@ -259,12 +259,12 @@ test "opencode registration backs up and preserves unrelated settings" {
         // The exact previous document is available for recovery.
         assert std.sys.Fs.read_text("$path.bak")? == original
         let registered_text = std.sys.Fs.read_text(path)?
-        let doc = std.json.Value.parse(registered_text.clone())?
-        assert as_text(member(doc.clone(), "theme") ?? .Str { value: "" }) == "dark"
-        assert as_text(member(doc.clone(), "model") ?? .Str { value: "" }) == "private-model"
+        let doc = std.json.Value.parse(registered_text)?
+        assert as_text(member(doc, "theme") ?? .Str { value: "" }) == "dark"
+        assert as_text(member(doc, "model") ?? .Str { value: "" }) == "private-model"
         let mcp = member(doc, "mcp") ?? .Object { keys: std.buf.new<str>(), values: std.buf.new<std.json.Value>() }
         let servers = member(mcp, "servers") ?? .Object { keys: std.buf.new<str>(), values: std.buf.new<std.json.Value>() }
-        assert member(servers.clone(), "other") is .Some(_)
+        assert member(servers, "other") is .Some(_)
         assert member(servers, "blooddrive") is .Some(_)
         let removed = disconnect(HostKind.Opencode, .None)?
         match removed {
@@ -274,7 +274,7 @@ test "opencode registration backs up and preserves unrelated settings" {
         // The disconnect backup is the exact registered document.
         assert std.sys.Fs.read_text("$path.bak")? == registered_text
         let left = std.json.Value.parse(std.sys.Fs.read_text(path)?)?
-        assert as_text(member(left.clone(), "theme") ?? .Str { value: "" }) == "dark"
+        assert as_text(member(left, "theme") ?? .Str { value: "" }) == "dark"
         let left_mcp = member(left, "mcp") ?? .Object { keys: std.buf.new<str>(), values: std.buf.new<std.json.Value>() }
         let left_servers = member(left_mcp, "servers") ?? .Object { keys: std.buf.new<str>(), values: std.buf.new<std.json.Value>() }
         assert member(left_servers, "other") is .Some(_)

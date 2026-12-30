@@ -310,12 +310,12 @@ fn set_setting_value(move s: TuiState, name: str, value: str) -> TuiState {
     }
     if !found { items.push("${prefix} ${value}") }
     let locale = if name == "locale" {
-        blooddrive.i18n.locale_from_tag(value.clone()) ?? s.locale
+        blooddrive.i18n.locale_from_tag(value) ?? s.locale
     } else { s.locale }
     let hud_style = if name == "hud-style" { value.clone() } else { s.hud_style.clone() }
     let hud_anchor = if name == "hud-anchor" { value.clone() } else { s.hud_anchor.clone() }
     let hud_scale = if name == "hud-scale" {
-        std.num.parse_f64(value.clone()) ?? s.hud_scale
+        std.num.parse_f64(value) ?? s.hud_scale
     } else { s.hud_scale }
     let share_annotations = if name == "annotations" {
         value == "on" || value == "true" || value == "yes"
@@ -433,7 +433,7 @@ pub fn apply(move s: TuiState, move cmd: TuiCommand) -> TuiState {
                 answers.push((setup_answer_key(s.setup_step), text.clone()))
                 let next = setup_next(s.setup_step)
                 let locale = if s.setup_step == .Welcome {
-                    blooddrive.i18n.locale_from_tag(text.clone()) ?? s.locale
+                    blooddrive.i18n.locale_from_tag(text) ?? s.locale
                 } else { s.locale }
                 let provider = if s.setup_step == .Provider { text.clone() } else { s.selected_provider.clone() }
                 let configured = set_setting_value(
@@ -460,7 +460,7 @@ pub fn apply(move s: TuiState, move cmd: TuiCommand) -> TuiState {
             if name == "help" {
                 TuiState { show_help: !s.show_help, ..s }
             } else {
-                let current = setting_value(s.clone(), name) ?? "off"
+                let current = setting_value(s, name) ?? "off"
                 let next = if name == "theme" {
                     if current == "dark" { "light" } else { "dark" }
                 } else if current == "on" { "off" } else { "on" }
@@ -561,7 +561,7 @@ fn tab_bar_line(current: Tab, locale: blooddrive.i18n.Locale) -> str {
 fn body_lines(s: TuiState) -> Vec<str> {
     match s.tab {
         .Session => {
-            let items = dashboard_lines(s.clone())
+            let items = dashboard_lines(s)
             for line in s.session_lines { items.push(line.clone()) }
             for line in s.voice_lines { items.push(line.clone()) }
             items
@@ -632,7 +632,7 @@ pub fn render(s: TuiState, width: u64, height: u64) -> Vec<str> {
     if height >= 2 { lines.push(tab_bar_line(s.tab, s.locale)) }
     if height >= 4 {
         let budget = height - 3
-        let body = body_lines(s.clone())
+        let body = body_lines(s)
         if s.show_help {
             let help = help_lines()
             for line in help { body = append_line(body, line.clone()) }
@@ -652,7 +652,7 @@ pub fn render(s: TuiState, width: u64, height: u64) -> Vec<str> {
             lines.push("")
             shown = shown + 1
         }
-        lines.push(status_line(s.clone()))
+        lines.push(status_line(s))
     }
     pad_frame(lines, width, height)
 }
@@ -721,7 +721,7 @@ fn setup_frame(s: TuiState, width: u64, height: u64) -> Vec<str> {
             for line in s.voice_lines.clone() { lines.push(line.clone()) }
         }
         .Review => {
-            for line in setup_snapshot(s.clone()) { lines.push(line.clone()) }
+            for line in setup_snapshot(s) { lines.push(line.clone()) }
         }
         .Done => {
             lines.push("All set")
@@ -784,7 +784,7 @@ pub fn ConsoleSession.handle(move s: ConsoleSession, line: str) -> ConsoleSessio
     if input == "help" || input == "?" { return ConsoleSession { state: apply(s.state, .ShowHelp) } }
     if input == "voice start" { return ConsoleSession { state: apply(s.state, .StartVoice) } }
     if input == "voice stop" { return ConsoleSession { state: apply(s.state, .StopVoice) } }
-    if tab_from_str(input.clone()) is .Some(tab) {
+    if tab_from_str(input) is .Some(tab) {
         return ConsoleSession { state: apply(s.state, .SelectTab(tab)) }
     }
     if input.starts_with("memory ") {
@@ -872,7 +872,7 @@ fn write_console_frame(s: ConsoleSession, width: u64, height: u64) -> () needs {
 /// Runs the interactive console until Quit or EOF, retaining state between
 /// every input/render cycle. Returns the final state for embedders and tests.
 pub fn run_console_session(move session: ConsoleSession, width: u64, height: u64) -> TuiState needs { std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
-    write_console_frame(session.clone(), width, height)?
+    write_console_frame(session, width, height)?
     loop {
         std.sys.Stdio.write_out("blooddrive> ")?
         let line = read_console_line()?
@@ -880,7 +880,7 @@ pub fn run_console_session(move session: ConsoleSession, width: u64, height: u64
         let .Some(text) = line else { break }
         session = ConsoleSession.handle(session, text)
         if session.should_quit() { break }
-        write_console_frame(session.clone(), width, height)?
+        write_console_frame(session, width, height)?
     }
     session.state
 }

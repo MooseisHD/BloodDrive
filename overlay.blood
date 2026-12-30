@@ -1174,7 +1174,7 @@ fn render_annotations(
     layer: AnnotationLayer,
     preview: Option<PlanPreview>,
 ) -> Option<blooddrive.desktop.Frame> {
-    let bounds = annotation_canvas_bounds(layer.clone(), preview.clone()) ?? return .None
+    let bounds = annotation_canvas_bounds(layer, preview) ?? return .None
     if bounds.width == 0 || bounds.height == 0 || bounds.width > 4096 || bounds.height > 4096 { return .None }
     let pixels = Vec.filled<u8>(bounds.width.to_u64() * bounds.height.to_u64() * 4, 0)
     let width = bounds.width
@@ -1241,10 +1241,10 @@ fn recorder_layout(r: HudRecorder) -> PillLayout {
 pub fn render_hud(r: HudRecorder) -> Option<HudFrame> {
     if !r.visible { return .None }
     let opts = r.opts.clone() ?? default_hud_options()
-    let layout = recorder_layout(r.clone())
+    let layout = recorder_layout(r)
     let skin = skin_from_str(opts.skin.clone() ?? "dark") ?? .Dark
-    let pill = render_surface(layout, r.state, r.content.clone(), r.preview.clone(), skin)
-    let canvas = render_annotations(r.annotations.clone(), r.preview.clone())
+    let pill = render_surface(layout, r.state, r.content, r.preview, skin)
+    let canvas = render_annotations(r.annotations, r.preview)
     .Some(HudFrame { generation: r.calls.len(), pill, canvas })
 }
 
@@ -1284,7 +1284,7 @@ pub fn hud_hit_button(state: HudState, layout: PillLayout, x: i32, y: i32) -> Op
 
 /// Applies a physical HUD click to pause/resume/stop state.
 pub fn HudRecorder.click(move r: HudRecorder, x: i32, y: i32) -> HudRecorder {
-    let layout = recorder_layout(r.clone())
+    let layout = recorder_layout(r)
     if hud_hit_button(r.state, layout, x, y) is .Some(button) {
         r.state = hud_button_next(r.state, button)
         r.calls.push("click")

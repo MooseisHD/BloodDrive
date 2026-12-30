@@ -32,7 +32,7 @@ layer TestEncoder: blooddrive.session.RecordingEncoder needs { std.sys.Fs } {
             std.sys.IoError { .. } => fail blooddrive.telemetry.TelemetryError.Io { detail: "test encoder cannot read raw frames" },
         }
         if bytes.len() == 0 { fail blooddrive.telemetry.TelemetryError.Bad { detail: "test encoder received no frames" } }
-        std.sys.Fs.write(output_path.clone(), bytes) catch {
+        std.sys.Fs.write(output_path, bytes) catch {
             std.sys.IoError { .. } => fail blooddrive.telemetry.TelemetryError.Io { detail: "test encoder cannot publish output" },
         }
         output_path.clone()
@@ -84,7 +84,7 @@ test "session event JSONL variants and gap-aware cursors" {
         blooddrive.telemetry.write_jsonl_rows("/events/events.jsonl", [std.json.encode(first), std.json.encode(second)])?
         let rows = blooddrive.telemetry.read_jsonl_rows("/events/events.jsonl")?
         assert rows.len() == 2
-        let after = blooddrive.session.read_session_events_after(journal.clone(), 0)?
+        let after = blooddrive.session.read_session_events_after(journal, 0)?
         assert after.len() == 3
         assert after[0].fact is .Gap { first_missing: 1, last_missing: 2 }
         assert after[1].stamp.sequence == 3 && after[2].stamp.sequence == 4
@@ -96,12 +96,12 @@ test "session event JSONL variants and gap-aware cursors" {
 test "append_session_event assigns sequences and retains JSONL" {
     let journal = blooddrive.session.EventJournal.at("/append-events", "s", "i")
     provide { std.sys.MemFs } {
-        blooddrive.session.append_session_event(journal.clone(), .TurnOpened { turn: 1, origin: "s" })?
-        blooddrive.session.append_session_event(journal.clone(), .TurnClosed { turn: 1, outcome: .Completed })?
+        blooddrive.session.append_session_event(journal, .TurnOpened { turn: 1, origin: "s" })?
+        blooddrive.session.append_session_event(journal, .TurnClosed { turn: 1, outcome: .Completed })?
         let events = blooddrive.session.read_session_events(journal)?
         assert events.len() == 2
         assert events[0].stamp.sequence == 1 && events[1].stamp.sequence == 2
-        assert blooddrive.session.read_session_events_after(journal.clone(), 1)?[0].stamp.sequence == 2
+        assert blooddrive.session.read_session_events_after(journal, 1)?[0].stamp.sequence == 2
     }
 }
 
@@ -110,7 +110,7 @@ test "metric summaries preserve unknowns instead of zero placeholders" {
     provide { std.sys.Env.Fixed(move env), std.sys.MemFs, std.sys.Clock.Fixed } {
         let ledger = blooddrive.telemetry.JsonlLedger { base_dir: "/metrics" }
         let ts = blooddrive.telemetry.now_rfc3339()
-        let known = blooddrive.telemetry.MetricEvent.new(ts.clone(), "brain", "basalt", "local-model")
+        let known = blooddrive.telemetry.MetricEvent.new(ts, "brain", "basalt", "local-model")
         known.tokens.prompt_tokens = .Some(10)
         known.tokens.completion_tokens = .Some(5)
         known.tokens.cost_usd = blooddrive.telemetry.quote_cost_usd("basalt", "local-model", 10, 5)
@@ -122,9 +122,9 @@ test "metric summaries preserve unknowns instead of zero placeholders" {
         known.actions.applied = .Some(2)
         known.actions.failed = .Some(1)
         let unknown = blooddrive.telemetry.MetricEvent.new(ts, "brain", "hosted", "unpriced")
-        blooddrive.telemetry.record_metric_event(ledger.clone(), known)?
-        blooddrive.telemetry.record_metric_event(ledger.clone(), unknown)?
-        let summary = blooddrive.telemetry.metrics_summary(ledger.clone(), 1)?
+        blooddrive.telemetry.record_metric_event(ledger, known)?
+        blooddrive.telemetry.record_metric_event(ledger, unknown)?
+        let summary = blooddrive.telemetry.metrics_summary(ledger, 1)?
         assert summary.events == 2
         assert summary.total_prompt_tokens == 10 && summary.unknown_prompt_tokens == 1
         assert summary.total_completion_tokens == 5 && summary.unknown_completion_tokens == 1
@@ -144,15 +144,15 @@ test "memory is redacted, bounded and persistent" {
     let env = env("/home/memory")?
     provide { std.sys.Env.Fixed(move env), std.sys.MemFs, std.sys.Clock.Fixed } {
         let ledger = blooddrive.telemetry.JsonlLedger { base_dir: "/memory" }
-        blooddrive.telemetry.record_memory(ledger.clone(), .Some("work"), "remember alice@example.com api_key=abc123", 2, 200)?
-        blooddrive.telemetry.record_memory(ledger.clone(), .Some("work"), "second", 2, 200)?
-        blooddrive.telemetry.record_memory(ledger.clone(), .Some("work"), "third", 2, 200)?
-        let rows = blooddrive.telemetry.memory_records(ledger.clone(), .Some("work"), 2)?
+        blooddrive.telemetry.record_memory(ledger, .Some("work"), "remember alice@example.com api_key=abc123", 2, 200)?
+        blooddrive.telemetry.record_memory(ledger, .Some("work"), "second", 2, 200)?
+        blooddrive.telemetry.record_memory(ledger, .Some("work"), "third", 2, 200)?
+        let rows = blooddrive.telemetry.memory_records(ledger, .Some("work"), 2)?
         assert rows.len() == 2
         assert rows[0].text == "second" && rows[1].text == "third"
         let raw = std.sys.Fs.read_text("/memory/memory.jsonl")?
         assert !raw.contains("alice@example.com") && !raw.contains("abc123")
-        assert blooddrive.telemetry.forget_memory(ledger.clone(), 0)?
+        assert blooddrive.telemetry.forget_memory(ledger, 0)?
         assert blooddrive.telemetry.memory_records(ledger, .None, 10)?.len() == 1
         assert !blooddrive.telemetry.redact_text("password=hunter2").contains("hunter2")
     }
@@ -161,8 +161,8 @@ test "memory is redacted, bounded and persistent" {
 test "metadata history validates and retains normalized steps" {
     provide { std.sys.MemFs } {
         let ledger = blooddrive.telemetry.JsonlLedger { base_dir: "/history" }
-        blooddrive.telemetry.record_session_history(ledger.clone(), history_record(1), 1)?
-        blooddrive.telemetry.record_session_history(ledger.clone(), history_record(2), 1)?
+        blooddrive.telemetry.record_session_history(ledger, history_record(1), 1)?
+        blooddrive.telemetry.record_session_history(ledger, history_record(2), 1)?
         let rows = blooddrive.telemetry.session_history(ledger, 1)?
         assert rows.len() == 1 && rows[0].turn_id == 2
         assert rows[0].steps[0].descriptor is .Point
@@ -199,10 +199,10 @@ test "screen region and window exports crop and retain safe history" {
     let env = env("/home/exports")?
     provide { std.sys.Env.Fixed(move env), std.sys.MemFs, std.sys.Clock.Fixed, SmallBackend } {
         let cfg = blooddrive.config.default_config()
-        let screen = blooddrive.session.export_screenshot(blooddrive.session.ExportRequest { kind: .Screen, output_dir: .Some("/exports"), area: .None, window_id: .None, redact: true }, cfg.clone())?
+        let screen = blooddrive.session.export_screenshot(blooddrive.session.ExportRequest { kind: .Screen, output_dir: .Some("/exports"), area: .None, window_id: .None, redact: true }, cfg)?
         assert screen.width == 4 && screen.height == 2
         assert std.sys.Fs.exists(screen.path)?
-        let region_export = blooddrive.session.export_screenshot(blooddrive.session.ExportRequest { kind: .Region, output_dir: .Some("/exports"), area: .Some(blooddrive.desktop.Rect { x: 1, y: 0, width: 2, height: 1 }), window_id: .None, redact: true }, cfg.clone())?
+        let region_export = blooddrive.session.export_screenshot(blooddrive.session.ExportRequest { kind: .Region, output_dir: .Some("/exports"), area: .Some(blooddrive.desktop.Rect { x: 1, y: 0, width: 2, height: 1 }), window_id: .None, redact: true }, cfg)?
         assert region_export.width == 2 && region_export.height == 1
         let window = blooddrive.session.export_screenshot(blooddrive.session.ExportRequest { kind: .Window, output_dir: .Some("/exports"), area: .None, window_id: .Some("small-1"), redact: true }, cfg)?
         assert window.width == 2 && window.height == 2

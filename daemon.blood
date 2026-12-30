@@ -615,7 +615,7 @@ fn serve_legacy_ipc() -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Clock, st
         let _ = std.sys.write_text(req_p, "") catch { std.sys.IoError { .. } => std.sys.Stdio.eprintln("warning: cannot clear the IPC request slot") }
         return false
     } }
-    let resp = handle_request(req.clone())
+    let resp = handle_request(req)
     if response_path() is .Some(rp) {
         let _ = std.sys.write_text(rp, std.json.encode(resp)) catch { std.sys.IoError { .. } => std.sys.Stdio.eprintln("warning: cannot write the IPC response") }
     }
@@ -699,13 +699,13 @@ priv fn daemon_run_signalled() needs { std.sys.Fs, std.sys.Env, std.sys.Clock, s
         runtime.release()
         return
     }
-    if !write_private_text(auth.clone(), token.clone()) {
+    if !write_private_text(auth, token) {
         remove_path(auth)
         daemon_log("cannot start: cannot write the private IPC token")
         runtime.release()
         return
     }
-    let listener = std.sys.Unix.listen_with_mode(socket.clone(), 16, 0o600u32) catch {
+    let listener = std.sys.Unix.listen_with_mode(socket, 16, 0o600u32) catch {
         std.sys.IoError { .. } => {
             let _ = remove_path(auth)
             daemon_log("cannot start: Unix socket is already in use or unsupported")
@@ -763,7 +763,7 @@ priv fn daemon_run_signalled() needs { std.sys.Fs, std.sys.Env, std.sys.Clock, s
         }
         match accepted {
             .Some(client) => {
-                let stop = serve_ipc_client(client, token.clone(), mut connection_id)
+                let stop = serve_ipc_client(client, token, mut connection_id)
                 std.sys.Net.close_quiet(move client)
                 if stop {
                     daemon_log("stop request: shutting down")
@@ -1259,7 +1259,7 @@ test "runtime lock preserves orphans until release and can be reacquired" {
         std.sys.write_text("$run/daemon.json", std.json.encode(DaemonProcess { pid: 999999999, started_ns: 1, state: "running" }))?
         std.sys.write_text("$run/ipc/daemon.sock", "stale")?
         std.sys.write_text("$run/ipc/auth.token", "stale-token")?
-        assert_lock_preserves_orphans(run.clone())?
+        assert_lock_preserves_orphans(run)?
         assert cleanup_orphans()
         assert !std.sys.Fs.exists("$run/ipc/daemon.sock")?
         assert !std.sys.Fs.exists("$run/ipc/auth.token")?
@@ -1306,8 +1306,8 @@ test "SIGKILL recovery removes socket auth marker and releases the runtime lock"
     let root = "/tmp/opencode/dd daemon kill ${std.os.current_pid().to_u64()}"
     let env: std.sys.EnvMap = std.sys.EnvMap.from([("HOME", root.clone())])?
     provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Env.Fixed(move env), std.sys.Clock.Live } {
-        let _ = std.sys.Fs.remove_tree(root.clone()) catch { _ => () }
-        defer { let _ = std.sys.Fs.remove_tree(root.clone()) catch { _ => () } }
+        let _ = std.sys.Fs.remove_tree(root) catch { _ => () }
+        defer { let _ = std.sys.Fs.remove_tree(root) catch { _ => () } }
         let run = "$root/.local/share/blooddrive/run"
         std.sys.Fs.make_dir_all("$run/ipc/requests")?
         std.sys.Fs.make_dir_all("$run/ipc/responses")?
@@ -1354,19 +1354,19 @@ test "failed start reaps the process group and supports spaced paths" {
     let root = "/tmp/opencode/dd daemon recovery ${std.os.current_pid().to_u64()}"
     let env: std.sys.EnvMap = std.sys.EnvMap.from([("HOME", root.clone())])?
     provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemStdio, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Env.Fixed(move env), std.sys.Clock.Live } {
-        let _ = std.sys.Fs.remove_tree(root.clone()) catch { _ => () }
-        defer { let _ = std.sys.Fs.remove_tree(root.clone()) catch { _ => () } }
-        std.sys.Fs.make_dir_all(root.clone())?
+        let _ = std.sys.Fs.remove_tree(root) catch { _ => () }
+        defer { let _ = std.sys.Fs.remove_tree(root) catch { _ => () } }
+        std.sys.Fs.make_dir_all(root)?
         let script = "$root/fake daemon.sh"
         let descendants = "$root/descendant.pid"
         let leaders = "$root/leader.pid"
         let body = "#!/bin/sh\nsleep 30 &\necho $! > '$descendants'\necho $$$$ > '$leaders'\nexit 1\n"
-        std.sys.write_text(script.clone(), body)?
-        make_test_executable(script.clone())?
+        std.sys.write_text(script, body)?
+        make_test_executable(script)?
         let started = daemon_start(script)
         assert started is .Error
-        let descendant = std.num.parse_u64(std.sys.Fs.read_text(descendants.clone())?.trim())?
-        let leader = std.num.parse_u64(std.sys.Fs.read_text(leaders.clone())?.trim())?
+        let descendant = std.num.parse_u64(std.sys.Fs.read_text(descendants)?.trim())?
+        let leader = std.num.parse_u64(std.sys.Fs.read_text(leaders)?.trim())?
         defer { std.sys.Process.kill(descendant, 9) catch { _ => () } }
         defer { std.sys.Process.kill(leader, 9) catch { _ => () } }
         let descendant_gone = false
@@ -1395,13 +1395,13 @@ test "unix ipc serves multiple clients with independent ids and authentication" 
     let root = "/tmp/opencode/dd-ipc-${std.os.current_pid().to_u64()}"
     let env: std.sys.EnvMap = std.sys.EnvMap.from([("HOME", root.clone())])?
     provide { std.os.Libc, std.sys.Unix.Live, std.sys.Net.Live, std.sys.SystemFs, std.sys.Env.Fixed(move env), std.sys.Clock.Live, std.sys.Process.Test, blooddrive.desktop.Fake } {
-        let _ = std.sys.Fs.remove_tree(root.clone()) catch { _ => () }
-        defer { let _ = std.sys.Fs.remove_tree(root.clone()) catch { _ => () } }
+        let _ = std.sys.Fs.remove_tree(root) catch { _ => () }
+        defer { let _ = std.sys.Fs.remove_tree(root) catch { _ => () } }
         let run = "$root/.local/share/blooddrive/run"
         std.sys.Fs.make_dir_all("$run/ipc")?
         let socket = "$run/ipc/daemon.sock"
         let token = "test-token"
-        std.sys.Fs.write("$run/ipc/auth.token", std.bytes.of_str(token.clone()))?
+        std.sys.Fs.write("$run/ipc/auth.token", std.bytes.of_str(token))?
         let listener = std.sys.Unix.listen_with_mode(socket, 4, 0o600u32)?
         defer std.sys.Net.close_quiet(move listener)
         let client_a = std.sys.Unix.connect(socket)?
@@ -1417,8 +1417,8 @@ test "unix ipc serves multiple clients with independent ids and authentication" 
         assert send_ipc_envelope(client_a, envelope_a)
         assert send_ipc_envelope(client_b, envelope_b)
         let connection_id = 0u64
-        assert !serve_ipc_client(server_a, token.clone(), mut connection_id)
-        assert !serve_ipc_client(server_b, token.clone(), mut connection_id)
+        assert !serve_ipc_client(server_a, token, mut connection_id)
+        assert !serve_ipc_client(server_b, token, mut connection_id)
         let .Some(reply_a) = read_ipc_reply(client_a, "client-a") else { assert false; return }
         let .Some(reply_b) = read_ipc_reply(client_b, "client-b") else { assert false; return }
         assert reply_a.client_id == "client-a"
@@ -1434,7 +1434,7 @@ test "unix ipc serves multiple clients with independent ids and authentication" 
         defer std.sys.Net.close_quiet(move bad_server)
         let bad = IpcEnvelope { version: 1, token: "wrong-token", client_id: "bad-client", request: IpcRequest.Stop }
         assert send_ipc_envelope(bad_client, bad)
-        assert !serve_ipc_client(bad_server, token.clone(), mut connection_id)
+        assert !serve_ipc_client(bad_server, token, mut connection_id)
         let .Some(bad_reply) = read_ipc_reply(bad_client, "bad-client") else { assert false; return }
         assert bad_reply.client_id == "bad-client"
         assert bad_reply.connection_id == 3

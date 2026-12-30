@@ -426,7 +426,7 @@ priv fn unknown_root_keys(doc: toml.Value) -> Vec<str> {
     if doc is .Table(entries) {
         for entry in entries {
             let key = entry.key.clone()
-            if !known_root_key(key.clone()) { out.push(key) }
+            if !known_root_key(key) { out.push(key) }
         }
     }
     out
@@ -446,7 +446,7 @@ pub fn decode_config(doc: toml.Value) -> AppConfig fails { ConfigError } {
     if cfg.version is .Some(0) { cfg.version = .Some(2) }
 
     // [providers]
-    let p_table = optional_table(doc.clone(), "providers", "root")?
+    let p_table = optional_table(doc, "providers", "root")?
     if p_table is .Some(t) {
         let providers = Vec.new<(str, ProviderConfig)>()
         let .Table(entries) = t else {
@@ -463,7 +463,7 @@ pub fn decode_config(doc: toml.Value) -> AppConfig fails { ConfigError } {
     }
 
     // [routing]
-    let r = optional_table(doc.clone(), "routing", "root")?
+    let r = optional_table(doc, "routing", "root")?
     if r is .Some(t) {
         let d = cfg.routing
         cfg.routing = RoleRoutes {
@@ -480,7 +480,7 @@ pub fn decode_config(doc: toml.Value) -> AppConfig fails { ConfigError } {
     }
 
     // [control]
-    let c = optional_table(doc.clone(), "control", "root")?
+    let c = optional_table(doc, "control", "root")?
     if c is .Some(t) {
         let d = cfg.control
         let task_kind = opt_str(t, "task_kind", "control")?
@@ -557,7 +557,7 @@ pub fn decode_config(doc: toml.Value) -> AppConfig fails { ConfigError } {
     }
 
     // [ui]
-    let u = optional_table(doc.clone(), "ui", "root")?
+    let u = optional_table(doc, "ui", "root")?
     if u is .Some(t) {
         let d = cfg.ui
         let locale = opt_str(t, "locale", "ui")?
@@ -582,7 +582,7 @@ pub fn decode_config(doc: toml.Value) -> AppConfig fails { ConfigError } {
     }
 
     // Privacy subset (phase 1): top-level arrays.
-    let ba = optional_array(doc.clone(), "blocked_apps", "root")?
+    let ba = optional_array(doc, "blocked_apps", "root")?
     if ba is .Some(items) {
         let apps = Vec.new<str>()
         for item in items {
@@ -592,12 +592,12 @@ pub fn decode_config(doc: toml.Value) -> AppConfig fails { ConfigError } {
         }
         cfg.blocked_apps = apps
     }
-    cfg.allowed_apps = opt_str_list(doc.clone(), "allowed_apps", "root")? ?? []
-    cfg.allowed_urls = opt_str_list(doc.clone(), "allowed_urls", "root")? ?? []
-    cfg.blocked_urls = opt_str_list(doc.clone(), "blocked_urls", "root")? ?? []
-    cfg.allowed_shells = opt_str_list(doc.clone(), "allowed_shells", "root")? ?? []
-    cfg.blocked_shells = opt_str_list(doc.clone(), "blocked_shells", "root")? ?? []
-    let pa = optional_array(doc.clone(), "private_apps", "root")?
+    cfg.allowed_apps = opt_str_list(doc, "allowed_apps", "root")? ?? []
+    cfg.allowed_urls = opt_str_list(doc, "allowed_urls", "root")? ?? []
+    cfg.blocked_urls = opt_str_list(doc, "blocked_urls", "root")? ?? []
+    cfg.allowed_shells = opt_str_list(doc, "allowed_shells", "root")? ?? []
+    cfg.blocked_shells = opt_str_list(doc, "blocked_shells", "root")? ?? []
+    let pa = optional_array(doc, "private_apps", "root")?
     if pa is .Some(items) {
         let apps = Vec.new<str>()
         for item in items {
@@ -607,7 +607,7 @@ pub fn decode_config(doc: toml.Value) -> AppConfig fails { ConfigError } {
         }
         cfg.private_apps = apps
     }
-    let br = optional_array(doc.clone(), "blocked_regions", "root")?
+    let br = optional_array(doc, "blocked_regions", "root")?
     if br is .Some(items) {
         let regions = Vec.new<BlockedRegion>()
         for item in items {
@@ -641,7 +641,7 @@ pub fn decode_config(doc: toml.Value) -> AppConfig fails { ConfigError } {
         }
         cfg.blocked_regions = regions
     }
-    cfg.source.unknown_keys = unknown_root_keys(doc.clone())
+    cfg.source.unknown_keys = unknown_root_keys(doc)
     validate_config(cfg.clone())?
     cfg
 }
@@ -917,23 +917,23 @@ priv fn sync_known_table(
     for key in keys {
         let before = base.get(key)
         let after = desired.get(key)
-        if toml_options_equal(before.clone(), after.clone()) { continue }
+        if toml_options_equal(before, after) { continue }
         let default_value = defaults.get(key)
-        if before is .None && after is .Some(_) && toml_options_equal(after.clone(), default_value.clone()) {
+        if before is .None && after is .Some(_) && toml_options_equal(after, default_value) {
             continue
         }
-        if after is .None && default_value is .None && empty_array_value(before.clone()) { continue }
+        if after is .None && default_value is .None && empty_array_value(before) { continue }
         let path: str = if prefix.len() == 0 { key.clone() } else { "${prefix}.${key}" }
         if after is .Some(v) {
-            let current = query_value(current_doc.clone(), path.clone())?
-            if toml_options_equal(current, after.clone()) { continue }
-            out = toml.set_value(out, path.clone(), raw_toml(v)) catch {
+            let current = query_value(current_doc, path)?
+            if toml_options_equal(current, after) { continue }
+            out = toml.set_value(out, path, raw_toml(v)) catch {
                 e => fail ConfigError.InvalidValue { key: path.clone(), detail: std.text.show(e) }
             }
         } else {
-            let current = query_value(current_doc.clone(), path.clone())?
-            if default_value is .None && empty_array_value(current.clone()) { continue }
-            out = toml.delete_path_with(out, path.clone(), true, .V1_0) catch {
+            let current = query_value(current_doc, path)?
+            if default_value is .None && empty_array_value(current) { continue }
+            out = toml.delete_path_with(out, path, true, .V1_0) catch {
                 e => fail ConfigError.InvalidValue { key: path.clone(), detail: std.text.show(e) }
             }
         }
@@ -970,21 +970,21 @@ priv fn merge_providers(
     desired_cfg: AppConfig,
 ) -> str fails { ConfigError } {
     let out = text.clone()
-    let base_table = doc_table(base_doc.clone(), "providers")
-    let desired_table = doc_table(desired_doc.clone(), "providers")
-    for name in provider_names(base_cfg.providers.clone()) {
-        if find_provider(desired_cfg.providers.clone(), name.clone()) is .None {
+    let base_table = doc_table(base_doc, "providers")
+    let desired_table = doc_table(desired_doc, "providers")
+    for name in provider_names(base_cfg.providers) {
+        if find_provider(desired_cfg.providers, name) is .None {
             let path = provider_path(name)
-            out = toml.delete_path_with(out, path.clone(), true, .V1_0) catch {
+            out = toml.delete_path_with(out, path, true, .V1_0) catch {
                 e => fail ConfigError.InvalidValue { key: path.clone(), detail: std.text.show(e) }
             }
         }
     }
-    for name in provider_names(desired_cfg.providers.clone()) {
-        let wanted = find_provider(desired_cfg.providers.clone(), name.clone()) ?? return fail ConfigError.Missing { key: "providers.${name}" }
-        let previous = find_provider(base_cfg.providers.clone(), name.clone())
-        let current = find_provider(current_cfg.providers.clone(), name.clone())
-        let path = provider_path(name.clone())
+    for name in provider_names(desired_cfg.providers) {
+        let wanted = find_provider(desired_cfg.providers, name) ?? return fail ConfigError.Missing { key: "providers.${name}" }
+        let previous = find_provider(base_cfg.providers, name)
+        let current = find_provider(current_cfg.providers, name)
+        let path = provider_path(name)
         if previous is .None {
             if current is .Some(existing) {
                 if existing != wanted {
@@ -992,8 +992,8 @@ priv fn merge_providers(
                 }
                 continue
             }
-            let .Some(raw) = desired_table.get(name.clone()) else { continue }
-            out = toml.set_value(out, path.clone(), raw_toml(raw)) catch {
+            let .Some(raw) = desired_table.get(name) else { continue }
+            out = toml.set_value(out, path, raw_toml(raw)) catch {
                 e => fail ConfigError.InvalidValue { key: path.clone(), detail: std.text.show(e) }
             }
             continue
@@ -1003,11 +1003,11 @@ priv fn merge_providers(
         if current is .None {
             fail ConfigError.InvalidValue { key: path.clone(), detail: "provider was removed concurrently; retry the edit" }
         }
-        let before_raw = table_or_empty(base_table.get(name.clone()))
-        let after_raw = table_or_empty(desired_table.get(name.clone()))
+        let before_raw = table_or_empty(base_table.get(name))
+        let after_raw = table_or_empty(desired_table.get(name))
         out = sync_known_table(
             out,
-            current_doc.clone(),
+            current_doc,
             before_raw,
             after_raw,
             empty_table(),
@@ -1046,17 +1046,17 @@ priv fn merge_routing(
         }
     }
     let current_routing = doc_table(current_doc, "routing")
-    let desired_routing = doc_table(desired_doc.clone(), "routing")
+    let desired_routing = doc_table(desired_doc, "routing")
     for role in ["speech", "brain", "decide", "motor", "verify"] {
-        let before = route_named(base_cfg.routing.clone(), role)
-        let wanted = route_named(desired_cfg.routing.clone(), role)
+        let before = route_named(base_cfg.routing, role)
+        let wanted = route_named(desired_cfg.routing, role)
         if before == wanted { continue }
-        let current = route_named(current_cfg.routing.clone(), role)
+        let current = route_named(current_cfg.routing, role)
         if current == wanted { continue }
         let current_raw = current_routing.get(role)
         if current_raw is .Some(t) && t is .Table { .. } {
             if current.provider != wanted.provider {
-                out = toml.set_value(out, "routing.${role}.provider", toml.format_toml_string(wanted.provider.clone())) catch {
+                out = toml.set_value(out, "routing.${role}.provider", toml.format_toml_string(wanted.provider)) catch {
                     e => fail ConfigError.InvalidValue { key: "routing.${role}.provider", detail: std.text.show(e) }
                 }
             }
@@ -1116,21 +1116,21 @@ priv fn merge_document(
 ) -> str fails { ConfigError } {
     let out = sync_known_table(
         current_source,
-        current_doc.clone(),
-        base_doc.clone(),
-        desired_doc.clone(),
-        default_doc.clone(),
+        current_doc,
+        base_doc,
+        desired_doc,
+        default_doc,
         "",
         ["version", "blocked_apps", "private_apps"],
     )?
-    let out = merge_providers(out, current_doc.clone(), current_cfg.clone(), base_doc.clone(), base_cfg.clone(), desired_doc.clone(), desired_cfg.clone())?
-    let out = merge_routing(out, current_doc.clone(), current_cfg.clone(), base_cfg.clone(), desired_cfg.clone(), desired_doc.clone())?
+    let out = merge_providers(out, current_doc, current_cfg, base_doc, base_cfg, desired_doc, desired_cfg)?
+    let out = merge_routing(out, current_doc, current_cfg, base_cfg, desired_cfg, desired_doc)?
     let out = sync_known_table(
         out,
-        current_doc.clone(),
-        doc_table(base_doc.clone(), "control"),
-        doc_table(desired_doc.clone(), "control"),
-        doc_table(default_doc.clone(), "control"),
+        current_doc,
+        doc_table(base_doc, "control"),
+        doc_table(desired_doc, "control"),
+        doc_table(default_doc, "control"),
         "control",
         ["task_kind", "model_timeout_secs", "max_task_responses", "max_task_secs", "monitor_id", "default_capture_source", "visible_reply_bytes", "wake_enabled", "wake_words", "early_asr_ms", "min_silence_ms", "min_speech_ms", "execution_speed", "max_actions_per_turn", "confirm_destructive", "observation_ttl_ns", "claim_ttl_ns", "focus_mismatch", "stt_engine", "stt_model", "stt_language", "tts_engine", "tts_voice", "tts_speed", "tts_volume", "push_to_talk", "echo_suppression"],
     )?
@@ -1138,7 +1138,7 @@ priv fn merge_document(
         out,
         current_doc,
         doc_table(base_doc, "ui"),
-        doc_table(desired_doc.clone(), "ui"),
+        doc_table(desired_doc, "ui"),
         doc_table(default_doc, "ui"),
         "ui",
         ["locale", "hud_anchor", "hud_style", "skin", "hud_scale", "share_annotations", "hud_monitor"],
@@ -1260,10 +1260,10 @@ priv fn merge_source_text(
         let section = overlay_cst.sections[si].clone()
         let section_path = addr_path(section.addr.view_of())
         if si > 0 {
-            let existing = query_value(base_doc.clone(), section_path.clone())?
+            let existing = query_value(base_doc, section_path)?
             if existing is .None || !(existing is .Some(t) && t is .Table { .. }) {
                 if existing is .Some(_) {
-                    out = toml.delete_path_with(out, section_path.clone(), true, .V1_0) catch {
+                    out = toml.delete_path_with(out, section_path, true, .V1_0) catch {
                         e => fail ConfigError.InvalidValue { key: section_path.clone(), detail: std.text.show(e) }
                     }
                 }
@@ -1275,18 +1275,18 @@ priv fn merge_source_text(
         for item in section.items {
             let .Entry(entry) = item else { continue }
             let path = entry_path(section.addr.view_of(), entry.keys.view_of())
-            let overlay_value = query_value(overlay_doc.clone(), path.clone())?
-            let base_value = query_value(base_doc.clone(), path.clone())?
+            let overlay_value = query_value(overlay_doc, path)?
+            let base_value = query_value(base_doc, path)?
             let base_is_table = base_value is .Some(t) && t is .Table { .. }
             let overlay_is_table = overlay_value is .Some(t) && t is .Table { .. }
             if base_is_table != overlay_is_table {
-                out = toml.delete_path_with(out, path.clone(), true, .V1_0) catch {
+                out = toml.delete_path_with(out, path, true, .V1_0) catch {
                     e => fail ConfigError.InvalidValue { key: path.clone(), detail: std.text.show(e) }
                 }
             }
             let span = entry.value_span
             let raw = overlay_text[span.start..span.end].clone()
-            out = toml.set_value(out, path.clone(), raw) catch {
+            out = toml.set_value(out, path, raw) catch {
                 e => fail ConfigError.InvalidValue { key: path.clone(), detail: std.text.show(e) }
             }
         }
@@ -1296,9 +1296,9 @@ priv fn merge_source_text(
 
 /// The locked read/merge/write half of `save_config`.
 priv fn save_config_locked(path: str, cfg: AppConfig) needs { std.sys.Fs } fails { ConfigError } {
-    let desired_text = encode_config(cfg.clone())
-    let desired_doc = parse_config_text(desired_text.clone())?
-    let _ = decode_config(desired_doc.clone())?
+    let desired_text = encode_config(cfg)
+    let desired_doc = parse_config_text(desired_text)?
+    let _ = decode_config(desired_doc)?
     let existing: Option<std.sys.Stat> = try {
         .Some(std.sys.Fs.lstat(path)?)
     } catch {
@@ -1317,28 +1317,28 @@ priv fn save_config_locked(path: str, cfg: AppConfig) needs { std.sys.Fs } fails
         std.Malformed { .. } => fail ConfigError.Io { detail: "'$path' is not valid UTF-8" },
     }
     let original_source = current_source.clone()
-    let current_doc = parse_config_text(current_source.clone())?
-    let current_cfg = decode_config(current_doc.clone())?
+    let current_doc = parse_config_text(current_source)?
+    let current_cfg = decode_config(current_doc)?
     let same_source_path = cfg.source.path is .Some(source_path) && source_path == path
     let loaded_text = cfg.source.text.clone()
     if !same_source_path && loaded_text is .Some(source) {
-        let loaded_doc = parse_config_text(source.clone())?
-        current_source = merge_source_text(source, current_source.clone(), loaded_doc.clone(), current_doc.clone())?
-        current_doc = parse_config_text(current_source.clone())?
-        current_cfg = decode_config(current_doc.clone())?
+        let loaded_doc = parse_config_text(source)?
+        current_source = merge_source_text(source, current_source, loaded_doc, current_doc)?
+        current_doc = parse_config_text(current_source)?
+        current_cfg = decode_config(current_doc)?
     }
     let base_doc = if same_source_path && loaded_text is .Some(source) {
-        parse_config_text(source.clone())?
+        parse_config_text(source)?
     } else {
         current_doc.clone()
     }
-    let base_cfg = decode_config(base_doc.clone())?
+    let base_cfg = decode_config(base_doc)?
     let source_merge_changed = current_source != original_source
     if base_cfg == cfg && !source_merge_changed { return }
     let default_doc = parse_config_text(encode_config(default_config()))?
     let output = merge_document(
-        current_source.clone(),
-        current_doc.clone(),
+        current_source,
+        current_doc,
         current_cfg,
         base_doc,
         base_cfg,
@@ -1346,7 +1346,7 @@ priv fn save_config_locked(path: str, cfg: AppConfig) needs { std.sys.Fs } fails
         cfg,
         default_doc,
     )?
-    let output_doc = parse_config_text(output.clone())?
+    let output_doc = parse_config_text(output)?
     let _ = decode_config(output_doc)?
     if output == original_source { return }
     atomic_write_private("$path.bak", original_source)?
@@ -1360,13 +1360,13 @@ priv fn save_config_locked(path: str, cfg: AppConfig) needs { std.sys.Fs } fails
 /// `.bak` containing the exact pre-write bytes.
 pub fn save_config(path: str, cfg: AppConfig) needs { std.sys.Fs } fails { ConfigError } {
     let updated: AppConfig = AppConfig { version: .Some(2), ..cfg.clone() }
-    validate_config(updated.clone())?
+    validate_config(updated)?
     let dir = std.path.parent(path) catch { std.NotFound { .. } => "." }
     if dir.len() > 0 {
         make_private_dirs(dir)?
     }
     let lock_path = "$path.lock"
-    let lock_fd: std.os.Fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(lock_path.clone()), .ReadWriteCreateNoFollow, 0o600) catch {
+    let lock_fd: std.os.Fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(lock_path), .ReadWriteCreateNoFollow, 0o600) catch {
         std.sys.IoError { .. } => fail ConfigError.Io { detail: "cannot open lock '$lock_path'" }
     }
     defer std.sys.close_quiet(move lock_fd)

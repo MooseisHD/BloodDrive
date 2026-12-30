@@ -373,7 +373,7 @@ pub fn append_session_event(journal: EventJournal, fact: SessionEventFact) needs
     std.sys.Fs.make_dir_all(journal.base_dir) catch {
         _ => fail blooddrive.telemetry.TelemetryError.Io { detail: "cannot create '${journal.base_dir}'" },
     }
-    let events = decode_events(journal.clone())?
+    let events = decode_events(journal)?
     let sequence = if events.len() == 0 { 1 } else {
         let latest = events[events.len() - 1].stamp.sequence
         if latest == std.u64.MAX { fail blooddrive.telemetry.TelemetryError.Bad { detail: "session event sequence exhausted" } }
@@ -381,7 +381,7 @@ pub fn append_session_event(journal: EventJournal, fact: SessionEventFact) needs
     }
     let stamp = EventStamp { schema: SESSION_EVENT_SCHEMA, instance_id: journal.instance_id.clone(), sequence: sequence, mono_us: std.perf.now_ns() / 1000 }
     let event = SessionEvent { stamp: stamp, session_id: journal.session_id.clone(), fact: fact.clone() }
-    blooddrive.telemetry.append_jsonl_row_bounded(event_path(journal.clone()), std.json.encode(event.clone()), SESSION_EVENT_RETENTION, blooddrive.telemetry.JSONL_ROW_BYTE_LIMIT)?
+    blooddrive.telemetry.append_jsonl_row_bounded(event_path(journal), std.json.encode(event.clone()), SESSION_EVENT_RETENTION, blooddrive.telemetry.JSONL_ROW_BYTE_LIMIT)?
     if events.len() >= SESSION_EVENT_RETENTION {
         events.push(event)
         while events.len() > SESSION_EVENT_RETENTION {
@@ -400,14 +400,14 @@ pub fn read_session_events(journal: EventJournal) -> Vec<SessionEvent> needs { s
 /// The returned last stamp (including a gap) is the cursor the caller should
 /// pass next time; `next_event_cursor` computes that value directly.
 pub fn read_session_events_after(journal: EventJournal, after: u64) -> Vec<SessionEvent> needs { std.sys.Fs } fails { blooddrive.telemetry.TelemetryError } {
-    let events = decode_events(journal.clone())?
+    let events = decode_events(journal)?
     let out = Vec.new<SessionEvent>()
     let cursor = after
     for event in events {
         let next = event.stamp.sequence
         if next <= cursor { continue }
         if next > cursor + 1 {
-            out.push(gap_event(journal.clone(), cursor + 1, next - 1, event.stamp.clone()))
+            out.push(gap_event(journal, cursor + 1, next - 1, event.stamp))
         }
         out.push(event.clone())
         cursor = next
@@ -742,7 +742,7 @@ pub fn recording_start(output_dir: Option<str>, monitor_id: Option<str>) -> Reco
     }
     let monitors = blooddrive.desktop.Backend.monitors()?
     let bounds = blooddrive.desktop.capture_bounds(blooddrive.desktop.CaptureRequest { monitor_id: monitor_id.clone(), max_size: .None, full_desktop: false }, monitors)
-    let raw = recording_raw_path(output.clone())
+    let raw = recording_raw_path(output)
     std.sys.write_text(raw, "") catch {
         std.sys.IoError { .. } => fail blooddrive.telemetry.TelemetryError.Io { detail: "cannot create the raw recording file" },
     }
@@ -760,7 +760,7 @@ pub fn recording_start(output_dir: Option<str>, monitor_id: Option<str>) -> Reco
         include_hud: false,
         error_detail: .None,
     }
-    write_recording_status(status.clone())?
+    write_recording_status(status)?
     status
 }
 
@@ -868,9 +868,9 @@ pub fn recording_stop() -> RecordingStatus needs { std.sys.Env, std.sys.Fs, std.
     let .Some(started) = status.started_ns else {
         fail blooddrive.telemetry.TelemetryError.Bad { detail: "active recording has no monotonic start" }
     }
-    let raw = recording_raw_path(output.clone())
+    let raw = recording_raw_path(output)
     let file = "$output/recording-$started-${std.os.current_pid()}.mp4"
-    let encoded = RecordingEncoder.encode(raw.clone(), file.clone(), status.width, status.height, 2)?
+    let encoded = RecordingEncoder.encode(raw, file, status.width, status.height, 2)?
     let exists = std.sys.Fs.exists(encoded) catch { std.sys.IoError { .. } => false }
     if !exists { fail blooddrive.telemetry.TelemetryError.Bad { detail: "encoder did not publish the recording" } }
     let _ = std.sys.Fs.remove(raw) catch { std.sys.IoError { .. } => () }
@@ -892,7 +892,7 @@ pub fn recording_history(max_rows: u64) -> Vec<RecordingHistoryRecord> needs { s
     }
     let .Some(path) = recording_history_path() else { return [] }
     let rows = Vec.new<RecordingHistoryRecord>()
-    for line in blooddrive.telemetry.read_jsonl_rows(path.clone())? {
+    for line in blooddrive.telemetry.read_jsonl_rows(path)? {
         let row: RecordingHistoryRecord = std.json.decode(line) catch {
             std.json.Bad { .. } => fail blooddrive.telemetry.TelemetryError.Bad { detail: "recording history row is not valid JSON" },
         }
@@ -994,7 +994,7 @@ pub fn export_history(max_rows: u64) -> Vec<ExportRecord> needs { std.sys.Env, s
     }
     let .Some(path) = export_history_path() else { return [] }
     let rows = Vec.new<ExportRecord>()
-    for line in blooddrive.telemetry.read_jsonl_rows(path.clone())? {
+    for line in blooddrive.telemetry.read_jsonl_rows(path)? {
         let row: ExportRecord = std.json.decode(line) catch {
             std.json.Bad { .. } => fail blooddrive.telemetry.TelemetryError.Bad { detail: "export history row is not valid JSON" },
         }
@@ -1071,7 +1071,7 @@ pub fn export_screenshot(request: ExportRequest, cfg: blooddrive.config.AppConfi
         fail blooddrive.telemetry.TelemetryError.Bad { detail: "export region does not intersect the desktop" }
     }
     let policy_cfg = if request.redact { cfg.clone() } else { blooddrive.config.AppConfig { blocked_regions: [], ..cfg.clone() } }
-    let masked = blooddrive.policy.apply_capture_policy(policy_cfg, frame, full, .None, window.clone())
+    let masked = blooddrive.policy.apply_capture_policy(policy_cfg, frame, full, .None, window)
     let source = image.Image { w: masked.bounds.width, h: masked.bounds.height, pixels: masked.pixels.clone() }
     let cropped = crop_rgba(source, (selected.x - full.x).to_u32(), (selected.y - full.y).to_u32(), selected.width, selected.height)?
     let encoded = image.png_encode(cropped) catch {
@@ -1091,10 +1091,10 @@ pub fn export_screenshot(request: ExportRequest, cfg: blooddrive.config.AppConfi
     let stamp = if wall < 0 { 0 } else { wall.to_u64() }
     let path = "$output/screenshot-$stamp-${std.os.current_pid()}.png"
     let bytes = encoded.len()
-    std.sys.Fs.write(path.clone(), encoded) catch {
+    std.sys.Fs.write(path, encoded) catch {
         std.sys.IoError { .. } => fail blooddrive.telemetry.TelemetryError.Io { detail: "cannot write the export PNG" },
     }
-    let window_hash = if window is .Some(w) { export_hash(w.id.clone()) } else { 0 }
+    let window_hash = if window is .Some(w) { export_hash(w.id) } else { 0 }
     let record = ExportRecord {
         ts: blooddrive.telemetry.now_rfc3339(),
         kind: request.kind,

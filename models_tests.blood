@@ -1098,9 +1098,9 @@ test "brain decide motor and verify roles dispatch to their own routes" {
             speech: test_adapter_provider("openai-compatible", "https://speech.example/speech", "speech-model"),
         }
         let msgs: Vec<BrainMessage> = [BrainMessage { role: "user", content: [BrainContent.Text { text: "act" }] }]
-        let brain = role_chat(bundle.clone(), "brain", msgs.clone())?
-        let decided = decide_chat(bundle.clone(), msgs.clone())?
-        let motored = motor_chat(bundle.clone(), msgs.clone())?
+        let brain = role_chat(bundle, "brain", msgs)?
+        let decided = decide_chat(bundle, msgs)?
+        let motored = motor_chat(bundle, msgs)?
         http.ClientStubCtrl.on_post("/verify", 200, "{\"choices\":[{\"message\":{\"content\":\"verify\"}}]}")
         let verified = verify_chat(bundle, msgs)?
         assert brain.text == "brain" && decided.text == "decide" && motored.text == "motor" && verified.text == "verify"
@@ -1204,7 +1204,7 @@ test "role routes resolve failover chains and protocol overrides" {
             ],
             test_routes("primary,backup"),
         )
-        let bundle = build_models(cfg.clone(), .None)?
+        let bundle = build_models(cfg, .None)?
         assert bundle.brain.name == "primary"
         assert bundle.brain.fallbacks.len() == 1
         assert bundle.brain.fallbacks[0].name == "backup"

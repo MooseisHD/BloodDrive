@@ -284,13 +284,13 @@ test "desktop_act command ids replay and refusals are structured" {
     provide { blooddrive.desktop.Fake, std.sys.Clock.Fixed, std.sys.Env.Test, std.sys.MemFs() } {
         let cfg = blooddrive.config.default_config()
         let state = ServerState {}
-        let first = act_desktop(ActArgs { type: .Some("move"), x: .Some(0.25), y: .Some(0.75), command_id: .Some("cmd-replay") }, cfg.clone(), mut state)?
-        assert !mcp.Tool.Result.is_error(first.clone())
+        let first = act_desktop(ActArgs { type: .Some("move"), x: .Some(0.25), y: .Some(0.75), command_id: .Some("cmd-replay") }, cfg, mut state)?
+        assert !mcp.Tool.Result.is_error(first)
         assert first.structured is .Some(_)
-        let replay = act_desktop(ActArgs { type: .Some("move"), x: .Some(0.25), y: .Some(0.75), command_id: .Some("cmd-replay") }, cfg.clone(), mut state)?
+        let replay = act_desktop(ActArgs { type: .Some("move"), x: .Some(0.25), y: .Some(0.75), command_id: .Some("cmd-replay") }, cfg, mut state)?
         if replay.content[0] is .Text { text: t } {
             let doc = std.json.Value.parse(t)?
-            if json_member(doc.clone(), "replayed") is .Some(.Bool { value: v }) {
+            if json_member(doc, "replayed") is .Some(.Bool { value: v }) {
                 assert v
             } else { assert false }
             if json_member(doc, "ok") is .Some(.Bool { value: ok }) {
@@ -298,12 +298,12 @@ test "desktop_act command ids replay and refusals are structured" {
             } else { assert false }
         } else { assert false }
         // Reusing the token for another action is a structured refusal.
-        let conflict = act_desktop(ActArgs { type: .Some("text"), text: .Some("must not run"), command_id: .Some("cmd-replay") }, cfg.clone(), mut state)?
-        assert mcp.Tool.Result.is_error(conflict.clone())
+        let conflict = act_desktop(ActArgs { type: .Some("text"), text: .Some("must not run"), command_id: .Some("cmd-replay") }, cfg, mut state)?
+        assert mcp.Tool.Result.is_error(conflict)
         assert conflict.structured is .Some(_)
         if conflict.content[0] is .Text { text: t2 } {
             let doc2 = std.json.Value.parse(t2)?
-            assert json_member(doc2.clone(), "refused") is .Some(_)
+            assert json_member(doc2, "refused") is .Some(_)
             assert json_member(doc2, "ok") is .Some(_)
         } else { assert false }
         // Policy refusals use the same structured receipt shape.
@@ -312,7 +312,7 @@ test "desktop_act command ids replay and refusals are structured" {
         let blocked_cfg = cfg.clone()
         blocked_cfg.blocked_regions = regions
         let refused = act_desktop(ActArgs { type: .Some("click"), x: .Some(0.5), y: .Some(0.5), command_id: .Some("cmd-refused") }, blocked_cfg, mut state)?
-        assert mcp.Tool.Result.is_error(refused.clone())
+        assert mcp.Tool.Result.is_error(refused)
         assert refused.structured is .Some(_)
     }
 }

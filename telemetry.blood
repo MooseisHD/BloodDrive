@@ -207,13 +207,13 @@ pub fn append_jsonl_row_bounded(path: str, row: str, max_rows: u64, max_row_byte
         write_jsonl_rows(path, [])?
         return
     }
-    append_jsonl_row(path.clone(), row)?
+    append_jsonl_row(path, row)?
     let tail_bytes = std.u64.saturating_add(
         std.u64.saturating_mul(max_rows, std.u64.saturating_add(max_row_bytes, 1)),
         1,
     )
     let read_cap = std.num.min<u64>(tail_bytes, JSONL_TAIL_BYTE_LIMIT)
-    let fd = std.sys.Fs.open(path.clone(), .Read) catch {
+    let fd = std.sys.Fs.open(path, .Read) catch {
         std.sys.IoError { .. } => fail TelemetryError.Io { detail: "cannot open '$path' for compaction" },
     }
     defer std.sys.Fs.close_quiet(move fd)
@@ -331,7 +331,7 @@ pub fn record_history(ledger: JsonlLedger, record: HistoryRecord) needs { std.sy
     std.sys.Fs.make_dir_all(ledger.base_dir) catch {
         _ => fail TelemetryError.Io { detail: "cannot create '${ledger.base_dir}'" },
     }
-    let safe = HistoryRecord { ts: record.ts.clone(), task: redact_text(record.task.clone()), status: record.status.clone(), turns: record.turns }
+    let safe = HistoryRecord { ts: record.ts.clone(), task: redact_text(record.task), status: record.status.clone(), turns: record.turns }
     let line = std.json.encode(safe)
     append_jsonl_row_bounded(history_path(ledger), line, 8192, 8192)?
 }
@@ -350,7 +350,7 @@ pub fn history_records(ledger: JsonlLedger, days: u64) -> Vec<HistoryRecord> nee
             std.Malformed { .. } => fail TelemetryError.Bad { detail: "history ts is not RFC3339: '${record.ts}'" },
         }
         if ts >= cutoff {
-            rows.push(HistoryRecord { ts: record.ts.clone(), task: redact_text(record.task.clone()), status: record.status.clone(), turns: record.turns })
+            rows.push(HistoryRecord { ts: record.ts.clone(), task: redact_text(record.task), status: record.status.clone(), turns: record.turns })
         }
     }
     rows
@@ -792,7 +792,7 @@ priv fn decode_memory_rows(ledger: JsonlLedger) -> Vec<MemoryRecord> needs { std
         let record: MemoryRecord = std.json.decode(line) catch {
             std.json.Bad { .. } => fail TelemetryError.Bad { detail: "memory row is not valid JSON" },
         }
-        rows.push(MemoryRecord { ts: record.ts.clone(), profile: record.profile.clone(), text: redact_text(record.text.clone()) })
+        rows.push(MemoryRecord { ts: record.ts.clone(), profile: record.profile.clone(), text: redact_text(record.text) })
     }
     rows
 }
@@ -839,13 +839,13 @@ pub fn memory_records(ledger: JsonlLedger, profile: Option<str>, max_entries: u6
     let rows = Vec.new<MemoryRecord>()
     for row in all {
         if profile is .Some(_) {
-            if row.profile.clone() != profile.clone() { continue }
+            if row.profile.clone() != profile { continue }
         }
         rows.push(row.clone())
     }
     let original = rows.len()
     while rows.len() > max_entries { let _ = rows.remove(0) catch { std.NotFound { .. } => rows[0].clone() } }
-    if profile is .None && (original > max_entries || max_entries == 0) { write_memory_rows(ledger, rows.clone())? }
+    if profile is .None && (original > max_entries || max_entries == 0) { write_memory_rows(ledger, rows)? }
     rows
 }
 
@@ -948,7 +948,7 @@ pub fn record_session_history(ledger: JsonlLedger, record: SessionHistoryRecord,
     if max_rows > JSONL_RETENTION_LIMIT {
         fail TelemetryError.Bad { detail: "session history retention exceeds the bounded JSONL ceiling" }
     }
-    validate_history(record.clone())?
+    validate_history(record)?
     if max_rows == 0 {
         std.sys.Fs.make_dir_all(ledger.base_dir) catch {
             _ => fail TelemetryError.Io { detail: "cannot create '${ledger.base_dir}'" },
@@ -965,7 +965,7 @@ pub fn record_session_history(ledger: JsonlLedger, record: SessionHistoryRecord,
         let row: SessionHistoryRecord = std.json.decode(line) catch {
             std.json.Bad { .. } => fail TelemetryError.Bad { detail: "session history row is not valid JSON" },
         }
-        validate_history(row.clone())?
+        validate_history(row)?
         rows.push(move row)
     }
     while rows.len() > max_rows { let _ = rows.remove(0) catch { std.NotFound { .. } => rows[0].clone() } }
@@ -984,7 +984,7 @@ pub fn session_history(ledger: JsonlLedger, max_rows: u64) -> Vec<SessionHistory
         let row: SessionHistoryRecord = std.json.decode(line) catch {
             std.json.Bad { .. } => fail TelemetryError.Bad { detail: "session history row is not valid JSON" },
         }
-        validate_history(row.clone())?
+        validate_history(row)?
         rows.push(row.clone())
     }
     let original = rows.len()
@@ -1100,7 +1100,7 @@ test "performance metrics aggregate known samples and preserve unknowns" {
     provide { std.sys.Env.Fixed(move env), std.sys.MemFs, std.sys.Clock.Fixed } {
         let led = JsonlLedger { base_dir: "/performance" }
         let ts = now_rfc3339()
-        let known = MetricEvent.new(ts.clone(), "brain", "basalt", "local-model")
+        let known = MetricEvent.new(ts, "brain", "basalt", "local-model")
         known.tokens.latency_ms = .Some(4.0)
         known.captures.frames = .Some(1)
         known.captures.bytes = .Some(64)
@@ -1111,8 +1111,8 @@ test "performance metrics aggregate known samples and preserve unknowns" {
         known.captures.recovered = .Some(true)
         known.memory = .Some(ResourceMetric { rss_bytes: .Some(100), peak_rss_bytes: .Some(200), heap_bytes: .Some(300), heap_allocs: .Some(4) })
         let unknown = MetricEvent.new(ts, "brain", "hosted", "unmeasured")
-        record_metric_event(led.clone(), known)?
-        record_metric_event(led.clone(), unknown)?
+        record_metric_event(led, known)?
+        record_metric_event(led, unknown)?
         let summary = metrics_summary(led, 1)?
         assert summary.events == 2
         assert summary.average_latency_ms == .Some(4.0)
