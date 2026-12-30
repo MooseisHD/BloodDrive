@@ -39,6 +39,12 @@ installer, and unit-file checks in `HANDOFF.md`.
 
 Additional named integration/hardware evidence from the verification log:
 
+- CI workflow `dd67909` pins Blood `v0.0.26` and covers check, uncached tests, lint, release build,
+  native C syntax, installer/service verification, and diff hygiene.
+- Primary Wayland capture benchmark (20 samples): median **100.41 ms**, p95 **146.01 ms**, maximum
+  **206.27 ms**. Full-three-monitor observation benchmark: median **1665.88 ms**, p95 **1990.70 ms**,
+  maximum **7215.14 ms**. Full-desktop optimization remains open.
+
 - the native X11/XWayland HUD was presented during a real Basalt plan and hidden on exit;
 - OpenCode 2.7.0 listed `blooddrive` and `rea` as connected, and `move_cursor` and
   `screen_capture` were called through OpenCode;

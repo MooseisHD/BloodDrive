@@ -27,7 +27,7 @@ Updated 2026-12-30 by the integration lead. Status levels: 0 missing, 1 designed
 | 21 | Interactive terminal UI and settings | 5 | Retained interactive console and 453-key/nine-locale catalogs implemented; full settings acceptance remains | Scripted first-run and normal consoles accepted q and exited 0 |
 | 22 | Session events, memory and telemetry | 4 | Structural JSONL events, cursors, metrics and redacted memory implemented; production emission audit remains | Event/telemetry tests pass |
 | 23 | Recording, screenshots and surfaces | 5 | Explicit recording, ffmpeg encoding, exports and history implemented; other surfaces and sustained recording acceptance remain | Recording/export tests pass; explicit X11 recording produced a valid 0.5 s MP4 |
-| 24 | Performance and resource optimization | 5 | Capture/model optimization and sustained workload acceptance remain | X11 median 788.4 ms; daemon idle measured 0% CPU and 8.8 MiB RSS |
+| 24 | Performance and resource optimization | 5 | Full-desktop capture optimization and sustained workload acceptance remain | Wayland primary median 100.41 ms/p95 146.01 ms; full-desktop median 1665.88 ms/p95 1990.70 ms; daemon idle previously measured 0% CPU and 8.8 MiB RSS |
 | 25 | Reliability and error recovery | 4 | Portal cleanup/retry, fail-closed capture and agent recovery implemented; sustained failure testing remains | Portal and ACP recovery tests pass; SIGKILL recovery passed |
 | 26 | Installation, packaging and documentation | 5 | MIT/Apache notices, voice setup and parity docs added; final notice/release review remains | User install preserved config; checksum-matched binary/service installed; OpenCode connected; SIGKILL recovery and clean stop passed |
 | 27 | Cross-platform parity | 3 | Windows/macOS native backends are not integrated; only contracts and honest unavailable layers exist | 17 platform contract tests pass; no Windows/macOS hardware verification |
@@ -43,6 +43,9 @@ Updated 2026-12-30 by the integration lead. Status levels: 0 missing, 1 designed
 
 ## Verification log
 
+- `dd67909`: added pinned Blood v0.0.26 CI workflow for check/test/lint/build/C syntax/packaging.
+  Primary Wayland benchmark: median 100.41 ms, p95 146.01 ms, max 206.27 ms. Full-three-monitor
+  observation benchmark: median 1665.88 ms, p95 1990.70 ms, max 7215.14 ms; optimization remains open.
 - `cfeef73` installation: config backup and checksum-matched install succeeded at
   `/home/gumbyj/.local/bin/blooddrive`; OpenCode shows blooddrive and rea connected; installed MCP
   capture returned 1920x1080. systemd start/status/stop and SIGKILL recovery (PID 47212 -> 47239)

@@ -53,6 +53,20 @@ blanket acceptance evidence for later workspace edits.
 
 ## Verification results
 
+### CI and capture performance — commit `dd67909`
+
+- Added `.github/workflows/blooddrive.yml`, pinned to Blood `v0.0.26`, covering compiler checks,
+  uncached tests, lint, release build, native C syntax, installer/service verification, and diff hygiene.
+- Real primary-Wayland benchmark (20 samples): minimum **73.97 ms**, median **100.41 ms**, p95
+  **146.01 ms**, maximum **206.27 ms**, mean **109.24 ms**. This is near, but not uniformly below,
+  the 100 ms target.
+- Full-three-monitor `desktop_observe` benchmark (20 samples, 64 px output): median **1665.88 ms**,
+  p95 **1990.70 ms**, maximum **7215.14 ms**. Full-desktop capture remains an optimization blocker;
+  these numbers include portal capture and observation/PNG work and are not primary-monitor numbers.
+- The first interactive stop test exposed portal session creation during input release. A
+  side-effect-free live-session query and best-effort X11 release are implemented and native-smoke
+  tested; integrated stop-latency verification is pending the current agent edits settling.
+
 ### Installation and OpenCode acceptance — commit `cfeef73`
 
 - `install.sh install` created a configuration backup and installed the tested binary at
