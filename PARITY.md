@@ -20,7 +20,7 @@ hardware verification, and hardware verification is not production readiness.
 
 ## Verification evidence ledger
 
-The current integrated run for commit `0233f34` reports:
+The current integrated run for commit `cfeef73` reports:
 
 - `blood check --all-errors` passed;
 - uncached `blood test` passed **474/474** project tests;
@@ -48,6 +48,9 @@ Additional named integration/hardware evidence from the verification log:
 - at `383ee66`, local memory/reset commands, BloodDrive-specific profile directories, structured
   boundaries/privacy, IPC v2 persistent results, and MCP stop/resume regressions passed in the full
   suite; portal C/fd/region smoke tests and 37 Wayland tests passed without claiming live capture;
+- at `cfeef73`, native AT-SPI Ctrl+A replacement and editable focus were implemented. A disposable
+  editor saved exactly `BloodDrive final acceptance 2026-12-30.` and preserved it after reopen;
+  Firefox Save As dialog focus changes remain a limitation for repeated multi-window acceptance.
 - at `0f2e5a9`/`0233f34`, kernel-locked execution claims exclude independent CLI/MCP owners;
   sensitive MCP actions fail closed pending local confirmation, and observation labels follow the
   requested monitor or an honest fallback. Live full-desktop and per-monitor capture evidence is
@@ -75,7 +78,7 @@ claim is made from the tests or smoke tests above.
 | GNOME session inhibition recovery | `blooddrive_portal.c` | Implemented process-exit `Close` cleanup | GNOME inhibits new RemoteDesktop sessions while earlier sessions remain live; repeated-session and restart behavior is unverified |
 | KWin ScreenShot2 capture | `desktop_wayland.blood` | Implemented seam/fallback; portal path is used on GNOME | KWin-specific live capture remains unverified |
 | Wayland monitor enumeration | `desktop_wayland.blood` | Implemented; enumeration was reported live | Multi-monitor acceptance remains pending |
-| AT-SPI semantic tree | `desktop_wayland.blood`, native AT-SPI shim | Parser and focused-entry tests reported; live semantic discovery pending | Accessibility tree and focused-entry hardware evidence |
+| AT-SPI semantic tree | `desktop_wayland.blood`, native AT-SPI shim | Parser/focus tests plus native Ctrl+A replacement, editable focus, exact editor save, and reopen persistence passed | Repeated multi-window focus and broader semantic discovery remain |
 | Windows and macOS contracts | `desktop_platform.blood`, `desktop_platform_tests.blood` | Implemented contracts, coordinate helpers, capability probes, and honest unavailable layers; 17 pure tests pass | Native Windows Graphics Capture/Win32/UI Automation and ScreenCaptureKit/Quartz/Accessibility backends remain unimplemented; no hardware verification |
 | Window geometry, passive observation, preflight | `desktop.blood` types only | Partial type scaffolding; workflows missing | Target checks, hit-testing, and passive observation |
 | Capture exclusion and intervention capabilities | `desktop.blood`, `overlay.blood` | Partial flags/domain model | Native backend enforcement and visible intervention UI |

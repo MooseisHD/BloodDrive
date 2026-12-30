@@ -9,7 +9,7 @@ Updated 2026-12-30 by the integration lead. Status levels: 0 missing, 1 designed
 | 03 | Privacy and local confirmation | 4 | Genuine local console approval wired; hardware dialog verification pending | Confirmation and privacy regressions pass |
 | 04 | Configuration and data preservation | 4 | Live CLI round-trip and migration review remain | 12 config tests pass; BloodDrive profile directories, boundaries/privacy, memory and credentials regressions pass |
 | 05 | GNOME Wayland screen capture | 5 | Denial/cancellation, negative-origin gaps, and remaining region/reconnect cases remain | Three consecutive 1920x1080 self-check/doctor cycles passed; real 7680x2920 full-desktop MCP frames changed between calls; DP-4/DP-5/rotated HDMI-3 captured with correct labels |
-| 06 | Multi-monitor and input control | 5 | XWarpPointer fixes pointer motion; DP-4 normalized click and AT-SPI text insertion verified in a temporary editor. Other monitors, native Wayland focus, and on-disk save remain pending | Current xrandr reports DP-3/DP-4/DP-5; DP-4 pointer reached (5500,899) and the editor buffer contained `BloodDrive X11 acceptance` |
+| 06 | Multi-monitor and input control | 5 | XWarpPointer and native AT-SPI insertion/replacement work; repeated Firefox Save As focus changes remain | DP-4 pointer reached (5500,899); editor saved exactly `BloodDrive final acceptance 2026-12-30.` and preserved it after reopen; DP-4/DP-5/rotated HDMI-3 captures passed |
 | 07 | Window intelligence and semantic control | 4 | Native AT-SPI tree/focus implemented; OCR, aliases and semantic discovery integration remain | AT-SPI parser/tests pass; live semantic acceptance pending |
 | 08 | Action execution and verification | 4 | Bounded workflows, lineage, receipts and post-action verification implemented; full editor-task acceptance remains | 474 project tests pass; Basalt plan smoke test passes |
 | 09 | Screenshot and vision optimization | 4 | vision_max_edge is applied in outgoing model requests; production latency/coordinate acceptance remains | Model resize tests pass |
@@ -43,6 +43,10 @@ Updated 2026-12-30 by the integration lead. Status levels: 0 missing, 1 designed
 
 ## Verification log
 
+- `cfeef73`: native AT-SPI Ctrl+A selection/replacement and editable focus added. A disposable editor
+  saved exactly `BloodDrive final acceptance 2026-12-30.` and preserved it after reopen. C syntax,
+  compiler, **474/474** tests, lint, and release build pass; repeated Firefox Save As focus changes
+  remain a multi-window limitation.
 - `0f2e5a9`/`0233f34`: kernel-locked execution claims exclude independent CLI/MCP owners; MCP
   sensitive actions fail closed pending local confirmation; observation labels honor requested
   monitors and honest fallback. Compiler, **474/474** uncached tests, lint, release build, and

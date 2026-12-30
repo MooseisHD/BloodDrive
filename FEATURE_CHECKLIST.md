@@ -8,7 +8,7 @@ BloodDrive is an **in-progress** port of [lymvista/DeskDive](https://github.com/
 `hardware verified` require the named evidence; `production ready` requires all acceptance gates.
 No subsystem is currently production ready.
 
-The current integrated run for commit `0233f34` passed `blood check --all-errors`, passed **474/474**
+The current integrated run for commit `cfeef73` passed `blood check --all-errors`, passed **474/474**
 uncached project tests, and completed a release build. Targeted acceptance/platform tests passed
 **52/52 harness cases**, including expected explicit failures and hardware-pending results. `blood
 lint` passes with **0 findings** under the documented allowances in `blood-lint.json` (`sleep_in_test`,
@@ -82,8 +82,9 @@ only. Packaging shell and installer checks are recorded in [HANDOFF.md](HANDOFF.
   consecutive cycles; full-desktop MCP captures were **7680x2920** and changed between calls.
   DP-4, DP-5, and rotated HDMI-3 observations passed with correct labels. The 36-byte mode-`0600`
   restore token was preserved with unchanged SHA-256; GNOME lock state was not toggled.
-- DP-4 pointer and AT-SPI editor-buffer acceptance passed at `b659647`; native Wayland focus,
-  other monitors, and the editor's on-disk save remain unverified.
+- DP-4 pointer and AT-SPI editor-buffer acceptance passed at `b659647`; commit `cfeef73` also saved
+  exactly `BloodDrive final acceptance 2026-12-30.` and preserved it after reopen. Repeated focus
+  changes to Firefox Save As dialogs remain a multi-window limitation.
 
 ## Installation and release packaging
 
@@ -106,10 +107,10 @@ below still require current integrated and target-hardware acceptance.
 
 These are release gates, not claims that the current workspace has passed them:
 
-- [x] `blood check --all-errors` passes on commit `0233f34`.
+- [x] `blood check --all-errors` passes on commit `cfeef73`.
 - [x] Uncached `blood test` passes **474/474**, including pointer-following takeover, config-preservation, profile-directory, MCP stop/resume, confirmation, and cross-process authority regressions.
 - [x] `blood lint` passes with **0 findings** under the documented allowances in `blood-lint.json`.
-- [x] The integration lead builds the binary successfully with `--release` on commit `0233f34`.
+- [x] The integration lead builds the binary successfully with `--release` on commit `cfeef73`.
 - [x] `blooddrive self-check` and `blooddrive doctor` capture **1920x1080** successfully on the target desktop; three consecutive cycles passed. Brain-provider configuration and the remaining hardware workflows are still open.
 - [ ] GNOME portal capture, reconnect, inhibition cleanup, and every monitor region pass hardware tests.
 - [ ] Real STT/TTS, spoken interruption, local confirmation, and config preservation pass acceptance.
@@ -117,9 +118,12 @@ These are release gates, not claims that the current workspace has passed them:
 
 ## Current integration handoff
 
-- Current integrated code is committed locally as `0233f34`; nothing has been pushed.
+- Current integrated code is committed locally as `cfeef73`; nothing has been pushed.
 - Control, cancellation, permissions, configuration, voice, daemon, MCP, and OpenCode workstreams
   have integrated changes; the hardware gates below remain open. Lint passes with the documented allowances.
+- Commit `cfeef73` adds native AT-SPI Ctrl+A replacement and editable focus. The disposable editor
+  saved exactly `BloodDrive final acceptance 2026-12-30.` and preserved it after reopen; Firefox
+  Save As dialog focus changes remain a repeated multi-window limitation.
 - Commits `0f2e5a9`/`0233f34` add kernel-locked cross-process execution authority, fail-closed MCP
   confirmation, and correct observation labels. Live 1920x1080 self-check/doctor and 7680x2920
   full-desktop MCP captures passed; DP-4, DP-5, and rotated HDMI-3 were captured with correct labels.

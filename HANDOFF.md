@@ -1,6 +1,6 @@
 # BloodDrive handoff: current state and next work
 
-Current integration handoff: 2026-12-30, code milestone `0233f34` (not pushed); this documentation handoff is committed separately.
+Current integration handoff: 2026-12-30, code milestone `cfeef73` (not pushed); this documentation handoff is committed separately.
 
 **BloodDrive is not production ready.** The current workspace passes `blood check --all-errors`,
 **474/474** uncached tests, a release build, and `blood lint` with **0 findings** under the
@@ -52,6 +52,18 @@ blanket acceptance evidence for later workspace edits.
   `./install.sh check`, `./install.sh build`, and `./install.sh install --build`.
 
 ## Verification results
+
+### Native editor acceptance — commit `cfeef73`
+
+- The AT-SPI shim now tracks Ctrl+A, selects the editable document, and uses
+  `EditableText.SetTextContents` for the following insertion. It also explicitly grabs focus for the
+  editable text box and before Ctrl+S. C syntax checks, compiler checks, all **474/474** tests, lint,
+  and the release build pass.
+- A disposable GNOME Text Editor accepted the confirmed Basalt actions and saved exactly
+  `BloodDrive final acceptance 2026-12-30.` Reopening and inserting another marker preserved the
+  saved sentence, verifying on-disk persistence. Later attempts were occasionally stolen by Firefox
+  Save As dialogs; native focus targeting remains a hardware limitation, not a claim of universal
+  multi-window reliability.
 
 ### Authority, confirmation, and live-capture evidence — `0f2e5a9` / `0233f34`
 
