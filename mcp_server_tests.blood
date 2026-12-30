@@ -277,6 +277,14 @@ test "desktop_act applies guarded actions and refuses blocked policy" {
         let post = act_desktop(ActArgs { type: .Some("move"), x: .Some(0.25), y: .Some(0.75), return_observation: .Some(true), command_id: .Some("cmd-1") }, cfg, mut st)?
         assert !mcp.Tool.Result.is_error(post)
         assert post.content.len() == 2
+        let replay = act_desktop(ActArgs { type: .Some("move"), x: .Some(0.25), y: .Some(0.75), return_observation: .Some(true), command_id: .Some("cmd-1") }, cfg, mut st)?
+        assert !mcp.Tool.Result.is_error(replay)
+        assert replay.content.len() == 2
+        if replay.content[0] is .Image { .. } {
+            // The cached image is returned without another capture/action.
+        } else {
+            assert false
+        }
     }
 }
 
@@ -297,6 +305,11 @@ test "desktop_act command ids replay and refusals are structured" {
                 assert ok
             } else { assert false }
         } else { assert false }
+        // Reusing the token for changed arguments of the SAME action is also
+        // a conflict; comparing only the action name would replay the wrong edit.
+        let changed = act_desktop(ActArgs { type: .Some("move"), x: .Some(0.9), y: .Some(0.9), command_id: .Some("cmd-replay") }, cfg, mut state)?
+        assert mcp.Tool.Result.is_error(changed)
+        assert changed.structured is .Some(_)
         // Reusing the token for another action is a structured refusal.
         let conflict = act_desktop(ActArgs { type: .Some("text"), text: .Some("must not run"), command_id: .Some("cmd-replay") }, cfg, mut state)?
         assert mcp.Tool.Result.is_error(conflict)
@@ -314,6 +327,20 @@ test "desktop_act command ids replay and refusals are structured" {
         let refused = act_desktop(ActArgs { type: .Some("click"), x: .Some(0.5), y: .Some(0.5), command_id: .Some("cmd-refused") }, blocked_cfg, mut state)?
         assert mcp.Tool.Result.is_error(refused)
         assert refused.structured is .Some(_)
+        let lookup = session_status_tool(StatusArgs { get_result: .Some("cmd-replay") }, mut state)?
+        assert !mcp.Tool.Result.is_error(lookup)
+        if lookup.content[0] is .Text { text: lookup_text } {
+            assert lookup_text.contains("cmd-replay")
+        } else {
+            assert false
+        }
+        let missing = session_status_tool(StatusArgs { get_result: .Some("missing") }, mut state)?
+        assert !mcp.Tool.Result.is_error(missing)
+        if missing.content[0] is .Text { text: missing_text } {
+            assert missing_text.contains("result_unavailable")
+        } else {
+            assert false
+        }
     }
 }
 
@@ -367,13 +394,39 @@ test "session_stop writes the control command and releases inputs" {
     }
 }
 
-test "session_resume writes the resume command" {
+test "session_stop refuses later desktop_act mutations until local resume" {
+    provide { blooddrive.desktop.Fake, std.sys.Clock.Fixed, std.sys.Env.Test, std.sys.MemFs() } {
+        std.sys.Env.Test.set("HOME", "/home/mcp-stop-gate")
+        let cfg = blooddrive.config.default_config()
+        let state = ServerState {}
+        let stopped = session_stop_tool_with_id(.None, mut state)?
+        assert !mcp.Tool.Result.is_error(stopped)
+        let click = act_desktop(ActArgs { type: .Some("click"), x: .Some(0.2), y: .Some(0.3) }, cfg, mut state)?
+        assert mcp.Tool.Result.is_error(click)
+        let typed = act_desktop(ActArgs { type: .Some("text"), text: .Some("must not type") }, cfg, mut state)?
+        assert mcp.Tool.Result.is_error(typed)
+        let drag = act_desktop(ActArgs { type: .Some("drag"), from: .Some(ActPoint { x: .Some(0.1), y: .Some(0.1) }), to: .Some(ActPoint { x: .Some(0.8), y: .Some(0.8) }) }, cfg, mut state)?
+        assert mcp.Tool.Result.is_error(drag)
+        let scrolled = act_desktop(ActArgs { type: .Some("scroll"), x: .Some(0.5), y: .Some(0.5), delta: .Some(3) }, cfg, mut state)?
+        assert mcp.Tool.Result.is_error(scrolled)
+        blooddrive.policy.write_control_command(.Some("/home/mcp-stop-gate/.local/share/blooddrive/run/control"), blooddrive.policy.ControlCommand.Resume)?
+        let resumed = act_desktop(ActArgs { type: .Some("move"), x: .Some(0.4), y: .Some(0.6) }, cfg, mut state)?
+        assert !mcp.Tool.Result.is_error(resumed)
+    }
+}
+
+test "session_resume is read-only and refuses a physical pause" {
     let env: std.sys.EnvMap = std.sys.EnvMap.from([("HOME", "/home/mcp")])?
     provide { std.sys.Env.Fixed(move env), std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/home/mcp/.local/share/blooddrive/run")?
+        std.sys.write_text("/home/mcp/.local/share/blooddrive/run/session.json", "{\"status\":\"paused\",\"started_ns\":1,\"turns\":2,\"summary\":\"paused\"}")?
         let result = session_resume_tool()?
-        assert !mcp.Tool.Result.is_error(result)
-        let cmd = std.sys.Fs.read_text("/home/mcp/.local/share/blooddrive/run/control")?
-        assert cmd == "resume"
+        assert mcp.Tool.Result.is_error(result)
+        assert !std.sys.Fs.exists("/home/mcp/.local/share/blooddrive/run/control")?
+        std.sys.write_text("/home/mcp/.local/share/blooddrive/run/session.json", "{\"status\":\"ready\",\"started_ns\":1,\"turns\":2,\"summary\":\"ready\"}")?
+        let ready = session_resume_tool()?
+        assert !mcp.Tool.Result.is_error(ready)
+        assert !std.sys.Fs.exists("/home/mcp/.local/share/blooddrive/run/control")?
     }
 }
 
@@ -382,7 +435,8 @@ test "session_status reads the live state file" {
     provide { std.sys.Env.Fixed(move env), std.sys.MemFs, std.sys.Clock.Fixed } {
         std.sys.Fs.make_dir_all("/home/mcp/.local/share/blooddrive/run")?
         std.sys.write_text("/home/mcp/.local/share/blooddrive/run/session.json", "{\"status\":\"running\",\"started_ns\":1,\"turns\":3,\"summary\":\"working\"}")?
-        let result = session_status_tool(StatusArgs {})?
+        let state = ServerState {}
+        let result = session_status_tool(StatusArgs {}, mut state)?
         assert !mcp.Tool.Result.is_error(result)
         if result.content[0] is .Text { text: t } {
             assert t.contains("running")

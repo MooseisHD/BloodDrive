@@ -118,6 +118,18 @@ test "place_outputs handles a negative origin (monitor left of primary)" {
     assert m0.bounds.width == 1920 && m1.bounds.width == 1920
 }
 
+test "monitor layout pairs logical and physical negative origins" {
+    let left = WaylandOutput { name: "left", logical: Rect { x: -1920, y: 0, width: 1920, height: 1080 }, native: (3840, 2160), integer_scale: 2 }
+    let right = WaylandOutput { name: "right", logical: Rect { x: 0, y: 0, width: 1920, height: 1080 }, native: (3840, 2160), integer_scale: 2 }
+    let layouts = pair_monitor_layouts([left, right])
+    assert layouts.len() == 2
+    let l = layouts.get_cloned(0) ?? WaylandMonitorLayout { info: test_mon(), logical: Rect { x: 0, y: 0, width: 0, height: 0 } }
+    let r = layouts.get_cloned(1) ?? WaylandMonitorLayout { info: test_mon(), logical: Rect { x: 0, y: 0, width: 0, height: 0 } }
+    assert l.logical.x == -1920 && l.info.bounds.x == -3840
+    assert l.info.bounds.width == 3840 && l.info.bounds.height == 2160
+    assert r.logical.x == 0 && r.info.bounds.x == 0
+}
+
 test "rect_overlaps detects intersection" {
     let a = Rect { x: 0, y: 0, width: 100, height: 100 }
     let b = Rect { x: 50, y: 50, width: 100, height: 100 }
@@ -300,6 +312,20 @@ test "parse_portal_stream_info reads the descriptor" {
     assert parse_portal_stream_info("width=100 height=50") is .None // no node
 }
 
+test "portal logical frames resample to physical monitor pixels" {
+    // 2x2 RGBA: red, green, blue, white.
+    let src = [255u8, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 255, 255]
+    let same = resample_frame_rgba(src.to_vec(), 2, 2, 2, 2)
+    assert same.len() == 16
+    assert same[0] == 255 && same[1] == 0 && same[2] == 0
+    let dst = resample_frame_rgba(src.to_vec(), 2, 2, 4, 2)
+    assert dst.len() == 4 * 4 * 2
+    assert dst[0] == 255 && dst[1] == 0 && dst[2] == 0
+    assert dst[8] == 0 && dst[9] == 255 && dst[10] == 0
+    assert dst[16] == 0 && dst[17] == 0 && dst[18] == 255
+    assert dst[28] == 255 && dst[29] == 255 && dst[30] == 255
+}
+
 test "portal_button_code maps the evdev codes" {
     assert portal_button_code(MouseButton.Left) == 0x110
     assert portal_button_code(MouseButton.Right) == 0x111
@@ -347,6 +373,20 @@ test "portal token store and load round-trip" {
         assert portal_token_store(path, "tok-def456")
         if portal_token_load(path) is .Some(t2) {
             assert t2 == "tok-def456"
+        } else {
+            assert false
+        }
+    }
+}
+
+test "portal token persistence preserves a 36-byte token" {
+    provide { std.sys.MemFs } {
+        let token = "abcdefghijklmnopqrstuvwxyz0123456789"
+        assert token.len() == 36
+        let path = "/cfg/blooddrive/portal_restore_token"
+        assert portal_token_store(path, token)
+        if portal_token_load(path) is .Some(t) {
+            assert t == token
         } else {
             assert false
         }

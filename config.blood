@@ -148,6 +148,15 @@ pub struct AppConfig {
     blocked_shells: Vec<str> = [],
     private_apps: Vec<str>,
     blocked_regions: Vec<BlockedRegion>,
+    /// DeskDive `[boundaries]` and `[privacy]` settings. These remain flat to
+    /// match the existing compatibility fields used by the CLI and engine.
+    only_apps: Vec<str> = [],
+    open_url_hosts: Vec<str> = [],
+    blocked_actions: Vec<str> = [],
+    protect_password_managers: bool = true,
+    excluded_apps: Vec<str> = [],
+    allow_desktop: bool = false,
+    allow_primary_taskbar: bool = false,
     pub source: ConfigSource = ConfigSource { text: .None, path: .None },
 }
 
@@ -196,6 +205,13 @@ pub fn default_config() -> AppConfig {
         blocked_shells: [],
         private_apps: [],
         blocked_regions: [],
+        only_apps: [],
+        open_url_hosts: [],
+        blocked_actions: [],
+        protect_password_managers: true,
+        excluded_apps: [],
+        allow_desktop: false,
+        allow_primary_taskbar: false,
     }
 }
 
@@ -294,6 +310,26 @@ priv fn opt_str_list(v: toml.Value, key: str, prefix: str) -> Option<Vec<str>> f
     fail ConfigError.InvalidValue { key: "${prefix}.${key}", detail: "expected an array of strings" }
 }
 
+priv fn opt_action_list(v: toml.Value, key: str, prefix: str) -> Option<Vec<str>> fails { ConfigError } {
+    let strings = opt_str_list(v, key, prefix)?
+    let values = match strings {
+        .Some(items) => items,
+        .None => return .None,
+    }
+    let out = Vec.new<str>()
+    for value in values {
+        let action = value.trim()
+        let valid = action == "move" || action == "click" || action == "drag" || action == "scroll"
+            || action == "key" || action == "text" || action == "hold" || action == "focus_window"
+            || action == "launch_app" || action == "open_url" || action == "still_export"
+        if !valid {
+            fail ConfigError.InvalidValue { key: "${prefix}.${key}", detail: "invalid policy action" }
+        }
+        out.push(action.clone())
+    }
+    .Some(out)
+}
+
 /// Decodes one `[providers.<name>]` table; `prefix` is the error key root.
 pub fn decode_provider(v: toml.Value, prefix: str) -> ProviderConfig fails { ConfigError } {
     ProviderConfig {
@@ -322,11 +358,91 @@ priv fn decode_role_route(v: toml.Value, key: str, prefix: str, fallback: RoleRo
     fail ConfigError.InvalidValue { key: "${prefix}.${key}", detail: "expected a string or a table with provider" }
 }
 
+priv fn decode_region_list(items: Vec<toml.Value>, prefix: str) -> Vec<BlockedRegion> fails { ConfigError } {
+    let regions = Vec.new<BlockedRegion>()
+    for item in items {
+        if !(item is .Table { .. }) {
+            fail ConfigError.InvalidValue { key: prefix.clone(), detail: "expected an array of tables" }
+        }
+        regions.push(BlockedRegion {
+            display: expect_str(item, "display", prefix)?,
+            x: match opt_i64(item, "x", prefix)? {
+                .Some(n) => {
+                    if n < -2147483648i64 || n > 2147483647i64 {
+                        fail ConfigError.InvalidValue { key: "${prefix}.x", detail: "coordinate is out of range" }
+                    }
+                    n.to_i32()
+                },
+                .None => 0,
+            },
+            y: match opt_i64(item, "y", prefix)? {
+                .Some(n) => {
+                    if n < -2147483648i64 || n > 2147483647i64 {
+                        fail ConfigError.InvalidValue { key: "${prefix}.y", detail: "coordinate is out of range" }
+                    }
+                    n.to_i32()
+                },
+                .None => 0,
+            },
+            width: opt_u32(item, "width", prefix)? ?? 0,
+            height: opt_u32(item, "height", prefix)? ?? 0,
+        })
+    }
+    regions
+}
+
+priv fn validate_app_id(id: str, key: str) fails { ConfigError } {
+    if id.len() == 0 || id.trim() != id || id.contains("*") || id.contains("?") || id.starts_with("^") || id.ends_with("$") {
+        fail ConfigError.InvalidValue { key: key.clone(), detail: "expected an exact application identifier" }
+    }
+    let i: u64 = 0
+    while i < id.len() {
+        let b = id.byte(i)
+        if b < 32 || b == 127 {
+            fail ConfigError.InvalidValue { key: key.clone(), detail: "application identifiers cannot contain control characters" }
+        }
+        i = i + 1
+    }
+    ()
+}
+
+priv fn validate_host(host: str, key: str) fails { ConfigError } {
+    if host.trim().is_empty() || host.contains("\0") {
+        fail ConfigError.InvalidValue { key: key.clone(), detail: "invalid URL host" }
+    }
+    ()
+}
+
+priv fn validate_action(action: str) fails { ConfigError } {
+    let valid = action == "move" || action == "click" || action == "drag" || action == "scroll"
+        || action == "key" || action == "text" || action == "hold" || action == "focus_window"
+        || action == "launch_app" || action == "open_url" || action == "still_export"
+    if !valid {
+        fail ConfigError.InvalidValue { key: "boundaries.blocked_actions", detail: "invalid policy action" }
+    }
+    ()
+}
+
 /// Validates values at the persistence boundary as well as while decoding.
 /// Unknown extension keys are intentionally left for their owning modules.
 priv fn validate_config(cfg: AppConfig) fails { ConfigError } {
     if cfg.version is .Some(v) && v != 0 && v != 1 && v != 2 {
         fail ConfigError.InvalidValue { key: "version", detail: "expected schema version 1 or 2" }
+    }
+    for id in cfg.only_apps.clone() {
+        validate_app_id(id, "boundaries.only_apps")?
+    }
+    for id in cfg.excluded_apps.clone() {
+        validate_app_id(id, "privacy.excluded_apps")?
+    }
+    for id in cfg.allowed_apps.clone() {
+        validate_app_id(id, "privacy.allowed_apps")?
+    }
+    for host in cfg.open_url_hosts.clone() {
+        validate_host(host, "boundaries.open_url_hosts")?
+    }
+    for action in cfg.blocked_actions.clone() {
+        validate_action(action)?
     }
     if cfg.routing.prompt_target != "local_brain" && cfg.routing.prompt_target != "agent_shell" {
         fail ConfigError.InvalidValue { key: "routing.prompt_target", detail: "expected local_brain or agent_shell" }
@@ -415,7 +531,7 @@ priv fn validate_config(cfg: AppConfig) fails { ConfigError } {
 }
 
 priv fn known_root_key(key: str) -> bool {
-    for known in ["version", "providers", "routing", "control", "ui", "blocked_apps", "allowed_apps", "allowed_urls", "blocked_urls", "allowed_shells", "blocked_shells", "private_apps", "blocked_regions", "logging", "aliases", "privacy", "voice_output", "shell", "shells", "recording", "http_headers"] {
+    for known in ["version", "providers", "routing", "control", "ui", "blocked_apps", "allowed_apps", "allowed_urls", "blocked_urls", "allowed_shells", "blocked_shells", "private_apps", "blocked_regions", "boundaries", "logging", "aliases", "privacy", "voice_output", "shell", "shells", "recording", "http_headers"] {
         if key == known { return true }
     }
     false
@@ -609,37 +725,31 @@ pub fn decode_config(doc: toml.Value) -> AppConfig fails { ConfigError } {
     }
     let br = optional_array(doc, "blocked_regions", "root")?
     if br is .Some(items) {
-        let regions = Vec.new<BlockedRegion>()
-        for item in items {
-            if item is .Table { .. } {
-                regions.push(BlockedRegion {
-                    display: expect_str(item, "display", "blocked_regions")?,
-                    x: match opt_i64(item, "x", "blocked_regions")? {
-                        .Some(n) => {
-                            if n < -2147483648i64 || n > 2147483647i64 {
-                                fail ConfigError.InvalidValue { key: "blocked_regions.x", detail: "coordinate is out of range" }
-                            }
-                            n.to_i32()
-                        },
-                        .None => 0,
-                    },
-                    y: match opt_i64(item, "y", "blocked_regions")? {
-                        .Some(n) => {
-                            if n < -2147483648i64 || n > 2147483647i64 {
-                                fail ConfigError.InvalidValue { key: "blocked_regions.y", detail: "coordinate is out of range" }
-                            }
-                            n.to_i32()
-                        },
-                        .None => 0,
-                    },
-                    width: opt_u32(item, "width", "blocked_regions")? ?? 0,
-                    height: opt_u32(item, "height", "blocked_regions")? ?? 0,
-                })
-            } else {
-                fail ConfigError.InvalidValue { key: "blocked_regions", detail: "expected an array of tables" }
-            }
-        }
-        cfg.blocked_regions = regions
+        cfg.blocked_regions = decode_region_list(items, "blocked_regions")?
+    }
+
+    // Structured DeskDive sections. Existing top-level keys remain readable as
+    // legacy aliases; a value in its structured section takes precedence.
+    let boundaries_table = optional_table(doc, "boundaries", "root")?
+    if boundaries_table is .Some(t) {
+        let legacy_private = opt_str_list(t, "private_apps", "boundaries")?
+        if legacy_private is .Some(apps) && doc.get("private_apps") is .None { cfg.private_apps = apps }
+        let legacy_blocked = opt_str_list(t, "blocked_apps", "boundaries")?
+        if legacy_blocked is .Some(apps) && doc.get("blocked_apps") is .None { cfg.blocked_apps = apps }
+        let legacy_regions = optional_array(t, "blocked_regions", "boundaries")?
+        if legacy_regions is .Some(items) && doc.get("blocked_regions") is .None { cfg.blocked_regions = decode_region_list(items, "boundaries.blocked_regions")? }
+        cfg.only_apps = opt_str_list(t, "only_apps", "boundaries")? ?? []
+        cfg.open_url_hosts = opt_str_list(t, "open_url_hosts", "boundaries")? ?? []
+        cfg.blocked_actions = opt_action_list(t, "blocked_actions", "boundaries")? ?? []
+        cfg.protect_password_managers = opt_bool(t, "protect_password_managers", "boundaries")? ?? true
+    }
+    let privacy_table = optional_table(doc, "privacy", "root")?
+    if privacy_table is .Some(t) {
+        cfg.excluded_apps = opt_str_list(t, "excluded_apps", "privacy")? ?? []
+        let privacy_allowed = opt_str_list(t, "allowed_apps", "privacy")?
+        if privacy_allowed is .Some(apps) { cfg.allowed_apps = apps }
+        cfg.allow_desktop = opt_bool(t, "allow_desktop", "privacy")? ?? false
+        cfg.allow_primary_taskbar = opt_bool(t, "allow_primary_taskbar", "privacy")? ?? false
     }
     cfg.source.unknown_keys = unknown_root_keys(doc)
     validate_config(cfg.clone())?
@@ -669,10 +779,17 @@ pub fn config_dir() -> Option<str> needs { std.sys.Env } {
     if home is .Some(h) { .Some("$h/.config") } else { .None }
 }
 
+/// The BloodDrive-specific profile directory. Settings, credentials and
+/// memory live here; the XDG root remains the parent for portal/token lookup.
+pub fn profile_config_dir() -> Option<str> needs { std.sys.Env } {
+    let .Some(root) = config_dir() else { return .None }
+    .Some("$root/blooddrive")
+}
+
 /// The default settings path (`~/.config/blooddrive/blooddrive.toml`).
 pub fn default_config_path() -> Option<str> needs { std.sys.Env } {
-    let dir = config_dir()
-    if dir is .Some(d) { .Some("$d/blooddrive/blooddrive.toml") } else { .None }
+    let .Some(dir) = profile_config_dir() else { return .None }
+    .Some("$dir/blooddrive.toml")
 }
 
 /// Loads the settings: an explicit path must exist; with no path the
@@ -687,13 +804,70 @@ pub fn load_config(path: Option<str>) -> AppConfig needs { std.sys.Env, std.sys.
     default_config()
 }
 
+priv fn source_document(cfg: AppConfig) -> Option<toml.Value> {
+    let text = cfg.source.text.clone()
+    let .Some(source) = text else { return .None }
+    try {
+        .Some(toml.parse_with(source, .V1_0)?)
+    } catch {
+        e => { let _ = dbg(e); .None },
+    }
+}
+
+priv fn source_has_key(cfg: AppConfig, key: str) -> bool {
+    let doc = source_document(cfg)
+    let .Some(doc) = doc else { return false }
+    doc.get(key) is .Some(_)
+}
+
+priv fn source_has_nested_key(cfg: AppConfig, table: str, key: str) -> bool {
+    let doc = source_document(cfg)
+    let .Some(doc) = doc else { return false }
+    let table_value = doc.get_table(table)
+    let .Some(table_value) = table_value else { return false }
+    table_value.get(key) is .Some(_)
+}
+
+priv fn encode_string_array(values: Vec<str>) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    out.push_byte('[')
+    for i in 0..values.len() {
+        if i > 0 { out.push_str(", ") }
+        out.push_str(toml.format_toml_string(values[i].clone()))
+    }
+    out.push_byte(']')
+    out.to_str() ?? "[]"
+}
+
+priv fn encode_region_array(values: Vec<BlockedRegion>) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    out.push_byte('[')
+    for i in 0..values.len() {
+        if i > 0 { out.push_str(", ") }
+        let r = values[i].clone()
+        out.push_str("{ display = ${toml.format_toml_string(r.display)}, x = ${r.x}, y = ${r.y}, width = ${r.width}, height = ${r.height} }")
+    }
+    out.push_byte(']')
+    out.to_str() ?? "[]"
+}
+
 /// Encodes an `AppConfig` back to TOML. Phase 1 regenerates the document
 /// (comments are not preserved; the Rust original edits in place with
 /// `toml_edit`). Only set values are written.
 pub fn encode_config(cfg: AppConfig) -> str {
+    let structured_boundaries = source_has_key(cfg, "boundaries")
+    let source_blocked_apps = source_has_key(cfg, "blocked_apps")
+    let source_private_apps = source_has_key(cfg, "private_apps")
+    let source_blocked_regions = source_has_key(cfg, "blocked_regions")
+    let nested_private_apps = source_has_nested_key(cfg, "boundaries", "private_apps")
+    let nested_blocked_apps = source_has_nested_key(cfg, "boundaries", "blocked_apps")
+    let nested_blocked_regions = source_has_nested_key(cfg, "boundaries", "blocked_regions")
+    let emit_boundary_private = structured_boundaries && (nested_private_apps || (!source_private_apps && cfg.private_apps.len() > 0))
+    let emit_boundary_blocked = structured_boundaries && (nested_blocked_apps || (!source_blocked_apps && cfg.blocked_apps.len() > 0))
+    let emit_boundary_regions = structured_boundaries && (nested_blocked_regions || (!source_blocked_regions && cfg.blocked_regions.len() > 0))
     let out = std.bytes.Bytes.new()
     out.push_str("version = 2\n")
-    if cfg.blocked_apps.len() > 0 {
+    if (!structured_boundaries || source_blocked_apps) && cfg.blocked_apps.len() > 0 {
         out.push_str("\nblocked_apps = [")
         for idx in 0..cfg.blocked_apps.len() {
             if idx > 0 { out.push_str(", ") }
@@ -701,7 +875,7 @@ pub fn encode_config(cfg: AppConfig) -> str {
         }
         out.push_str("]\n")
     }
-    if cfg.private_apps.len() > 0 {
+    if (!structured_boundaries || source_private_apps) && cfg.private_apps.len() > 0 {
         out.push_str("\nprivate_apps = [")
         for idx in 0..cfg.private_apps.len() {
             if idx > 0 { out.push_str(", ") }
@@ -709,13 +883,35 @@ pub fn encode_config(cfg: AppConfig) -> str {
         }
         out.push_str("]\n")
     }
-    if cfg.blocked_regions.len() > 0 {
+    if (!structured_boundaries || source_blocked_regions) && cfg.blocked_regions.len() > 0 {
         for r in cfg.blocked_regions {
             out.push_str("\n[[blocked_regions]]\n")
             out.push_str("display = ${toml.format_toml_string(r.display)}\n")
             out.push_str("x = ${r.x}\ny = ${r.y}\nwidth = ${r.width}\nheight = ${r.height}\n")
         }
     }
+    // Emit known keys in their structured locations. The source-aware guards
+    // above keep legacy top-level arrays from being duplicated when a file
+    // already uses `[boundaries]`.
+    out.push_str("\n[boundaries]\n")
+    if emit_boundary_private {
+        out.push_str("private_apps = ${encode_string_array(cfg.private_apps)}\n")
+    }
+    if emit_boundary_blocked {
+        out.push_str("blocked_apps = ${encode_string_array(cfg.blocked_apps)}\n")
+    }
+    if emit_boundary_regions {
+        out.push_str("blocked_regions = ${encode_region_array(cfg.blocked_regions)}\n")
+    }
+    out.push_str("only_apps = ${encode_string_array(cfg.only_apps)}\n")
+    out.push_str("open_url_hosts = ${encode_string_array(cfg.open_url_hosts)}\n")
+    out.push_str("blocked_actions = ${encode_string_array(cfg.blocked_actions)}\n")
+    out.push_str("protect_password_managers = ${cfg.protect_password_managers}\n")
+    out.push_str("\n[privacy]\n")
+    out.push_str("excluded_apps = ${encode_string_array(cfg.excluded_apps)}\n")
+    out.push_str("allowed_apps = ${encode_string_array(cfg.allowed_apps)}\n")
+    out.push_str("allow_desktop = ${cfg.allow_desktop}\n")
+    out.push_str("allow_primary_taskbar = ${cfg.allow_primary_taskbar}\n")
     if cfg.providers.len() > 0 {
         out.push_str("\n[providers]\n")
         for (name, p) in cfg.providers {
@@ -922,6 +1118,10 @@ priv fn sync_known_table(
         if before is .None && after is .Some(_) && toml_options_equal(after, default_value) {
             continue
         }
+        // An omitted key and an explicit empty list are equivalent for the
+        // extension tables as well as the original schema. Do not add a bunch
+        // of empty known keys merely because an unrelated setting was edited.
+        if before is .None && empty_array_value(after) { continue }
         if after is .None && default_value is .None && empty_array_value(before) { continue }
         let path: str = if prefix.len() == 0 { key.clone() } else { "${prefix}.${key}" }
         if after is .Some(v) {
@@ -1142,6 +1342,24 @@ priv fn merge_document(
         doc_table(default_doc, "ui"),
         "ui",
         ["locale", "hud_anchor", "hud_style", "skin", "hud_scale", "share_annotations", "hud_monitor"],
+    )?
+    let out = sync_known_table(
+        out,
+        current_doc,
+        doc_table(base_doc, "boundaries"),
+        doc_table(desired_doc, "boundaries"),
+        doc_table(default_doc, "boundaries"),
+        "boundaries",
+        ["private_apps", "blocked_apps", "blocked_regions", "only_apps", "open_url_hosts", "blocked_actions", "protect_password_managers"],
+    )?
+    let out = sync_known_table(
+        out,
+        current_doc,
+        doc_table(base_doc, "privacy"),
+        doc_table(desired_doc, "privacy"),
+        doc_table(default_doc, "privacy"),
+        "privacy",
+        ["excluded_apps", "allowed_apps", "allow_desktop", "allow_primary_taskbar"],
     )?
     merge_regions(out, current_cfg, base_cfg, desired_cfg, desired_doc)?
 }

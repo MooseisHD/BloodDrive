@@ -188,6 +188,30 @@ pub fn parse_portal_stream_info(text: str) -> Option<PortalStreamInfo> {
     }
 }
 
+/// Nearest-neighbour resample of one RGBA8 frame.  Portal streams use logical
+/// pixels while MonitorInfo and Frame bounds use physical pixels.
+pub fn resample_frame_rgba(src: Vec<u8>, src_w: u32, src_h: u32, dst_w: u32, dst_h: u32) -> Vec<u8> {
+    if src_w == 0 || src_h == 0 || dst_w == 0 || dst_h == 0 { return Vec.new<u8>() }
+    let out = Vec.filled<u8>(dst_w.to_u64() * 4 * dst_h.to_u64(), 0)
+    for y in 0..dst_h.to_u64() {
+        let sy = y * src_h.to_u64() / dst_h.to_u64()
+        if sy >= src_h.to_u64() { continue }
+        for x in 0..dst_w.to_u64() {
+            let sx = x * src_w.to_u64() / dst_w.to_u64()
+            if sx >= src_w.to_u64() { continue }
+            let src_i = (sy * src_w.to_u64() + sx) * 4
+            let dst_i = (y * dst_w.to_u64() + x) * 4
+            if src_i + 3 < src.len() && dst_i + 3 < out.len() {
+                out[dst_i] = src[src_i]
+                out[dst_i + 1] = src[src_i + 1]
+                out[dst_i + 2] = src[src_i + 2]
+                out[dst_i + 3] = src[src_i + 3]
+            }
+        }
+    }
+    out
+}
+
 // --- Output facts and placement (ported from upstream place_monitors) ---
 
 /// One Wayland output as the shim reports it (protocol-level facts; the
@@ -198,6 +222,15 @@ pub struct WaylandOutput {
     logical: Rect,
     native: (u32, u32),
     integer_scale: u32,
+}
+
+/// Keeps the logical output rectangle beside the physical MonitorInfo.  The
+/// portal and the native capture protocols use different pixel coordinate
+/// systems, especially with fractional scaling.
+@derive(std.Eq, std.Show)
+pub struct WaylandMonitorLayout {
+    info: MonitorInfo,
+    logical: Rect,
 }
 
 /// The effective scale factor: native width / logical width (fractional
@@ -1061,6 +1094,10 @@ priv fn portal_error_text() -> str needs { PortalSys, std.mem.Arena } {
     if en > 0 { std.text.from_utf8(ebuf.slice(0, en.to_u64())) ?? "portal error" } else { "portal error" }
 }
 
+priv fn portal_close_quiet() needs { PortalSys } {
+    let _ = PortalSys.blooddrive_portal_remote_close()
+}
+
 /// The evdev button codes for the portal pointer-button events (upstream
 /// portal.rs's mapping). Pure.
 pub fn portal_button_code(button: MouseButton) -> i64 {
@@ -1084,8 +1121,25 @@ priv fn tool_on_path(program: str) -> bool needs { std.sys.Env, std.sys.Fs } {
     false
 }
 
-/// Enumerates + places Wayland outputs (shared by monitors() and capture).
-priv fn shm_monitors() -> Vec<MonitorInfo> needs { WaylandSys } fails { DesktopError } {
+/// Pairs physical and logical rectangles using the same ordering as
+/// place_outputs.  Keeping this pure makes negative-origin and scaled-layout
+/// regressions testable without a compositor.
+priv fn pair_monitor_layouts(facts: Vec<WaylandOutput>) -> Vec<WaylandMonitorLayout> {
+    let sorted = sort_facts(facts)
+    let placed = place_outputs(facts)
+    let out = Vec.new<WaylandMonitorLayout>()
+    for i in 0..placed.len() {
+        let .Some(info) = placed.get_cloned(i) else { continue }
+        let .Some(output) = sorted.get_view(i) else { continue }
+        out.push(WaylandMonitorLayout { info: info, logical: output.logical })
+    }
+    out
+}
+
+/// Enumerates Wayland outputs and retains both coordinate systems.  The
+/// sorting is identical to place_outputs, so each physical MonitorInfo has the
+/// corresponding logical Rect at the same index.
+priv fn shm_monitor_layout() -> Vec<WaylandMonitorLayout> needs { WaylandSys } fails { DesktopError } {
     let buf = Vec.filled<u8>(4096, 0)
     let n = WaylandSys.blooddrive_wl_outputs(mut buf)
     if n <= 0 {
@@ -1096,7 +1150,22 @@ priv fn shm_monitors() -> Vec<MonitorInfo> needs { WaylandSys } fails { DesktopE
     if facts.len() == 0 {
         fail DesktopError.Unavailable { detail: "no Wayland outputs parsed from the shim" }
     }
-    place_outputs(facts)
+    let out = pair_monitor_layouts(facts)
+    if out.len() == 0 {
+        fail DesktopError.Unavailable { detail: "no Wayland monitor layout parsed from the shim" }
+    }
+    out
+}
+
+/// Enumerates + places Wayland outputs (shared by monitors() and capture).
+priv fn shm_monitors() -> Vec<MonitorInfo> needs { WaylandSys } fails { DesktopError } {
+    let layouts = shm_monitor_layout()?
+    let mons = Vec.new<MonitorInfo>()
+    for i in 0..layouts.len() {
+        let .Some(layout) = layouts.get_cloned(i) else { continue }
+        mons.push(layout.info)
+    }
+    mons
 }
 
 /// Shm capture path: one zwlr_screencopy frame per hit monitor, composed
@@ -1197,15 +1266,67 @@ priv fn capture_portal(bounds: Rect) -> Frame needs { PortalSys, WaylandSys, std
         let text = std.text.from_utf8(desc.slice(0, n.to_u64())) ?? ""
         match parse_portal_stream_info(text) {
             .Some(info) => {
-                let pixels = Vec.filled<u8>(bounds.width.to_u64() * 4 * bounds.height.to_u64(), 0)
-                let m = PortalSys.blooddrive_portal_capture_region(mut pixels, bounds.width.to_i64(), bounds.height.to_i64(), bounds.x.to_i64(), bounds.y.to_i64())
-                if m > 0 {
+                let layouts: Vec<WaylandMonitorLayout> = shm_monitor_layout() catch {
+                    blooddrive.desktop.DesktopError.Unavailable { .. } => Vec.new<WaylandMonitorLayout>(),
+                    _ => ?,
+                }
+                if layouts.len() > 0 {
+                    // Capture one logical monitor rectangle at a time, then
+                    // resample it to the physical monitor and clip into the
+                    // requested physical region.  This preserves negative
+                    // origins and mixed per-monitor scale factors.
+                    let pixels = Vec.filled<u8>(bounds.width.to_u64() * 4 * bounds.height.to_u64(), 0)
+                    let captured_monitors: u64 = 0
+                    for i in 0..layouts.len() {
+                        let .Some(layout) = layouts.get_cloned(i) else { continue }
+                        let m = layout.info.clone()
+                        let logical_bounds = layout.logical
+                        let mid = m.id.clone()
+                        if !rect_overlaps(m.bounds, bounds) { continue }
+                        let logical = Vec.filled<u8>(logical_bounds.width.to_u64() * 4 * logical_bounds.height.to_u64(), 0)
+                        let got = PortalSys.blooddrive_portal_capture_region(mut logical, logical_bounds.width.to_i64(), logical_bounds.height.to_i64(), logical_bounds.x.to_i64(), logical_bounds.y.to_i64())
+                        if got == 0 { continue }
+                        if got < 0 {
+                            let detail = portal_error_text()
+                            portal_close_quiet()
+                            fail DesktopError.Backend { detail: "ScreenCast portal capture failed for monitor '$mid': $detail" }
+                        }
+                        let physical = resample_frame_rgba(logical, logical_bounds.width, logical_bounds.height, m.bounds.width, m.bounds.height)
+                        copy_region(mut pixels, bounds.width, physical, m.bounds.width, m.bounds.x - bounds.x, m.bounds.y - bounds.y)
+                        captured_monitors += 1
+                    }
+                    if captured_monitors == 0 {
+                        portal_close_quiet()
+                        fail DesktopError.Backend { detail: "capture bounds are outside every shared portal monitor" }
+                    }
                     return Frame { bounds, pixels }
                 }
-                let detail = portal_error_text()
-                fail DesktopError.Backend { detail: "ScreenCast portal capture failed: $detail" }
+                // If native output enumeration is unavailable, retain the
+                // older full-canvas path rather than returning a black frame.
+                let cw = if info.canvas_w > 0 { info.canvas_w } else { info.width }
+                let ch = if info.canvas_h > 0 { info.canvas_h } else { info.height }
+                if cw > 0 && ch > 0 {
+                    let logical = Vec.filled<u8>(cw.to_u64() * 4 * ch.to_u64(), 0)
+                    let got = PortalSys.blooddrive_portal_capture(mut logical, cw.to_i64(), ch.to_i64())
+                    if got > 0 {
+                        let fitted = if cw == bounds.width && ch == bounds.height {
+                            logical
+                        } else {
+                            resample_frame_rgba(logical, cw, ch, bounds.width, bounds.height)
+                        }
+                        return Frame { bounds, pixels: fitted }
+                    }
+                    let detail = portal_error_text()
+                    portal_close_quiet()
+                    fail DesktopError.Backend { detail: "ScreenCast portal capture failed: $detail" }
+                }
+                portal_close_quiet()
             },
-            .None => (), // malformed descriptor: try the native framebuffer path
+            .None => {
+                // Do not leave a partially authorized GNOME session alive when
+                // falling back to the native framebuffer.
+                portal_close_quiet()
+            },
         }
     }
     let portal_detail = portal_error_text()

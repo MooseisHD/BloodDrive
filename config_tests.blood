@@ -294,6 +294,8 @@ test "explicit path and XDG then HOME precedence are stable" {
         std.sys.Env.Test.set("XDG_CONFIG_HOME", "/xdg")
         std.sys.Env.Test.set("HOME", "/home")
 
+        assert config_dir() == .Some("/xdg")
+        assert profile_config_dir() == .Some("/xdg/blooddrive")
         assert default_config_path() == .Some("/xdg/blooddrive/blooddrive.toml")
         let xdg: AppConfig = load_config(.None)?
         assert xdg.ui.locale == .Some("xdg")
@@ -301,12 +303,26 @@ test "explicit path and XDG then HOME precedence are stable" {
         assert explicit.ui.locale == .Some("explicit")
 
         std.sys.Env.Test.set("XDG_CONFIG_HOME", "")
+        assert profile_config_dir() == .Some("/home/.config/blooddrive")
         assert default_config_path() == .Some("/home/.config/blooddrive/blooddrive.toml")
         // Use the actual HOME fallback location for the final precedence check.
         std.sys.Fs.make_dir_all("/home/.config/blooddrive")?
         std.sys.write_text("/home/.config/blooddrive/blooddrive.toml", "[ui]\nlocale = 'home-fallback'\n")?
         let home: AppConfig = load_config(.None)?
         assert home.ui.locale == .Some("home-fallback")
+    }
+}
+
+test "profile directory owns memory and credentials" {
+    provide { std.sys.MemFs(), std.sys.Env.Test } {
+        std.sys.Env.Test.set("XDG_CONFIG_HOME", "/xdg")
+        let dir = profile_config_dir() ?? "."
+        save_memory(dir, ["dark mode"])?
+        assert load_memory("/xdg/blooddrive")? == ["dark mode"]
+        set_credential(dir, "work", "secret")?
+        assert load_credentials("/xdg/blooddrive")? == [("work", "secret")]
+        assert !std.sys.Fs.exists("/xdg/memory.md")?
+        assert !std.sys.Fs.exists("/xdg/credentials")?
     }
 }
 
@@ -344,4 +360,116 @@ test "atomic config, lock and backup files are private on a temp filesystem" {
         }
         std.sys.Fs.remove_tree(root)?
     }
+}
+
+test "boundary and privacy sections decode and preserve extension source" {
+    provide { std.sys.MemFs() } {
+        let path: str = "/sections/blooddrive.toml"
+        let source: str = """
+# keep section comments
+[boundaries]
+only_apps = ['editor']
+open_url_hosts = ['Docs.Example']
+blocked_actions = ['open_url', 'click']
+protect_password_managers = false
+future_boundary = 'keep-boundary'
+
+[privacy]
+excluded_apps = ['1password']
+allowed_apps = ['editor']
+allow_desktop = true
+allow_primary_taskbar = true
+future_privacy = 'keep-privacy'
+
+[ui]
+share_annotations = true
+"""
+        std.sys.Fs.make_dir_all("/sections")?
+        std.sys.write_text(path, source)?
+        let cfg: AppConfig = load_config_file(path)?
+        assert cfg.only_apps == ["editor"]
+        assert cfg.open_url_hosts == ["Docs.Example"]
+        assert cfg.blocked_actions == ["open_url", "click"]
+        assert !cfg.protect_password_managers
+        assert cfg.excluded_apps == ["1password"]
+        assert cfg.allowed_apps == ["editor"]
+        assert cfg.allow_desktop && cfg.allow_primary_taskbar
+
+        cfg.only_apps = ["terminal"]
+        cfg.excluded_apps = ["keepass"]
+        save_config(path, cfg)?
+        let expected: str = toml.set_value(source, "boundaries.only_apps", "[\"terminal\"]")?
+        let expected: str = toml.set_value(expected, "privacy.excluded_apps", "[\"keepass\"]")?
+        let after: str = std.sys.Fs.read_text(path)?
+        assert after == expected
+        assert after.contains("future_boundary = 'keep-boundary'")
+        assert after.contains("future_privacy = 'keep-privacy'")
+        assert after.contains("# keep section comments")
+        let reloaded: AppConfig = load_config_file(path)?
+        assert reloaded.only_apps == ["terminal"]
+        assert reloaded.excluded_apps == ["keepass"]
+        assert reloaded.blocked_actions == ["open_url", "click"]
+    }
+}
+
+test "boundary defaults and action validation are fail closed" {
+    let empty = decode_config(toml.parse("")?)?
+    assert empty.protect_password_managers
+    assert empty.only_apps.len() == 0
+    assert empty.excluded_apps.len() == 0
+    let invalid = try {
+        let _ = decode_config(toml.parse("[boundaries]\nblocked_actions = ['read_only']\n")?)?
+        false
+    } catch {
+        ConfigError.InvalidValue { key: "boundaries.blocked_actions" } => true,
+        e => { let _ = dbg(e); false },
+    }
+    assert invalid
+}
+
+test "structured boundaries enforce app, URL and action rules" {
+    let cfg = default_config()
+    cfg.only_apps = ["editor"]
+    cfg.open_url_hosts = ["Docs.Example"]
+    let rules = blooddrive.policy.policy_rules_from_config(cfg)
+    let editor = blooddrive.desktop.WindowInfo { id: "e", title: "Editor", app: .Some("editor"), bounds: .None }
+    let other = blooddrive.desktop.WindowInfo { id: "o", title: "Other", app: .Some("other"), bounds: .None }
+    assert blooddrive.policy.check_app_rules(rules, .Some(editor)) is .Allow
+    assert blooddrive.policy.check_app_rules(rules, .Some(other)) is .Refuse { refusal: blooddrive.policy.PolicyRefusal { code: blooddrive.policy.RefusalCode.AppNotAllowed, .. } }
+    assert blooddrive.policy.check_app_rules(rules, .None) is .Refuse { refusal: blooddrive.policy.PolicyRefusal { code: blooddrive.policy.RefusalCode.UnknownApp, .. } }
+    let untitled_identity = blooddrive.desktop.WindowInfo { id: "title-only", title: "editor", app: .None, bounds: .None }
+    assert blooddrive.policy.check_app_rules(rules, .Some(untitled_identity)) is .Refuse { refusal: blooddrive.policy.PolicyRefusal { code: blooddrive.policy.RefusalCode.UnknownApp, .. } }
+    assert blooddrive.policy.check_url(rules, "https://docs.example@Docs.Example:8443/a") is .Allow
+    assert blooddrive.policy.check_url(rules, "https://docs.example@other.example/a") is .Refuse { refusal: blooddrive.policy.PolicyRefusal { code: blooddrive.policy.RefusalCode.UrlHostNotAllowed, .. } }
+    let blocked = blooddrive.policy.PolicyRules { blocked_actions: ["open_url"], ..rules }
+    assert blooddrive.policy.check_url(blocked, "https://docs.example/a") is .Refuse { refusal: blooddrive.policy.PolicyRefusal { code: blooddrive.policy.RefusalCode.ActionNotAllowed, .. } }
+    let click = blooddrive.policy.PolicyRules { blocked_actions: ["click"], ..blooddrive.policy.default_policy_rules() }
+    assert blooddrive.policy.check_action(click, blooddrive.policy.ActionClass.Click, .None) is .Refuse { refusal: blooddrive.policy.PolicyRefusal { code: blooddrive.policy.RefusalCode.ActionNotAllowed, .. } }
+}
+
+test "password manager protection and unknown capture identities fail closed" {
+    let cfg = default_config()
+    let manager = blooddrive.desktop.WindowInfo { id: "pm", title: "Vault", app: .Some("Bitwarden.exe"), bounds: .None }
+    assert blooddrive.policy.is_password_manager("org.keepassxc.KeePassXC")
+    assert !blooddrive.policy.is_password_manager("NotKeePassXC")
+    assert blooddrive.policy.is_private_app(cfg, .Some(manager.clone()))
+    assert blooddrive.policy.check_app(cfg, .Some(manager)) is .Refuse
+    let disabled = cfg.clone()
+    disabled.protect_password_managers = false
+    assert !blooddrive.policy.is_private_app(disabled, .Some(blooddrive.desktop.WindowInfo { id: "pm2", title: "Vault", app: .Some("Bitwarden.exe"), bounds: .None }))
+    let titled = blooddrive.desktop.WindowInfo { id: "title", title: "Bitwarden", app: .None, bounds: .None }
+    assert !blooddrive.policy.is_private_app(cfg, .Some(titled))
+
+    let excluded = default_config()
+    excluded.excluded_apps = ["private"]
+    let bounds = blooddrive.desktop.Rect { x: 0, y: 0, width: 2, height: 1 }
+    let frame = blooddrive.desktop.Frame { bounds: bounds, pixels: Vec.filled<u8>(8, 0x80) }
+    let masked = blooddrive.policy.apply_capture_policy(excluded, frame, bounds, .None, .None)
+    for b in masked.pixels { assert b == 0 }
+
+    let allowed = default_config()
+    allowed.only_apps = ["editor"]
+    let frame2 = blooddrive.desktop.Frame { bounds: bounds, pixels: Vec.filled<u8>(8, 0x80) }
+    let masked2 = blooddrive.policy.apply_capture_policy(allowed, frame2, bounds, .None, .None)
+    for b in masked2.pixels { assert b == 0 }
 }

@@ -126,6 +126,18 @@ static void portal_set_error(const char *fmt, ...) {
     snprintf(bd_portal_error, sizeof(bd_portal_error), "%s", buf);
 }
 
+// Drop the local grant without attempting D-Bus.  This is also required when
+// the session bus has disappeared: the next authorization must not inherit a
+// stale stream list or authorized PipeWire descriptor.
+static void portal_clear_session(void) {
+    bd_session[0] = '\0';
+    bd_stream_count = 0;
+    if (bd_pw_fd >= 0) {
+        close(bd_pw_fd);
+        bd_pw_fd = -1;
+    }
+}
+
 // Retire a denied, closed or restarted session. The restore token survives so
 // the next handshake can reuse the user's permission without another dialog.
 static void portal_retire_session(void) {
@@ -144,25 +156,26 @@ static void portal_retire_session(void) {
             dbus_message_unref(msg);
         }
     }
-    bd_session[0] = '\0';
-    bd_stream_count = 0;
-    if (bd_pw_fd >= 0) {
-        close(bd_pw_fd);
-        bd_pw_fd = -1;
-    }
+    portal_clear_session();
 }
 
 int64_t blooddrive_portal_error(char *dst, int64_t cap) {
-    if (cap <= 0) return 0;
+    if (dst == NULL || cap <= 0) return 0;
     snprintf(dst, (size_t)cap, "%s", bd_portal_error);
     return (int64_t)strlen(dst);
 }
 
 static DBusConnection *portal_open(void) {
     // A persistent private session-bus connection: portal sessions are tied
-    // to the connection that created them, so the shim keeps one connection
-    // for the process lifetime.
-    if (bd_conn != NULL) return bd_conn;
+    // to the connection that created them.  A disconnected connection and its
+    // grant are both discarded before a reconnect.
+    if (bd_conn != NULL) {
+        if (dbus_connection_get_is_connected(bd_conn)) return bd_conn;
+        dbus_connection_close(bd_conn);
+        dbus_connection_unref(bd_conn);
+        bd_conn = NULL;
+        portal_clear_session();
+    }
     DBusError err;
     dbus_error_init(&err);
     DBusConnection *conn = dbus_bus_get_private(DBUS_BUS_SESSION, &err);
@@ -181,7 +194,7 @@ static DBusConnection *portal_open(void) {
     // ordered before any later method call on this connection).
     DBusError merr;
     dbus_error_init(&merr);
-    dbus_bus_add_match(conn, "type='signal',interface='org.freedesktop.portal.Request'", &merr);
+    dbus_bus_add_match(conn, "type='signal',sender='org.freedesktop.portal.Desktop',interface='org.freedesktop.portal.Request',member='Response'", &merr);
     if (dbus_error_is_set(&merr)) {
         portal_set_error("AddMatch failed (%s)", merr.message ? merr.message : "unknown");
         dbus_error_free(&merr);
@@ -192,10 +205,14 @@ static DBusConnection *portal_open(void) {
 // --- D-Bus helpers ---------------------------------------------------------
 
 typedef struct {
-    const char *path;   /* the request object path to wait for (NULL = any) */
+    const char *path;
+    const char *handle_token;
+    char sender[256];
+    char response_path[256];
+    char response_sender[256];
     int done;
     int code;
-    DBusMessage *reply; /* the matched Response signal (caller unrefs) */
+    DBusMessage *reply;
 } PortalWait;
 
 static DBusHandlerResult portal_filter(DBusConnection *conn, DBusMessage *msg, void *user) {
@@ -207,34 +224,51 @@ static DBusHandlerResult portal_filter(DBusConnection *conn, DBusMessage *msg, v
     const char *iface = dbus_message_get_interface(msg);
     const char *member = dbus_message_get_member(msg);
     const char *path = dbus_message_get_path(msg);
+    const char *sender = dbus_message_get_sender(msg);
     if (!iface || !member || !path) return DBUS_HANDLER_RESULT_NOT_YET_HANDLED;
     if (strcmp(iface, BD_PORTAL_REQUEST) != 0 || strcmp(member, "Response") != 0) {
         return DBUS_HANDLER_RESULT_NOT_YET_HANDLED;
     }
-    if (w->path != NULL && strcmp(path, w->path) != 0) return DBUS_HANDLER_RESULT_NOT_YET_HANDLED;
-    DBusMessageIter iter;
-    if (!dbus_message_iter_init(msg, &iter)) return DBUS_HANDLER_RESULT_NOT_YET_HANDLED;
-    uint32_t code = 2;
-    if (dbus_message_iter_get_arg_type(&iter) == DBUS_TYPE_UINT32) {
-        dbus_message_iter_get_basic(&iter, &code);
+    if (w->path != NULL) {
+        if (strcmp(path, w->path) != 0) return DBUS_HANDLER_RESULT_NOT_YET_HANDLED;
+    } else if (w->handle_token != NULL) {
+        // A portal may emit Response before returning the method reply.  The
+        // unique handle token suffix rejects unrelated or stale responses.
+        size_t path_len = strlen(path);
+        size_t token_len = strlen(w->handle_token);
+        if (path_len <= token_len || path[path_len - token_len - 1] != '/' ||
+            strcmp(path + path_len - token_len, w->handle_token) != 0) {
+            return DBUS_HANDLER_RESULT_NOT_YET_HANDLED;
+        }
     }
+    if (w->sender[0] != '\0' &&
+        (sender == NULL || strcmp(sender, w->sender) != 0)) {
+        return DBUS_HANDLER_RESULT_NOT_YET_HANDLED;
+    }
+    DBusMessageIter iter;
+    if (!dbus_message_iter_init(msg, &iter) ||
+        dbus_message_iter_get_arg_type(&iter) != DBUS_TYPE_UINT32) {
+        return DBUS_HANDLER_RESULT_NOT_YET_HANDLED;
+    }
+    uint32_t code = 2;
+    dbus_message_iter_get_basic(&iter, &code);
     w->code = (int)code;
+    snprintf(w->response_path, sizeof(w->response_path), "%s", path);
+    snprintf(w->response_sender, sizeof(w->response_sender), "%s", sender ? sender : "");
+    if (w->reply != NULL) dbus_message_unref(w->reply);
     w->reply = dbus_message_ref(msg);
     w->done = 1;
     return DBUS_HANDLER_RESULT_HANDLED;
 }
 
-// Sends one method call and waits for its portal Response signal. The
-// filter is installed BEFORE the call so even a synchronous portal response
-// is queued (upstream's ordering). Returns 0 on accept; *out_msg receives
-// the Response signal (caller unrefs; may be .NULL when the results are not
-// needed).
-static int portal_request(DBusConnection *conn, DBusMessage *msg, DBusMessage **out_msg) {
+// Sends one method call and waits for its matching portal Response signal.
+static int portal_request(DBusConnection *conn, DBusMessage *msg, const char *handle_token,
+                          DBusMessage **out_msg) {
     PortalWait w;
-    w.path = NULL; // any request path until the reply names ours
-    w.done = 0;
+    memset(&w, 0, sizeof(w));
     w.code = -1;
-    w.reply = NULL;
+    w.handle_token = handle_token;
+    if (out_msg != NULL) *out_msg = NULL;
     if (!dbus_connection_add_filter(conn, portal_filter, &w, NULL)) {
         portal_set_error("dbus: cannot install the response filter");
         return -1;
@@ -244,39 +278,61 @@ static int portal_request(DBusConnection *conn, DBusMessage *msg, DBusMessage **
     DBusMessage *reply = dbus_connection_send_with_reply_and_block(conn, msg, BD_PORTAL_CALL_MS, &err);
     if (reply == NULL) {
         dbus_connection_remove_filter(conn, portal_filter, &w);
+        if (w.reply != NULL) dbus_message_unref(w.reply);
         portal_set_error("portal method failed (%s)", err.message ? err.message : "unknown");
         dbus_error_free(&err);
         return -1;
     }
-    // The reply body carries the Request object path.
     char request_path[256];
     DBusMessageIter iter;
     if (!dbus_message_iter_init(reply, &iter) || dbus_message_iter_get_arg_type(&iter) != DBUS_TYPE_OBJECT_PATH) {
         dbus_message_unref(reply);
         dbus_connection_remove_filter(conn, portal_filter, &w);
+        if (w.reply != NULL) dbus_message_unref(w.reply);
         portal_set_error("portal reply is not a request object path");
         return -1;
     }
     const char *path = NULL;
     dbus_message_iter_get_basic(&iter, &path);
     snprintf(request_path, sizeof(request_path), "%s", path ? path : "");
-    dbus_message_unref(reply);
-    // Narrow the wait to this request's path (its signal may already be buffered).
+    const char *sender = dbus_message_get_sender(reply);
+    if (sender != NULL) snprintf(w.sender, sizeof(w.sender), "%s", sender);
     w.path = request_path;
+    // Validate an early response against the actual reply path and sender.
+    if (w.done &&
+        (strcmp(w.response_path, request_path) != 0 ||
+         (w.sender[0] != '\0' && strcmp(w.response_sender, w.sender) != 0))) {
+        dbus_message_unref(w.reply);
+        w.reply = NULL;
+        w.done = 0;
+        w.response_path[0] = '\0';
+        w.response_sender[0] = '\0';
+    }
+    dbus_message_unref(reply);
     time_t deadline = time(NULL) + (BD_PORTAL_CALL_MS / 1000);
     while (!w.done) {
         if (time(NULL) > deadline) {
             dbus_connection_remove_filter(conn, portal_filter, &w);
+            if (w.reply != NULL) dbus_message_unref(w.reply);
             portal_set_error("portal response timed out (consent not given?)");
             return -1;
         }
-        dbus_connection_read_write_dispatch(conn, 200);
+        if (!dbus_connection_read_write_dispatch(conn, 200)) {
+            dbus_connection_remove_filter(conn, portal_filter, &w);
+            if (w.reply != NULL) dbus_message_unref(w.reply);
+            portal_set_error("portal disconnected while waiting for a response");
+            return -1;
+        }
     }
     dbus_connection_remove_filter(conn, portal_filter, &w);
     DBusMessage *resp = w.reply;
     int code = w.code;
+    if (resp == NULL) {
+        portal_set_error("portal returned no response");
+        return -1;
+    }
     if (code != 0) {
-        if (resp != NULL) dbus_message_unref(resp);
+        dbus_message_unref(resp);
         if (code == 1) {
             portal_set_error("portal request cancelled by the user");
             return 1;
@@ -284,7 +340,8 @@ static int portal_request(DBusConnection *conn, DBusMessage *msg, DBusMessage **
         portal_set_error("portal %s denied (response %d)", dbus_message_get_member(msg), code);
         return -1;
     }
-    *out_msg = resp;
+    if (out_msg != NULL) *out_msg = resp;
+    else dbus_message_unref(resp);
     return 0;
 }
 
@@ -429,9 +486,9 @@ static int portal_ensure_session_inner(DBusConnection *conn) {
     portal_dict_string(&dict, "session_handle_token", session_token);
     dbus_message_iter_close_container(&iter, &dict);
     DBusMessage *resp = NULL;
-    int rc = portal_request(conn, msg, &resp);
+    int rc = portal_request(conn, msg, h_create, &resp);
     dbus_message_unref(msg);
-    if (rc < 0) return -1;
+    if (rc != 0) return rc < 0 ? -1 : 1;
     char session_path[256];
     session_path[0] = '\0';
     if (resp != NULL) {
@@ -449,6 +506,25 @@ static int portal_ensure_session_inner(DBusConnection *conn) {
     // Publish the path immediately so the failure wrapper can Close a
     // partially-created session on every later error return.
     snprintf(bd_session, sizeof(bd_session), "%s", session_path);
+    DBusError path_err;
+    dbus_error_init(&path_err);
+    if (!dbus_validate_path(session_path, &path_err)) {
+        portal_set_error("RemoteDesktop CreateSession returned an invalid session handle");
+        dbus_error_free(&path_err);
+        return -1;
+    }
+    dbus_error_free(&path_err);
+    // CreateSession must honor session_handle_token.  Checking the returned
+    // path prevents a stale or malformed response from authorizing a different
+    // session on the shared bus connection.
+    size_t session_path_len = strlen(session_path);
+    size_t session_token_len = strlen(session_token);
+    if (session_path_len <= session_token_len ||
+        session_path[session_path_len - session_token_len - 1] != '/' ||
+        strcmp(session_path + session_path_len - session_token_len, session_token) != 0) {
+        portal_set_error("RemoteDesktop CreateSession session handle does not match session_handle_token");
+        return -1;
+    }
 
     // 2. RemoteDesktop.SelectDevices (types=3: keyboard | pointer) on the
     //    SAME session. A remote-desktop session's persistence options
@@ -475,13 +551,14 @@ static int portal_ensure_session_inner(DBusConnection *conn) {
         }
         dbus_message_iter_close_container(&iter, &dict);
         resp = NULL;
-        rc = portal_request(conn, msg, &resp);
+        rc = portal_request(conn, msg, h_devices_attempt, &resp);
         dbus_message_unref(msg);
         if (rc == 0) {
             if (resp != NULL) dbus_message_unref(resp);
             break;
         }
-        if (attempt == 1 || bd_restore_token[0] == '\0') return rc;
+        // A cancelled request is a user decision, not a stale token failure.
+        if (rc == 1 || attempt == 1 || bd_restore_token[0] == '\0') return rc;
         // Stale restore token: retry without it.
         portal_set_error("");
     }
@@ -502,9 +579,9 @@ static int portal_ensure_session_inner(DBusConnection *conn) {
     portal_dict_bool(&dict, "multiple", 1);
     dbus_message_iter_close_container(&iter, &dict);
     resp = NULL;
-    rc = portal_request(conn, msg, &resp);
+    rc = portal_request(conn, msg, h_sources, &resp);
     dbus_message_unref(msg);
-    if (rc < 0) return rc;
+    if (rc != 0) return rc;
     if (resp != NULL) dbus_message_unref(resp);
 
     // 4. RemoteDesktop.Start (parent window "") on the SAME session.
@@ -521,9 +598,9 @@ static int portal_ensure_session_inner(DBusConnection *conn) {
     portal_dict_string(&dict, "handle_token", h_start);
     dbus_message_iter_close_container(&iter, &dict);
     resp = NULL;
-    rc = portal_request(conn, msg, &resp);
+    rc = portal_request(conn, msg, h_start, &resp);
     dbus_message_unref(msg);
-    if (rc < 0) return -1;
+    if (rc != 0) return rc;
 
     // 5. Parse the Start results: devices, streams (all shared monitors),
     //    restore_token (cached for the next SelectSources).
@@ -631,9 +708,23 @@ static int portal_ensure_session_inner(DBusConnection *conn) {
     }
     DBusMessageIter oiter;
     int remote_fd = -1;
+    int retained_fd = -1;
     if (dbus_message_iter_init(oreply, &oiter) &&
         dbus_message_iter_get_arg_type(&oiter) == DBUS_TYPE_UNIX_FD) {
         dbus_message_iter_get_basic(&oiter, &remote_fd);
+    }
+    if (remote_fd >= 0) {
+        // libdbus owns the fd attached to oreply and closes it on unref.
+        // Duplicate while the reply is alive, then mark the retained fd
+        // close-on-exec; the child dup2()s it to stdin for pipewiresrc.
+        retained_fd = dup(remote_fd);
+        if (retained_fd >= 0) {
+            int flags = fcntl(retained_fd, F_GETFD);
+            if (flags < 0 || fcntl(retained_fd, F_SETFD, flags | FD_CLOEXEC) < 0) {
+                close(retained_fd);
+                retained_fd = -1;
+            }
+        }
     }
     dbus_message_unref(oreply);
     if (remote_fd < 0) {
@@ -641,14 +732,13 @@ static int portal_ensure_session_inner(DBusConnection *conn) {
         portal_retire_session();
         return -1;
     }
-    if (bd_pw_fd >= 0) close(bd_pw_fd);
-    bd_pw_fd = dup(remote_fd);
-    if (bd_pw_fd < 0) {
+    if (retained_fd < 0) {
         portal_set_error("cannot retain PipeWire fd (%s)", strerror(errno));
         portal_retire_session();
         return -1;
     }
-    fcntl(bd_pw_fd, F_SETFD, FD_CLOEXEC);
+    if (bd_pw_fd >= 0) close(bd_pw_fd);
+    bd_pw_fd = retained_fd;
     return 0;
 }
 
@@ -675,6 +765,10 @@ static void portal_canvas(uint32_t *out_w, uint32_t *out_h, int32_t *out_min_x, 
 }
 
 int64_t blooddrive_portal_screencast(char *dst, int64_t cap) {
+    if (dst == NULL || cap <= 0) {
+        portal_set_error("portal descriptor buffer is empty");
+        return -1;
+    }
     DBusConnection *conn = portal_open();
     if (conn == NULL) return -1;
     int rc = portal_ensure_session(conn);
@@ -688,6 +782,10 @@ int64_t blooddrive_portal_screencast(char *dst, int64_t cap) {
 }
 
 int64_t blooddrive_portal_stream_info(char *dst, int64_t cap) {
+    if (dst == NULL || cap <= 0) {
+        portal_set_error("portal stream descriptor buffer is empty");
+        return -1;
+    }
     if (bd_session[0] == '\0') {
         portal_set_error("no portal session live");
         return -1;
@@ -702,16 +800,39 @@ int64_t blooddrive_portal_stream_info(char *dst, int64_t cap) {
 // (width*height*4 RGBA). Returns bytes written or negative. The child uses
 // the authorized OpenPipeWireRemote descriptor and the stream's serial.
 static int64_t portal_consume_gst(uint32_t node, uint32_t width, uint32_t height, uint8_t *dst, int64_t cap) {
-    size_t need = (size_t)width * 4 * (size_t)height;
-    if ((int64_t)need > cap) {
+    if (dst == NULL || width == 0 || height == 0 || cap < 0 ||
+        width > INT32_MAX || height > INT32_MAX) {
+        portal_set_error("invalid portal frame geometry or buffer");
+        return -1;
+    }
+    uint64_t need64 = (uint64_t)width * 4u * (uint64_t)height;
+    if (need64 > (uint64_t)SIZE_MAX || need64 > (uint64_t)cap) {
         portal_set_error("capture buffer too small for %ux%u RGBA", width, height);
         return -1;
     }
+    size_t need = (size_t)need64;
     // pipe() for gst's stdout (fdsink fd=1).
     int pipefd[2];
     if (pipe(pipefd) != 0) {
         portal_set_error("pipe failed (%s)", strerror(errno));
         return -1;
+    }
+    // Keep both pipe descriptors above stdin/stdout/stderr.  This makes the
+    // child's dup2/close sequence safe even when the caller had a closed
+    // standard descriptor before forking.
+    for (int i = 0; i < 2; i++) {
+        if (pipefd[i] < 3) {
+            int moved = fcntl(pipefd[i], F_DUPFD_CLOEXEC, 3);
+            if (moved < 0) {
+                int saved = errno;
+                close(pipefd[0]);
+                close(pipefd[1]);
+                portal_set_error("cannot relocate capture pipe (%s)", strerror(saved));
+                return -1;
+            }
+            close(pipefd[i]);
+            pipefd[i] = moved;
+        }
     }
     pid_t pid = fork();
     if (pid < 0) {
@@ -733,8 +854,12 @@ static int64_t portal_consume_gst(uint32_t node, uint32_t width, uint32_t height
             }
         }
         dup2(pipefd[1], 1);
-        close(pipefd[0]);
-        close(pipefd[1]);
+        if (pipefd[0] != 0) close(pipefd[0]);
+        if (pipefd[1] != 1) close(pipefd[1]);
+        // dup2 clears CLOEXEC on the new descriptor, except when the source
+        // already happened to be fd 0 or 1.
+        fcntl(0, F_SETFD, 0);
+        fcntl(1, F_SETFD, 0);
         uint64_t serial = 0;
         for (int i = 0; i < bd_stream_count; i++) {
             if (bd_stream_node[i] == node) serial = bd_stream_serial[i];
@@ -811,49 +936,70 @@ static int64_t portal_consume_gst(uint32_t node, uint32_t width, uint32_t height
 }
 
 static int64_t portal_capture_region(uint8_t *dst, int64_t cap, int64_t width, int64_t height, int64_t origin_x, int64_t origin_y) {
-    if (width <= 0 || height <= 0) {
-        portal_set_error("capture dimensions must be positive");
+    if (dst == NULL || width <= 0 || height <= 0 || cap < 0 ||
+        width > INT32_MAX || height > INT32_MAX ||
+        origin_x < INT32_MIN || origin_x > INT32_MAX ||
+        origin_y < INT32_MIN || origin_y > INT32_MAX) {
+        portal_set_error("invalid portal capture geometry, origin, or buffer");
         return -1;
     }
-    DBusConnection *conn = portal_open();
-    if (conn == NULL) return -1;
-    int rc = portal_ensure_session(conn);
-    if (rc < 0) return -1;
-    // Compose every shared stream onto the requested canvas at its position.
-    size_t canvas_need = (size_t)width * 4 * (size_t)height;
-    if ((int64_t)canvas_need > cap) {
+    size_t w = (size_t)width;
+    size_t h = (size_t)height;
+    uint64_t canvas_need64 = (uint64_t)w * 4u * (uint64_t)h;
+    if (canvas_need64 > (uint64_t)SIZE_MAX) {
+        portal_set_error("portal capture dimensions overflow");
+        return -1;
+    }
+    if (canvas_need64 > (uint64_t)cap) {
         portal_set_error("capture buffer too small for %lldx%lld RGBA", (long long)width, (long long)height);
         return -1;
     }
+    size_t canvas_need = (size_t)canvas_need64;
+    DBusConnection *conn = portal_open();
+    if (conn == NULL) return -1;
+    if (portal_ensure_session(conn) != 0) return -1;
+    // Portal positions and sizes are logical pixels.  Use 64-bit offsets so
+    // negative desktop origins and large monitor layouts cannot wrap int32_t.
     memset(dst, 0, canvas_need);
-    // Each stream frame is consumed separately and blitted at its offset.
+    int captured_streams = 0;
     for (int i = 0; i < bd_stream_count; i++) {
-        int32_t dx = bd_stream_x[i] - (int32_t)origin_x;
-        int32_t dy = bd_stream_y[i] - (int32_t)origin_y;
-        if (dx >= (int32_t)width || dy >= (int32_t)height ||
-            dx + (int32_t)bd_stream_w[i] <= 0 || dy + (int32_t)bd_stream_h[i] <= 0) {
+        int64_t dx = (int64_t)bd_stream_x[i] - origin_x;
+        int64_t dy = (int64_t)bd_stream_y[i] - origin_y;
+        if (dx >= width || dy >= height ||
+            dx + (int64_t)bd_stream_w[i] <= 0 || dy + (int64_t)bd_stream_h[i] <= 0) {
             continue;
         }
-        uint8_t *frame = (uint8_t *)malloc((size_t)bd_stream_w[i] * 4 * bd_stream_h[i]);
+        captured_streams = 1;
+        if (bd_stream_w[i] == 0 || bd_stream_h[i] == 0 ||
+            bd_stream_w[i] > INT32_MAX || bd_stream_h[i] > INT32_MAX) {
+            portal_set_error("invalid portal stream geometry");
+            return -1;
+        }
+        uint64_t frame_need64 = (uint64_t)bd_stream_w[i] * 4u * (uint64_t)bd_stream_h[i];
+        if (frame_need64 > (uint64_t)SIZE_MAX || frame_need64 > (uint64_t)INT64_MAX) {
+            portal_set_error("portal stream geometry overflow");
+            return -1;
+        }
+        size_t frame_need = (size_t)frame_need64;
+        uint8_t *frame = (uint8_t *)malloc(frame_need);
         if (frame == NULL) {
             portal_set_error("out of memory for the stream frame");
             return -1;
         }
-        int64_t got = portal_consume_gst(bd_stream_node[i], bd_stream_w[i], bd_stream_h[i], frame, (int64_t)bd_stream_w[i] * 4 * bd_stream_h[i]);
+        int64_t got = portal_consume_gst(bd_stream_node[i], bd_stream_w[i], bd_stream_h[i], frame, (int64_t)frame_need);
         if (got < 0) {
             free(frame);
             portal_retire_session();
             return -1;
         }
-        // Blit the frame onto the requested region at (stream position - origin).
         for (uint32_t y = 0; y < bd_stream_h[i]; y++) {
-            int32_t cy = dy + (int32_t)y;
-            if (cy < 0 || cy >= (int32_t)height) continue;
+            int64_t cy = dy + (int64_t)y;
+            if (cy < 0 || cy >= height) continue;
             for (uint32_t x = 0; x < bd_stream_w[i]; x++) {
-                int32_t cx = dx + (int32_t)x;
-                if (cx < 0 || cx >= (int32_t)width) continue;
+                int64_t cx = dx + (int64_t)x;
+                if (cx < 0 || cx >= width) continue;
                 size_t src_i = ((size_t)y * bd_stream_w[i] + x) * 4;
-                size_t dst_i = ((size_t)cy * (size_t)width + (size_t)cx) * 4;
+                size_t dst_i = ((size_t)cy * w + (size_t)cx) * 4;
                 if (src_i + 3 < (size_t)got && dst_i + 3 < canvas_need) {
                     dst[dst_i] = frame[src_i];
                     dst[dst_i + 1] = frame[src_i + 1];
@@ -864,6 +1010,9 @@ static int64_t portal_capture_region(uint8_t *dst, int64_t cap, int64_t width, i
         }
         free(frame);
     }
+    // A region outside every shared stream is not a frame-delivery error;
+    // the Blood layer can skip that monitor and retain a black gap.
+    if (captured_streams == 0) return 0;
     return (int64_t)canvas_need;
 }
 
@@ -879,6 +1028,8 @@ int64_t blooddrive_portal_capture(uint8_t *dst, int64_t cap, int64_t width, int6
 }
 
 // Capture exactly the requested desktop rectangle, including negative origins.
+// Returns the RGBA byte count, 0 when no shared stream intersects the region,
+// or negative on a portal/frame error.
 int64_t blooddrive_portal_capture_region(uint8_t *dst, int64_t cap, int64_t width, int64_t height,
                                          int64_t origin_x, int64_t origin_y) {
     return portal_capture_region(dst, cap, width, height, origin_x, origin_y);
@@ -899,6 +1050,7 @@ static int64_t portal_notify_send(DBusMessage *msg) {
     DBusConnection *conn = portal_open();
     if (conn == NULL) {
         dbus_message_unref(msg);
+        portal_clear_session();
         return -1;
     }
     DBusError err;
@@ -1029,9 +1181,15 @@ int64_t blooddrive_portal_remote_wheel(int64_t delta) {
 }
 
 int64_t blooddrive_portal_remote_close(void) {
-    if (bd_session[0] == '\0') return 0;
+    int had_state = bd_session[0] != '\0' || bd_stream_count > 0 || bd_pw_fd >= 0;
+    if (!had_state) return 0;
     DBusConnection *conn = portal_open();
-    if (conn == NULL) return -1;
+    if (conn == NULL) {
+        // A dead bus cannot Close the remote object, but local state must not
+        // survive into the next authorization attempt.
+        portal_clear_session();
+        return -1;
+    }
     // portal_retire_session sends Close, drops the streams and PipeWire fd,
     // and deliberately keeps the restore token for the next session.
     portal_retire_session();
@@ -1042,7 +1200,7 @@ int64_t blooddrive_portal_remote_close(void) {
 // while earlier sessions are still live. Close the portal session first, then
 // release the private bus connection and authorized PipeWire fd.
 static void portal_cleanup(void) {
-    if (bd_session[0] != '\0') {
+    if (bd_session[0] != '\0' || bd_stream_count > 0 || bd_pw_fd >= 0) {
         (void)blooddrive_portal_remote_close();
     }
     if (bd_conn != NULL) {

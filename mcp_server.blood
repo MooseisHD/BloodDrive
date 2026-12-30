@@ -191,7 +191,7 @@ pub fn tool_catalog() -> Vec<mcp.Tool> fails { McpError } {
         mcp.Tool.new(
             "desktop_act",
             "Perform one guarded desktop action. type: text, key, click, move, drag, scroll, wait, hold, release, release_all, annotate, begin_turn or finish. Point actions carry normalized x/y (0..1); key carries a keys array; drag carries from/to points; hold/release carry a button. The receipt echoes command_id (idempotency); return_observation adds a post-action capture.",
-            parse_schema("{\"type\":\"object\",\"required\":[\"type\"],\"properties\":{\"type\":{\"type\":\"string\",\"enum\":[\"text\",\"key\",\"click\",\"move\",\"drag\",\"scroll\",\"wait\",\"hold\",\"release\",\"release_all\",\"annotate\",\"begin_turn\",\"finish\"]},\"text\":{\"type\":\"string\"},\"keys\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"x\":{\"type\":\"number\",\"minimum\":0,\"maximum\":1},\"y\":{\"type\":\"number\",\"minimum\":0,\"maximum\":1},\"button\":{\"type\":\"string\",\"enum\":[\"left\",\"right\",\"middle\"]},\"count\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":3},\"delta\":{\"type\":\"integer\"},\"secs\":{\"type\":\"number\",\"minimum\":0,\"maximum\":60},\"from\":{\"type\":\"object\",\"properties\":{\"x\":{\"type\":\"number\",\"minimum\":0,\"maximum\":1},\"y\":{\"type\":\"number\",\"minimum\":0,\"maximum\":1}},\"additionalProperties\":false},\"to\":{\"type\":\"object\",\"properties\":{\"x\":{\"type\":\"number\",\"minimum\":0,\"maximum\":1},\"y\":{\"type\":\"number\",\"minimum\":0,\"maximum\":1}},\"additionalProperties\":false},\"shapes\":{\"type\":\"array\",\"items\":{\"type\":\"object\",\"required\":[\"kind\"],\"properties\":{\"kind\":{\"type\":\"string\",\"enum\":[\"circle\",\"box\",\"normalized_rect\",\"arrow\",\"label\"]},\"x\":{\"type\":\"number\"},\"y\":{\"type\":\"number\"},\"width\":{\"type\":\"number\"},\"height\":{\"type\":\"number\"},\"x2\":{\"type\":\"number\"},\"y2\":{\"type\":\"number\"},\"label\":{\"type\":\"string\"},\"color\":{\"type\":\"string\"}},\"additionalProperties\":false}},\"command_id\":{\"type\":\"string\"},\"return_observation\":{\"type\":\"boolean\"}},\"additionalProperties\":false}")?,
+            parse_schema("{\"type\":\"object\",\"required\":[\"type\"],\"properties\":{\"type\":{\"type\":\"string\",\"enum\":[\"text\",\"key\",\"click\",\"move\",\"drag\",\"scroll\",\"wait\",\"hold\",\"release\",\"release_all\",\"annotate\",\"begin_turn\",\"finish\"]},\"text\":{\"type\":\"string\"},\"keys\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"x\":{\"type\":\"number\",\"minimum\":0,\"maximum\":1},\"y\":{\"type\":\"number\",\"minimum\":0,\"maximum\":1},\"button\":{\"type\":\"string\",\"enum\":[\"left\",\"right\",\"middle\"]},\"count\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":3},\"delta\":{\"type\":\"integer\"},\"secs\":{\"type\":\"number\",\"minimum\":0,\"maximum\":60},\"from\":{\"type\":\"object\",\"properties\":{\"x\":{\"type\":\"number\",\"minimum\":0,\"maximum\":1},\"y\":{\"type\":\"number\",\"minimum\":0,\"maximum\":1}},\"additionalProperties\":false},\"to\":{\"type\":\"object\",\"properties\":{\"x\":{\"type\":\"number\",\"minimum\":0,\"maximum\":1},\"y\":{\"type\":\"number\",\"minimum\":0,\"maximum\":1}},\"additionalProperties\":false},\"shapes\":{\"type\":\"array\",\"items\":{\"type\":\"object\",\"required\":[\"kind\"],\"properties\":{\"kind\":{\"type\":\"string\",\"enum\":[\"circle\",\"box\",\"normalized_rect\",\"arrow\",\"label\"]},\"x\":{\"type\":\"number\"},\"y\":{\"type\":\"number\"},\"width\":{\"type\":\"number\"},\"height\":{\"type\":\"number\"},\"x2\":{\"type\":\"number\"},\"y2\":{\"type\":\"number\"},\"label\":{\"type\":\"string\"},\"color\":{\"type\":\"string\"}},\"additionalProperties\":false}},\"command_id\":{\"type\":\"string\"},\"request_id\":{\"type\":\"string\",\"pattern\":\"^[0-9]+$\"},\"return_observation\":{\"type\":\"boolean\"}},\"additionalProperties\":false}")?,
         ),
         mcp.Tool.new(
             "overlay_annotate",
@@ -201,7 +201,7 @@ pub fn tool_catalog() -> Vec<mcp.Tool> fails { McpError } {
         mcp.Tool.new(
             "session_status",
             "Read the active session state (status, turns, summary) and any pending control command; wait_ms (capped at 10000) polls until a non-running status arrives.",
-            parse_schema("{\"type\":\"object\",\"properties\":{\"get_result\":{\"type\":\"boolean\"},\"wait_ms\":{\"type\":\"integer\",\"minimum\":0,\"maximum\":10000}},\"additionalProperties\":false}")?,
+            parse_schema("{\"type\":\"object\",\"properties\":{\"get_result\":{\"type\":\"string\",\"pattern\":\"^[0-9]+$\"},\"wait_ms\":{\"type\":\"integer\",\"minimum\":0,\"maximum\":10000},\"take_command\":{\"type\":\"boolean\",\"const\":true},\"request_id\":{\"type\":\"string\",\"pattern\":\"^[0-9]+$\"}},\"additionalProperties\":false}")?,
         ),
         mcp.Tool.new(
             "session_resume",
@@ -444,13 +444,24 @@ pub fn open_url(url: str, cfg: blooddrive.config.AppConfig) -> mcp.Tool.Result n
 // `blooddrive.policy` decisions as the session loop, and the server stays
 // dormant until a host calls a tool (no HUD/mic activation on connect).
 
-/// The per-call observation counter and overlay annotation buffer.
+/// A complete successful result, keyed by a client-supplied idempotency token.
+/// The fingerprint covers every argument, not just the action name. Empty image
+/// strings mean that no post-action image was requested or captured.
+@derive(std.Json)
+priv struct StoredCommand {
+    id: str,
+    fingerprint: str,
+    receipt: ActReceipt,
+    image_base64: str,
+    image_mime: str,
+}
+
+/// The per-call observation counter, overlay annotation buffer and persistent
+/// command-result registry for this MCP server session.
 pub struct ServerState {
     observations: u64 = 0,
     annotations: Vec<AnnotateShapeArgs> = Vec.new<AnnotateShapeArgs>(),
-    /// Successful command receipts, keyed by the client's idempotency token.
-    /// A repeated token returns this receipt without repeating the action.
-    completed_commands: Vec<(str, ActReceipt)> = Vec.new<(str, ActReceipt)>(),
+    completed_commands: Vec<StoredCommand> = Vec.new<StoredCommand>(),
 }
 
 /// Honest observation metadata for `desktop_observe` (viewport metadata,
@@ -531,14 +542,17 @@ pub struct ActArgs {
     to: Option<ActPoint> = .None,
     shapes: Option<Vec<AnnotateShapeArgs>> = .None,
     command_id: Option<str> = .None,
+    request_id: Option<str> = .None,
     return_observation: Option<bool> = .None,
 }
 
 /// `session_status` arguments (`wait_ms` is capped at 10000 upstream).
-@derive(Copy, std.Json)
+@derive(std.Json)
 pub struct StatusArgs {
-    get_result: Option<bool> = .None,
+    get_result: Option<str> = .None,
     wait_ms: Option<u64> = .None,
+    take_command: Option<bool> = .None,
+    request_id: Option<str> = .None,
 }
 
 /// `session_stop` arguments. The optional command id makes stop replayable.
@@ -587,6 +601,19 @@ pub struct SessionStatusJson {
     pending_control: Option<str>,
 }
 
+/// Machine-readable result lookup refusal/timeout envelope.
+@derive(std.Json)
+priv struct ResultLookupState {
+    refused: str,
+}
+
+@derive(std.Json)
+priv struct ResultLookupMissing {
+    request_id: str,
+    state: ResultLookupState,
+    timed_out: bool,
+}
+
 /// Encodes an action receipt as both JSON text and MCP `structuredContent`.
 /// Errors retain `isError` while the JSON fallback remains machine-readable.
 priv fn receipt_result(receipt: ActReceipt, is_error: bool) -> mcp.Tool.Result {
@@ -606,6 +633,27 @@ priv fn result_error_text(result: mcp.Tool.Result) -> str {
         }
     }
     "tool call refused"
+}
+
+/// Rebuilds a cached result without executing its action again. Post-action
+/// images are retained explicitly so replay is byte-for-byte equivalent to the
+/// original successful result apart from the `replayed` receipt marker.
+priv fn stored_command_result(stored: StoredCommand, replayed: bool) -> mcp.Tool.Result {
+    let receipt = stored.receipt.clone()
+    receipt.replayed = replayed
+    let structured = receipt_result(receipt, false)
+    if stored.image_base64.len() > 0 {
+        mcp.Tool.Result {
+            content: [
+                .Image { data_base64: stored.image_base64.clone(), mime_type: stored.image_mime.clone() },
+                .Text { text: std.json.encode(receipt) },
+            ],
+            structured: structured.structured,
+            status: mcp.Tool.Status.Ok,
+        }
+    } else {
+        structured
+    }
 }
 
 /// Clamps a normalized fraction into [0, 1].
@@ -676,6 +724,21 @@ priv fn runtime_control_path() -> Option<str> needs { std.sys.Env } {
     }
 }
 
+/// Returns the shared stop/pause refusal at an MCP mutation boundary. The
+/// peek is deliberately non-consuming: a local operator must write Resume or
+/// Reset before another action can execute. Safety release is best effort.
+priv fn mcp_control_refusal() -> Option<str> needs { std.sys.Env, std.sys.Fs, blooddrive.desktop.Backend } {
+    let refusal = match blooddrive.policy.peek_control_command(runtime_control_path()) {
+        .Some(blooddrive.policy.ControlCommand.Stop) => .Some("refused: session is stopped; local resume required"),
+        .Some(blooddrive.policy.ControlCommand.Pause) => .Some("refused: session is paused; local resume required"),
+        .Some(_) | .None => .None,
+    }
+    if refusal is .Some(_) {
+        blooddrive.desktop.Backend.release_all_inputs() catch { e => { let _ = dbg(e); () } }
+    }
+    refusal
+}
+
 /// desktop_observe: one observation — a policy-masked capture (optionally
 /// ROI-cropped and max-edge resized) plus honest metadata: observation id,
 /// bounds, monitor, foreground app, pointer and the semantic seam.
@@ -725,6 +788,10 @@ fn act_desktop_once(args: ActArgs, cfg: blooddrive.config.AppConfig, mut state: 
     let act = match args.type {
         .Some(s) => s.clone(),
         .None => return mcp.Tool.Result.error("desktop_act requires a 'type'"),
+    }
+    let guarded = act != "annotate" && act != "begin_turn" && act != "finish" && act != "release_all"
+    if guarded && mcp_control_refusal() is .Some(reason) {
+        return receipt_result(ActReceipt { ok: false, action: act.clone(), command_id: args.command_id.clone(), detail: .Some(reason), refused: true }, true)
     }
     let monitors = blooddrive.desktop.Backend.monitors() catch { e => fail McpError.Backend { detail: desktop_detail(e) } }
     let bounds = blooddrive.desktop.capture_bounds(blooddrive.desktop.CaptureRequest { monitor_id: cfg.control.monitor_id.clone(), max_size: .None, full_desktop: false }, monitors)
@@ -787,8 +854,15 @@ fn act_desktop_once(args: ActArgs, cfg: blooddrive.config.AppConfig, mut state: 
         }
         "wait" => {
             let secs = std.num.min<f64>(args.secs ?? 1.0, 60.0)
-            if secs > 0.0 {
-                std.time.sleep(std.time.millis((secs * 1000.0).to_i64()))
+            let total_ms = (secs * 1000.0).to_i64()
+            let slept_ms: i64 = 0
+            while slept_ms < total_ms {
+                if mcp_control_refusal() is .Some(reason) {
+                    return receipt_result(ActReceipt { ok: false, action: act.clone(), command_id: args.command_id.clone(), detail: .Some(reason), refused: true }, true)
+                }
+                let step_ms = std.num.min<i64>(50, total_ms - slept_ms)
+                std.time.sleep(std.time.millis(step_ms))
+                slept_ms = slept_ms + step_ms
             }
         }
         "hold" => {
@@ -858,23 +932,31 @@ fn act_desktop_once(args: ActArgs, cfg: blooddrive.config.AppConfig, mut state: 
 /// as a structured `ActReceipt` with `refused: true` and MCP `isError` set.
 pub fn act_desktop(args: ActArgs, cfg: blooddrive.config.AppConfig, mut state: ServerState) -> mcp.Tool.Result needs { blooddrive.desktop.Backend, std.sys.Clock, std.sys.Fs, std.sys.Env } fails { McpError } {
     let action = args.type.clone() ?? ""
-    let command_id = args.command_id.clone()
+    let command_id: Option<str> = match args.command_id.clone() {
+        .Some(id) => .Some(id),
+        .None => args.request_id.clone(),
+    }
+    let fingerprint = std.json.encode(args.clone())
     if command_id is .Some(id) && action.len() > 0 {
-        for (key, previous) in state.completed_commands.view_of() {
-            if key == id {
-                if previous.action != action {
+        for previous in state.completed_commands.view_of() {
+            if previous.id == id {
+                if previous.fingerprint != fingerprint || previous.receipt.action != action {
                     return receipt_result(ActReceipt {
                         ok: false,
                         action: action.clone(),
                         command_id: .Some(id.clone()),
-                        detail: .Some("command_id was already used for action '${previous.action}'"),
+                        detail: .Some("command id was already used for a different request"),
                         refused: true,
                         replayed: false,
                     }, true)
                 }
-                let replay = previous.clone()
-                replay.replayed = true
-                return receipt_result(replay, false)
+                return stored_command_result(StoredCommand {
+                    id: previous.id.clone(),
+                    fingerprint: previous.fingerprint.clone(),
+                    receipt: previous.receipt.clone(),
+                    image_base64: previous.image_base64.clone(),
+                    image_mime: previous.image_mime.clone(),
+                }, true)
             }
         }
     }
@@ -891,13 +973,25 @@ pub fn act_desktop(args: ActArgs, cfg: blooddrive.config.AppConfig, mut state: S
         }, true)
     }
     if command_id is .Some(id) {
-        // Save the successful receipt, including post-action observations.
-        // Replaying never captures or injects input a second time.
+        // Save the complete successful result. Replaying never captures or
+        // injects input a second time and never drops a post-action image.
+        let stored_image_base64 = ""
+        let stored_image_mime = ""
         for item in result.content.view_of() {
+            if item is .Image { data_base64: data, mime_type: mime } {
+                stored_image_base64 = data.clone()
+                stored_image_mime = mime.clone()
+            }
             if item is .Text { text: text } {
                 let decoded = std.json.decode<ActReceipt>(text.clone()) catch { e => { let _ = dbg(e); continue } }
                 if decoded.ok {
-                    state.completed_commands.push((id.clone(), decoded))
+                    state.completed_commands.push(StoredCommand {
+                        id: id.clone(),
+                        fingerprint: fingerprint.clone(),
+                        receipt: decoded,
+                        image_base64: stored_image_base64.clone(),
+                        image_mime: stored_image_mime.clone(),
+                    })
                 }
             }
         }
@@ -916,9 +1010,59 @@ pub fn annotate_overlay(args: AnnotateArgs, mut state: ServerState) -> mcp.Tool.
     mcp.Tool.Result.text(out)
 }
 
+/// Looks up one persistent command result without dispatching it again. The
+/// server executes calls synchronously, so a missing ID remains pending until
+/// the bounded wait expires; completed IDs are returned with their original
+/// content and structured receipt.
+priv fn lookup_command_result(args: StatusArgs, state: ServerState) -> mcp.Tool.Result needs { std.sys.Clock } {
+    let .Some(id) = args.get_result.clone() else {
+        return mcp.Tool.Result.error("get_result requires a request ID")
+    }
+    if id.len() == 0 {
+        return mcp.Tool.Result.error("get_result request ID must not be empty")
+    }
+    let budget = std.num.min<u64>(args.wait_ms ?? 0, 10000)
+    let started = std.perf.now_ns()
+    loop {
+        for stored in state.completed_commands.view_of() {
+            if stored.id == id {
+                return stored_command_result(StoredCommand {
+                    id: stored.id.clone(),
+                    fingerprint: stored.fingerprint.clone(),
+                    receipt: stored.receipt.clone(),
+                    image_base64: stored.image_base64.clone(),
+                    image_mime: stored.image_mime.clone(),
+                }, false)
+            }
+        }
+        if budget == 0 || std.perf.now_ns().saturating_sub(started) >= budget * 1000000 {
+            return mcp.Tool.Result.text(std.json.encode(ResultLookupMissing {
+                request_id: id.clone(),
+                state: ResultLookupState { refused: "result_unavailable" },
+                timed_out: budget > 0,
+            }))
+        }
+        std.time.sleep(std.time.millis(25))
+    }
+}
+
 /// session_status: the live session state (optionally waiting up to 10 s for
-/// a non-running status) plus any pending control command.
-pub fn session_status_tool(args: StatusArgs) -> mcp.Tool.Result needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { McpError } {
+/// a non-running status) plus any pending control command. `get_result` reads
+/// the persistent command registry instead of the session-state file.
+pub fn session_status_tool(args: StatusArgs, mut state: ServerState) -> mcp.Tool.Result needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { McpError } {
+    if args.get_result is .Some(_) {
+        return lookup_command_result(args, state)
+    }
+    if args.take_command ?? false {
+        let .Some(id) = args.request_id.clone() else {
+            return mcp.Tool.Result.error("take_command requires request_id")
+        }
+        return mcp.Tool.Result.text(std.json.encode(ResultLookupMissing {
+            request_id: id,
+            state: ResultLookupState { refused: "command_unavailable" },
+            timed_out: false,
+        }))
+    }
     let dir = blooddrive.telemetry.runtime_dir()
     let state_path = match dir { .Some(d) => "$d/run/session.json", .None => "" }
     let wait_budget = std.num.min<u64>(args.wait_ms ?? 0, 10000)
@@ -955,36 +1099,51 @@ pub fn session_status_tool(args: StatusArgs) -> mcp.Tool.Result needs { std.sys.
     mcp.Tool.Result.text(std.json.encode(SessionStatusJson { status: st_text, turns: turns, summary: summary, pending_control: pending }))
 }
 
-/// session_resume: write the resume control command (read-only semantics:
-/// it cannot clear a pause by itself — the session applies it at the next
-/// poll boundary).
+/// session_resume: read-only resume check. A remote MCP client cannot clear a
+/// physical pause, stop, edit or review; only the local operator can do that.
 pub fn session_resume_tool() -> mcp.Tool.Result needs { std.sys.Env, std.sys.Fs } fails { McpError } {
-    let path = match runtime_control_path() {
-        .Some(p) => p,
-        .None => return receipt_result(ActReceipt { ok: false, action: "resume", command_id: .None, detail: .Some("no runtime directory (HOME unset)"), refused: true }, true),
+    let dir = blooddrive.telemetry.runtime_dir()
+    let state_path = match dir { .Some(d) => "$d/run/session.json", .None => "" }
+    let current = read_status_file(state_path)?
+    match current {
+        .Some(state) => {
+            if state.status == "paused" || state.status == "stopped" || state.status == "editing" || state.status == "reviewing" {
+                return receipt_result(ActReceipt {
+                    ok: false,
+                    action: "resume",
+                    command_id: .None,
+                    detail: .Some("session is ${state.status}; resume requires the local operator"),
+                    refused: true,
+                }, true)
+            }
+        },
+        .None => (),
     }
-    blooddrive.policy.write_control_command(.Some(path), blooddrive.policy.ControlCommand.Resume) catch { e => fail McpError.Backend { detail: std.text.show(e) } }
-    receipt_result(ActReceipt { ok: true, action: "resume", command_id: .None, detail: .None }, false)
+    receipt_result(ActReceipt { ok: true, action: "resume", command_id: .None, detail: .Some("resume state checked; no control command written") }, false)
 }
 
 /// session_stop with an optional idempotency token. Repeating a token returns
 /// the original successful receipt without writing or releasing inputs again.
 pub fn session_stop_tool_with_id(command_id: Option<str>, mut state: ServerState) -> mcp.Tool.Result needs { std.sys.Env, std.sys.Fs, blooddrive.desktop.Backend } fails { McpError } {
     if command_id is .Some(id) {
-        for (key, previous) in state.completed_commands.view_of() {
-            if key == id {
-                if previous.action != "stop" {
+        for previous in state.completed_commands.view_of() {
+            if previous.id == id {
+                if previous.receipt.action != "stop" || previous.fingerprint != "session_stop" {
                     return receipt_result(ActReceipt {
                         ok: false,
                         action: "stop",
                         command_id: .Some(id.clone()),
-                        detail: .Some("command_id was already used for action '${previous.action}'"),
+                        detail: .Some("command id was already used for a different request"),
                         refused: true,
                     }, true)
                 }
-                let replay = previous.clone()
-                replay.replayed = true
-                return receipt_result(replay, false)
+                return stored_command_result(StoredCommand {
+                    id: previous.id.clone(),
+                    fingerprint: previous.fingerprint.clone(),
+                    receipt: previous.receipt.clone(),
+                    image_base64: previous.image_base64.clone(),
+                    image_mime: previous.image_mime.clone(),
+                }, true)
             }
         }
     }
@@ -996,7 +1155,13 @@ pub fn session_stop_tool_with_id(command_id: Option<str>, mut state: ServerState
     blooddrive.desktop.Backend.release_all_inputs() catch { e => fail McpError.Backend { detail: desktop_detail(e) } }
     let receipt = ActReceipt { ok: true, action: "stop", command_id: command_id.clone(), detail: .Some("held inputs released; audio flush is the voice-pipeline seam") }
     if command_id is .Some(id) {
-        state.completed_commands.push((id.clone(), receipt.clone()))
+        state.completed_commands.push(StoredCommand {
+            id: id.clone(),
+            fingerprint: "session_stop",
+            receipt: receipt.clone(),
+            image_base64: "",
+            image_mime: "",
+        })
     }
     receipt_result(receipt, false)
 }
@@ -1017,6 +1182,10 @@ pub fn session_stop_tool() -> mcp.Tool.Result needs { std.sys.Env, std.sys.Fs, b
 /// annotation buffer) threads through the upstream-compatible tools.
 pub fn handle_tool_call(call: mcp.Tool.Call, cfg: blooddrive.config.AppConfig, mut state: ServerState) -> mcp.Tool.Result needs { blooddrive.desktop.Backend, std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock } fails { McpError } {
     let name = call.name.clone()
+    let flat_mutation = name == "click" || name == "move_cursor" || name == "type_text" || name == "press_key" || name == "scroll" || name == "open_url"
+    if flat_mutation && mcp_control_refusal() is .Some(reason) {
+        return receipt_result(ActReceipt { ok: false, action: name.clone(), command_id: .None, detail: .Some(reason), refused: true }, true)
+    }
     match name {
         "desktop_observe" => {
             let args: ObserveArgs = call.decode() catch { bad => fail McpError.BadArguments { detail: bad.format() } }
@@ -1032,7 +1201,7 @@ pub fn handle_tool_call(call: mcp.Tool.Call, cfg: blooddrive.config.AppConfig, m
         }
         "session_status" => {
             let args: StatusArgs = call.decode() catch { bad => fail McpError.BadArguments { detail: bad.format() } }
-            session_status_tool(args)?
+            session_status_tool(args, mut state)?
         }
         "session_resume" => session_resume_tool()?,
         "session_stop" => {

@@ -635,6 +635,15 @@ test "task authorization checks the complete drag path in every mode" {
     }
 }
 
+test "task authorization enforces blocked action classes before dispatch" {
+    let bounds = blooddrive.desktop.Rect { x: 0, y: 0, width: 100, height: 100 }
+    let rules = blooddrive.policy.PolicyRules { blocked_actions: ["click"], ..blooddrive.policy.default_policy_rules() }
+    let click = blooddrive.desktop.Primitive.Click { point: blooddrive.desktop.NormPoint { x: 0.5, y: 0.5 }, button: blooddrive.desktop.MouseButton.Left, count: 1 }
+    let motion = blooddrive.desktop.Primitive.Move { point: blooddrive.desktop.NormPoint { x: 0.5, y: 0.5 } }
+    assert check_task_action(blooddrive.control.TaskKind.Run, click, rules, .None, bounds, .None) is .Some(Refusal.Policy { code: blooddrive.policy.RefusalCode.ActionNotAllowed, .. })
+    assert check_task_action(blooddrive.control.TaskKind.Run, motion, rules, .None, bounds, .None) is .None
+}
+
 /// A drag fake which writes stop after the first move. The checked engine
 /// must notice before the destination move and release the held button.
 pub layer StopDuringDragFake: blooddrive.desktop.Backend needs { std.sys.Fs, std.sys.Stdio } {

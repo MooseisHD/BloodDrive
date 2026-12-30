@@ -39,6 +39,8 @@ pub enum RefusalCode {
     Paused,
     ResetRequested,
     PolicyUnavailable,
+    ActionNotAllowed,
+    UrlHostNotAllowed,
 }
 
 /// A structured policy refusal with both a stable code and a user reason.
@@ -55,6 +57,57 @@ pub enum RuleDecision {
     Refuse { refusal: PolicyRefusal },
 }
 
+/// Stable action classes used by boundary rules. Configuration stores their
+/// snake_case names; this enum keeps dispatch checks type-safe.
+@derive(Copy, std.Eq, std.Show, std.Json)
+pub enum ActionClass {
+    ReadOnly,
+    Move,
+    Click,
+    Drag,
+    Scroll,
+    Key,
+    Text,
+    Hold,
+    FocusWindow,
+    LaunchApp,
+    OpenUrl,
+    StillExport,
+}
+
+pub fn action_class_to_str(action: ActionClass) -> str {
+    match action {
+        .ReadOnly => "read_only",
+        .Move => "move",
+        .Click => "click",
+        .Drag => "drag",
+        .Scroll => "scroll",
+        .Key => "key",
+        .Text => "text",
+        .Hold => "hold",
+        .FocusWindow => "focus_window",
+        .LaunchApp => "launch_app",
+        .OpenUrl => "open_url",
+        .StillExport => "still_export",
+    }
+}
+
+pub fn action_class_from_str(value: str) -> Option<ActionClass> {
+    let action = value.trim()
+    if action == "move" { .Some(ActionClass.Move) }
+    else if action == "click" { .Some(ActionClass.Click) }
+    else if action == "drag" { .Some(ActionClass.Drag) }
+    else if action == "scroll" { .Some(ActionClass.Scroll) }
+    else if action == "key" { .Some(ActionClass.Key) }
+    else if action == "text" { .Some(ActionClass.Text) }
+    else if action == "hold" { .Some(ActionClass.Hold) }
+    else if action == "focus_window" { .Some(ActionClass.FocusWindow) }
+    else if action == "launch_app" { .Some(ActionClass.LaunchApp) }
+    else if action == "open_url" { .Some(ActionClass.OpenUrl) }
+    else if action == "still_export" { .Some(ActionClass.StillExport) }
+    else { .None }
+}
+
 /// The complete authorization policy used by Run, Plan and Guide. Empty
 /// allow lists mean "no additional restriction" for apps/regions/URLs; shell
 /// execution is deliberately deny-by-default until a program is allowlisted.
@@ -62,6 +115,11 @@ pub enum RuleDecision {
 pub struct PolicyRules {
     allowed_apps: Vec<str>,
     blocked_apps: Vec<str>,
+    private_apps: Vec<str>,
+    only_apps: Vec<str>,
+    open_url_hosts: Vec<str>,
+    blocked_actions: Vec<str>,
+    protect_password_managers: bool,
     allowed_regions: Vec<blooddrive.config.BlockedRegion>,
     blocked_regions: Vec<blooddrive.config.BlockedRegion>,
     allowed_urls: Vec<str>,
@@ -76,6 +134,11 @@ pub fn default_policy_rules() -> PolicyRules {
     PolicyRules {
         allowed_apps: [],
         blocked_apps: [],
+        private_apps: [],
+        only_apps: [],
+        open_url_hosts: [],
+        blocked_actions: [],
+        protect_password_managers: true,
         allowed_regions: [],
         blocked_regions: [],
         allowed_urls: [],
@@ -85,13 +148,16 @@ pub fn default_policy_rules() -> PolicyRules {
     }
 }
 
-/// Lifts the existing AppConfig lists into the authoritative rule set. The
-/// lead adds allow-list/URL/shell config fields and merges them here when the
-/// shared config schema is extended.
+/// Lifts the flat compatibility config into the authoritative rule set.
 pub fn policy_rules_from_config(cfg: blooddrive.config.AppConfig) -> PolicyRules {
     PolicyRules {
         allowed_apps: cfg.allowed_apps.clone(),
         blocked_apps: cfg.blocked_apps.clone(),
+        private_apps: cfg.private_apps.clone(),
+        only_apps: cfg.only_apps.clone(),
+        open_url_hosts: cfg.open_url_hosts.clone(),
+        blocked_actions: cfg.blocked_actions.clone(),
+        protect_password_managers: cfg.protect_password_managers,
         allowed_urls: cfg.allowed_urls.clone(),
         blocked_urls: cfg.blocked_urls.clone(),
         allowed_shells: cfg.allowed_shells.clone(),
@@ -113,8 +179,18 @@ priv fn app_name_of(window: Option<blooddrive.desktop.WindowInfo>) -> Option<str
     match window {
         .None => .None,
         .Some(w) => match w.app {
-            .Some(a) => .Some(a.clone()),
-            .None => .Some(w.title.clone()),
+            .Some(a) => if a.trim().len() > 0 { .Some(a.clone()) } else { .None },
+            .None => if w.title.trim().len() > 0 { .Some(w.title.clone()) } else { .None },
+        },
+    }
+}
+
+priv fn native_app_of(window: Option<blooddrive.desktop.WindowInfo>) -> Option<str> {
+    match window {
+        .None => .None,
+        .Some(w) => match w.app {
+            .Some(a) => if a.trim().len() > 0 { .Some(a.clone()) } else { .None },
+            .None => .None,
         },
     }
 }
@@ -129,26 +205,93 @@ priv fn name_in_list(name: str, list: Vec<str>) -> bool {
     false
 }
 
-/// App-level check: the foreground window against the blocked app list. A
-/// missing window is allowed (there is nothing to check); a blocked app is
-/// refused with a detailed reason. Private apps pass this check (they are
-/// enforced at capture time instead — see `apply_capture_policy`).
-pub fn check_app(cfg: blooddrive.config.AppConfig, window: Option<blooddrive.desktop.WindowInfo>) -> Decision {
-    let .Some(app) = app_name_of(window) else { return Decision.Allow }
-    if name_in_list(app, cfg.blocked_apps) {
-        return Decision.Refuse { reason: "the foreground app '$app' is on the blocked list" }
+priv fn password_manager_stem(app: str) -> str {
+    let trimmed = app.trim()
+    let start: u64 = 0
+    let i: u64 = 0
+    while i < trimmed.len() {
+        let b = trimmed.byte(i)
+        if b == 47 || b == 92 { start = i + 1 }
+        i = i + 1
     }
-    Decision.Allow
+    let name = trimmed[start..trimmed.len()].clone()
+    let low = std.text.ascii_lower_str(name)
+    if low.ends_with(".exe") && name.len() >= 4 {
+        name[0..name.len() - 4].clone()
+    } else if low.ends_with(".desktop") && name.len() >= 8 {
+        name[0..name.len() - 8].clone()
+    } else {
+        name
+    }
+}
+
+/// Matches native application IDs and executable names, never window titles.
+pub fn is_password_manager(app: str) -> bool {
+    let original = app.trim()
+    let stem = password_manager_stem(original)
+    let low_stem = std.text.ascii_lower_str(stem)
+    let low_original = std.text.ascii_lower_str(original)
+    for id in [
+        "1Password", "com.1password.1password", "com.agilebits.onepassword7",
+        "Bitwarden", "com.bitwarden.desktop", "com.bitwarden.desktop.mas",
+        "KeePass", "KeePass2", "KeePassXC", "org.keepassxc.KeePassXC",
+        "KeePassX", "org.keepassx.keepassx", "com.apple.Passwords",
+        "Dashlane", "com.dashlane.dashlanephonefinal", "Proton Pass",
+        "ProtonPass", "me.proton.pass", "com.protonpass.www",
+    ] {
+        if low_stem == std.text.ascii_lower_str(id) || low_original == std.text.ascii_lower_str(id) { return true }
+    }
+    false
+}
+
+priv fn action_is_blocked(rules: PolicyRules, action: ActionClass) -> bool {
+    name_in_list(action_class_to_str(action), rules.blocked_actions)
+}
+
+priv fn protected_password_manager(rules: PolicyRules, window: Option<blooddrive.desktop.WindowInfo>) -> bool {
+    if !rules.protect_password_managers { return false }
+    let .Some(app) = native_app_of(window) else { return false }
+    is_password_manager(app)
+}
+
+/// App-level check using the same authoritative rules as action dispatch.
+pub fn check_app(cfg: blooddrive.config.AppConfig, window: Option<blooddrive.desktop.WindowInfo>) -> Decision {
+    let rules = policy_rules_from_config(cfg)
+    if native_app_of(window) is .Some(_) {
+        return match check_app_rules(rules, window) {
+            .Allow => Decision.Allow,
+            .Refuse { refusal } => Decision.Refuse { reason: refusal.reason },
+        }
+    }
+    let has_rules = rules.allowed_apps.len() > 0 || rules.only_apps.len() > 0
+        || rules.blocked_apps.len() > 0 || rules.private_apps.len() > 0
+    if !has_rules { return Decision.Allow }
+    // Retain the old XWayland title fallback for a blocked/private title, but
+    // never let that fallback satisfy an allowlist or prove a new identity.
+    let .Some(title) = app_name_of(window) else {
+        return Decision.Refuse { reason: "the foreground application is unknown; app boundary rules require a known window" }
+    }
+    if name_in_list(title, rules.blocked_apps) {
+        return Decision.Refuse { reason: "the foreground app '$title' is on the blocked list" }
+    }
+    if name_in_list(title, rules.private_apps) {
+        return Decision.Refuse { reason: "the foreground app '$title' is private" }
+    }
+    Decision.Refuse { reason: "the foreground application has no native app identity" }
 }
 
 /// Authoritative app check with allow-list semantics. A missing window is
 /// fail-closed whenever an allow list is configured; blocked entries always
 /// win over allowed entries.
 pub fn check_app_rules(rules: PolicyRules, window: Option<blooddrive.desktop.WindowInfo>) -> RuleDecision {
-    match app_name_of(window) {
+    let has_app_rules = rules.allowed_apps.len() > 0
+        || rules.only_apps.len() > 0
+        || rules.blocked_apps.len() > 0
+        || rules.private_apps.len() > 0
+    match native_app_of(window) {
         .None => {
-            if rules.allowed_apps.len() > 0 {
-                return rule_refusal(RefusalCode.UnknownApp, "the foreground application is unknown; an app allow list requires a known window")
+            if has_app_rules {
+                return rule_refusal(RefusalCode.UnknownApp, "the foreground application is unknown; app boundary rules require a known window")
             }
             RuleDecision.Allow
         },
@@ -156,19 +299,55 @@ pub fn check_app_rules(rules: PolicyRules, window: Option<blooddrive.desktop.Win
             if name_in_list(name, rules.blocked_apps) {
                 return rule_refusal(RefusalCode.BlockedApp, "the foreground app '$name' is on the blocked list")
             }
+            if name_in_list(name, rules.private_apps) {
+                return rule_refusal(RefusalCode.AppNotAllowed, "the foreground app '$name' is private")
+            }
+            if protected_password_manager(rules, window) {
+                return rule_refusal(RefusalCode.AppNotAllowed, "the foreground app '$name' is a protected password manager")
+            }
             if rules.allowed_apps.len() > 0 && !name_in_list(name, rules.allowed_apps) {
                 return rule_refusal(RefusalCode.AppNotAllowed, "the foreground app '$name' is not on the allowed app list")
+            }
+            if rules.only_apps.len() > 0 && !name_in_list(name, rules.only_apps) {
+                return rule_refusal(RefusalCode.AppNotAllowed, "the foreground app '$name' is not on the boundary allow list")
             }
             RuleDecision.Allow
         },
     }
 }
 
-/// True when the foreground app is marked private: its screen content must
-/// not be shared with the model (the frame is masked at capture time).
+/// Checks a stable action class before dispatch. URL opening is checked by
+/// `check_url`, since its destination host is the relevant identity.
+pub fn check_action(rules: PolicyRules, action: ActionClass, window: Option<blooddrive.desktop.WindowInfo>) -> RuleDecision {
+    if action_is_blocked(rules, action) {
+        return rule_refusal(RefusalCode.ActionNotAllowed, "the action class '${action_class_to_str(action)}' is blocked")
+    }
+    if action is .OpenUrl { return RuleDecision.Allow }
+    check_app_rules(rules, window)
+}
+
+/// String-named variant for configuration-driven dispatchers.
+pub fn check_action_named(rules: PolicyRules, action: str, window: Option<blooddrive.desktop.WindowInfo>) -> RuleDecision {
+    let parsed = action_class_from_str(action)
+    if parsed is .None {
+        return rule_refusal(RefusalCode.ActionNotAllowed, "unknown policy action '$action'")
+    }
+    check_action(rules, parsed ?? return rule_refusal(RefusalCode.ActionNotAllowed, "unknown policy action"), window)
+}
+
+/// True when the foreground app is private, excluded, or a protected password
+/// manager. Unknown identities stay `false` here; capture masking handles the
+/// uncertainty fail-closed when exclusions or an app allowlist are configured.
 pub fn is_private_app(cfg: blooddrive.config.AppConfig, window: Option<blooddrive.desktop.WindowInfo>) -> bool {
     match app_name_of(window) {
-        .Some(app) => name_in_list(app, cfg.private_apps),
+        .Some(app) => {
+            if name_in_list(app, cfg.private_apps) || name_in_list(app, cfg.excluded_apps) { return true }
+            if cfg.protect_password_managers {
+                let native = native_app_of(window)
+                if native is .Some(native_app) && is_password_manager(native_app) { return true }
+            }
+            false
+        },
         .None => false,
     }
 }
@@ -274,6 +453,9 @@ pub fn check_point_rules(rules: PolicyRules, point: blooddrive.desktop.NormPoint
 /// Samples the complete drag segment, not just its endpoints. Any blocked or
 /// disallowed sample refuses the whole drag with a DragPath refusal code.
 pub fn check_drag_path(rules: PolicyRules, from: blooddrive.desktop.NormPoint, to: blooddrive.desktop.NormPoint, bounds: blooddrive.desktop.Rect, display: Option<str>) -> RuleDecision {
+    if action_is_blocked(rules, ActionClass.Drag) {
+        return rule_refusal(RefusalCode.ActionNotAllowed, "the drag action is blocked")
+    }
     let (x0, y0) = blooddrive.desktop.norm_to_pixel(from, bounds)
     let (x1, y1) = blooddrive.desktop.norm_to_pixel(to, bounds)
     let dx = if x1 >= x0 { x1 - x0 } else { x0 - x1 }
@@ -296,23 +478,73 @@ pub fn check_drag_path(rules: PolicyRules, from: blooddrive.desktop.NormPoint, t
     RuleDecision.Allow
 }
 
-priv fn valid_url(url: str) -> bool {
+/// Extracts the real host, excluding userinfo, port, path, query and fragment.
+priv fn url_host(url: str) -> Option<str> {
     let trimmed = url.trim()
-    if trimmed.len() == 0 { return false }
+    if trimmed.len() == 0 { return .None }
     let low = std.text.ascii_lower_str(trimmed)
-    let scheme_ok = low.starts_with("http://") || low.starts_with("https://")
-    if !scheme_ok { return false }
+    let scheme_len = if low.starts_with("http://") { 7u64 } else if low.starts_with("https://") { 8u64 } else { return .None }
     let i: u64 = 0
     while i < trimmed.len() {
         let b = trimmed.byte(i)
-        if b <= 0x20 || b == 0x7f { return false }
+        if b <= 0x20 || b == 0x7f { return .None }
         i = i + 1
     }
-    let authority = if low.starts_with("http://") { trimmed[7..].clone() } else { trimmed[8..].clone() }
-    if authority.len() == 0 || authority.starts_with("/") || authority.starts_with("?") || authority.starts_with("#") {
-        return false
+    let end: u64 = scheme_len
+    while end < trimmed.len() {
+        let b = trimmed.byte(end)
+        if b == 47 || b == 63 || b == 35 { break }
+        end = end + 1
     }
-    true
+    if end == scheme_len { return .None }
+    let authority = trimmed[scheme_len..end].clone()
+    let hostport = authority.clone()
+    let at = authority.len()
+    let j: u64 = 0
+    while j < authority.len() {
+        if authority.byte(j) == 64 { at = j }
+        j = j + 1
+    }
+    if at < authority.len() { hostport = authority[at + 1..].clone() }
+    if hostport.len() == 0 { return .None }
+    if hostport.starts_with("[") {
+        let close = hostport.len()
+        let k: u64 = 1
+        while k < hostport.len() {
+            if hostport.byte(k) == 93 { close = k; break }
+            k = k + 1
+        }
+        if close == hostport.len() { return .None }
+        if close + 1 < hostport.len() && hostport.byte(close + 1) != 58 { return .None }
+        return .Some(hostport[0..close + 1].clone())
+    }
+    let colon = hostport.len()
+    let colon_count = 0u64
+    let p: u64 = 0
+    while p < hostport.len() {
+        if hostport.byte(p) == 58 {
+            colon = p
+            colon_count = colon_count + 1
+        }
+        p = p + 1
+    }
+    if colon_count > 1 { return .None }
+    if colon < hostport.len() {
+        if colon == 0 || colon + 1 >= hostport.len() { return .None }
+        let q = colon + 1
+        while q < hostport.len() {
+            let b = hostport.byte(q)
+            if b < 48 || b > 57 { return .None }
+            q = q + 1
+        }
+        hostport = hostport[0..colon].clone()
+    }
+    if hostport.len() == 0 { return .None }
+    .Some(hostport)
+}
+
+priv fn valid_url(url: str) -> bool {
+    url_host(url) is .Some(_)
 }
 
 priv fn url_in_list(url: str, list: Vec<str>) -> bool {
@@ -334,6 +566,13 @@ priv fn url_in_list(url: str, list: Vec<str>) -> bool {
 pub fn check_url(rules: PolicyRules, url: str) -> RuleDecision {
     if !valid_url(url) {
         return rule_refusal(RefusalCode.InvalidUrl, "only non-empty http:// and https:// URLs are allowed")
+    }
+    if action_is_blocked(rules, ActionClass.OpenUrl) {
+        return rule_refusal(RefusalCode.ActionNotAllowed, "the open_url action is blocked")
+    }
+    let host = url_host(url) ?? return rule_refusal(RefusalCode.InvalidUrl, "the URL host is unknown")
+    if rules.open_url_hosts.len() > 0 && !name_in_list(host, rules.open_url_hosts) {
+        return rule_refusal(RefusalCode.UrlHostNotAllowed, "the URL host '$host' is not on the open URL host allow list")
     }
     if url_in_list(url, rules.blocked_urls) {
         return rule_refusal(RefusalCode.BlockedUrl, "the URL is on the blocked URL list")
@@ -380,8 +619,20 @@ pub fn check_shell(rules: PolicyRules, program: str, args: Vec<str>) -> RuleDeci
     if !valid_shell_program(program) {
         return rule_refusal(RefusalCode.InvalidShell, "the shell program is empty or contains shell metacharacters")
     }
+    if action_is_blocked(rules, ActionClass.LaunchApp) {
+        return rule_refusal(RefusalCode.ActionNotAllowed, "the launch_app action is blocked")
+    }
     if shell_in_list(program, rules.blocked_shells) {
         return rule_refusal(RefusalCode.BlockedShell, "the shell program '$program' is on the blocked list")
+    }
+    if name_in_list(program, rules.blocked_apps) || name_in_list(program, rules.private_apps) {
+        return rule_refusal(RefusalCode.AppNotAllowed, "the shell program '$program' is on a blocked app list")
+    }
+    if rules.protect_password_managers && is_password_manager(program) {
+        return rule_refusal(RefusalCode.AppNotAllowed, "the shell program '$program' is a protected password manager")
+    }
+    if rules.only_apps.len() > 0 && !name_in_list(program, rules.only_apps) {
+        return rule_refusal(RefusalCode.AppNotAllowed, "the shell program '$program' is not on the boundary allow list")
     }
     if rules.allowed_shells.len() == 0 || !shell_in_list(program, rules.allowed_shells) {
         return rule_refusal(RefusalCode.ShellNotAllowed, "the shell program '$program' is not explicitly allowed")
@@ -445,6 +696,15 @@ pub fn apply_capture_policy(
     let frame_w = frame_bounds.width.to_i32()
     let frame_h = frame_bounds.height.to_i32()
     if frame_w.to_u64() * frame_h.to_u64() * 4 != pixels.len() {
+        zero_pixels(mut pixels)
+        return blooddrive.desktop.Frame { bounds: frame_bounds, pixels: pixels }
+    }
+    let native_known = native_app_of(window) is .Some(_)
+    let capture_rules = cfg.private_apps.len() > 0 || cfg.excluded_apps.len() > 0 || cfg.only_apps.len() > 0
+    // Without a native identity, exclusions and app allowlists cannot prove
+    // coverage. Mask the whole frame. The password-manager preset alone does
+    // not make every unknown window black.
+    if !native_known && capture_rules {
         zero_pixels(mut pixels)
         return blooddrive.desktop.Frame { bounds: frame_bounds, pixels: pixels }
     }
@@ -532,6 +792,20 @@ pub fn write_control_command(path: Option<str>, cmd: ControlCommand) needs { std
         if parent.len() > 0 { std.sys.Fs.make_dir_all(parent)? }
         std.sys.write_text(p, control_command_to_str(cmd))?
     }
+}
+
+/// Peeks at the shared control latch without consuming it. MCP uses this at
+/// each action boundary so a pause or stop cannot be acknowledged and then
+/// forgotten by a direct tool call. Resume/reset remain explicit local commands.
+pub fn peek_control_command(path: Option<str>) -> Option<ControlCommand> needs { std.sys.Fs } {
+    let .Some(p) = path else { return .None }
+    let exists = std.sys.Fs.exists(p) catch { std.sys.IoError { .. } => false }
+    if !exists { return .None }
+    let text = std.sys.Fs.read_text(p) catch {
+        std.sys.IoError { .. } => return .None,
+        std.Malformed { .. } => return .None,
+    }
+    parse_control_command(text)
 }
 
 /// Reads one pending control command. Transient pause/resume/reset commands

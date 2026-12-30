@@ -240,6 +240,72 @@ pub fn parse_model_reply(text: str) -> ParsedReply fails { ControlError } {
     ParsedReply { actions: actions, finish: TaskFinish { status: status, summary: summary } }
 }
 
+/// Splits a local command into its verb and original payload. Spaces, tabs,
+/// and the ASCII colon are accepted separators; leading `/` is removed from
+/// the verb by the caller. The payload is trimmed only at its edges.
+priv fn command_parts(text: str) -> (str, str) {
+    let trimmed = text.trim()
+    let space = trimmed.find(" ") catch { std.NotFound { .. } => std.u64.MAX }
+    let tab = trimmed.find("\t") catch { std.NotFound { .. } => std.u64.MAX }
+    let colon = trimmed.find(":") catch { std.NotFound { .. } => std.u64.MAX }
+    let split = if space < tab { space } else { tab }
+    let split = if split < colon { split } else { colon }
+    if split == std.u64.MAX { return (trimmed.clone(), "") }
+    let verb = trimmed[0..split].clone()
+    let payload = trimmed[(split + 1)..].trim().clone()
+    (verb, payload)
+}
+
+/// Returns the explicit local memory note, or `.None` when this is not a
+/// nonempty `remember` command. The note keeps its original case and spacing.
+priv fn remember_intent(text: str) -> Option<str> {
+    let (verb, payload) = command_parts(text)
+    let low = if verb.starts_with("/") { std.text.ascii_lower_str(verb[1..verb.len()].clone()) } else { std.text.ascii_lower_str(verb) }
+    if low != "remember" || payload.len() == 0 { return .None }
+    .Some(payload)
+}
+
+/// True for reset_session/reset-safety aliases and explicit `reset session` or
+/// `reset safety` commands. Other local verbs never take this path.
+priv fn is_reset_command(text: str) -> bool {
+    let (verb, payload) = command_parts(text)
+    let low = if verb.starts_with("/") { std.text.ascii_lower_str(verb[1..verb.len()].clone()) } else { std.text.ascii_lower_str(verb) }
+    if low == "reset_session" || low == "resetsession" || low == "reset-session" || low == "reset_safety" || low == "reset-safety" { return true }
+    if low != "reset" { return false }
+    let (target, _) = command_parts(payload)
+    let target_low = std.text.ascii_lower_str(target)
+    target_low == "session" || target_low == "safety"
+}
+
+/// Returns text for `write memory.md` and `append memory.md` commands.
+priv fn memory_write_intent(text: str) -> Option<str> {
+    let (verb, payload) = command_parts(text)
+    let low = if verb.starts_with("/") { std.text.ascii_lower_str(verb[1..verb.len()].clone()) } else { std.text.ascii_lower_str(verb) }
+    if low != "write" && low != "append" { return .None }
+    let (target, note) = command_parts(payload)
+    if std.text.ascii_lower_str(target) != "memory.md" || note.len() == 0 { return .None }
+    .Some(note)
+}
+
+/// DeskDive local verbs never go to the brain or a remote shell.
+priv fn is_local_command(text: str) -> bool {
+    if remember_intent(text) is .Some(_) || memory_write_intent(text) is .Some(_) || is_reset_command(text) { return true }
+    let (verb, _) = command_parts(text)
+    let low = if verb.starts_with("/") { std.text.ascii_lower_str(verb[1..verb.len()].clone()) } else { std.text.ascii_lower_str(verb) }
+    low == "remember" || low == "write" || low == "append" || low == "reset"
+}
+
+@derive(Copy)
+priv enum LocalCommandKind { None, Remember, Write, Reset, Invalid }
+
+priv fn local_command_kind(text: str) -> LocalCommandKind {
+    if remember_intent(text) is .Some(_) { return .Remember }
+    if memory_write_intent(text) is .Some(_) { return .Write }
+    if is_reset_command(text) { return .Reset }
+    if is_local_command(text) { return .Invalid }
+    .None
+}
+
 // --- Applying primitives ---
 
 /// Resolves one `blooddrive.desktop.Primitive` against the observation `bounds` and
@@ -343,6 +409,9 @@ pub struct SessionOptions {
     /// Use the provider's SSE streaming chat API. The default remains the
     /// buffered API for compatibility with existing providers and stubs.
     stream_replies: bool = false,
+    /// Optional engine-issued ownership claim. Production callers acquire and
+    /// release it; scripted callers may omit it for the deterministic fallback.
+    claim: Option<blooddrive.engine.Claim> = .None,
 }
 
 // --- The session loop ---
@@ -745,7 +814,7 @@ priv fn record_explicit_frame() needs { std.sys.Env, std.sys.Fs, blooddrive.desk
 ///
 /// Defect 6: `defer` guarantees `Backend.release_all_inputs()` on every exit
 /// path — success, failure and interruption alike.
-pub fn run_session_with_records_cancellable(opts: SessionOptions, cfg: blooddrive.config.AppConfig, bundle: blooddrive.models.ModelBundle, memory: Vec<str>, cancel: std.tasks.CancelSource) -> (SessionResult, Vec<TurnRecord>) needs { blooddrive.desktop.Backend, http.Client, std.sys.Stdio, std.sys.Clock, std.sys.Fs, std.tasks.Tasks, blooddrive.engine.ConfirmGate, std.sys.Env } fails { ControlError, blooddrive.models.ModelError, blooddrive.desktop.DesktopError } {
+pub fn run_session_with_records_cancellable(opts: SessionOptions, cfg: blooddrive.config.AppConfig, bundle: blooddrive.models.ModelBundle, memory: Vec<str>, cancel: std.tasks.CancelSource) -> (SessionResult, Vec<TurnRecord>) needs { blooddrive.desktop.Backend, http.Client, std.sys.Stdio, std.sys.Clock, std.sys.Fs, std.tasks.Tasks, blooddrive.engine.ConfirmGate, std.sys.Env } fails { ControlError, blooddrive.models.ModelError, blooddrive.desktop.DesktopError, blooddrive.config.ConfigError } {
     // Defect 6: release every input the automation holds on ALL exit paths
     // (fallthrough, `?` failures and interruption alike). Cleanup is
     // best-effort: a release failure is reported but never masks the
@@ -756,7 +825,8 @@ pub fn run_session_with_records_cancellable(opts: SessionOptions, cfg: blooddriv
         .None => task_kind_from_str(cfg.control.task_kind) ?? TaskKind.Run,
     }
     let is_run = match kind { .Run => true, .Plan => false, .Guide => false }
-    let system_prompt = build_system_prompt(kind, memory, cfg)
+    let session_memory = memory.clone()
+    let system_prompt = build_system_prompt(kind, session_memory, cfg)
     let started_ns = std.perf.now_ns()
     let turn: u64 = 0
     let observations: u64 = 0
@@ -766,6 +836,10 @@ pub fn run_session_with_records_cancellable(opts: SessionOptions, cfg: blooddriv
     // The held-input registry tracks what automation keeps pressed across
     // the turn (phase-2 engine seam): keys and buttons recorded per action.
     let holds = blooddrive.engine.HoldRegistry.new()
+    let session_claim = match opts.claim.clone() {
+        .Some(c) => c,
+        .None => blooddrive.engine.Claim { token: 1, holder: "control-session" },
+    }
     let observation_ledger = blooddrive.engine.ObservationLedger.new()
     let event_journal = control_event_journal(opts)
     let all_receipts = Vec.new<blooddrive.engine.LineageEntry>()
@@ -773,9 +847,9 @@ pub fn run_session_with_records_cancellable(opts: SessionOptions, cfg: blooddriv
     let finished_by_model = false
     let stdin_lines: Vec<str> = Vec.new<str>()
     let status = FinishDisposition.Completed
-    let summary = ""
-    let ended_note = "the model finished"
-    let stop_reason = ""
+    let summary: str = ""
+    let ended_note: str = "the model finished"
+    let stop_reason: str = ""
     let usage_prompt: u64 = 0
     let usage_completion: u64 = 0
     // Defect 4: the session lifecycle state (the control plane's view).
@@ -888,6 +962,59 @@ pub fn run_session_with_records_cancellable(opts: SessionOptions, cfg: blooddriv
                     },
                 }
             },
+        }
+
+        let local_kind = local_command_kind(prompt)
+        if local_kind is .Remember | .Write {
+            let note = if local_kind is .Remember { remember_intent(prompt) ?? "" } else { memory_write_intent(prompt) ?? "" }
+            let memory_dir = blooddrive.config.profile_config_dir() ?? "."
+            let entries = blooddrive.config.load_memory(memory_dir)?
+            entries.push(note.clone())
+            blooddrive.config.save_memory(memory_dir, entries)?
+            session_memory = entries
+            system_prompt = build_system_prompt(kind, session_memory, cfg)
+            let note_text: str = "remembered local note"
+            records.push(TurnRecord { turn: turn, observation_id: observations, actions: Vec.new<blooddrive.desktop.Primitive>(), reply: note, applied: false, note: note_text.clone() })
+            if opts.prompt is .Some(_) {
+                status = FinishDisposition.Completed
+                summary = note_text.clone()
+                ended_note = note_text.clone()
+                stop_reason = "model_finished"
+                break
+            }
+            continue
+        }
+        if local_kind is .Reset {
+            let (next_ledger, next_holds, next_stdin) = reset_execution(mut observation_ledger, mut holds, mut stdin_lines)?
+            observation_ledger = next_ledger
+            holds = next_holds
+            stdin_lines = next_stdin
+            history = Vec.new<blooddrive.models.BrainMessage>()
+            session_memory = blooddrive.config.load_memory(blooddrive.config.profile_config_dir() ?? ".")?
+            system_prompt = build_system_prompt(kind, session_memory, cfg)
+            let reset_note: str = "session reset; memory and task kind preserved"
+            records.push(TurnRecord { turn: turn, observation_id: observations, actions: Vec.new<blooddrive.desktop.Primitive>(), reply: prompt.clone(), applied: false, note: reset_note.clone() })
+            if opts.prompt is .Some(_) {
+                status = FinishDisposition.Completed
+                summary = reset_note.clone()
+                ended_note = reset_note.clone()
+                stop_reason = "model_finished"
+                break
+            }
+            write_state_snapshot(opts.state_path, "running", turn, "conversation reset")
+            continue
+        }
+        if local_kind is .Invalid {
+            let invalid_note: str = "invalid local command; use remember <note>, reset session, or write memory.md <note>"
+            records.push(TurnRecord { turn: turn, observation_id: observations, actions: Vec.new<blooddrive.desktop.Primitive>(), reply: prompt.clone(), applied: false, note: invalid_note.clone() })
+            if opts.prompt is .Some(_) {
+                status = FinishDisposition.Blocked
+                summary = invalid_note.clone()
+                ended_note = invalid_note.clone()
+                stop_reason = "invalid_local_command"
+                break
+            }
+            continue
         }
 
         turn = turn + 1
@@ -1169,7 +1296,7 @@ pub fn run_session_with_records_cancellable(opts: SessionOptions, cfg: blooddriv
                         cfg,
                         mut observation_ledger,
                         target.clone(),
-                        blooddrive.engine.Claim { token: 1, holder: "control-session" },
+                        session_claim,
                         mut holds,
                         engine_knobs,
                         turn,
@@ -1391,7 +1518,7 @@ pub fn run_session_with_records_cancellable(opts: SessionOptions, cfg: blooddriv
     }
     (SessionResult {
         status: status,
-        summary: if finished_by_model && summary.len() > 0 { summary } else { ended_note },
+        summary: if finished_by_model && summary.len() > 0 { summary.clone() } else { ended_note.clone() },
         turns: turn,
         observations: observations,
         applied: applied_all,
@@ -1405,7 +1532,7 @@ pub fn run_session_with_records_cancellable(opts: SessionOptions, cfg: blooddriv
 
 /// Compatibility wrapper with a session-owned cancellation source. Callers
 /// sharing cancellation with inference/voice use the `_cancellable` variant.
-pub fn run_session_with_records(opts: SessionOptions, cfg: blooddrive.config.AppConfig, bundle: blooddrive.models.ModelBundle, memory: Vec<str>) -> (SessionResult, Vec<TurnRecord>) needs { blooddrive.desktop.Backend, http.Client, std.sys.Stdio, std.sys.Clock, std.sys.Fs, std.tasks.Tasks, blooddrive.engine.ConfirmGate, std.sys.Env } fails { ControlError, blooddrive.models.ModelError, blooddrive.desktop.DesktopError } {
+pub fn run_session_with_records(opts: SessionOptions, cfg: blooddrive.config.AppConfig, bundle: blooddrive.models.ModelBundle, memory: Vec<str>) -> (SessionResult, Vec<TurnRecord>) needs { blooddrive.desktop.Backend, http.Client, std.sys.Stdio, std.sys.Clock, std.sys.Fs, std.tasks.Tasks, blooddrive.engine.ConfirmGate, std.sys.Env } fails { ControlError, blooddrive.models.ModelError, blooddrive.desktop.DesktopError, blooddrive.config.ConfigError } {
     let cancel = std.tasks.CancelSource.new()
     defer std.tasks.CancelSource.close(move cancel)
     run_session_with_records_cancellable(opts, cfg, bundle, memory, cancel)?
@@ -1413,7 +1540,7 @@ pub fn run_session_with_records(opts: SessionOptions, cfg: blooddrive.config.App
 
 /// Runs one session and reports its `SessionResult`; see
 /// `run_session_with_records` for the loop and its stop conditions.
-pub fn run_session(opts: SessionOptions, cfg: blooddrive.config.AppConfig, bundle: blooddrive.models.ModelBundle, memory: Vec<str>) -> SessionResult needs { blooddrive.desktop.Backend, http.Client, std.sys.Stdio, std.sys.Clock, std.sys.Fs, std.tasks.Tasks, blooddrive.engine.ConfirmGate, std.sys.Env } fails { ControlError, blooddrive.models.ModelError, blooddrive.desktop.DesktopError } {
+pub fn run_session(opts: SessionOptions, cfg: blooddrive.config.AppConfig, bundle: blooddrive.models.ModelBundle, memory: Vec<str>) -> SessionResult needs { blooddrive.desktop.Backend, http.Client, std.sys.Stdio, std.sys.Clock, std.sys.Fs, std.tasks.Tasks, blooddrive.engine.ConfirmGate, std.sys.Env } fails { ControlError, blooddrive.models.ModelError, blooddrive.desktop.DesktopError, blooddrive.config.ConfigError } {
     let outcome = run_session_with_records(opts, cfg, bundle, memory)?
     outcome.0
 }

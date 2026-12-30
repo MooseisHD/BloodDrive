@@ -828,3 +828,26 @@ test "reset retires observations holds and pending prompts" {
         assert next.id == 2
     }
 }
+
+test "local command parser recognizes DeskDive verbs" {
+    assert remember_intent("remember use dark mode") == .Some("use dark mode")
+    assert remember_intent("/remember: Keep  THIS.") == .Some("Keep  THIS.")
+    assert remember_intent("remember") is .None
+    assert memory_write_intent("append memory.md note") == .Some("note")
+    assert memory_write_intent("write memory.md replacement") == .Some("replacement")
+    assert is_reset_command("reset_session")
+    assert is_reset_command("reset safety")
+    assert !is_reset_command("reset")
+    assert is_local_command("write memory.md note")
+    assert !is_local_command("ordinary model prompt")
+}
+
+test "one-shot remember persists without a model call" {
+    let env = std.sys.EnvMap.from([("HOME", "/home/remember"), ("XDG_CONFIG_HOME", "/xdg")])?
+    provide { blooddrive.desktop.Fake, http.Client.Stub(.empty()), std.tasks.Tasks.Deterministic, std.sys.Stdio.Null, blooddrive.engine.AutoConfirm, std.sys.Env.Fixed(move env), std.sys.MemFs(), std.sys.Clock.Fixed } {
+        let opts = SessionOptions { prompt: .Some("remember use dark mode"), text_only: true, transcript: false, headless: false, task_kind: .Some(TaskKind.Run), config_path: .None }
+        let result = run_session(opts, blooddrive.config.default_config(), stub_bundle(), [])?
+        assert result.summary == "remembered local note"
+        assert blooddrive.config.load_memory("/xdg/blooddrive")? == ["use dark mode"]
+    }
+}

@@ -100,6 +100,38 @@ priv fn test_env() -> std.sys.EnvMap fails { std.Malformed } {
     ])?
 }
 
+/// Minimal legacy daemon used by the FileHost race regression. It waits for
+/// the request slot, then publishes a complete v1 response envelope.
+priv fn legacy_file_daemon(request_path: str, response_path: str) needs { std.sys.Fs, std.sys.Clock } {
+    let started = std.perf.now_ns()
+    loop {
+        let exists = try { std.sys.Fs.exists(request_path)? } catch { e => { let _ = dbg(e); return } }
+        if !exists {
+            if std.perf.now_ns().saturating_sub(started) > 2_000_000_000u64 { return }
+            std.time.sleep(std.time.millis(1))
+            continue
+        }
+        let text = std.sys.Fs.read_text(request_path) catch { e => { let _ = dbg(e); return } }
+        if text.trim().len() > 0 {
+            let reply = blooddrive.daemon.IpcReply {
+                version: blooddrive.daemon.IPC_LEGACY_PROTOCOL_VERSION,
+                client_id: "legacy",
+                connection_id: 1,
+                peer_pid: .None,
+                peer_uid: 0,
+                peer_gid: 0,
+                response: blooddrive.daemon.IpcResponse.Ok { detail: "legacy-ok" },
+            }
+            let _ = std.sys.Fs.write_atomic(response_path, std.bytes.of_str(std.json.encode(reply))) catch { e => { let _ = dbg(e); () } }
+            return
+        }
+        if std.perf.now_ns().saturating_sub(started) > 2_000_000_000u64 {
+            return
+        }
+        std.time.sleep(std.time.millis(1))
+    }
+}
+
 priv fn require_preset(name: str) -> AgentProfile fails { AgentError } {
     match agent_preset(name) {
         .Some(profile) => profile,
@@ -131,6 +163,13 @@ priv const OPENCODE_NEW_TRANSCRIPT: str = """
 {"jsonrpc":"2.0","id":3,"result":{"stopReason":"end_turn"}}
 """
 
+priv const OPENCODE_MINIMAL_TRANSCRIPT: str = """
+{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}
+{"jsonrpc":"2.0","id":2,"result":{"sessionId":"minimal-session"}}
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"minimal-session","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"minimal"}}}}
+{"jsonrpc":"2.0","id":3,"result":{"stopReason":"end_turn"}}
+"""
+
 priv const CODEX_TRANSCRIPT: str = """
 {"type":"thread.started","thread_id":"thread-1"}
 {"type":"item.completed","item":{"type":"reasoning","text":"not reply text"}}
@@ -146,6 +185,8 @@ printf '%s\\n' '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"live-acp"}}'
 IFS= read -r request
 printf '%s\\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"live-acp","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"live ACP"}}}}'
 printf '%s\\n' '{"jsonrpc":"2.0","id":3,"result":{"stopReason":"end_turn"}}'
+printf '%s\\n' '{"jsonrpc":"2.0","id":99,"result":{"late":true}}'
+sleep 0.2
 """
 
 test "installed presets build safe fixed commands" {
@@ -231,6 +272,16 @@ test "context handoff is JSON framed and reusable" {
         e => { let _ = dbg(e); false },
     }
     assert rejected
+    let oversized_bytes: Vec<u8> = Vec.filled<u8>(MAX_AGENT_RECORD_BYTES + 1, 'x')
+    let oversized = std.text.from_utf8(oversized_bytes)?
+    let oversized_rejected = try {
+        let _ = render_agent_prompt(oversized, .None)?
+        false
+    } catch {
+        AgentError.OutputLimit { .. } => true,
+        e => { let _ = dbg(e); false },
+    }
+    assert oversized_rejected
     let large_bytes: Vec<u8> = Vec.filled<u8>(70000, 'x')
     let large_reply = std.text.from_utf8(large_bytes)?
     let large_handoff = make_agent_handoff("next", large_reply)?
@@ -256,6 +307,38 @@ test "OpenCode ACP transcript resumes and produces a persistent handoff" {
     assert_one_call(state, "opencode")
 }
 
+test "ACP accepts minimal initialization and ignores late settling records" {
+    let reply = parse_acp_agent_reply(OPENCODE_MINIMAL_TRANSCRIPT, .None)?
+    assert reply.text == "minimal"
+    assert reply.conversation_id is .None
+    let trailing = "${OPENCODE_NEW_TRANSCRIPT}\n{\"jsonrpc\":\"2.0\",\"id\":99,\"result\":{\"late\":true}}\n"
+    let settled = parse_acp_agent_reply(trailing, .None)?
+    assert settled.text == "Hello world"
+}
+
+test "ACP session load drains history before the new prompt" {
+    let parser = new_agent_acp_parser("fresh", "/tmp", .Some("load-session"), "[]")
+    let _ = agent_acp_start(mut parser)
+    let initialized = agent_acp_record(mut parser, "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":1,\"agentCapabilities\":{\"loadSession\":true}}}")?
+    assert initialized is .Write(_)
+    let loaded = agent_acp_record(mut parser, "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":null}")?
+    assert loaded is .None
+    let history = agent_acp_record(mut parser, "{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"load-session\",\"update\":{\"sessionUpdate\":\"agent_message_chunk\",\"content\":{\"type\":\"text\",\"text\":\"history\"}}}}")?
+    assert history is .None
+    let prompt = agent_acp_prompt_ready(mut parser, true)?
+    if prompt is .Write(text) {
+        assert text.contains("session/prompt")
+    } else {
+        assert false
+    }
+    let fresh = agent_acp_record(mut parser, "{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"load-session\",\"update\":{\"sessionUpdate\":\"agent_message_chunk\",\"content\":{\"type\":\"text\",\"text\":\"fresh\"}}}}")?
+    assert fresh is .None
+    let _ = agent_acp_record(mut parser, "{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{\"stopReason\":\"end_turn\"}}")?
+    let reply = agent_acp_finish(parser)?
+    assert reply.text == "fresh"
+    assert reply.conversation_id == .Some("load-session")
+}
+
 test "OpenCode resume handle and handoff reach the next invocation" {
     let state = fake_state([fake_capture(0, OPENCODE_NEW_TRANSCRIPT, "")])
     defer std.sync.Shared.release_mutex<FakeAgentState>(move state)
@@ -270,6 +353,15 @@ test "OpenCode resume handle and handoff reach the next invocation" {
         let reply = run_foreground_agent(request, cancel)?
         assert reply.text == "Hello world"
         assert reply.conversation_id == .Some("oc-session-1")
+        let handoff = reply.handoff.clone()
+        if handoff is .Some(value) {
+            assert value.turns.len() == 2
+            assert value.turns[0].text == "inspect the desktop"
+            assert !value.turns[0].text.contains("<BLOODDRIVE_CONTEXT_HANDOFF>")
+            assert !value.turns[1].text.contains("<BLOODDRIVE_CONTEXT_HANDOFF>")
+        } else {
+            assert false
+        }
     }
     std.sync.Shared.with_mutex<FakeAgentState, ()>(state, |mut s: FakeAgentState| {
         let call = s.calls.get_cloned(0)
@@ -448,6 +540,47 @@ test "live runner captures output and kills a timed-out process group" {
             std.time.sleep(std.time.millis(10))
         }
         assert gone
+    }
+}
+
+@target(os: "linux", os: "macos")
+test "FileHost does not erase a fast legacy response" {
+    let root = "/tmp/opencode/dd-file-host-${std.os.current_pid().to_u64()}"
+    let env: std.sys.EnvMap = std.sys.EnvMap.from([("HOME", root.clone())])?
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Env.Fixed(move env), std.sys.Clock.Live } {
+        let _ = std.sys.Fs.remove_tree(root) catch { e => { let _ = dbg(e); () } }
+        defer { let _ = std.sys.Fs.remove_tree(root) catch { e => { let _ = dbg(e); () } } }
+        let run = "$root/.local/share/blooddrive/run"
+        std.sys.Fs.make_dir_all("$run/ipc/requests")?
+        std.sys.Fs.make_dir_all("$run/ipc/responses")?
+        let marker = std.json.encode(blooddrive.daemon.DaemonProcess { pid: std.os.current_pid().to_u64(), started_ns: 1, state: "running" })
+        std.sys.write_text("$run/daemon.json", marker)?
+        let request_path = "$run/ipc/requests/request.json"
+        let response_path = "$run/ipc/responses/response.json"
+        let worker = provide { std.sys.Threads.Live, std.sys.Clock.Live } {
+            match std.sys.Thread.spawn((request_path, response_path), { move paths =>
+                let (request_path, response_path) = move paths
+                legacy_file_daemon(request_path, response_path)
+            }) {
+                .Ok(handle) => handle,
+                .Err(err) => { let _ = dbg(err.error); return }
+            }
+        }
+        errdefer std.sys.Thread.join(move worker)
+        provide { FileHost, std.sys.Stdio.Null } {
+            let response = IpcHost.request(blooddrive.daemon.IpcRequest.StatusCurrent)?
+            assert response == blooddrive.daemon.IpcResponse.Ok { detail: "legacy-ok" }
+        }
+        let _ = std.sys.Thread.join(move worker)
+    }
+}
+
+test "socket host keeps one client scope across requests" {
+    provide { SocketHost, std.os.Libc, std.sys.Unix.Live, std.sys.Net.Live, std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live } {
+        let first = IpcHost.client_id()
+        let second = IpcHost.client_id()
+        assert first == second
+        assert first.id == std.os.current_pid().to_u64()
     }
 }
 

@@ -1726,7 +1726,16 @@ pub fn check_task_action(
     display: Option<str>,
 ) -> Option<Refusal> {
     let _ = kind
-    match blooddrive.policy.check_app_rules(rules, window) {
+    let action_class = match p.clone() {
+        .Move { .. } => blooddrive.policy.ActionClass.Move,
+        .Click { .. } => blooddrive.policy.ActionClass.Click,
+        .Drag { .. } => blooddrive.policy.ActionClass.Drag,
+        .Scroll { .. } => blooddrive.policy.ActionClass.Scroll,
+        .Key { .. } => blooddrive.policy.ActionClass.Key,
+        .Text { .. } => blooddrive.policy.ActionClass.Text,
+        .Press { .. } | .Release { .. } => blooddrive.policy.ActionClass.Hold,
+    }
+    match blooddrive.policy.check_action(rules, action_class, window) {
         .Allow => { () },
         .Refuse { refusal } => return .Some(engine_policy_refusal(refusal)),
     }
@@ -1943,7 +1952,7 @@ pub layer Standard: Engine needs { blooddrive.desktop.Backend, ConfirmGate, std.
             generation: ObservationLedger.generation(ledger),
         }
         let holds = HoldRegistry.new()
-        let outcome = execute_bounded_from(prims, policy_cfg.clone(), mut ledger, target, claim, mut holds, knobs, 0, "", { (p, id) -> () => { let _ = (describe_prim(p), id) } }, ConfirmationSource.Automated, cancel, .None)?
+        let outcome = execute_bounded_from(prims, policy_cfg.clone(), mut ledger, target, claim, mut holds, knobs, 0, "", { (p, id) -> () => { let _ = (describe_prim(p), id) } }, ConfirmationSource.LocalUser, cancel, .None)?
         if outcome.refusal is .Some(r) {
             return .Err { error: r }
         }

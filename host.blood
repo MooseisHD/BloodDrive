@@ -130,25 +130,42 @@ pub layer FileHost: IpcHost needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.
         }
         std.sys.Fs.make_dir_all("$dir/ipc/requests") catch { std.sys.IoError { .. } => std.sys.Stdio.eprintln("warning: cannot create the IPC request directory") }
         std.sys.Fs.make_dir_all("$dir/ipc/responses") catch { std.sys.IoError { .. } => std.sys.Stdio.eprintln("warning: cannot create the IPC response directory") }
+        // Serialize legacy clients for the life of the exchange. The daemon
+        // does not take this lock; holding it until the response is consumed
+        // prevents a second client from overwriting the shared slots.
+        let host_lock = std.sys.Fs.lock_path("$dir/ipc/file-host") catch { e => return fail HostError.Io { detail: "cannot lock legacy IPC: ${std.text.show(e)}" } }
+        defer host_lock.release()
+        // Clear the response BEFORE publishing the request. A fast daemon may
+        // answer between these two writes; clearing afterwards would erase it.
+        std.sys.Fs.write_atomic("$dir/ipc/responses/response.json", std.bytes.of_str("")) catch { e => return fail HostError.Io { detail: "cannot clear the stale IPC response: ${std.text.show(e)}" } }
         let req_text = std.json.encode(req)
-        std.sys.write_text("$dir/ipc/requests/request.json", req_text) catch { e => return fail HostError.Io { detail: "cannot post the request: ${std.text.show(e)}" } }
-        // Empty any stale response first.
-        std.sys.write_text("$dir/ipc/responses/response.json", "") catch { std.sys.IoError { .. } => std.sys.Stdio.eprintln("warning: cannot clear the stale IPC response") }
+        std.sys.Fs.write_atomic("$dir/ipc/requests/request.json", std.bytes.of_str(req_text)) catch { e => return fail HostError.Io { detail: "cannot post the request: ${std.text.show(e)}" } }
         let budget = max_polls
         let n: u64 = 0
         while n < budget {
             std.time.sleep(std.time.millis(poll_ms.to_i64()))
             let exists = std.sys.Fs.exists("$dir/ipc/responses/response.json") catch { std.sys.IoError { .. } => false }
-            if !exists { continue }
+            if !exists {
+                match blooddrive.daemon.read_daemon_process() {
+                    .Some(dp) => if !blooddrive.daemon.pid_alive(dp.pid) { fail HostError.NotRunning },
+                    .None => fail HostError.NotRunning,
+                }
+                continue
+            }
             let text = std.sys.Fs.read_text("$dir/ipc/responses/response.json") catch {
                 std.sys.IoError { .. } => continue,
                 std.Malformed { .. } => continue,
             }
             if text.trim().len() == 0 { continue }
-            let resp = std.json.decode<blooddrive.daemon.IpcResponse>(text) catch { e => return fail HostError.Io { detail: "bad IPC response: ${std.text.show(e)}" } }
-            // Consume the response so the next request starts clean.
-            std.sys.write_text("$dir/ipc/responses/response.json", "") catch { std.sys.IoError { .. } => std.sys.Stdio.eprintln("warning: cannot clear the stale IPC response") }
-            return resp
+            // Consume before decoding so a malformed response cannot poison the
+            // next request. Current daemons send IpcReply; older ones sent the
+            // bare IpcResponse and remain readable through the fallback.
+            std.sys.Fs.write_atomic("$dir/ipc/responses/response.json", std.bytes.of_str("")) catch { e => return fail HostError.Io { detail: "cannot consume the IPC response: ${std.text.show(e)}" } }
+            let reply = std.json.decode<blooddrive.daemon.IpcReply>(text) catch { e => {
+                let legacy = std.json.decode<blooddrive.daemon.IpcResponse>(text) catch { e2 => return fail HostError.Io { detail: "bad IPC response: ${std.text.show(e2)}" } }
+                return legacy
+            } }
+            return reply.response
         }
         fail HostError.Timeout
     }
@@ -156,6 +173,31 @@ pub layer FileHost: IpcHost needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.
     fn client_id() -> ClientId {
         client_id_for_pid(std.os.current_pid().to_u64())
     }
+}
+
+/// Authenticated Unix-socket host. Each request uses a fresh connection while
+/// the process-stable client ID gives the daemon a persistent client scope.
+/// Unlike FileHost, concurrent hosts never share request/response files.
+pub layer SocketHost: IpcHost needs { std.sys.Unix, std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    fn request(req: blooddrive.daemon.IpcRequest) -> blooddrive.daemon.IpcResponse fails { HostError } {
+        match blooddrive.daemon.read_daemon_process() {
+            .None => return fail HostError.NotRunning,
+            .Some(dp) => if !blooddrive.daemon.pid_alive(dp.pid) { return fail HostError.NotRunning },
+        }
+        let client = "socket-${std.os.current_pid().to_u64()}"
+        blooddrive.daemon.ipc_request_envelope(client, req).response
+    }
+
+    fn client_id() -> ClientId {
+        client_id_for_pid(std.os.current_pid().to_u64())
+    }
+}
+
+/// Reads a result through the SocketHost client scope without redispatching the
+/// original mutation. The payload can be decoded with daemon.decode_result_payload.
+pub fn socket_get_result(client: ClientId, request_id: str) -> blooddrive.daemon.IpcResponse needs { IpcHost } fails { HostError } {
+    let scope = "socket-${client.id}"
+    IpcHost.request(blooddrive.daemon.IpcRequest.GetResult { client_id: scope, request_id: request_id.clone() })?
 }
 
 // --- Foreground agents (chunk 18) ---
@@ -464,6 +506,9 @@ fn validate_handoff(handoff: AgentHandoff) fails { AgentError } {
 /// Renders prior context as JSON inside explicit delimiters. JSON encoding keeps
 /// summary/turn text from being mistaken for the handoff framing itself.
 pub fn render_agent_prompt(prompt: str, handoff: Option<AgentHandoff>) -> str fails { AgentError } {
+    if prompt.len() > MAX_AGENT_RECORD_BYTES {
+        fail AgentError.OutputLimit { detail: "prompt exceeds 1 MiB" }
+    }
     if handoff is .None {
         return prompt.clone()
     }
@@ -869,8 +914,13 @@ fn agent_acp_open(mut parser: AgentAcpParser, result: std.json.Value) -> AgentAc
     if (json_field_number(result, "protocolVersion") ?? "0") != "1" {
         fail AgentError.ProtocolUnsupported { detail: "ACP peer does not speak protocolVersion 1" }
     }
-    let caps = required_json_value(json_member(result, "agentCapabilities"))?
-    let session_caps = json_member(caps, "sessionCapabilities")
+    // ACP peers may omit agentCapabilities entirely; absence means no
+    // optional resume/load extensions rather than a protocol failure.
+    let caps = json_member(result, "agentCapabilities")
+    let session_caps: Option<std.json.Value> = match caps.clone() {
+        .Some(value) => json_member(value, "sessionCapabilities"),
+        .None => Option.None,
+    }
     let resume_cap: Option<std.json.Value> = match session_caps {
         .Some(value) => json_member(value, "resume"),
         .None => Option.None,
@@ -880,7 +930,10 @@ fn agent_acp_open(mut parser: AgentAcpParser, result: std.json.Value) -> AgentAc
         .Some(value) => if value is .Object { json_field_bool(value, "enabled") ?? true } else { false },
         _ => false,
     }
-    let load = json_field_bool(caps, "loadSession") ?? false
+    let load = match caps {
+        .Some(value) => json_field_bool(value, "loadSession") ?? false,
+        .None => false,
+    }
     parser.resumable = resume_enabled || load
     if parser.resume is .Some(_) {
         if resume_enabled {
@@ -910,6 +963,21 @@ fn agent_acp_session_opened(mut parser: AgentAcpParser, result: std.json.Value) 
             fail AgentError.ResumeUnavailable { detail: "ACP peer resumed a different conversation" }
         }
         parser.session_id = .Some(id)
+    }
+    if parser.phase is .Loading {
+        // Loaded history is stdout traffic, not the new assistant reply. The
+        // supervisor waits for EOF/drain before issuing session/prompt.
+        return .None
+    }
+    parser.phase = .Prompting
+    .Write(acp_request(3u64, "session/prompt", acp_prompt_params(parser)?))
+}
+
+/// Emits the prompt after a session load has drained. Opening and resuming do
+/// not need this gate; only Loading has trailing history records.
+fn agent_acp_prompt_ready(mut parser: AgentAcpParser, drained: bool) -> AgentAcpEffect fails { AgentError } {
+    if !(parser.phase is .Loading) || !drained {
+        return .None
     }
     parser.phase = .Prompting
     .Write(acp_request(3u64, "session/prompt", acp_prompt_params(parser)?))
@@ -951,17 +1019,16 @@ fn agent_acp_incoming(mut parser: AgentAcpParser, method: str, frame: std.json.V
 }
 
 fn agent_acp_record(mut parser: AgentAcpParser, line: str) -> AgentAcpEffect fails { AgentError } {
-    if parser.terminal {
-        fail AgentError.Protocol { detail: "ACP peer emitted records after the terminal response" }
-    }
     let frame = parse_json_line(line)?
     if (json_field_text(frame, "jsonrpc") ?? "") != "2.0" {
         fail AgentError.Protocol { detail: "ACP frame does not use JSON-RPC 2.0" }
     }
     if json_field_text(frame, "method") is .Some(method) {
+        // Requests can still arrive while the peer settles; answer them, but
+        // do not treat late responses as a second terminal turn.
         return agent_acp_incoming(mut parser, method, frame)?
     }
-    if parser.phase is .Settling {
+    if parser.terminal || parser.phase is .Settling {
         return .None
     }
     let expected: u64 = if parser.phase is .Initializing { 1 } else if parser.phase is .Prompting { 3 } else { 2 }
@@ -1035,6 +1102,13 @@ pub fn parse_acp_agent_reply(stdout: str, resume: Option<str>) -> AgentReply fai
         if raw.trim().len() == 0 {
             continue
         }
+        // A complete transcript has no live drain event. When its prompt
+        // response arrives, first close the load phase; history updates before
+        // this point remain excluded from the new reply.
+        let parsed = parse_json_line(raw)?
+        if parser.phase is .Loading && json_id_is(parsed, 3) {
+            let _ = agent_acp_prompt_ready(mut parser, true)?
+        }
         let effect = agent_acp_record(mut parser, raw)?
         match effect {
             .None | .CloseStdin => (),
@@ -1090,7 +1164,10 @@ pub fn run_foreground_agent(request: AgentRequest, cancel: std.tasks.CancelSourc
             fail AgentError.ResumeUnavailable { detail: "agent returned a different conversation" }
         }
     }
-    reply.handoff = .Some(make_agent_handoff(prompt, reply.text)?)
+    // Retain only this invocation's original user text. `prompt` above also
+    // contains the rendered prior handoff; using it here would nest the whole
+    // conversation again on every resume and grow the context exponentially.
+    reply.handoff = .Some(make_agent_handoff(request.prompt, reply.text)?)
     reply
 }
 
@@ -1143,6 +1220,25 @@ fn read_agent_stderr(mut child: std.sys.IoChild, program: str, timeout_ms: u64, 
         e => fail agent_io_error(e, program, timeout_ms),
     }
     AgentReadResult { count, eof: count == 0 }
+}
+
+fn agent_acp_prompt_if_drained(
+    mut child: std.sys.IoChild,
+    transport: AgentTransport,
+    mut parser: AgentAcpParser,
+    drained: bool,
+    program: str,
+) fails { AgentError } {
+    if transport is .Acp && drained && parser.phase is .Loading {
+        let effect = agent_acp_prompt_ready(mut parser, true)?
+        match effect {
+            .Write(value) => {
+                let data = std.bytes.of_str(value)
+                write_agent_input(mut child, program, data.view_of(), 0)?
+            },
+            .None | .CloseStdin => (),
+        }
+    }
 }
 
 fn consume_agent_stdout(
@@ -1247,7 +1343,6 @@ pub layer Live: AgentProcessRunner needs { std.sys.Process, std.sys.Clock } {
         let pending: Vec<u8> = []
         let out_chunk = std.bytes.Bytes.with_capacity(8192)
         let err_chunk = std.bytes.Bytes.with_capacity(8192)
-        let settling_since: u64 = 0
         loop {
             if cancel.is_cancelled() {
                 fail AgentError.Cancelled
@@ -1256,18 +1351,11 @@ pub layer Live: AgentProcessRunner needs { std.sys.Process, std.sys.Clock } {
             if now - started >= timeout_ns {
                 fail AgentError.Timeout { timeout_ms }
             }
-            if transport is .Acp && parser.phase is .Settling {
-                if settling_since == 0 {
-                    settling_since = now
-                }
-                if now - settling_since > 100000000 {
-                    fail AgentError.Exited { detail: "ACP peer did not exit after its terminal response" }
-                }
-            }
             let out = read_agent_stdout(mut child, program, timeout_ms, mut out_chunk)?
             if out.count > 0 {
                 consume_agent_stdout(mut child, transport, mut parser, mut pending, mut stdout_bytes, out_chunk.view_of())?
             }
+            agent_acp_prompt_if_drained(mut child, transport, mut parser, out.eof, program)?
             let err = read_agent_stderr(mut child, program, timeout_ms, mut err_chunk)?
             if err.count > 0 {
                 consume_agent_stderr(mut stderr_bytes, err_chunk.view_of())
@@ -1283,7 +1371,9 @@ pub layer Live: AgentProcessRunner needs { std.sys.Process, std.sys.Clock } {
                     let final_out = read_agent_stdout(mut child, program, timeout_ms, mut out_chunk)?
                     if final_out.count > 0 {
                         consume_agent_stdout(mut child, transport, mut parser, mut pending, mut stdout_bytes, out_chunk.view_of())?
-                    } else {
+                    }
+                    agent_acp_prompt_if_drained(mut child, transport, mut parser, final_out.eof, program)?
+                    if final_out.count == 0 {
                         draining = false
                     }
                     let final_err = read_agent_stderr(mut child, program, timeout_ms, mut err_chunk)?
