@@ -20,14 +20,14 @@ hardware verification, and hardware verification is not production readiness.
 
 ## Verification evidence ledger
 
-The current integrated run for commit `fdbaa19` reports:
+The current integrated run for commit `de09fbc` reports:
 
 - `blood check --all-errors` passed;
 - uncached `blood test` passed **450/450** project tests;
 - the release build succeeded;
 - targeted acceptance/platform tests passed **52/52 harness cases**, including two expected explicit
   failures and five hardware-pending results;
-- `blood lint` **did not pass**: it exited 1 with 512 diagnostics, including pre-existing warnings.
+- `blood lint` **passed with 0 findings** under the documented allowances in `blood-lint.json`.
 
 The earlier `7dd0be3` run reported 383/383 tests and a successful build; it remains historical
 evidence, not proof for the current workspace. The packaging pass separately records shell syntax,
@@ -42,7 +42,7 @@ Additional named integration/hardware evidence from the verification log:
   `Hello Blood Drive`;
 - scripted first-run and retained `blooddrive ui` consoles accepted `q` and exited successfully.
 
-The final rebuilt self-check at `fdbaa19` returned `capture_ok:false` after three attempts while
+The final rebuilt self-check at `de09fbc` returned `capture_ok:false` after three attempts while
 GNOME `GetActive` was restored to `true` after the check; the 36-byte mode-`0600` portal token was preserved. GNOME portal
 inhibition, current region-origin capture, and per-monitor input remain pending. No production-ready
 claim is made from the tests or smoke tests above.
