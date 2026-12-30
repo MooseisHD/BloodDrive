@@ -1175,7 +1175,16 @@ typedef struct {
     void *(*get_component)(void *); // atspi_accessible_get_component has no GError parameter
     void *(*component_extents)(void *, int, void **);
     void *(*get_editable_text)(void *);
+    void *(*get_text)(void *);
     int (*editable_insert_text)(void *, int, const char *, int, void **);
+    int (*editable_delete_text)(void *, int, int, void **);
+    int (*editable_set_text_contents)(void *, const char *, int, void **);
+    int (*text_get_character_count)(void *, void **);
+    int (*text_set_selection)(void *, int, int, void **);
+    int (*text_get_n_selections)(void *, void **);
+    int (*text_get_selection)(void *, int, int *, int *, void **);
+    void *(*object_ref)(void *);
+    int (*component_grab_focus)(void *, void **);
     void (*object_unref)(void *);
     void (*free_mem)(void *);
 } BdAtSpiApi;
@@ -1223,7 +1232,16 @@ static int bd_atspi_load(void) {
     // Editable-text insertion is optional: tree/focus queries remain available
     // on AT-SPI implementations without the EditableText interface.
     *(void **)(&bd_atspi.get_editable_text) = dlsym(bd_atspi.atspi, "atspi_accessible_get_editable_text");
+    *(void **)(&bd_atspi.get_text) = dlsym(bd_atspi.atspi, "atspi_accessible_get_text");
     *(void **)(&bd_atspi.editable_insert_text) = dlsym(bd_atspi.atspi, "atspi_editable_text_insert_text");
+    *(void **)(&bd_atspi.editable_delete_text) = dlsym(bd_atspi.atspi, "atspi_editable_text_delete_text");
+    *(void **)(&bd_atspi.editable_set_text_contents) = dlsym(bd_atspi.atspi, "atspi_editable_text_set_text_contents");
+    *(void **)(&bd_atspi.text_get_character_count) = dlsym(bd_atspi.atspi, "atspi_text_get_character_count");
+    *(void **)(&bd_atspi.text_set_selection) = dlsym(bd_atspi.atspi, "atspi_text_set_selection");
+    *(void **)(&bd_atspi.text_get_n_selections) = dlsym(bd_atspi.atspi, "atspi_text_get_n_selections");
+    *(void **)(&bd_atspi.text_get_selection) = dlsym(bd_atspi.atspi, "atspi_text_get_selection");
+    *(void **)(&bd_atspi.object_ref) = dlsym(bd_atspi.gobject, "g_object_ref");
+    *(void **)(&bd_atspi.component_grab_focus) = dlsym(bd_atspi.atspi, "atspi_component_grab_focus");
     BD_ATSPI_LOAD(object_unref, bd_atspi.gobject, "g_object_unref");
     BD_ATSPI_LOAD(free_mem, bd_atspi.glib, "g_free");
 #undef BD_ATSPI_LOAD
@@ -1404,7 +1422,9 @@ static void bd_atspi_walk(BdAtSpiWalk *walk, void *object, int depth,
     free(description);
 }
 
-static void *bd_atspi_find_editable(void *object, int depth, int focused_only) {
+static void *bd_atspi_find_editable(void *object, int depth, int focused_only, void **text_out, void **accessible_out) {
+    if (text_out) *text_out = NULL;
+    if (accessible_out) *accessible_out = NULL;
     if (!object || depth > BD_ATSPI_MAX_DEPTH || !bd_atspi.get_editable_text) return NULL;
     char *role = bd_atspi_take_string(bd_atspi.role_name(object, NULL));
     int is_text_box = role && (strstr(role, "text box") != NULL || strcmp(role, "text") == 0 ||
@@ -1423,6 +1443,8 @@ static void *bd_atspi_find_editable(void *object, int depth, int focused_only) {
         if ((!focused_only || focused) && bd_atspi.editable_insert_text) {
             void *editable = bd_atspi.get_editable_text(object);
             if (editable) {
+                if (text_out && bd_atspi.get_text) *text_out = bd_atspi.get_text(object);
+                if (accessible_out && bd_atspi.object_ref) *accessible_out = bd_atspi.object_ref(object);
                 free(role);
                 return editable;
             }
@@ -1433,12 +1455,14 @@ static void *bd_atspi_find_editable(void *object, int depth, int focused_only) {
     for (int i = 0; i < children; i++) {
         void *child = bd_atspi.child_at(object, i, NULL);
         if (!child) continue;
-        void *found = bd_atspi_find_editable(child, depth + 1, focused_only);
+        void *found = bd_atspi_find_editable(child, depth + 1, focused_only, text_out, accessible_out);
         bd_atspi.object_unref(child);
         if (found) return found;
     }
     return NULL;
 }
+
+static int bd_atspi_replace_all = 0;
 
 long blooddrive_atspi_insert_text(const char *text) {
     if (!text) {
@@ -1455,18 +1479,111 @@ long blooddrive_atspi_insert_text(const char *text) {
         bd_set_error("libatspi returned no desktop for text insertion");
         return -1;
     }
-    void *editable = bd_atspi_find_editable(desktop, 0, 1);
-    if (!editable) editable = bd_atspi_find_editable(desktop, 0, 0);
+    void *text_iface = NULL;
+    void *editable = bd_atspi_find_editable(desktop, 0, 1, &text_iface, NULL);
+    if (!editable) editable = bd_atspi_find_editable(desktop, 0, 0, &text_iface, NULL);
     bd_atspi.object_unref(desktop);
     if (!editable) {
         bd_set_error("no editable AT-SPI text box is available");
         return -1;
     }
-    int ok = bd_atspi.editable_insert_text(editable, 0, text, (int)strlen(text), NULL);
+    int inserted = 0;
+    if (bd_atspi_replace_all && bd_atspi.editable_set_text_contents) {
+        inserted = bd_atspi.editable_set_text_contents(editable, text, (int)strlen(text), NULL);
+        bd_atspi_replace_all = 0;
+    }
+    if (!inserted && text_iface && bd_atspi.editable_delete_text && bd_atspi.text_get_n_selections &&
+        bd_atspi.text_get_selection) {
+        int selections = bd_atspi.text_get_n_selections(text_iface, NULL);
+        if (selections > 0) {
+            int start = 0, end = 0;
+            if (bd_atspi.text_get_selection(text_iface, 0, &start, &end, NULL)) {
+                if (bd_atspi.editable_delete_text(editable, start, end - start, NULL)) {
+                    inserted = bd_atspi.editable_insert_text(editable, start, text, (int)strlen(text), NULL);
+                }
+            }
+        }
+    }
+    if (!inserted) inserted = bd_atspi.editable_insert_text(editable, 0, text, (int)strlen(text), NULL);
+    if (text_iface) bd_atspi.object_unref(text_iface);
     bd_atspi.object_unref(editable);
-    if (!ok) {
+    if (!inserted) {
         bd_set_error("AT-SPI EditableText.InsertText failed");
         return -1;
+    }
+    return 0;
+}
+
+long blooddrive_atspi_focus_editable(void) {
+    if (!bd_atspi_load() || !bd_atspi.object_ref || !bd_atspi.get_component ||
+        !bd_atspi.component_grab_focus) return -1;
+    void *desktop = bd_atspi.get_desktop(0);
+    if (!desktop) return -1;
+    void *text_iface = NULL, *accessible = NULL;
+    void *editable = bd_atspi_find_editable(desktop, 0, 1, &text_iface, &accessible);
+    if (!editable) editable = bd_atspi_find_editable(desktop, 0, 0, &text_iface, &accessible);
+    bd_atspi.object_unref(desktop);
+    if (!editable || !accessible) {
+        if (editable) bd_atspi.object_unref(editable);
+        if (text_iface) bd_atspi.object_unref(text_iface);
+        if (accessible) bd_atspi.object_unref(accessible);
+        return -1;
+    }
+    void *component = bd_atspi.get_component(accessible);
+    int ok = component && bd_atspi.component_grab_focus(component, NULL);
+    if (component) bd_atspi.object_unref(component);
+    bd_atspi.object_unref(accessible);
+    if (text_iface) bd_atspi.object_unref(text_iface);
+    bd_atspi.object_unref(editable);
+    return ok ? 0 : -1;
+}
+
+long blooddrive_atspi_select_all(void) {
+    (void)blooddrive_atspi_focus_editable();
+    if (!bd_atspi_load()) return -1;
+    if (!bd_atspi.get_editable_text || !bd_atspi.get_text || !bd_atspi.text_get_character_count ||
+        !bd_atspi.text_set_selection) return -1;
+    void *desktop = bd_atspi.get_desktop(0);
+    if (!desktop) return -1;
+    void *text_iface = NULL;
+    void *editable = bd_atspi_find_editable(desktop, 0, 1, &text_iface, NULL);
+    if (!editable) editable = bd_atspi_find_editable(desktop, 0, 0, &text_iface, NULL);
+    bd_atspi.object_unref(desktop);
+    if (!editable || !text_iface) {
+        if (editable) bd_atspi.object_unref(editable);
+        if (text_iface) bd_atspi.object_unref(text_iface);
+        return -1;
+    }
+    int count = bd_atspi.text_get_character_count(text_iface, NULL);
+    int ok = count >= 0 && bd_atspi.text_set_selection(text_iface, 0, count, NULL);
+    bd_atspi.object_unref(text_iface);
+    bd_atspi.object_unref(editable);
+    return ok ? 0 : -1;
+}
+
+static int bd_atspi_ctrl_down = 0;
+static int bd_atspi_ctrl_a_handled = 0;
+
+long blooddrive_atspi_key_event(const char *key, int pressed) {
+    if (!key) return 0;
+    if (strcasecmp(key, "ctrl") == 0 || strcasecmp(key, "control") == 0) {
+        bd_atspi_ctrl_down = pressed != 0;
+        return 0;
+    }
+    if (pressed && bd_atspi_ctrl_down && strcasecmp(key, "s") == 0) {
+        (void)blooddrive_atspi_focus_editable();
+    }
+    if (strcasecmp(key, "a") == 0) {
+        if (pressed && bd_atspi_ctrl_down) {
+            if (blooddrive_atspi_select_all() == 0) {
+                bd_atspi_ctrl_a_handled = 1;
+                bd_atspi_replace_all = 1;
+                return 1;
+            }
+        } else if (!pressed && bd_atspi_ctrl_a_handled) {
+            bd_atspi_ctrl_a_handled = 0;
+            return 1;
+        }
     }
     return 0;
 }

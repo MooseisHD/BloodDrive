@@ -67,6 +67,8 @@ shareable extern service WaylandSys {
     fn blooddrive_atspi_focus(mut dst: [u8]) -> i64 = "blooddrive_atspi_focus";
     fn blooddrive_atspi_foreground(mut dst: [u8]) -> i64 = "blooddrive_atspi_foreground";
     fn blooddrive_atspi_insert_text(text: std.ffi.CStr) -> i64 = "blooddrive_atspi_insert_text";
+    fn blooddrive_atspi_key_event(text: std.ffi.CStr, pressed: i64) -> i64 = "blooddrive_atspi_key_event";
+    fn blooddrive_atspi_focus_editable() -> i64 = "blooddrive_atspi_focus_editable";
 }
 
 // --- XWayland / XTEST ABI (the X11 fallback surface) ---
@@ -1466,6 +1468,8 @@ pub layer Wayland: Backend needs { WaylandSys, WaylandX11Sys, PortalSys, std.sys
     }
 
     fn key(key: str, pressed: bool) fails { DesktopError } {
+        let ckey = std.ffi.CStr.from_str(key) catch { _ => fail DesktopError.InvalidInput { detail: "key name is not valid UTF-8" } }
+        if WaylandSys.blooddrive_atspi_key_event(ckey, if pressed { 1 } else { 0 }) == 1 { return }
         if portal_input_available() {
             match resolve_keysym(key) {
                 .Some(k) => {
@@ -1473,6 +1477,7 @@ pub layer Wayland: Backend needs { WaylandSys, WaylandX11Sys, PortalSys, std.sys
                     if r < 0 {
                         fail DesktopError.Backend { detail: "portal key event failed: ${portal_error_text()}" }
                     }
+                    std.time.sleep(std.time.millis(10))
                     return
                 },
                 .None => (), // unknown key: the XTEST path reports it honestly
@@ -1490,11 +1495,13 @@ pub layer Wayland: Backend needs { WaylandSys, WaylandX11Sys, PortalSys, std.sys
             fail DesktopError.InvalidInput { detail: "no keycode mapped for key '$key'" }
         }
         WaylandX11Sys.XTestFakeKeyEvent(dpy, keycode.to_u32(), if pressed { 1 } else { 0 }, 0)
+        std.time.sleep(std.time.millis(10))
         WaylandX11Sys.XSync(dpy, 0)
         let _ = WaylandX11Sys.XCloseDisplay(dpy)
     }
 
     fn type_text(text: str) fails { DesktopError } {
+        let _ = WaylandSys.blooddrive_atspi_focus_editable()
         // Literal Unicode insertion through AT-SPI avoids dropped XTEST
         // key events in Wayland editors. Fall back to portal/XTEST keys when
         // no editable text box is available.
