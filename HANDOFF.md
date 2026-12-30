@@ -1,14 +1,14 @@
 # BloodDrive handoff: current state and next work
 
-Current integration handoff: 2026-12-30, code milestone `1cf8cfa` (not pushed); this documentation handoff is committed separately.
+Current integration handoff: 2026-12-30, code milestone `fdbaa19` (not pushed); this documentation handoff is committed separately.
 
 **BloodDrive is not production ready.** The current workspace passes `blood check --all-errors`,
 **450/450** uncached tests, and a release build. The targeted acceptance/platform run passes
 **52/52 harness cases**, but its baseline explicitly contains two failures and five hardware-pending
-workflows. `blood lint` exits 1 with 721 diagnostics, so lint remains an open gate.
+workflows. `blood lint` exits 1 with 512 diagnostics, so lint remains an open gate.
 
 The final rebuilt self-check returned `capture_ok:false` after three attempts while GNOME
-`GetActive` was `true`. The 36-byte portal restore token remains mode `0600` and was preserved.
+`GetActive` was restored to `true` after the check. The 36-byte portal restore token remains mode `0600` and was preserved.
 GNOME region capture, application-level editor input, physical audio, Windows/macOS native
 backends, and the remaining hardware acceptance workflows are not verified.
 
@@ -48,7 +48,7 @@ blanket acceptance evidence for later workspace edits.
 
 ## Verification results
 
-### Current integrated run — commit `1cf8cfa`
+### Current integrated run — commit `fdbaa19`
 
 - `blood check --all-errors --db /tmp/opencode/dd-lead-026.db`: **PASS**.
 - `BLOOD_NO_VERDICT_CACHE=1 blood test --db /tmp/opencode/dd-lead-026.db`: **450/450 PASS**.
@@ -56,10 +56,10 @@ blanket acceptance evidence for later workspace edits.
 - `blood test acceptance_tests.blood desktop_platform_tests.blood --show-output`: **52/52 PASS**.
   The report contains 28 scripted Pass results, two explicit Fail results (29-30), and five
   Pending-Hardware results (31-35).
-- `blood lint --db /tmp/opencode/dd-lead-026.db`: **FAIL** (exit 1, 721 diagnostics).
+- `blood lint --db /tmp/opencode/dd-lead-026.db`: **FAIL** (exit 1, 512 diagnostics).
 - `./blooddrive --json self-check` after rebuilding: backend `wayland`, `capture_ok:false`, three
   failed capture attempts, `input_injection:true`, `physical_input_monitoring:false`.
-- GNOME `GetActive` remained `true`; the 36-byte portal token remained mode `0600`.
+- GNOME `GetActive` was restored to `true` after the check; the 36-byte portal token remained mode `0600`.
 
 ### Last full integrated run (historical evidence)
 

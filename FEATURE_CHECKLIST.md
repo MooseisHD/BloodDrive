@@ -8,10 +8,10 @@ BloodDrive is an **in-progress** port of [lymvista/DeskDive](https://github.com/
 `hardware verified` require the named evidence; `production ready` requires all acceptance gates.
 No subsystem is currently production ready.
 
-The current integrated run for commit `1cf8cfa` passed `blood check --all-errors`, passed **450/450**
+The current integrated run for commit `fdbaa19` passed `blood check --all-errors`, passed **450/450**
 uncached project tests, and completed a release build. Targeted acceptance/platform tests passed
 **52/52 harness cases**, including expected explicit failures and hardware-pending results. `blood
-lint` still exits 1 with 721 diagnostics, so it is not a passing gate. The earlier `7dd0be3` run
+lint` still exits 1 with 512 diagnostics, so it is not a passing gate. The earlier `7dd0be3` run
 (383/383) is historical evidence only. Packaging shell and installer checks are recorded in
 [HANDOFF.md](HANDOFF.md).
 
@@ -76,8 +76,8 @@ lint` still exits 1 with 721 diagnostics, so it is not a passing gate. The earli
 - Independent clicks, movement, dragging, scrolling, and typing still need acceptance on every
   scaled or rotated monitor.
 - Portal denial, closure, stale restore tokens, and reconnection need failure-path testing.
-- The rebuilt final self-check at `1cf8cfa` reported `capture_ok:false` after three attempts while
-  GNOME `GetActive` was `true`; the 36-byte mode-`0600` restore token was preserved.
+- The rebuilt final self-check at `fdbaa19` reported `capture_ok:false` after three attempts while
+  GNOME `GetActive` was restored to `true` after the check; the 36-byte mode-`0600` restore token was preserved.
 
 ## Installation and release packaging
 
@@ -100,10 +100,10 @@ below still require current integrated and target-hardware acceptance.
 
 These are release gates, not claims that the current workspace has passed them:
 
-- [x] `blood check --all-errors` passes on commit `1cf8cfa`.
+- [x] `blood check --all-errors` passes on commit `fdbaa19`.
 - [x] Uncached `blood test` passes **450/450**, including pointer-following takeover and config-preservation regressions.
-- [ ] `blood lint` passes without undocumented seams — currently exits 1 with 721 diagnostics.
-- [x] The integration lead builds the binary successfully with `--release` on commit `1cf8cfa`.
+- [ ] `blood lint` passes without undocumented seams — currently exits 1 with 512 diagnostics.
+- [x] The integration lead builds the binary successfully with `--release` on commit `fdbaa19`.
 - [ ] `blooddrive self-check` and `blooddrive doctor` pass on the target desktop — final self-check capture is blocked by the active GNOME lock screen.
 - [ ] GNOME portal capture, reconnect, inhibition cleanup, and every monitor region pass hardware tests.
 - [ ] Real STT/TTS, spoken interruption, local confirmation, and config preservation pass acceptance.
@@ -111,7 +111,7 @@ These are release gates, not claims that the current workspace has passed them:
 
 ## Current integration handoff
 
-- Current integrated code is committed locally as `1cf8cfa`; nothing has been pushed.
+- Current integrated code is committed locally as `fdbaa19`; nothing has been pushed.
 - Control, cancellation, permissions, configuration, voice, daemon, MCP, and OpenCode workstreams
   have integrated changes, but the hardware and lint gates below remain open.
 - EchoSTT/EchoTTS are test stand-ins, not real speech recognition or synthesis.

@@ -50,7 +50,7 @@ Updated 2026-12-30 by the integration lead. Status levels: 0 missing, 1 designed
 - Live `self-check` (before the region refactor): three portal streams consumed 8,294,400 / 21,233,664 / 14,745,600 bytes; `capture: ok`.
 - Two real MCP `screen_capture` calls returned 7680x2560 PNGs with non-black content and different frame hashes.
 - Historical integrated verification at `77af487`: `blood check --all-errors` passes; uncached `blood test` passes 400/400; release build succeeds.
-- Current integrated verification at `1cf8cfa`: `blood check --all-errors` passes; uncached `blood test` passes **450/450**; release build succeeds. `blood lint` exits 1 with 721 diagnostics (including pre-existing warnings), so lint is not a passing gate.
+- Current integrated verification at `fdbaa19`: `blood check --all-errors` passes; uncached `blood test` passes **450/450**; release build succeeds. `blood lint` exits 1 with 512 diagnostics (including pre-existing warnings), so lint is not a passing gate.
 - Targeted `acceptance_tests.blood` + `desktop_platform_tests.blood`: **52/52 harness cases pass**. This includes the expected explicit `FAIL` results for workflows 29-30 and five `PENDING-HARDWARE` results for workflows 31-35; it is not a claim that all user workflows passed.
 - Native X11/XWayland HUD window was observed during a real Basalt plan and hidden on exit.
 - OpenCode 2.7.0 shows both `blooddrive` and `rea` connected; `move_cursor` and `screen_capture` were called through OpenCode.
@@ -59,5 +59,5 @@ Updated 2026-12-30 by the integration lead. Status levels: 0 missing, 1 designed
 - Explicit X11 recording captured one frame and produced a valid MP4 (`ffprobe` duration 0.5 s); raw paths now work across CLI processes.
 - Isolated install/uninstall and real systemd user start/status/stop all passed; configuration and voice models were preserved.
 - X11 capture benchmark: 20 samples, median 788.4 ms, mean 790.8 ms. Daemon idle measured 0% CPU and 8.8 MiB RSS; SIGKILL restart and graceful stop passed.
-- Final `blooddrive --json self-check` after rebuilding at `1cf8cfa`: backend `wayland`, `capture_ok:false`, three capture attempts failed, `input_injection:true`, `physical_input_monitoring:false`. GNOME `GetActive` remained `true`; the 36-byte portal restore token remained mode `0600` and was restored if changed.
+- Final `blooddrive --json self-check` after rebuilding at `fdbaa19`: backend `wayland`, `capture_ok:false`, three capture attempts failed, `input_injection:true`, `physical_input_monitoring:false`. GNOME `GetActive` was restored to `true` after the check; the 36-byte portal restore token remained mode `0600`.
 - Current GNOME portal inhibition remains a hardware blocker; region-origin capture and per-monitor input are not claimed live-verified. Fractional XTEST mapping was verified by pointer placement on DP-4, but editor text acceptance remains unverified.
