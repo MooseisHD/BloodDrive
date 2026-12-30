@@ -36,9 +36,9 @@ priv fn stub_cfg(max_responses: Option<u64>) -> blooddrive.config.AppConfig {
 
 /// A `blooddrive.desktop.Fake` whose pointer reading moves on every call, so the
 /// session loop's user-interrupt detection fires (Fake itself is stateless).
-/// The takeover check runs BETWEEN turns (the agent is idle then), so this
-/// layer's per-call movement is seen as a user takeover at the next turn
-/// boundary.
+/// The session takes the pointer baseline right before the model call and
+/// compares after the reply, so this layer's per-call movement is seen as a
+/// user takeover on the first turn's post-reply compare.
 pub layer MovingPointerFake: blooddrive.desktop.Backend {
     let calls: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
 
@@ -277,8 +277,8 @@ test "a moved pointer stops the session as a user interrupt" {
         http.ClientStubCtrl.on_post("/v1/chat/completions", 200, r#"{"choices":[{"message":{"content":"{\"actions\":[{\"type\":\"move\",\"x\":0.5,\"y\":0.5}],\"summary\":\"working\",\"status\":\"completed\"}"}}]}"#)
         let opts = SessionOptions { prompt: .Some("work"), text_only: true, transcript: false, headless: false, task_kind: .None, config_path: .None }
         let result = run_session(opts, stub_cfg(.None), stub_bundle(), [])?
-        // Turn 1 baselines the pointer at its start; turn 2's start check
-        // sees the fake pointer moved and stops before turn 2 counts.
+        // Turn 1 baselines the pointer right before the model call; the
+        // after-the-reply compare sees the fake pointer moved and stops.
         assert result.turns == 1
         assert result.stopped_by_user
         assert result.stop_reason == "user_pointer"
@@ -296,6 +296,98 @@ test "regression: the agent's own pointer moves are not a user takeover" {
         let opts = SessionOptions { prompt: .Some("work"), text_only: true, transcript: false, headless: false, task_kind: .Some(TaskKind.Run), config_path: .None }
         let result = run_session(opts, stub_cfg(.Some(3)), stub_bundle(), [])?
         // Three full turns, no pointer-based stop.
+        assert result.turns == 3
+        assert !result.stopped_by_user
+        assert result.stop_reason == "max_task_responses"
+    }
+}
+
+/// HANDOFF fix-2 regression: an all-black capture (the GNOME/XWayland
+/// symptom — X11-root capture sees only black) must refuse input
+/// injection: the actions are recorded but never executed. Against the
+/// old loop this fails: the run kind executes the actions regardless of
+/// the frame (moves/buttons counters stay at zero only after the fix).
+test "regression fix 2: an all-black capture refuses input injection" {
+    provide { blooddrive.desktop.BlackFake, http.Client.Stub(.empty()), std.tasks.Tasks.Deterministic, std.sys.Stdio.Null, std.sys.Env.Test, std.sys.MemFs(), std.sys.Clock.Fixed } {
+        http.ClientStubCtrl.on_post("/v1/chat/completions", 200, r#"{"choices":[{"message":{"content":"{\"actions\":[{\"type\":\"click\",\"x\":0.5,\"y\":0.5,\"button\":\"left\",\"count\":1},{\"type\":\"move\",\"x\":0.3,\"y\":0.4}],\"summary\":\"working\",\"status\":\"completed\"}"}}]}"#)
+        let opts = SessionOptions { prompt: .Some("do the thing"), text_only: true, transcript: false, headless: false, task_kind: .Some(TaskKind.Run), config_path: .None }
+        let (result, records) = run_session_with_records(opts, stub_cfg(.Some(1)), stub_bundle(), [])?
+        // The actions are recorded as a proposal...
+        assert records.len() == 1
+        assert records[0].actions.len() == 2
+        // ...but never executed: nothing applied, no input injected.
+        assert result.applied.len() == 0
+        assert !records[0].applied
+        assert records[0].note.contains("all-black")
+    }
+}
+
+/// HANDOFF fix-1 fake: the pointer follows the agent's own move_to calls
+/// (like a real desktop), so a session that only baselines BEFORE the
+/// actions and compares at the next turn boundary sees the agent's own
+/// moves as a user takeover.
+pub layer MovingOnActionFake: blooddrive.desktop.Backend {
+    let px: std.sync.Atomic<i32> = std.sync.Atomic.new<i32>(0)
+    let py: std.sync.Atomic<i32> = std.sync.Atomic.new<i32>(0)
+    let moved_once: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(false)
+
+    fn name() -> str { "moving-on-action-fake" }
+
+    fn capabilities() -> blooddrive.desktop.Capabilities {
+        blooddrive.desktop.Capabilities { capture: true, input_injection: true, physical_input_monitoring: false, keyboard_confirmation: false }
+    }
+
+    fn monitors() -> Vec<blooddrive.desktop.MonitorInfo> fails { blooddrive.desktop.DesktopError } {
+        [blooddrive.desktop.MonitorInfo { id: "primary", bounds: blooddrive.desktop.default_headless_rect(), scale_factor: 1.0, primary: true }]
+    }
+
+    fn capture(bounds: blooddrive.desktop.Rect) -> blooddrive.desktop.Frame fails { blooddrive.desktop.DesktopError } {
+        blooddrive.desktop.Frame { bounds, pixels: Vec.filled<u8>(bounds.width.to_u64() * 4 * bounds.height.to_u64(), 0x80) }
+    }
+
+    fn move_to(x: i32, y: i32) fails { blooddrive.desktop.DesktopError } {
+        // The pointer follows the agent's own move (a real desktop does).
+        px.store(x, std.sync.Ordering.SeqCst)
+        py.store(y, std.sync.Ordering.SeqCst)
+        moved_once.store(true, std.sync.Ordering.SeqCst)
+    }
+
+    fn button(button: blooddrive.desktop.MouseButton, pressed: bool) fails { blooddrive.desktop.DesktopError } { let _ = (button, pressed) }
+
+    fn key(key: str, pressed: bool) fails { blooddrive.desktop.DesktopError } { let _ = (key.clone(), pressed) }
+
+    fn type_text(text: str) fails { blooddrive.desktop.DesktopError } { let _ = text }
+
+    fn wheel(delta: i32) fails { blooddrive.desktop.DesktopError } { let _ = delta }
+
+    fn release_all_inputs() fails { blooddrive.desktop.DesktopError } {}
+
+    fn pointer() -> Option<blooddrive.desktop.PointerState> fails { blooddrive.desktop.DesktopError } {
+        let r = blooddrive.desktop.default_headless_rect()
+        if !moved_once.load(std.sync.Ordering.SeqCst) {
+            // Before the first action the pointer sits at the monitor centre.
+            .Some(blooddrive.desktop.PointerState { x: r.x + r.width.to_i32() / 2, y: r.y + r.height.to_i32() / 2, left: false, right: false })
+        } else {
+            .Some(blooddrive.desktop.PointerState { x: px.load(std.sync.Ordering.SeqCst), y: py.load(std.sync.Ordering.SeqCst), left: false, right: false })
+        }
+    }
+
+    fn foreground_window() -> Option<blooddrive.desktop.WindowInfo> fails { blooddrive.desktop.DesktopError } {
+        .Some(blooddrive.desktop.WindowInfo { id: "moa-1", title: "Moving On Action Window", app: .Some("moa"), bounds: .Some(blooddrive.desktop.default_headless_rect()) })
+    }
+}
+
+/// HANDOFF fix-1 regression: the agent's OWN pointer moves (the pointer
+/// follows move_to, like a real desktop) must not count as a user
+/// takeover. One `move` per turn, budget 3: the session must complete all
+/// three turns. Against the old loop this fails at turn 2: the baseline
+/// was taken before the actions, so the agent's own move looked like the
+/// user taking over (turns == 1, stopped_by_user).
+test "regression fix 1: the agent's own pointer moves are not takeover" {
+    provide { MovingOnActionFake, http.Client.Stub(.empty()), std.tasks.Tasks.Deterministic, std.sys.Stdio.Null, std.sys.Env.Test, std.sys.MemFs(), std.sys.Clock.Fixed } {
+        http.ClientStubCtrl.on_post("/v1/chat/completions", 200, r#"{"choices":[{"message":{"content":"{\"actions\":[{\"type\":\"move\",\"x\":0.3,\"y\":0.4}],\"summary\":\"moving\",\"status\":\"completed\"}"}}]}"#)
+        let opts = SessionOptions { prompt: .Some("work"), text_only: true, transcript: false, headless: false, task_kind: .Some(TaskKind.Run), config_path: .None }
+        let result = run_session(opts, stub_cfg(.Some(3)), stub_bundle(), [])?
         assert result.turns == 3
         assert !result.stopped_by_user
         assert result.stop_reason == "max_task_responses"

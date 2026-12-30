@@ -612,7 +612,6 @@ pub fn run_session_with_records(opts: SessionOptions, cfg: blooddrive.config.App
     let history: Vec<blooddrive.models.BrainMessage> = Vec.new<blooddrive.models.BrainMessage>()
     let applied_all: Vec<blooddrive.desktop.Primitive> = Vec.new<blooddrive.desktop.Primitive>()
     let records: Vec<TurnRecord> = Vec.new<TurnRecord>()
-    let last_observed_pointer: Option<(i32, i32)> = .None
     // The held-input registry tracks what automation keeps pressed across
     // the turn (phase-2 engine seam): keys and buttons recorded per action.
     let holds = blooddrive.engine.HoldRegistry.new()
@@ -676,24 +675,9 @@ pub fn run_session_with_records(opts: SessionOptions, cfg: blooddrive.config.App
             }
         }
 
-        // User takeover (bug fix HANDOFF #2): between turns the agent is
-        // idle, so ANY pointer movement since the last observation is the
-        // user. Checking here — not after applying actions — means the
-        // agent's own move_to/click no longer triggers a false takeover.
-        let ptr = blooddrive.desktop.Backend.pointer()?
-        if ptr is .Some(p) {
-            let moved = match last_observed_pointer {
-                .None => false,
-                .Some((ox, oy)) => p.x != ox || p.y != oy,
-            }
-            last_observed_pointer = .Some((p.x, p.y))
-            if moved {
-                stopped_by_user = true
-                ended_note = "stopped: the user took over the pointer"
-                stop_reason = "user_pointer"
-                break
-            }
-        }
+        // User takeover is checked around the model call below (HANDOFF
+        // fix 1): the pointer baseline is taken right before the model call
+        // and compared after the reply, before the actions are applied.
 
         // The prompt: fixed for one-shot runs, read from stdin when
         // interactive. Defect 11: the line buffer is carried across prompts.
@@ -767,6 +751,11 @@ pub fn run_session_with_records(opts: SessionOptions, cfg: blooddrive.config.App
         let bounds = blooddrive.desktop.capture_bounds(req, monitors)
         let frame = blooddrive.desktop.Backend.capture(bounds)?
         let frame = blooddrive.policy.apply_capture_policy(cfg, frame, bounds, display, window)
+        // HANDOFF fix 2: an all-black frame means the capture sees nothing
+        // (e.g. X11-root capture on GNOME misses native Wayland windows).
+        // Input injection is refused on it: the actions are recorded but
+        // never executed, so a blind agent cannot act.
+        let frame_black = blooddrive.doctor.black_pixel_fraction(frame.pixels) >= 0.999
         observations = observations + 1
 
         // Ask the brain: system prompt, kept history, then this turn's user
@@ -783,16 +772,37 @@ pub fn run_session_with_records(opts: SessionOptions, cfg: blooddrive.config.App
             messages.push(history[i].clone())
         }
         messages.push(blooddrive.models.BrainMessage { role: "user", content: content })
+        // User takeover (HANDOFF fix 1): the pointer baseline is taken right
+        // before the model call. Movement while the model thinks is the
+        // user's (the agent acts only after the reply); the agent's own
+        // moves (applied after the compare below) and mouse use between
+        // prompts (the baseline is re-taken every turn) never false-trigger.
+        let ptr_baseline = blooddrive.desktop.Backend.pointer()?
         let reply = blooddrive.models.brain_chat(bundle.brain, messages)?
         usage_prompt = usage_prompt + reply.prompt_tokens
         usage_completion = usage_completion + reply.completion_tokens
+        // Compare after the reply, BEFORE applying actions: whatever moved
+        // since the baseline is the user, not the agent.
+        let ptr_now = blooddrive.desktop.Backend.pointer()?
+        let took_over = match (ptr_baseline, ptr_now) {
+            (.Some(before), .Some(after)) => after.x != before.x || after.y != before.y,
+            _ => false,
+        }
+        if took_over {
+            stopped_by_user = true
+            ended_note = "stopped: the user took over the pointer"
+            stop_reason = "user_pointer"
+            write_state_snapshot(opts.state_path, "stopped", turn, summary)
+            break
+        }
         let parsed = parse_model_reply(reply.text)?
 
         // Act or record. Defect 7: a `blocked` verdict records its actions
-        // but never executes them.
+        // but never executes them. HANDOFF fix 2: an all-black capture also
+        // refuses execution (input injection on a blind frame).
         let execute_actions = match parsed.finish.status {
             .Blocked => false,
-            .Completed => true,
+            .Completed => !frame_black,
         }
         let turn_prims = Vec.new<blooddrive.desktop.Primitive>()
         let waits: u64 = 0
@@ -902,10 +912,15 @@ pub fn run_session_with_records(opts: SessionOptions, cfg: blooddrive.config.App
         // leaked holds; release_all on exit frees them regardless).
         let held_key_count = blooddrive.engine.HoldRegistry.held_keys(holds).len()
         let held_button_count = blooddrive.engine.HoldRegistry.held_buttons(holds).len()
+        let not_executing_reason = if parsed.finish.status is .Blocked {
+            "blocked verdict"
+        } else {
+            "all-black capture; input injection refused"
+        }
         let base_note = if is_run && execute_actions {
             "applied ${turn_prims.len()} desktop primitive(s), waited ${waits}x"
         } else if is_run {
-            "recorded ${turn_prims.len()} action(s) without executing (blocked verdict)"
+            "recorded ${turn_prims.len()} action(s) without executing ($not_executing_reason)"
         } else if kind is .Plan {
             "recorded ${turn_prims.len()} action(s) without side effects (plan mode)"
         } else {

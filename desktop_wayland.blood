@@ -15,17 +15,19 @@
 ///     binary. Works on wlroots compositors (Sway, Hyprland) and Niri.
 ///     GNOME/Mutter and KWin do not implement it, so:
 ///       - GNOME/COSMIC (Portal tool): the XDG Desktop Portal ScreenCast
-///         seam below (documented D-Bus calls + request builders +
-///         availability check); this wave falls back to X11/XWayland root
-///         capture with an honest note.
+///         capture is implemented (blooddrive_portal.c: CreateSession ->
+///         SelectSources -> Start over libdbus-1, one gst-launch-1.0
+///         pipewiresrc frame per call resampled onto the bounds). The
+///         X11/XWayland root capture is the fallback when the portal is
+///         unavailable, with an honest note.
 ///       - KDE (KWin tool): the KWin ScreenShot2 seam is documented; the
 ///         `spectacle` shell-out fallback is implemented (PNG decoded with
 ///         pkg/image).
-///   * Input: XTEST through XWayland when DISPLAY is set (the X11 fallback
-///     upstream itself uses for Wayland sessions). A pure-Wayland session
-///     without DISPLAY reports input_injection honestly (the wlroots
-///     virtual-input and portal RemoteDesktop seams stay documented,
-///     unwired this phase).
+///   * Input: the portal RemoteDesktop session (blooddrive_portal.c:
+///     CreateSession -> SelectDevices -> Start + Notify events) reaches
+///     native Wayland windows; XTEST through XWayland is the fallback when
+///     the portal is absent (pure-Wayland sessions without a portal report
+///     input honestly).
 ///   * Active window: EWMH `_NET_ACTIVE_WINDOW` over XWayland; Wayland-native
 ///     tracking (portal / ext-workspace-manager) is a documented seam;
 ///     honest .None otherwise — never fabricated.
@@ -74,6 +76,167 @@ extern service WaylandX11Sys {
     /// The existing X11 shim's root capture (blooddrive_x11.c), reused for
     /// the portal fallback on GNOME/KDE.
     fn blooddrive_capture_rgba(dpy: std.ffi.MutPtr<u8>, d: u64, x: i32, y: i32, w: u32, h: u32, mut dst: [u8]) -> i32 = "blooddrive_capture_rgba";
+}
+
+// --- XDG Desktop Portal ABI (blooddrive_portal.c) ---
+
+/// Portal shim symbols (ported from upstream portal.rs + remote.rs):
+/// ScreenCast capture (CreateSession -> SelectSources -> Start, one
+/// gst-launch frame per call) and RemoteDesktop input (a cached session +
+/// Notify events). Errors surface through blooddrive_portal_error.
+extern service PortalSys {
+    /// Copy the last portal error string; bytes or negative.
+    fn blooddrive_portal_error(mut dst: [u8]) -> i64 = "blooddrive_portal_error";
+    /// The combined session handshake (RemoteDesktop CreateSession ->
+    /// SelectDevices -> ScreenCast SelectSources -> RemoteDesktop Start ->
+    /// OpenPipeWireRemote); writes "node=<n> width=<w> height=<h> canvas_w=<cw>
+    /// canvas_h=<ch>"; bytes written or negative.
+    fn blooddrive_portal_screencast(mut dst: [u8]) -> i64 = "blooddrive_portal_screencast";
+    /// One composed frame (all shared monitors) into tightly packed RGBA8;
+    /// bytes written or negative.
+    fn blooddrive_portal_capture(mut dst: [u8], width: i64, height: i64) -> i64 = "blooddrive_portal_capture";
+    /// The cached primary stream: "node=<n> width=<w> height=<h>"; negative
+    /// when no session is live.
+    fn blooddrive_portal_stream_info(mut dst: [u8]) -> i64 = "blooddrive_portal_stream_info";
+    /// Ensure the combined session; 1 when live, negative on error.
+    fn blooddrive_portal_remote_ensure() -> i64 = "blooddrive_portal_remote_ensure";
+    /// NotifyKeyboardKeysym (o a{sv} i u): keysym, pressed 0/1.
+    fn blooddrive_portal_remote_key(keysym: i64, pressed: i64) -> i64 = "blooddrive_portal_remote_key";
+    /// NotifyPointerMotionAbsolute (o a{sv} u d d): x/y in the stream's logical
+    /// pixels (the shim fills the stream's node id).
+    fn blooddrive_portal_remote_motion(x: f64, y: f64) -> i64 = "blooddrive_portal_remote_motion";
+    /// NotifyPointerButton (o a{sv} i u): evdev code, pressed 0/1.
+    fn blooddrive_portal_remote_button(button: i64, pressed: i64) -> i64 = "blooddrive_portal_remote_button";
+    /// NotifyPointerAxisDiscrete (o a{sv} u i): axis 0 vertical, positive = up.
+    fn blooddrive_portal_remote_wheel(delta: i64) -> i64 = "blooddrive_portal_remote_wheel";
+    /// Close the live session (the restore token is kept for reuse).
+    fn blooddrive_portal_remote_close() -> i64 = "blooddrive_portal_remote_close";
+}
+
+/// The shared ScreenCast stream reported by the portal handshake (node id,
+/// optional pipewire serial, stream geometry, composed canvas over all
+/// shared monitors).
+@derive(std.Eq, std.Show)
+pub struct PortalStreamInfo {
+    node: u64,
+    serial: Option<u64>,
+    width: u32,
+    height: u32,
+    /// Composed canvas width over all shared monitors (0 = the stream size).
+    canvas_w: u32 = 0,
+    /// Composed canvas height over all shared monitors (0 = the stream size).
+    canvas_h: u32 = 0,
+}
+
+/// Parses the shim's descriptor "node=<n> [serial=<s>] width=<w> height=<h>
+/// [canvas_w=<cw> canvas_h=<ch>]" (serial/canvas optional). Pure; .None
+/// when the descriptor lacks node/width/height.
+pub fn parse_portal_stream_info(text: str) -> Option<PortalStreamInfo> {
+    let node: Option<u64> = .None
+    let serial: Option<u64> = .None
+    let width: Option<u32> = .None
+    let height: Option<u32> = .None
+    let canvas_w: Option<u32> = .None
+    let canvas_h: Option<u32> = .None
+    for part in text.split(" ") {
+        let p = part.trim()
+        if p.len() == 0 { continue }
+        if p.starts_with("node=") {
+            node = .Some(std.num.parse_u64(p[5..p.len()].clone()) catch { std.Malformed { .. } | std.Overflow { .. } => 0 })
+        } else if p.starts_with("serial=") {
+            serial = .Some(std.num.parse_u64(p[7..p.len()].clone()) catch { std.Malformed { .. } | std.Overflow { .. } => 0 })
+        } else if p.starts_with("width=") {
+            let w = std.num.parse_u64(p[6..p.len()].clone()) catch { std.Malformed { .. } | std.Overflow { .. } => 0 }
+            width = .Some(w.to_u32())
+        } else if p.starts_with("height=") {
+            let h = std.num.parse_u64(p[7..p.len()].clone()) catch { std.Malformed { .. } | std.Overflow { .. } => 0 }
+            height = .Some(h.to_u32())
+        } else if p.starts_with("canvas_w=") {
+            let cw = std.num.parse_u64(p[9..p.len()].clone()) catch { std.Malformed { .. } | std.Overflow { .. } => 0 }
+            canvas_w = .Some(cw.to_u32())
+        } else if p.starts_with("canvas_h=") {
+            let ch = std.num.parse_u64(p[9..p.len()].clone()) catch { std.Malformed { .. } | std.Overflow { .. } => 0 }
+            canvas_h = .Some(ch.to_u32())
+        }
+    }
+    match (node, width, height) {
+        (.Some(n), .Some(w), .Some(h)) if w > 0 && h > 0 => .Some(PortalStreamInfo { node: n, serial: serial, width: w, height: h, canvas_w: canvas_w ?? 0, canvas_h: canvas_h ?? 0 }),
+        _ => .None,
+    }
+}
+
+/// The gst-launch target property for a stream (upstream Source::target):
+/// target-object=<serial> when the portal reports a pipewire-serial, else
+/// path=<node>. Pure.
+pub fn portal_stream_target(info: PortalStreamInfo) -> str {
+    match info.serial {
+        .Some(s) => "target-object=$s",
+        .None => "path=${info.node}",
+    }
+}
+
+/// Nearest-neighbour resample of one RGBA8 frame (src_w x src_h) onto
+/// (dst_w x dst_h) — the portal stream geometry may differ from the
+/// requested capture bounds (logical vs physical pixels). Pure.
+pub fn resample_frame_rgba(src: Vec<u8>, src_w: u32, src_h: u32, dst_w: u32, dst_h: u32) -> Vec<u8> {
+    if src_w == 0 || src_h == 0 || dst_w == 0 || dst_h == 0 { return Vec.new<u8>() }
+    let out = Vec.filled<u8>(dst_w.to_u64() * 4 * dst_h.to_u64(), 0)
+    for y in 0..dst_h.to_u64() {
+        let sy = y * src_h.to_u64() / dst_h.to_u64()
+        if sy >= src_h.to_u64() { continue }
+        for x in 0..dst_w.to_u64() {
+            let sx = x * src_w.to_u64() / dst_w.to_u64()
+            if sx >= src_w.to_u64() { continue }
+            let src_i = (sy * src_w.to_u64() + sx) * 4
+            let dst_i = (y * dst_w.to_u64() + x) * 4
+            if src_i + 3 < src.len() && dst_i + 3 < out.len() {
+                out[dst_i] = src[src_i]
+                out[dst_i + 1] = src[src_i + 1]
+                out[dst_i + 2] = src[src_i + 2]
+                out[dst_i + 3] = src[src_i + 3]
+            }
+        }
+    }
+    out
+}
+
+/// Maps a desktop-grid pixel position to the shared stream's logical
+/// coordinates (upstream remote.rs Geometry::Stream): the hit monitor's
+/// within-monitor fraction, scaled by the stream's logical size — the
+/// portal's NotifyPointerMotionAbsolute takes LOGICAL pixels, not 0..1.
+/// The stream's node id is filled by the C shim. Pure.
+pub fn stream_motion_coords(x: i32, y: i32, mons: Vec<MonitorInfo>, stream_w: u32, stream_h: u32) -> (f64, f64) {
+    if stream_w == 0 || stream_h == 0 { return (0.0, 0.0) }
+    // The monitor containing the point; else the nearest by centre distance.
+    let hit: Option<MonitorInfo> = .None
+    let best_dist: i64 = -1
+    for i in 0..mons.len() {
+        let .Some(m) = mons.get_cloned(i) else { continue }
+        let b = m.bounds
+        if x >= b.x && x < b.x + b.width.to_i32() && y >= b.y && y < b.y + b.height.to_i32() {
+            hit = .Some(m)
+            break
+        }
+        let cx = b.x + b.width.to_i32() / 2
+        let cy = b.y + b.height.to_i32() / 2
+        let dx = (x - cx).to_i64()
+        let dy = (y - cy).to_i64()
+        let dist = dx * dx + dy * dy
+        if best_dist < 0 || dist < best_dist {
+            best_dist = dist
+            hit = .Some(m)
+        }
+    }
+    let b = match hit {
+        .Some(m) => m.bounds,
+        .None => Rect { x: 0, y: 0, width: 0, height: 0 },
+    }
+    if b.width == 0 || b.height == 0 { return (0.0, 0.0) }
+    let fx = (x - b.x).to_f64() / b.width.to_f64()
+    let fy = (y - b.y).to_f64() / b.height.to_f64()
+    let cx = if fx < 0.0 { 0.0 } else if fx > 1.0 { 1.0 } else { fx }
+    let cy = if fy < 0.0 { 0.0 } else if fy > 1.0 { 1.0 } else { fy }
+    (cx * stream_w.to_f64(), cy * stream_h.to_f64())
 }
 
 // --- Output facts and placement (ported from upstream place_monitors) ---
@@ -446,9 +609,10 @@ pub fn xwayland_note() -> str {
     "XWayland session: X11 capture sees XWayland apps only (rootless windows break plain XGetImage; the SHM/pixmap shim paths work). Native Wayland windows need the ScreenCast portal seam."
 }
 
-// --- XDG Desktop Portal ScreenCast seam (documented) ---
+// --- XDG Desktop Portal ScreenCast + RemoteDesktop (ported) ---
 //
-// The flow this seam documents (drive via gdbus/busctl or a D-Bus library):
+// The flow (upstream portal.rs / remote.rs, implemented in blooddrive_portal.c
+// over libdbus-1):
 //
 //   service  org.freedesktop.portal.Desktop
 //   path     /org/freedesktop/portal/desktop
@@ -463,16 +627,19 @@ pub fn xwayland_note() -> str {
 //   3. org.freedesktop.portal.ScreenCast.Start
 //        (session_handle, { "handle_token": <'tok'> })
 //      -> Response (0, { "streams": [ (node: <1u>, { "source_type": <1u>,
-//         "position": <(ii)>, "size": <(ii)> }) ] }).
-//   4. Pixels: consume the PipeWire node — e.g.
-//        gst-launch-1.0 pipewiresrc path=<node> ! videoconvert
-//          ! video/x-raw,format=BGRA ! filesink location=<file>
-//      then bgra_to_rgba below; or a libpipewire consumer (heavier, phase 5).
+//         "position": <(ii)>, "size": <(ii)>, "pipewire-serial": <u> }) ] }).
+//   4. Pixels: one gst-launch-1.0 frame per call (upstream Consumer::Png
+//      with raw RGBA): pipewiresrc <target> ! videorate ! videoconvert !
+//      video/x-raw,format=RGBA ! fdsink fd=1; the C shim reads the frame.
+//   Input (RemoteDesktop): CreateSession -> SelectDevices(types=3) -> Start,
+//   then NotifyKeyboardKeysym / NotifyPointerMotionAbsolute (normalized
+//   0..1) / NotifyPointerButton (evdev 0x110/0x111/0x112) /
+//   NotifyPointerAxisDiscrete per event (upstream remote.rs).
 //   Cursor: portal streams may carry cursor metadata; the X11 fallback reads
 //   the XWayland cursor via XQueryPointer (pointer()).
 //
-// This wave ships the request builders + availability check and falls back
-// to X11/XWayland capture with an honest note (contract-sanctioned pragmatism).
+// The request builders below stay for the D-Bus-less tooling path (gdbus
+// driving the same flow by hand).
 
 /// JSON options for ScreenCast.CreateSession (pure; testable without D-Bus).
 priv fn portal_create_session_json(handle_token: str, session_handle_token: str) -> str {
@@ -521,9 +688,9 @@ priv fn bgra_to_rgba(pixels: Vec<u8>) -> Vec<u8> {
     out
 }
 
-/// The honest note for the portal fallback (capability/error reporting).
+/// The honest note for the portal capture path (capability/error reporting).
 pub fn portal_capture_note() -> str {
-    "Wayland ScreenCast portal capture is a documented seam this phase (CreateSession -> SelectSources -> Start -> PipeWire node consumed via gst-launch-1.0 pipewiresrc or libpipewire); falling back to X11/XWayland capture, which sees XWayland apps only."
+    "Wayland ScreenCast portal capture: CreateSession -> SelectSources -> Start (libdbus-1 C shim), one gst-launch-1.0 pipewiresrc frame per call resampled onto the requested bounds; the X11/XWayland root capture is the fallback when the portal is unavailable."
 }
 
 /// True when the session bus answers for the ScreenCast portal service
@@ -646,6 +813,50 @@ priv fn x11_for_input() -> std.ffi.MutPtr<u8> needs { WaylandX11Sys, std.sys.Env
     dpy
 }
 
+/// The portal RemoteDesktop input path (upstream remote.rs): compositor-level
+/// events that reach native Wayland windows (XTEST only reaches XWayland
+/// windows). True when the combined portal session is live — the C shim
+/// caches it after the first consent.
+priv fn portal_input_available() -> bool needs { PortalSys } {
+    PortalSys.blooddrive_portal_remote_ensure() > 0
+}
+
+/// The last portal error string (for error propagation: a failed portal
+/// call is reported, never silently retried through XTEST).
+priv fn portal_error_text() -> str needs { PortalSys, std.mem.Arena } {
+    let ebuf = Vec.filled<u8>(256, 0)
+    let en = PortalSys.blooddrive_portal_error(mut ebuf)
+    if en > 0 { std.text.from_utf8(ebuf.slice(0, en.to_u64())) ?? "portal error" } else { "portal error" }
+}
+
+/// The shared stream's logical coordinates for a desktop pixel position
+/// (upstream remote.rs Geometry::Stream): the hit monitor's within-monitor
+/// fraction scaled by the stream's logical size. The C shim fills the
+/// stream's node id into the motion event.
+priv fn stream_motion_for(x: i32, y: i32) -> (f64, f64) needs { PortalSys, WaylandSys, std.mem.Arena } fails { DesktopError } {
+    let buf = Vec.filled<u8>(256, 0)
+    let n = PortalSys.blooddrive_portal_stream_info(mut buf)
+    if n <= 0 {
+        fail DesktopError.Backend { detail: "portal stream info unavailable: ${portal_error_text()}" }
+    }
+    let text = std.text.from_utf8(buf.slice(0, n.to_u64())) ?? ""
+    let .Some(info) = parse_portal_stream_info(text) else {
+        fail DesktopError.Backend { detail: "portal stream descriptor malformed: '$text'" }
+    }
+    let mons = shm_monitors() catch { DesktopError.Unavailable { .. } | DesktopError.StaleObservation { .. } | DesktopError.InvalidInput { .. } | DesktopError.Cancelled | DesktopError.Backend { .. } => [] }
+    stream_motion_coords(x, y, mons, info.width, info.height)
+}
+
+/// The evdev button codes for the portal pointer-button events (upstream
+/// portal.rs's mapping). Pure.
+pub fn portal_button_code(button: MouseButton) -> i64 {
+    match button {
+        .Left => 0x110,
+        .Middle => 0x112,
+        .Right => 0x111,
+    }
+}
+
 /// True when an external tool is on PATH (upstream resolve_exec_token).
 priv fn tool_on_path(program: str) -> bool needs { std.sys.Env, std.sys.Fs } {
     let .Some(path_env) = std.sys.Env.var("PATH") else { return false }
@@ -714,17 +925,49 @@ priv fn capture_kwin(bounds: Rect) -> Frame needs { std.sys.Env, std.sys.Process
     fail DesktopError.Unavailable { detail: "KDE Wayland capture: the KWin ScreenShot2 seam (org.kde.KWin.ScreenShot2 CaptureScreen, fd-passed QImage over D-Bus) is documented but unwired this phase; install `spectacle` (apt install spectacle / pacman -S spectacle) or use the ScreenCast portal" }
 }
 
-/// Portal path (GNOME/COSMIC): the ScreenCast portal seam is documented
-/// (portal_create_session_json etc.); this wave falls back to X11/XWayland
-/// root capture with the honest note.
-priv fn capture_portal(bounds: Rect) -> Frame needs { WaylandX11Sys, std.sys.Env } fails { DesktopError } {
+/// Portal path (GNOME/COSMIC): the ScreenCast portal capture (upstream
+/// portal.rs): the C shim runs CreateSession -> SelectSources -> Start,
+/// consumes one gst-launch frame per call and resamples it onto the
+/// requested bounds. Falls back to X11/XWayland root capture (with the
+/// honest note) when the portal handshake is unavailable.
+priv fn capture_portal(bounds: Rect) -> Frame needs { PortalSys, WaylandX11Sys, std.sys.Env, std.mem.Arena } fails { DesktopError } {
+    // The ScreenCast portal capture first: real pixels on GNOME, where the
+    // X11 root capture sees only black.
+    let desc = Vec.filled<u8>(256, 0)
+    let n = PortalSys.blooddrive_portal_screencast(mut desc)
+    if n > 0 {
+        let text = std.text.from_utf8(desc.slice(0, n.to_u64())) ?? ""
+        match parse_portal_stream_info(text) {
+            .Some(info) => {
+                // The composed canvas over all shared monitors (the
+                // descriptor's canvas fields; default to the stream size).
+                let cw = if info.canvas_w > 0 { info.canvas_w } else { info.width }
+                let ch = if info.canvas_h > 0 { info.canvas_h } else { info.height }
+                let pixels = Vec.filled<u8>(cw.to_u64() * 4 * ch.to_u64(), 0)
+                let m = PortalSys.blooddrive_portal_capture(mut pixels, cw.to_i64(), ch.to_i64())
+                if m > 0 {
+                    let fitted = if cw == bounds.width && ch == bounds.height {
+                        pixels
+                    } else {
+                        resample_frame_rgba(pixels, cw, ch, bounds.width, bounds.height)
+                    }
+                    return Frame { bounds, pixels: fitted }
+                }
+                // The handshake worked but the frame failed: report honestly.
+                let detail = portal_error_text()
+                fail DesktopError.Backend { detail: "ScreenCast portal capture failed: $detail" }
+            },
+            .None => (), // malformed descriptor: fall through to the X11 root
+        }
+    }
+    // Handshake failure or a malformed descriptor falls through to the
+    // X11/XWayland root capture (the X11 layer's pattern; the
+    // existing shim symbol blooddrive_capture_rgba is already linked).
     let display = std.sys.Env.var("DISPLAY")
     if display is .None {
         let _ = bounds
         fail DesktopError.Unavailable { detail: portal_capture_note() }
     }
-    // X11/XWayland root capture (the X11 layer's pattern; the existing shim
-    // symbol blooddrive_capture_rgba is already linked by the package).
     let d = WaylandX11Sys.XOpenDisplay(.None)
     let .Some(dpy) = d else {
         let _ = bounds
@@ -765,7 +1008,7 @@ priv fn capture_spectacle_frame(bounds: Rect) -> Frame needs { std.sys.Env, std.
 /// The live Wayland backend: xdg-output monitors + zwlr_screencopy shm
 /// capture (portal/spectacle/X11 fallbacks documented), XTEST input through
 /// XWayland, EWMH foreground window. One connection per call (phase 1).
-pub layer Wayland: Backend needs { WaylandSys, WaylandX11Sys, std.sys.Env, std.sys.Process, std.sys.Fs, std.mem.Arena } {
+pub layer Wayland: Backend needs { WaylandSys, WaylandX11Sys, PortalSys, std.sys.Env, std.sys.Process, std.sys.Fs, std.mem.Arena } {
     fn name() -> str { "wayland" }
 
     fn capabilities() -> Capabilities {
@@ -804,6 +1047,17 @@ pub layer Wayland: Backend needs { WaylandSys, WaylandX11Sys, std.sys.Env, std.s
     }
 
     fn move_to(x: i32, y: i32) fails { DesktopError } {
+        // Portal RemoteDesktop first: compositor-level input reaching native
+        // Wayland windows. A failed portal call is an error (no silent XTEST
+        // retry); XTEST through XWayland is only the no-portal fallback.
+        if portal_input_available() {
+            let (sx, sy) = stream_motion_for(x, y)?
+            let r = PortalSys.blooddrive_portal_remote_motion(sx, sy)
+            if r < 0 {
+                fail DesktopError.Backend { detail: "portal pointer motion failed: ${portal_error_text()}" }
+            }
+            return
+        }
         let dpy = x11_for_input()?
         WaylandX11Sys.XTestFakeMotionEvent(dpy, 0, x, y, 0)
         WaylandX11Sys.XSync(dpy, 0)
@@ -811,6 +1065,13 @@ pub layer Wayland: Backend needs { WaylandSys, WaylandX11Sys, std.sys.Env, std.s
     }
 
     fn button(button: MouseButton, pressed: bool) fails { DesktopError } {
+        if portal_input_available() {
+            let r = PortalSys.blooddrive_portal_remote_button(portal_button_code(button), if pressed { 1 } else { 0 })
+            if r < 0 {
+                fail DesktopError.Backend { detail: "portal pointer button failed: ${portal_error_text()}" }
+            }
+            return
+        }
         let dpy = x11_for_input()?
         let detail: u32 = match button { .Left => 1, .Middle => 2, .Right => 3 }
         WaylandX11Sys.XTestFakeButtonEvent(dpy, detail, if pressed { 1 } else { 0 }, 0)
@@ -819,6 +1080,18 @@ pub layer Wayland: Backend needs { WaylandSys, WaylandX11Sys, std.sys.Env, std.s
     }
 
     fn key(key: str, pressed: bool) fails { DesktopError } {
+        if portal_input_available() {
+            match resolve_keysym(key) {
+                .Some(k) => {
+                    let r = PortalSys.blooddrive_portal_remote_key(k.to_i64(), if pressed { 1 } else { 0 })
+                    if r < 0 {
+                        fail DesktopError.Backend { detail: "portal key event failed: ${portal_error_text()}" }
+                    }
+                    return
+                },
+                .None => (), // unknown key: the XTEST path reports it honestly
+            }
+        }
         let dpy = x11_for_input()?
         let keysym = resolve_keysym(key)
         let .Some(k) = keysym else {
@@ -836,6 +1109,28 @@ pub layer Wayland: Backend needs { WaylandSys, WaylandX11Sys, std.sys.Env, std.s
     }
 
     fn type_text(text: str) fails { DesktopError } {
+        if portal_input_available() {
+            // ASCII upper case presses Shift around the key (the XTEST
+            // path's rule, mirrored for the portal keysym events). A failed
+            // portal event is an error, never a silent XTEST retype.
+            for ch in text.chars() {
+                let u: u32 = ch
+                let ks = char_keysym(u).to_i64()
+                let upper = u >= 65 && u <= 90
+                if upper { PortalSys.blooddrive_portal_remote_key(0xffe1, 1) }
+                let r1 = PortalSys.blooddrive_portal_remote_key(ks, 1)
+                if r1 < 0 {
+                    if upper { PortalSys.blooddrive_portal_remote_key(0xffe1, 0) }
+                    fail DesktopError.Backend { detail: "portal key event failed: ${portal_error_text()}" }
+                }
+                let r2 = PortalSys.blooddrive_portal_remote_key(ks, 0)
+                if r2 < 0 {
+                    fail DesktopError.Backend { detail: "portal key event failed: ${portal_error_text()}" }
+                }
+                if upper { PortalSys.blooddrive_portal_remote_key(0xffe1, 0) }
+            }
+            return
+        }
         let dpy = x11_for_input()?
         let shift = WaylandX11Sys.XKeysymToKeycode(dpy, 0xffe1)
         for ch in text.chars() {
@@ -854,6 +1149,14 @@ pub layer Wayland: Backend needs { WaylandSys, WaylandX11Sys, std.sys.Env, std.s
     }
 
     fn wheel(delta: i32) fails { DesktopError } {
+        if portal_input_available() {
+            // Positive delta scrolls up; the portal axis is vertical (0).
+            let r = PortalSys.blooddrive_portal_remote_wheel(delta.to_i64())
+            if r < 0 {
+                fail DesktopError.Backend { detail: "portal wheel event failed: ${portal_error_text()}" }
+            }
+            return
+        }
         let dpy = x11_for_input()?
         // Positive delta scrolls up (button 4), negative down (button 5).
         let detail: u32 = if delta > 0 { 4 } else { 5 }
@@ -867,6 +1170,24 @@ pub layer Wayland: Backend needs { WaylandSys, WaylandX11Sys, std.sys.Env, std.s
     }
 
     fn release_all_inputs() fails { DesktopError } {
+        if portal_input_available() {
+            // Release the three buttons + the modifier keysyms (the same
+            // set the XTEST path releases). A failed portal event is an
+            // error, never a silent XTEST release.
+            for code in [0x110i64, 0x111i64, 0x112i64] {
+                let r = PortalSys.blooddrive_portal_remote_button(code, 0)
+                if r < 0 {
+                    fail DesktopError.Backend { detail: "portal button release failed: ${portal_error_text()}" }
+                }
+            }
+            for k in [0xffe1i64, 0xffe3i64, 0xffe9i64, 0xffebi64] {
+                let r = PortalSys.blooddrive_portal_remote_key(k, 0)
+                if r < 0 {
+                    fail DesktopError.Backend { detail: "portal key release failed: ${portal_error_text()}" }
+                }
+            }
+            return
+        }
         let dpy = x11_for_input()?
         for b in 1..4 {
             WaylandX11Sys.XTestFakeButtonEvent(dpy, b.to_u32(), 0, 0)

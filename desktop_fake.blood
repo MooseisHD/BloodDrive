@@ -52,6 +52,64 @@ pub layer Fake: Backend {
     }
 }
 
+/// An all-black capture Fake — the GNOME/XWayland symptom (an X11-root
+/// capture that sees only black). Input calls are counted so tests can
+/// prove input injection was refused for an all-black frame.
+pub layer BlackFake: Backend {
+    let moves: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+    let buttons: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+    let keys: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+    let releases: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+
+    fn name() -> str { "black-fake" }
+
+    fn capabilities() -> Capabilities {
+        Capabilities { capture: true, input_injection: true, physical_input_monitoring: false, keyboard_confirmation: false }
+    }
+
+    fn monitors() -> Vec<MonitorInfo> fails { DesktopError } {
+        [MonitorInfo { id: "primary", bounds: default_headless_rect(), scale_factor: 1.0, primary: true }]
+    }
+
+    fn capture(bounds: Rect) -> Frame fails { DesktopError } {
+        // An all-black frame: every pixel r=g=b=a=0.
+        Frame { bounds, pixels: Vec.filled<u8>(bounds.width.to_u64() * 4 * bounds.height.to_u64(), 0) }
+    }
+
+    fn move_to(x: i32, y: i32) fails { DesktopError } {
+        let _ = (x, y)
+        let _ = moves.fetch_add(1u64, std.sync.Ordering.SeqCst)
+    }
+
+    fn button(button: MouseButton, pressed: bool) fails { DesktopError } {
+        let _ = (button, pressed)
+        let _ = buttons.fetch_add(1u64, std.sync.Ordering.SeqCst)
+    }
+
+    fn key(key: str, pressed: bool) fails { DesktopError } {
+        let _ = (key.clone(), pressed)
+        let _ = keys.fetch_add(1u64, std.sync.Ordering.SeqCst)
+    }
+
+    fn type_text(text: str) fails { DesktopError } { let _ = text }
+
+    fn wheel(delta: i32) fails { DesktopError } { let _ = delta }
+
+    fn release_all_inputs() fails { DesktopError } {
+        let _ = releases.fetch_add(1u64, std.sync.Ordering.SeqCst)
+    }
+
+    fn pointer() -> Option<PointerState> fails { DesktopError } {
+        let r = default_headless_rect()
+        .Some(PointerState { x: r.x + r.width.to_i32() / 2, y: r.y + r.height.to_i32() / 2, left: false, right: false })
+    }
+
+    fn foreground_window() -> Option<WindowInfo> fails { DesktopError } {
+        .Some(WindowInfo { id: "black-1", title: "Black Window", app: .Some("black"), bounds: .Some(default_headless_rect()) })
+    }
+
+}
+
 test "fake captures the requested bounds" {
     provide { Fake } {
         let f = Backend.capture(Rect { x: 0, y: 0, width: 8, height: 4 })?
