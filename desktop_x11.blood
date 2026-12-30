@@ -31,6 +31,7 @@ extern service X11Sys {
     fn blooddrive_capture_rgba(dpy: std.ffi.MutPtr<u8>, d: u64, x: i32, y: i32, w: u32, h: u32, mut dst: [u8]) -> i32 = "blooddrive_capture_rgba";
     /// C shim: reads one window property as format-8 bytes (ptr, cap).
     fn blooddrive_read_property_text(dpy: std.ffi.MutPtr<u8>, w: u64, name: std.ffi.CStr, mut dst: [u8]) -> i64 = "blooddrive_read_property_text";
+    fn blooddrive_atspi_insert_text(text: std.ffi.CStr) -> i64 = "blooddrive_atspi_insert_text";
 }
 
 // --- Key vocabulary ---
@@ -104,7 +105,7 @@ priv fn x11_connect() -> std.ffi.MutPtr<u8> needs { X11Sys } fails { DesktopErro
 
 /// The live X11 backend: root-window capture through the C shim and XTEST
 /// input injection, one connection per call (phase 1).
-pub layer X11: Backend needs { X11Sys } {
+pub layer X11: Backend needs { X11Sys, std.mem.Arena } {
     fn name() -> str { "x11" }
 
     fn capabilities() -> Capabilities {
@@ -168,6 +169,10 @@ pub layer X11: Backend needs { X11Sys } {
     }
 
     fn type_text(text: str) fails { DesktopError } {
+        let ctext = std.ffi.CStr.from_str(text) catch {
+            _ => fail DesktopError.InvalidInput { detail: "text is not valid UTF-8 for AT-SPI insertion" }
+        }
+        if X11Sys.blooddrive_atspi_insert_text(ctext) == 0 { return }
         let dpy = x11_connect()?
         let shift = X11Sys.XKeysymToKeycode(dpy, 0xffe1)
         for ch in text.chars() {
