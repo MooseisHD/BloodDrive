@@ -11,6 +11,14 @@
 /// `NullHud` remains the stateless test/headless layer.
 namespace blooddrive.overlay
 
+/// Native X11/XWayland presentation for retained HUD RGBA frames. The window
+/// is override-redirect and click-through; native wl_surface support is a
+/// separate Wayland integration task.
+shareable extern service HudSys {
+    fn blooddrive_hud_show(x: i32, y: i32, width: u32, height: u32, pixels: [u8]) -> i64 = "blooddrive_hud_show";
+    fn blooddrive_hud_hide() -> i64 = "blooddrive_hud_hide";
+}
+
 // --- Anchors, styles, skins ---
 
 /// Where on the monitor the HUD docks (mirrors `config::HudAnchor`).
@@ -736,6 +744,24 @@ pub layer NullHud: Hud {
     }
 }
 
+/// X11/XWayland HUD presentation. The pure Hud service keeps headless tests
+/// independent of the host-provided extern service.
+pub layer NativeHud: Hud needs { HudSys } {
+    fn show(opts: HudOptions) fails { OverlayError } {
+        let recorder = hud_for_options(opts.clone())
+        if !present_hud(recorder) {
+            fail OverlayError.Unavailable { detail: "cannot present the HUD on X11/XWayland" }
+        }
+    }
+    fn hide() fails { OverlayError } { hide_hud() }
+    fn update(preview: PlanPreview, annotations: AnnotationLayer) fails { OverlayError } {
+        let _ = (preview.clone(), annotations.clone())
+    }
+    fn set_status(status: str) fails { OverlayError } { let _ = status }
+    fn set_content(content: HudContent) fails { OverlayError } { let _ = content }
+    fn set_state(state: HudState) fails { OverlayError } { let _ = state }
+}
+
 /// The system tray seam (mirrors `tray::TrayHost`): the native layer owns
 /// the status-icon icon and menu; this service is the pure contract.
 pub service TrayService {
@@ -1225,6 +1251,20 @@ pub fn render_hud(r: HudRecorder) -> Option<HudFrame> {
 /// Renders the current recorder snapshot without consuming it.
 pub fn HudRecorder.render(r: HudRecorder) -> Option<HudFrame> {
     render_hud(r)
+}
+
+/// Uploads the retained pill to the native click-through HUD surface.
+pub fn present_hud(r: HudRecorder) -> bool needs { HudSys } {
+    if render_hud(r) is .Some(frame) {
+        let b = frame.pill.bounds
+        return HudSys.blooddrive_hud_show(b.x, b.y, b.width, b.height, frame.pill.pixels) > 0
+    }
+    false
+}
+
+/// Hides the native HUD surface without destroying retained state.
+pub fn hide_hud() needs { HudSys } {
+    let _ = HudSys.blooddrive_hud_hide()
 }
 
 /// Hit-tests the mock pause/resume and stop controls in physical pixels.

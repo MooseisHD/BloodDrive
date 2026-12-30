@@ -19,7 +19,7 @@ separately in the progress documents; no area is currently marked production-rea
 
 | Area | Blood files / native shims | Important remaining work |
 |---|---|---|
-| Desktop backends | `desktop.blood`, `desktop_x11.blood`, `desktop_wayland.blood`, `desktop_fake.blood`; `blooddrive_x11.c`, `blooddrive_wayland.c`, `blooddrive_portal.c` | Finish Wayland input, multi-monitor acceptance, and portal recovery |
+| Desktop backends | `desktop.blood`, `desktop_x11.blood`, `desktop_wayland.blood`, `desktop_fake.blood`; `blooddrive_x11.c`, `blooddrive_wayland.c`, `blooddrive_portal.c`, `blooddrive_hud.c` | Finish Wayland input, multi-monitor acceptance, and portal recovery |
 | Configuration and privacy | `config.blood`, `credentials.blood`, `policy.blood` | Complete migration, unknown-key, and fail-closed policy review |
 | CLI and dispatch | `cli.blood`, `main.blood`, `doctor.blood` | Re-run integration checks against the current workspace |
 | Control engine | `control.blood`, `engine.blood` | Connect all execution paths and complete end-to-end acceptance |
@@ -96,6 +96,27 @@ For example:
 ```sh
 blooddrive run "Describe the active window" --text-only
 ```
+
+## Offline voice setup
+
+The production voice path uses a project-owned virtual environment so Ubuntu's externally managed
+system Python is not modified. The verified installation is:
+
+```sh
+python3 -m venv ~/.local/share/blooddrive/voice-venv
+~/.local/share/blooddrive/voice-venv/bin/pip install -r requirements-voice.txt
+mkdir -p ~/.local/share/blooddrive/models
+curl -fL -o ~/.local/share/blooddrive/models/en_US-lessac-medium.onnx \
+  https://huggingface.co/rhasspy/piper-voices/resolve/main/en/en_US/lessac/medium/en_US-lessac-medium.onnx
+curl -fL -o ~/.local/share/blooddrive/models/en_US-lessac-medium.onnx.json \
+  https://huggingface.co/rhasspy/piper-voices/resolve/main/en/en_US/lessac/medium/en_US-lessac-medium.onnx.json
+~/.local/share/blooddrive/voice-venv/bin/python -c "from faster_whisper import WhisperModel; WhisperModel('small.en', device='cpu', compute_type='int8')"
+```
+
+`requirements-voice.txt` pins `av==15.1.0`; newer `av` releases are incompatible with the installed
+faster-whisper driver. The default Piper model and faster-whisper `small.en` CPU INT8 model are
+resident locally. A real Piper → faster-whisper round trip produced `Hello Blood Drive` during
+verification. Microphone/speaker and mid-task interruption still require device-level acceptance.
 
 ## Current GNOME portal blocker
 

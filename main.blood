@@ -130,7 +130,7 @@ pub fn main() -> u8 needs { std.sys.Host } {
     // Local-first HTTP: plain http (Basalt/llama.cpp/ollama on the loopback)
     // and private addresses are allowed; every other http default stays
     // fail-closed.
-    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, std.mem.Arena, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }), blooddrive.engine.ConsoleConfirm } {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, std.mem.Arena, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }), blooddrive.engine.ConsoleConfirm, overlay.NativeHud } {
         // Backend selection (phase 4): a Wayland session gets the native
         // Wayland layer (wlr-screencopy capture with portal/KWin seams and
         // XTEST input through XWayland), an X11 session the X11 layer, and
@@ -149,7 +149,7 @@ pub fn main() -> u8 needs { std.sys.Host } {
     }
 }
 
-pub fn run_cli(c: cli.Cli, detected: session.Session) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Unix, std.sys.Net, http.Client, audio.Audio, desktop.Backend, std.tasks.Tasks, blooddrive.engine.ConfirmGate } fails { config.ConfigError, desktop.DesktopError, models.ModelError, control.ControlError, connect.ConnectError, mcp_server.McpError, telemetry.TelemetryError, std.sys.IoError, std.sys.Nonzero, std.json.Bad, std.Malformed } {
+pub fn run_cli(c: cli.Cli, detected: session.Session) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Unix, std.sys.Net, http.Client, audio.Audio, desktop.Backend, std.tasks.Tasks, blooddrive.engine.ConfirmGate, overlay.Hud } fails { config.ConfigError, desktop.DesktopError, models.ModelError, control.ControlError, connect.ConnectError, mcp_server.McpError, telemetry.TelemetryError, std.sys.IoError, std.sys.Nonzero, std.json.Bad, std.Malformed } {
     // Logging: the --log spec and --log-format/--log-file flags override the
     // defaults (the config [logging] section lands with the config phase).
     let log_overrides = match c.log {
@@ -179,15 +179,20 @@ pub fn run_cli(c: cli.Cli, detected: session.Session) -> u8 needs { std.sys.Env,
         .Plan(options) => task_command(c.json, cfg, detected, dir, config_dir, .Some("plan"), options, false)?,
         .Guide(options) => task_command(c.json, cfg, detected, dir, config_dir, .Some("guide"), options, false)?,
         .Ui => {
-            // Terminal console: the welcome and the initial console frame
-            // come from the blooddrive.i18n / blooddrive.tui seams; the full
-            // terminal run loop (pkg/tui) is the documented next step.
-            print_line(blooddrive.i18n.system_welcome())?
-            let frame = blooddrive.tui.console_frame(blooddrive.tui.Tab.Session, "", 80, 12)
-            for line in frame {
-                print_line(line)?
+            let locale = blooddrive.i18n.locale_from_tag(cfg.ui.locale.clone() ?? "en") ?? blooddrive.i18n.Locale.En
+            let config_missing = match c.config {
+                .Some(path) => !(std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => false }),
+                .None => match config.default_config_path() {
+                    .Some(path) => !(std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => false }),
+                    .None => false,
+                },
             }
-            task_command(c.json, cfg, detected, dir, config_dir, .None, cli.TaskOptions { prompt: .None, text_only: false, transcript: false, headless: false, voice: false }, false)?
+            if config_missing {
+                let _ = blooddrive.tui.run_first_run_console(locale, 80, 24)?
+            } else {
+                let _ = blooddrive.tui.run_console(blooddrive.tui.Tab.Session, 80, 24)?
+            }
+            EXIT_OK
         },
         .VoiceWatch => {
             let whisper = voice.WhisperOptions { engine: "faster-whisper", model: cfg.control.stt_model.clone() ?? "small.en", language: cfg.control.stt_language.clone(), gpu: false, compute_type: "int8" }
@@ -220,7 +225,7 @@ pub fn run_cli(c: cli.Cli, detected: session.Session) -> u8 needs { std.sys.Env,
 
 /// Runs one CLI command and maps every failure to a friendly stderr message
 /// plus the Rust `ExitStatusCode` contract.
-priv fn run_cli_mapped(c: cli.Cli, detected: session.Session) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Unix, std.sys.Net, http.Client, audio.Audio, desktop.Backend, std.tasks.Tasks, blooddrive.engine.ConfirmGate } {
+priv fn run_cli_mapped(c: cli.Cli, detected: session.Session) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Unix, std.sys.Net, http.Client, audio.Audio, desktop.Backend, std.tasks.Tasks, blooddrive.engine.ConfirmGate, overlay.Hud } {
     try {
         run_cli(c, detected)?
     } catch {
@@ -579,7 +584,7 @@ priv fn voice_loop(json: bool, cfg: config.AppConfig, detected: session.Session,
 
 // --- Task sessions (run / plan / guide / ui) ---
 
-priv fn task_command(json: bool, cfg: config.AppConfig, detected: session.Session, dir: Option<str>, config_dir: str, kind_override: Option<str>, opts: cli.TaskOptions, dev: bool) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, http.Client, audio.Audio, desktop.Backend, std.tasks.Tasks, blooddrive.engine.ConfirmGate } fails { config.ConfigError, models.ModelError, control.ControlError, desktop.DesktopError, telemetry.TelemetryError, std.sys.IoError } {
+priv fn task_command(json: bool, cfg: config.AppConfig, detected: session.Session, dir: Option<str>, config_dir: str, kind_override: Option<str>, opts: cli.TaskOptions, dev: bool) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, http.Client, audio.Audio, desktop.Backend, std.tasks.Tasks, blooddrive.engine.ConfirmGate, overlay.Hud } fails { config.ConfigError, models.ModelError, control.ControlError, desktop.DesktopError, telemetry.TelemetryError, std.sys.IoError } {
     let kind = match kind_override {
         .Some(s) => {
             let parsed = control.task_kind_from_str(s)
@@ -632,8 +637,8 @@ priv fn task_command(json: bool, cfg: config.AppConfig, detected: session.Sessio
                         .None => cfg.control.monitor_id.clone(),
                     },
                 }
-                let hud = overlay.hud_for_options(hud_opts)
-                let _ = hud
+                let _ = overlay.Hud.show(hud_opts) catch { _ => () }
+                defer overlay.Hud.hide() catch { _ => () }
             },
         }
     }
@@ -1401,7 +1406,7 @@ priv fn print_daemon_response(resp: blooddrive.daemon.IpcResponse) -> u8 needs {
     }
 }
 
-pub fn daemon_command(sub: cli.DaemonCommand) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Unix, std.sys.Net } fails { std.sys.IoError } {
+pub fn daemon_command(sub: cli.DaemonCommand) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Unix, std.sys.Net, desktop.Backend } fails { std.sys.IoError } {
     match sub {
         .Run => {
             // Foreground resident daemon: serves the IPC slot until a Stop
@@ -1436,35 +1441,48 @@ pub fn daemon_command(sub: cli.DaemonCommand) -> u8 needs { std.sys.Stdio, std.s
     }
 }
 
-pub fn record_command(sub: cli.RecordCommand, dir: Option<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError } {
+pub fn record_command(sub: cli.RecordCommand, dir: Option<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, desktop.Backend } fails { std.sys.IoError, blooddrive.telemetry.TelemetryError, desktop.DesktopError } {
+    let _ = dir
     match sub {
         .Start => {
-            print_line("record start: session recording lands in a later phase; 'blooddrive run' works without it")?
-            EXIT_UNAVAILABLE
+            let status = blooddrive.session.recording_start(.None, .None)?
+            print_kv("recording", std.text.show(status.state))?
+            print_kv("output", status.output_dir ?? "unknown")?
+            EXIT_OK
         }
         .Stop => {
-            print_line("record stop: session recording lands in a later phase")?
-            EXIT_UNAVAILABLE
+            let status = provide { blooddrive.session.FfmpegEncoder } { blooddrive.session.recording_stop()? }
+            print_kv("recording", std.text.show(status.state))?
+            print_kv("file", status.last_file ?? "none")?
+            EXIT_OK
         }
         .Status => {
-            let path = match dir { .Some(d) => "$d/run/record.json", .None => "" }
-            if path.len() > 0 {
-                let exists = std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => false }
-                if exists {
-                    print_line("recording: active state file at $path")?
-                    return EXIT_OK
-                }
-            }
-            print_line("record status: not recording (recording lands in a later phase)")?
-            EXIT_UNAVAILABLE
+            let status = blooddrive.session.recording_status()
+            print_kv("recording", std.text.show(status.state))?
+            print_kv("frames", "${status.frames}")?
+            print_kv("output", status.output_dir ?? "none")?
+            EXIT_OK
         }
     }
 }
 
-pub fn events_command(jsonl: bool, after: u64) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
-    let _ = (jsonl, after)
-    print_line("events: the session event stream lands in a later phase; 'blooddrive history' summarizes completed sessions today")?
-    EXIT_UNAVAILABLE
+pub fn events_command(jsonl: bool, after: u64) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } fails { std.sys.IoError, blooddrive.telemetry.TelemetryError } {
+    let .Some(journal) = blooddrive.session.event_journal("default") else {
+        std.sys.Stdio.eprintln("events: no runtime directory (HOME unset)")
+        return EXIT_UNAVAILABLE
+    }
+    let events = blooddrive.session.read_session_events_after(journal, after)?
+    for event in events.clone() {
+        let encoded = std.json.encode(event)
+        if jsonl {
+            print_line(encoded)?
+        } else {
+            print_line(encoded)?
+        }
+    }
+    let cursor = blooddrive.session.next_event_cursor(events, after)
+    print_kv("cursor", "${cursor}")?
+    EXIT_OK
 }
 
 pub fn register_command(overwrite: bool) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Process } fails { std.sys.IoError } {
@@ -1512,7 +1530,7 @@ test "push_unique adds and replaces" {
 /// prints annotations, and headless runs say the backend is simulated.
 test "regression 1/3/15: plan and guide dispatch, headless is explicit" {
     let env: std.sys.EnvMap = std.sys.EnvMap.from([("HOME", "/home/plan"), ("STUB_KEY", "sk-test")])?
-    provide { desktop.Fake, audio.Silent, http.Client.Stub(.empty()), std.tasks.Tasks.Deterministic, std.sys.Stdio.Capture, std.sys.Env.Fixed(move env), std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Process.Test, std.sys.Random.Fixed, std.sys.Unix.Live, std.sys.Net.Live, blooddrive.engine.ConsoleConfirm } {
+    provide { desktop.Fake, audio.Silent, http.Client.Stub(.empty()), std.tasks.Tasks.Deterministic, std.sys.Stdio.Capture, std.sys.Env.Fixed(move env), std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Process.Test, std.sys.Random.Fixed, std.sys.Unix.Live, std.sys.Net.Live, blooddrive.engine.ConsoleConfirm, overlay.NullHud } {
         let cfg_text = """
 [providers.stub]
 kind = "openai-compatible"

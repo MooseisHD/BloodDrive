@@ -301,7 +301,7 @@ pub fn ipc_request(client_id: str, req: IpcRequest) -> IpcResponse needs { std.s
 /// Serves one accepted connection. Authentication combines the random daemon
 /// token with kernel peer credentials; replies carry both the caller's client
 /// id and a daemon-assigned connection id. Returns true for a graceful Stop.
-fn serve_ipc_client(fd: std.os.Fd, token: str, mut connection_id: u64) -> bool needs { std.sys.Unix, std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Clock } {
+fn serve_ipc_client(fd: std.os.Fd, token: str, mut connection_id: u64) -> bool needs { std.sys.Unix, std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, blooddrive.desktop.Backend } {
     let peer = std.sys.Unix.peer(fd) catch { _ => return false }
     let peer_pid = peer.pid()
     let peer_uid = peer.uid()
@@ -342,7 +342,7 @@ fn serve_ipc_client(fd: std.os.Fd, token: str, mut connection_id: u64) -> bool n
 /// Handles one IPC request: the session lifecycle writes control commands,
 /// the memory operations hit the profile store, recording is an honest
 /// stub until phase 10 lands.
-pub fn handle_request(req: IpcRequest) -> IpcResponse needs { std.sys.Fs, std.sys.Env } {
+pub fn handle_request(req: IpcRequest) -> IpcResponse needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, blooddrive.desktop.Backend } {
     match req {
         .StatusCurrent => {
             let (st, turns, summary) = read_session_state()
@@ -423,14 +423,22 @@ pub fn handle_request(req: IpcRequest) -> IpcResponse needs { std.sys.Fs, std.sy
             let entries = blooddrive.config.load_memory(dir) catch { e => { dbg("memory store unavailable: ${std.text.show(e)}"); Vec.new<str>() } }
             IpcResponse.Memory { entries: entries }
         }
-        .RecordStart => IpcResponse.Record { recording: true, detail: "recording state marked; frame capture lands in phase 10" },
-        .RecordStop => IpcResponse.Record { recording: false, detail: "recording stopped" },
-        .RecordStatus => {
-            let recording = match daemon_dir() {
-                .Some(d) => std.sys.Fs.exists("$d/record.json") catch { std.sys.IoError { .. } => false },
-                .None => false,
+        .RecordStart => {
+            let status = blooddrive.session.recording_start(.None, .None) catch {
+                _ => return IpcResponse.Error { detail: "recording start failed" }
             }
-            IpcResponse.Record { recording: recording, detail: if recording { "recording active" } else { "not recording" } }
+            IpcResponse.Record { recording: true, detail: "recording started: ${std.text.show(status.state)}" }
+        }
+        .RecordStop => {
+            let status = provide { blooddrive.session.FfmpegEncoder } {
+                blooddrive.session.recording_stop() catch { _ => return IpcResponse.Error { detail: "recording stop failed" } }
+            }
+            IpcResponse.Record { recording: false, detail: "recording stopped: ${status.last_file ?? "none"}" }
+        }
+        .RecordStatus => {
+            let status = blooddrive.session.recording_status()
+            let recording = status.state == blooddrive.session.RecordingState.Recording
+            IpcResponse.Record { recording: recording, detail: "recording ${std.text.show(status.state)}; frames=${status.frames}" }
         }
     }
 }
@@ -469,7 +477,7 @@ priv fn clear_marker() needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
 
 /// Serves the legacy single-slot request once. Returns true for Stop so the
 /// resident loop can shut down without waiting for another cadence tick.
-fn serve_legacy_ipc() -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio } {
+fn serve_legacy_ipc() -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Process, blooddrive.desktop.Backend } {
     let req_p = match request_path() {
         .Some(p) => p,
         .None => return false,
@@ -507,7 +515,7 @@ fn serve_legacy_ipc() -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Clock, st
 /// on a mode-0600 Unix socket, accept multiple independent clients, and retain
 /// the legacy file slot as a compatibility fallback. Every exit closes the
 /// listener and removes socket/auth/slot orphans before clearing the marker.
-pub fn daemon_run() needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Unix, std.sys.Net, std.sys.Random } {
+pub fn daemon_run() needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Unix, std.sys.Net, std.sys.Random, std.sys.Process, blooddrive.desktop.Backend } {
     let dir = match daemon_dir() {
         .Some(d) => d,
         .None => {
@@ -795,7 +803,7 @@ test "ipc requests and responses round-trip through json" {
 
 test "handle_request serves lifecycle, memory and recording" {
     let env: std.sys.EnvMap = std.sys.EnvMap.from([("HOME", "/home/daemon")])?
-    provide { std.sys.Env.Fixed(move env), std.sys.MemFs(), std.sys.Clock.Fixed } {
+    provide { std.sys.Env.Fixed(move env), std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Process.Test, blooddrive.desktop.Fake } {
         // No session yet.
         let st = handle_request(IpcRequest.StatusCurrent)
         if st is .Status { status: s, daemon: d } {
@@ -902,7 +910,7 @@ test "orphan cleanup removes stale socket auth and legacy slots" {
 test "unix ipc serves multiple clients with independent ids and authentication" {
     let root = "/tmp/opencode/dd-ipc-${std.os.current_pid().to_u64()}"
     let env: std.sys.EnvMap = std.sys.EnvMap.from([("HOME", root.clone())])?
-    provide { std.os.Libc, std.sys.Unix.Live, std.sys.Net.Live, std.sys.SystemFs, std.sys.Env.Fixed(move env), std.sys.Clock.Live } {
+    provide { std.os.Libc, std.sys.Unix.Live, std.sys.Net.Live, std.sys.SystemFs, std.sys.Env.Fixed(move env), std.sys.Clock.Live, std.sys.Process.Test, blooddrive.desktop.Fake } {
         let _ = std.sys.Fs.remove_tree(root.clone()) catch { _ => () }
         defer { let _ = std.sys.Fs.remove_tree(root.clone()) catch { _ => () } }
         let run = "$root/.local/share/blooddrive/run"
@@ -952,7 +960,7 @@ test "unix ipc serves multiple clients with independent ids and authentication" 
 
 test "daemon logs tail" {
     let env: std.sys.EnvMap = std.sys.EnvMap.from([("HOME", "/home/daemon3")])?
-    provide { std.sys.Env.Fixed(move env), std.sys.MemFs(), std.sys.Clock.Fixed } {
+    provide { std.sys.Env.Fixed(move env), std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Process.Test, blooddrive.desktop.Fake } {
         std.sys.Fs.make_dir_all("/home/daemon3/.local/share/blooddrive/logs")?
         std.sys.write_text("/home/daemon3/.local/share/blooddrive/logs/daemon.log", "one\ntwo\nthree\n")?
         let tail = daemon_logs(2)
