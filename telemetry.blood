@@ -360,7 +360,7 @@ pub fn history_records(ledger: JsonlLedger, days: u64) -> Vec<HistoryRecord> nee
 
 /// Process memory and allocator counters. RSS is optional because the host
 /// may not expose it; allocator counters are present only when sampled.
-@derive(std.Json, std.Eq, std.Show)
+@derive(Copy, std.Json, std.Eq, std.Show)
 pub struct ResourceMetric {
     rss_bytes: Option<u64> = .None,
     peak_rss_bytes: Option<u64> = .None,
@@ -428,7 +428,7 @@ pub fn OperationTimer.finish(move timer: OperationTimer) -> OperationMetric {
 
 /// Token, price and latency measurements. Every field is optional: `None`
 /// means the provider/backend did not supply a measurement, never a fake zero.
-@derive(std.Json, std.Eq, std.Show)
+@derive(Copy, std.Json, std.Eq, std.Show)
 pub struct TokenMetric {
     prompt_tokens: Option<u64>,
     completion_tokens: Option<u64>,
@@ -450,7 +450,7 @@ pub struct CaptureMetric {
 }
 
 /// Proposed/applied/failed action counts, also with explicit unknowns.
-@derive(std.Json, std.Eq, std.Show)
+@derive(Copy, std.Json, std.Eq, std.Show)
 pub struct ActionMetric {
     proposed: Option<u64>,
     applied: Option<u64>,
@@ -825,7 +825,7 @@ pub fn record_memory(ledger: JsonlLedger, profile: Option<str>, text: str, max_e
     let row = MemoryRecord { ts: now_rfc3339(), profile: profile.clone(), text: clean.clone() }
     append_jsonl_row_bounded(memory_path(ledger), std.json.encode(row), max_entries, JSONL_ROW_BYTE_LIMIT)?
     let rows = decode_memory_rows(ledger)?
-    while rows.len() > max_entries { let _ = rows.remove(0) catch { std.NotFound { .. } => rows[0].clone() } }
+    while rows.len() > max_entries { rows.drop_front(1) }
     write_memory_rows(ledger, rows)?
 }
 
@@ -844,7 +844,7 @@ pub fn memory_records(ledger: JsonlLedger, profile: Option<str>, max_entries: u6
         rows.push(row.clone())
     }
     let original = rows.len()
-    while rows.len() > max_entries { let _ = rows.remove(0) catch { std.NotFound { .. } => rows[0].clone() } }
+    while rows.len() > max_entries { rows.drop_front(1) }
     if profile is .None && (original > max_entries || max_entries == 0) { write_memory_rows(ledger, rows)? }
     rows
 }
@@ -853,7 +853,7 @@ pub fn memory_records(ledger: JsonlLedger, profile: Option<str>, max_entries: u6
 pub fn forget_memory(ledger: JsonlLedger, index: u64) -> bool needs { std.sys.Fs } fails { TelemetryError } {
     let rows = decode_memory_rows(ledger)?
     if index >= rows.len() { return false }
-    let _ = rows.remove(index) catch { std.NotFound { .. } => rows[index].clone() }
+    let _removed = rows.remove(index) catch { std.NotFound { .. } => rows[index].clone() }
     write_memory_rows(ledger, rows)?
     true
 }
@@ -861,14 +861,14 @@ pub fn forget_memory(ledger: JsonlLedger, index: u64) -> bool needs { std.sys.Fs
 // --- Metadata-only session history ---
 
 /// Normalized coordinates only; no window titles or free-form reasons.
-@derive(std.Json, std.Eq, std.Show)
+@derive(Copy, std.Json, std.Eq, std.Show)
 pub struct HistoryPoint {
     x: f64,
     y: f64,
 }
 
 /// The two normalized spatial shapes used by history steps.
-@derive(std.Json, std.Eq, std.Show)
+@derive(Copy, std.Json, std.Eq, std.Show)
 pub enum HistoryDescriptor {
     NonSpatial,
     Point { point: HistoryPoint },
@@ -884,7 +884,7 @@ pub enum HistoryAction { Move, Click, Drag, Scroll, Key, Text, Wait, Inspect, La
 pub enum HistoryDisposition { Planned, Executed, Verified, AppliedUnverified, Blocked, Cancelled, Failed }
 
 /// One bounded, normalized history step (schema version 1).
-@derive(std.Json, std.Eq, std.Show)
+@derive(Copy, std.Json, std.Eq, std.Show)
 pub struct HistoryStep {
     version: u8,
     action: HistoryAction,
@@ -968,7 +968,7 @@ pub fn record_session_history(ledger: JsonlLedger, record: SessionHistoryRecord,
         validate_history(row)?
         rows.push(move row)
     }
-    while rows.len() > max_rows { let _ = rows.remove(0) catch { std.NotFound { .. } => rows[0].clone() } }
+    while rows.len() > max_rows { rows.drop_front(1) }
     let lines = Vec.new<str>()
     for row in rows { lines.push(std.json.encode(row)) }
     write_jsonl_rows(session_history_path(ledger), lines)?
@@ -988,7 +988,7 @@ pub fn session_history(ledger: JsonlLedger, max_rows: u64) -> Vec<SessionHistory
         rows.push(row.clone())
     }
     let original = rows.len()
-    while rows.len() > max_rows { let _ = rows.remove(0) catch { std.NotFound { .. } => rows[0].clone() } }
+    while rows.len() > max_rows { rows.drop_front(1) }
     if original > max_rows || max_rows == 0 {
         let lines = Vec.new<str>()
         for row in rows.clone() { lines.push(std.json.encode(row)) }

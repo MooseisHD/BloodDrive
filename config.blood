@@ -269,11 +269,11 @@ priv fn opt_i64(v: toml.Value, key: str, prefix: str) -> Option<i64> fails { Con
 
 priv fn opt_u32(v: toml.Value, key: str, prefix: str) -> Option<u32> fails { ConfigError } {
     let n = opt_u64(v, key, prefix)?
-    if n is .Some(v) {
-        if v > 4294967295u64 {
+    if n is .Some(value) {
+        if value > 4294967295u64 {
             fail ConfigError.InvalidValue { key: "${prefix}.${key}", detail: "integer is too large" }
         }
-        return .Some(v.to_u32())
+        return .Some(value.to_u32())
     }
     .None
 }
@@ -1230,14 +1230,14 @@ priv fn entry_path(addr: [toml.AddrPart], keys: [toml.KeySegment]) -> str {
 }
 
 priv fn append_source_block(out: str, block: str) -> str {
-    let out = out.clone()
-    if out.len() > 0 {
-        if !out.ends_with("\n") { out.push("\n") }
-        if !out.ends_with("\n\n") { out.push("\n") }
+    let merged = out.clone()
+    if merged.len() > 0 {
+        if !merged.ends_with("\n") { merged.push("\n") }
+        if !merged.ends_with("\n\n") { merged.push("\n") }
     }
-    out.push(block)
-    if !block.ends_with("\n") { out.push("\n") }
-    out
+    merged.push(block)
+    if !block.ends_with("\n") { merged.push("\n") }
+    merged
 }
 
 /// Unions two source documents with the overlay taking precedence. CST spans
@@ -1249,7 +1249,7 @@ priv fn merge_source_text(
     base_doc: toml.Value,
     overlay_doc: toml.Value,
 ) -> str fails { ConfigError } {
-    let base_cst = toml.parse_cst_bytes_with(base_text, .V1_0) catch {
+    let _base_cst = toml.parse_cst_bytes_with(base_text, .V1_0) catch {
         e => fail ConfigError.Parse { detail: std.text.show(e) }
     }
     let overlay_cst = toml.parse_cst_bytes_with(overlay_text, .V1_0) catch {

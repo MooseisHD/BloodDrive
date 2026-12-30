@@ -1096,6 +1096,7 @@ pub fn run_foreground_agent(request: AgentRequest, cancel: std.tasks.CancelSourc
 
 // --- Live subprocess supervision ---
 
+@derive(Copy)
 priv struct AgentReadResult {
     count: u64,
     eof: bool,
@@ -1120,13 +1121,13 @@ fn spawn_agent_process(cmd: std.sys.Command, program: str, timeout_ms: u64) -> s
     }
 }
 
-fn write_agent_input(mut child: std.sys.IoChild, program: str, bytes: [u8], timeout_ms: u64) needs { std.sys.Process } fails { AgentError } {
+fn write_agent_input(mut child: std.sys.IoChild, program: str, bytes: [u8], timeout_ms: u64) fails { AgentError } {
     child.write_all(bytes) catch {
         e => fail agent_io_error(e, program, timeout_ms),
     }
 }
 
-fn read_agent_stdout(mut child: std.sys.IoChild, program: str, timeout_ms: u64, mut chunk: std.bytes.Bytes) -> AgentReadResult needs { std.sys.Process } fails { AgentError } {
+fn read_agent_stdout(mut child: std.sys.IoChild, program: str, timeout_ms: u64, mut chunk: std.bytes.Bytes) -> AgentReadResult fails { AgentError } {
     chunk.clear()
     let count = child.read_stdout_within(mut chunk, 0u64) catch {
         std.sys.IoError { kind: .TimedOut, .. } => return AgentReadResult { count: 0, eof: false },
@@ -1135,7 +1136,7 @@ fn read_agent_stdout(mut child: std.sys.IoChild, program: str, timeout_ms: u64, 
     AgentReadResult { count, eof: count == 0 }
 }
 
-fn read_agent_stderr(mut child: std.sys.IoChild, program: str, timeout_ms: u64, mut chunk: std.bytes.Bytes) -> AgentReadResult needs { std.sys.Process } fails { AgentError } {
+fn read_agent_stderr(mut child: std.sys.IoChild, program: str, timeout_ms: u64, mut chunk: std.bytes.Bytes) -> AgentReadResult fails { AgentError } {
     chunk.clear()
     let count = child.read_stderr_within(mut chunk, 0u64) catch {
         std.sys.IoError { kind: .TimedOut, .. } => return AgentReadResult { count: 0, eof: false },

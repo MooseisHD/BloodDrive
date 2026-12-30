@@ -557,7 +557,7 @@ pub fn pid_alive(pid: u64) -> bool needs { std.sys.Fs } {
 }
 
 /// Clears only this daemon's marker; a replaced marker belongs to its owner.
-priv fn clear_marker_if_current(pid: u64, started_ns: u64) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+priv fn clear_marker_if_current(pid: u64, started_ns: u64) needs { std.sys.Fs, std.sys.Env } {
     match read_daemon_process() {
         .Some(current) => {
             if current.pid == pid && current.started_ns == started_ns {
@@ -584,7 +584,7 @@ priv fn shutdown_session() needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, blood
 
 /// Writes the compatibility request slot. This deliberately targets
 /// `requests/request.json`; writing the response slot can never be served.
-priv fn write_legacy_request(req: blooddrive.daemon.IpcRequest) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+priv fn write_legacy_request(req: blooddrive.daemon.IpcRequest) -> bool needs { std.sys.Fs, std.sys.Env } {
     let .Some(path) = request_path() else { return false }
     if daemon_dir() is .Some(d) {
         std.sys.Fs.make_dir_all("$d/ipc/requests") catch { std.sys.IoError { .. } => return false }
@@ -799,6 +799,7 @@ pub fn daemon_command(binary: str) -> std.sys.Command {
     cmd
 }
 
+@derive(Copy)
 priv enum DaemonStartWait {
     Ready { pid: u64 },
     Exited,
@@ -808,7 +809,7 @@ priv enum DaemonStartWait {
 /// Waits for this child (or a foreground peer that won the runtime lock) to
 /// publish a marker and answer IPC. The child remains owned by the caller so a
 /// failed start can abort and reap its entire process group before detaching.
-priv fn wait_for_daemon_start(mut child: std.sys.IoChild, pid: u64) -> DaemonStartWait needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Unix, std.sys.Net, std.sys.Clock } {
+priv fn wait_for_daemon_start(mut child: std.sys.IoChild, pid: u64) -> DaemonStartWait needs { std.sys.Fs, std.sys.Env, std.sys.Unix, std.sys.Net, std.sys.Clock } {
     let began = std.perf.now_ns()
     loop {
         let exited = std.sys.IoChild.try_wait(mut child) catch { e => { let _ = dbg(e); return DaemonStartWait.Exited } }
@@ -836,7 +837,7 @@ priv fn wait_for_daemon_start(mut child: std.sys.IoChild, pid: u64) -> DaemonSta
 /// append-only merged log output. Startup is serialized by a separate lock;
 /// the runtime lock excludes foreground peers. The child is detached only
 /// after it is ready, so early failure cannot leave an orphan process.
-pub fn daemon_start(binary: str) -> IpcResponse needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Unix, std.sys.Net, std.sys.Clock } {
+pub fn daemon_start(binary: str) -> IpcResponse needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Unix, std.sys.Net, std.sys.Clock } {
     let .Some(d) = daemon_dir() else { return IpcResponse.Error { detail: "no runtime directory (HOME unset)" } }
     std.sys.Fs.make_dir_all("$d/ipc/requests") catch { std.sys.IoError { .. } => return IpcResponse.Error { detail: "cannot create the daemon IPC request directory" } }
     std.sys.Fs.make_dir_all("$d/ipc/responses") catch { std.sys.IoError { .. } => return IpcResponse.Error { detail: "cannot create the daemon IPC response directory" } }
@@ -978,7 +979,7 @@ fn signal_daemon(pid: u64, started_ns: u64, sig: i32) -> bool needs { std.sys.Pr
 /// Stops through authenticated socket IPC, falls back to the real legacy
 /// request slot, and waits for process death plus cleanup. A wedged daemon is
 /// terminated rather than left behind with held inputs and orphan files.
-pub fn daemon_stop() -> IpcResponse needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Unix, std.sys.Net, std.sys.Clock } {
+pub fn daemon_stop() -> IpcResponse needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Unix, std.sys.Net, std.sys.Clock } {
     match read_daemon_process() {
         .None => {
             let probe = ipc_request("stop-probe-${std.os.current_pid().to_u64()}", IpcRequest.Stop)
