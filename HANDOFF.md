@@ -53,6 +53,19 @@ blanket acceptance evidence for later workspace edits.
 
 ## Verification results
 
+### Installation and OpenCode acceptance — commit `cfeef73`
+
+- `install.sh install` created a configuration backup and installed the tested binary at
+  `/home/gumbyj/.local/bin/blooddrive` plus the user service. Source and installed SHA-256 matched:
+  `301a8d62763afce736e5873fd3bdb02b6ecb9906d988bb53e14a9e05ca3c1160`.
+- The installed executable returned a real 1920x1080 MCP `screen_capture` image. OpenCode now shows
+  both `blooddrive` and `rea` connected after updating only the BloodDrive executable/cwd in
+  `~/.config/opencode/opencode.json`; existing providers, model settings, permissions, REA config,
+  and sessions were preserved. The app-level OpenCode API call returned `MCP Apps are not enabled`
+  and was not retried by changing session permissions.
+- systemd start/status/stop passed. SIGKILL recovery replaced PID `47212` with `47239`, and the
+  service was stopped cleanly afterward.
+
 ### Multi-monitor input acceptance — commit `cfeef73`
 
 - Real MCP normalized motion reached the expected centers on every connected display: DP-4

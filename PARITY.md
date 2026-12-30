@@ -48,6 +48,9 @@ Additional named integration/hardware evidence from the verification log:
 - at `383ee66`, local memory/reset commands, BloodDrive-specific profile directories, structured
   boundaries/privacy, IPC v2 persistent results, and MCP stop/resume regressions passed in the full
   suite; portal C/fd/region smoke tests and 37 Wayland tests passed without claiming live capture;
+- at `cfeef73`, the release installer preserved configuration and installed a checksum-identical
+  binary at `/home/gumbyj/.local/bin/blooddrive`; OpenCode discovery and direct installed-binary MCP
+  capture passed. systemd SIGKILL recovery replaced the daemon PID and stopped cleanly.
 - at `cfeef73`, real MCP pointer centers and left/right clicks plus scrolling passed independently on
   DP-4, DP-5, and rotated HDMI-3; drag selection remains separately scoped.
 - at `cfeef73`, native AT-SPI Ctrl+A replacement and editable focus were implemented. A disposable
@@ -118,7 +121,7 @@ claim is made from the tests or smoke tests above.
 | Feature | Blood home | Current status and evidence | Remaining gap |
 |---|---|---|---|
 | Stdio MCP server and desktop tools | `mcp_server.blood` | Implemented; historical `tools/list` and capture smoke tests | Full response-envelope and workflow parity |
-| Host registration | `connect.blood` | Implemented; historical registration tests; OpenCode 2.7.0 live discovery/registration reported | Backup/rollback and live discovery verification for remaining hosts/presets |
+| Host registration | `connect.blood` | Implemented; OpenCode now shows `blooddrive` and `rea` connected using `/home/gumbyj/.local/bin/blooddrive`; installed MCP capture passed | App-level MCP Apps permission remains disabled; remaining host presets/backup rollback need verification |
 | Resident daemon start/stop/status/logs | `daemon.blood`, `main.blood` | Implemented; historical isolated-data-directory smoke test | Current integration and sustained-session testing |
 | Unix-socket IPC and multi-client behavior | `daemon.blood`, `host.blood` | IPC v2 envelopes, persistent results, idempotency, and lifecycle regressions pass | Sustained multiple clients, instance-scoped replay, crash recovery, and runtime locks remain |
 | Foreground agent shell and subprocess supervision | `host.blood`, `main.blood` | Implemented ACP/Codex/custom presets, supervision and handoff; host and live ACP tests reported | Sustained CLI selection and multi-agent acceptance remain |

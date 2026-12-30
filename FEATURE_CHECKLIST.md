@@ -100,6 +100,11 @@ Chunk 26 adds only the packaging/documentation surface in this pass:
 - uninstall removes only the installed binary and unit, preserving config, credentials, data,
   models, and backups.
 
+- The release installer installed a checksum-identical binary at `/home/gumbyj/.local/bin/blooddrive`
+  and the user service. OpenCode shows `blooddrive` and `rea` connected; direct installed-binary MCP
+  capture returned 1920x1080. systemd SIGKILL recovery replaced the daemon PID and stopped cleanly.
+  The app-level OpenCode API remains disabled by the session's `MCP Apps` permission.
+
 These files are packaging implementation, not production-readiness evidence. The release gates
 below still require current integrated and target-hardware acceptance.
 

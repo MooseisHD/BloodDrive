@@ -20,7 +20,7 @@ Updated 2026-12-30 by the integration lead. Status levels: 0 missing, 1 designed
 | 14 | Natural conversational voice | 4 | Shared playback gate, PTT dictation, command/dictation mode selection and concurrent stop watcher wired; live conversation pending | Scripted voice cases pass; no physical microphone/speaker verification |
 | 15 | Production daemon and IPC | 5 | IPC v2 envelopes, persistent results and idempotency implemented; sustained multi-client/instance-scoped replay acceptance remains | Real systemd start/status/stop and SIGKILL recovery passed; daemon/IPC regressions pass |
 | 16 | Complete MCP feature parity | 4 | Shared engine mutations and JSON-RPC-only stdout implemented; full field audit remains | 14 tools discovered; MCP tests and stop/refusal regression pass |
-| 17 | OpenCode and coding-agent integration | 5 | Backup/preservation and live registration verified; remaining host presets need CLI wiring | opencode mcp list shows blooddrive and rea; move_cursor/screen_capture called |
+| 17 | OpenCode and coding-agent integration | 5 | Installed path configured; remaining host presets and app-level MCP Apps permission need review | opencode mcp list shows blooddrive and rea connected; installed-binary screen_capture returned 1920x1080 |
 | 18 | Foreground agents and automation | 4 | ACP/Codex/custom presets, supervision and handoff implemented; CLI selection integration remains | 12 host tests and live ACP test pass |
 | 19 | Native floating HUD and tray | 5 | X11/XWayland HUD window presented and hidden correctly; tray and native wl_surface remain | Real Basalt plan showed BloodDrive HUD window |
 | 20 | Guide mode and visual annotations | 4 | Annotation rasterization and Guide rendering implemented; native annotation acceptance remains | Overlay tests pass; draw mocks only |
@@ -29,7 +29,7 @@ Updated 2026-12-30 by the integration lead. Status levels: 0 missing, 1 designed
 | 23 | Recording, screenshots and surfaces | 5 | Explicit recording, ffmpeg encoding, exports and history implemented; other surfaces and sustained recording acceptance remain | Recording/export tests pass; explicit X11 recording produced a valid 0.5 s MP4 |
 | 24 | Performance and resource optimization | 5 | Capture/model optimization and sustained workload acceptance remain | X11 median 788.4 ms; daemon idle measured 0% CPU and 8.8 MiB RSS |
 | 25 | Reliability and error recovery | 4 | Portal cleanup/retry, fail-closed capture and agent recovery implemented; sustained failure testing remains | Portal and ACP recovery tests pass; SIGKILL recovery passed |
-| 26 | Installation, packaging and documentation | 5 | MIT/Apache notices, voice setup and parity docs added; final notice/release review remains | Isolated install/uninstall and real systemd start/status/stop passed |
+| 26 | Installation, packaging and documentation | 5 | MIT/Apache notices, voice setup and parity docs added; final notice/release review remains | User install preserved config; checksum-matched binary/service installed; OpenCode connected; SIGKILL recovery and clean stop passed |
 | 27 | Cross-platform parity | 3 | Windows/macOS native backends are not integrated; only contracts and honest unavailable layers exist | 17 platform contract tests pass; no Windows/macOS hardware verification |
 | 28 | End-to-end acceptance testing | 4 | Scripted harness passes its expected baseline; workflow 29 is not accepted by the harness, workflow 30 is unimplemented, and hardware workflows 31-35 remain pending | 52/52 targeted harness cases and 474/474 full project tests pass; 28 scripted Pass, 2 Fail, 5 Pending-Hardware |
 
@@ -43,6 +43,10 @@ Updated 2026-12-30 by the integration lead. Status levels: 0 missing, 1 designed
 
 ## Verification log
 
+- `cfeef73` installation: config backup and checksum-matched install succeeded at
+  `/home/gumbyj/.local/bin/blooddrive`; OpenCode shows blooddrive and rea connected; installed MCP
+  capture returned 1920x1080. systemd start/status/stop and SIGKILL recovery (PID 47212 -> 47239)
+  passed, followed by a clean stop.
 - `cfeef73` hardware input: real MCP normalized motion reached DP-4 `(6912,1728)`, DP-5
   `(1920,2376)`, and rotated HDMI-3 `(11424,3136)`; left/right click and scroll passed on all three.
   Drag selection and per-monitor typing remain pending.
