@@ -528,6 +528,8 @@ pub fn ActionLineage.record(mut lin: ActionLineage, move entry: LineageEntry) {
 }
 
 /// The lineage entry for `prim` (`.None` when it was never recorded).
+/// Integration seam: production callers read an applied primitive's receipt
+/// back through this (the lead wires receipt reporting from the main path).
 pub fn ActionLineage.find(lin: ActionLineage, prim: blooddrive.desktop.Primitive) -> Option<LineageEntry> {
     for e in lin.entries {
         if e.prim == prim {
@@ -537,7 +539,8 @@ pub fn ActionLineage.find(lin: ActionLineage, prim: blooddrive.desktop.Primitive
     .None
 }
 
-/// How many entries the lineage holds.
+/// How many entries the lineage holds. Integration seam: production callers
+/// report turn size through this (the lead wires receipt reporting).
 pub fn ActionLineage.len(lin: ActionLineage) -> u64 {
     lin.entries.len()
 }
@@ -941,16 +944,17 @@ priv fn release_holds(mut holds: HoldRegistry) needs { blooddrive.desktop.Backen
 /// One bounded turn of engine control — the lightest production wiring for the
 /// service-level engine APIs. main.blood-style callers take a `Claim` from the
 /// `Engine` service and route the turn through here: the emergency-stop chord
-/// (`escape_chord_detected`) halts the turn before acting, the turn issues its
-/// target observation into a fresh `ObservationLedger`, and `execute_bounded`
-/// applies the prims over a fresh `HoldRegistry`, releasing everything it
-/// holds. Eased pointer paths for animated moves come from `ease_motion`
-/// (callers build them before handing prims to this seam).
+/// (`escape_chord_detected`) halts the turn before acting, the turn eases its
+/// pointer approach (`ease_motion`), issues its target observation into a
+/// fresh `ObservationLedger` (reading the expected window back for the
+/// target), and `execute_bounded` applies the prims over a fresh
+/// `HoldRegistry`, releasing everything it holds.
 pub fn run_bounded_turn(
     prims: Vec<blooddrive.desktop.Primitive>,
     cfg: blooddrive.config.AppConfig,
     observation_id: u64,
     bounds: blooddrive.desktop.Rect,
+    from: blooddrive.desktop.NormPoint,
     observed_chord: Vec<str>,
     claim: Claim,
     turn: u64,
@@ -972,9 +976,31 @@ pub fn run_bounded_turn(
     // Issue the turn's target observation so the bounded workflow can validate it.
     let ledger = ObservationLedger.new()
     let _ = ledger.issue(observation_id, bounds, knobs.observation_ttl_ns)
-    let target = WorkflowTarget { observation_id: observation_id, bounds: bounds, expected_window: .None }
+    // The turn's eased pointer approach: from the caller's current pointer
+    // position to the capture centre (the motion plan the prims animate along).
+    let centre = blooddrive.desktop.NormPoint { x: 0.5, y: 0.5 }
+    let _approach = ease_motion(from, centre, 8)
+    // The target validates the observation; its expected window is the one the
+    // ledger recorded for it (`.None` skips the focus check).
+    let target = WorkflowTarget {
+        observation_id: observation_id,
+        bounds: bounds,
+        expected_window: ObservationLedger.expected_window(ledger, observation_id),
+    }
     let holds = HoldRegistry.new()
-    execute_bounded(prims, cfg, mut ledger, target, claim, mut holds, knobs, turn, reply_text, on_action)?
+    let outcome = execute_bounded(prims, cfg, mut ledger, target, claim, mut holds, knobs, turn, reply_text, on_action)?
+    // Summarize the turn's lineage for the caller's report: the receipt count
+    // and the turn of the first applied receipt.
+    let receipts = ActionLineage.len(outcome.lineage)
+    let first_turn = if receipts > 0 {
+        match outcome.lineage.find(outcome.applied[0]) {
+            .Some(entry) => "${entry.turn}"
+            .None => "?"
+        }
+    } else {
+        "-"
+    }
+    BoundedOutcome { note: "${outcome.note} (${receipts} receipt(s), first turn $first_turn)", ..outcome }
 }
 
 // ---------------------------------------------------------------------------

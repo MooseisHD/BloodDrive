@@ -472,13 +472,14 @@ test "integration seam runs a bounded turn" {
             blooddrive.desktop.Primitive.Move { point: blooddrive.desktop.NormPoint { x: 0.5, y: 0.5 } },
             blooddrive.desktop.Primitive.Click { point: blooddrive.desktop.NormPoint { x: 0.3, y: 0.3 }, button: blooddrive.desktop.MouseButton.Left, count: 1 },
         ]
+        let from = blooddrive.desktop.NormPoint { x: 0.1, y: 0.1 }
         // Normal chord: the turn runs to completion through execute_bounded.
-        let outcome = run_bounded_turn(prims, blooddrive.config.default_config(), 1, bounds, ["ctrl"], Claim { token: 5, holder: "seam" }, 3, "seam reply", { (p, id) -> () => { let _ = (describe_prim(p), id) } })?
+        let outcome = run_bounded_turn(prims, blooddrive.config.default_config(), 1, bounds, from, ["ctrl"], Claim { token: 5, holder: "seam" }, 3, "seam reply", { (p, id) -> () => { let _ = (describe_prim(p), id) } })?
         assert outcome.completed
         assert outcome.refusal is .None
         assert outcome.applied.len() == 2
         // The double-Escape emergency chord halts the turn before acting.
-        let emergency = run_bounded_turn(prims, blooddrive.config.default_config(), 1, bounds, ["escape", "esc"], Claim { token: 5, holder: "seam" }, 3, "seam reply", { (p, id) -> () => { let _ = (describe_prim(p), id) } })?
+        let emergency = run_bounded_turn(prims, blooddrive.config.default_config(), 1, bounds, from, ["escape", "esc"], Claim { token: 5, holder: "seam" }, 3, "seam reply", { (p, id) -> () => { let _ = (describe_prim(p), id) } })?
         assert !emergency.completed
         assert emergency.applied.len() == 0
         assert emergency.note.contains("emergency stop")

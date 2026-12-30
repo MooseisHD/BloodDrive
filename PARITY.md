@@ -44,7 +44,7 @@ Upstream reference: lymvista/deskdive @ `68349a8` (~208K LOC, 303 files).
 | Stop/pause/resume/reset control plane | `daemon` + `owner/session.rs` | `policy.blood ControlCommand` + `control.blood` polling + daemon IPC | unit (regression 4/5/6) + live daemon smoke |
 | Interrupt mid-model-request | `owner/session.rs` CancellationToken | best-effort: in-flight request discarded, waits interruptible | impl (documented; true mid-request cancel needs async http) |
 | Release held inputs on exit | `hold.rs`, `Work::release_all` | `defer release_all_inputs()` + regression 6 | unit |
-| Held-input registry (Held/Releasing/ReleasePending) | `control/hold.rs` | `engine.blood HoldRegistry` | unit (integration into session loop pending) |
+| Held-input registry (Held/Releasing/ReleasePending) | `control/hold.rs` | `engine.blood HoldRegistry` wired into the session loop (press/release per action, turn-end report) | unit + integrated |
 | Exclusive execution ownership | `control/claim.rs` | `engine.blood Claim/Engine` | unit |
 | Session-scoped permissions | `owner/authority.rs` | `engine.blood OwnerGrant/ActionClass` | unit |
 | Confirmation gates | `control/gate.rs` | `engine.blood ConfirmGate` (Auto/Console) | unit |
@@ -91,7 +91,7 @@ Upstream reference: lymvista/deskdive @ `68349a8` (~208K LOC, 303 files).
 | Streaming (SSE) | `brain/` chat streaming | `models.blood brain_chat_stream` | unit + hardware (Basalt SSE verified) |
 | Vision input (image_url data URLs) | `motor/vision.rs` | `models.blood BrainContent.ImagePng` | hardware (Basalt answered image color) |
 | Model discovery /v1/models | `routing.rs probe_url` | `models.blood list_models/probe_caps` | unit + hardware (Basalt meta parsed) |
-| Capability negotiation (ModelCaps) | `catalog.rs` | `models.blood probe_caps/context_budget` | unit + hardware |
+| Capability negotiation (ModelCaps) | `catalog.rs` | `models.blood probe_caps/context_budget` + doctor provider caps row | unit + hardware + live doctor |
 | Timeouts + cancellation | `exchange/` | `models.blood with_timeout + ClientTimeout` | unit |
 | Retry + backoff (transient) | `brain/transport` | `models.blood` retry max 2 | unit (FlakyRecover test) |
 | Provider failover | — | — | missing (single provider per role; failover pending) |
@@ -107,20 +107,20 @@ Upstream reference: lymvista/deskdive @ `68349a8` (~208K LOC, 303 files).
 
 | Feature | Upstream | BloodDrive home | Level |
 |---|---|---|---|
-| Mic enumeration/selection | `audio/linux.rs` | `audio.blood` (16 input devices live) | hardware (doctor --list-microphones) |
+| Mic enumeration/selection | `audio/linux.rs` | `audio.blood` (16 input devices live) | hardware (doctor --list-microphones, live mic_test) |
 | PCM capture/playback | `audio/native.rs` | `audio.blood Live` (arecord/aplay) | impl (hardware device listing verified) |
-| Streaming capture (BoxStream/TimedPcm) | `audio/mod.rs:442` | one-shot capture_ms + voice.blood frame joining | impl (streaming pending) |
+| Streaming capture (BoxStream/TimedPcm) | `audio/mod.rs:442` | listen_cycle streaming frames + voice.blood frame joining | unit + live (frame-joined utterances) |
 | Keyed playback / ducking / flush | `audio/mod.rs` | chunked playback + PlaybackGate | impl |
-| Wake words | `speech/keyword.rs` | `audio.blood detect_wake` + `voice.blood strip_wake_word` | unit (typed-stdin gating; mic gating pending voice pipeline integration) |
+| Wake words | `speech/keyword.rs` | `audio.blood detect_wake` + `voice.blood strip_wake_word` + pipeline wake gating | unit + live (voice_loop) |
 | VAD / silence / noise floor | `audio` VoiceGate | `voice.blood vad_gate` | unit (synthetic frames) |
 | Push-to-talk | — | `voice.blood set_push_to_talk` | unit |
 | Emergency stop phrases | — | `voice.blood is_emergency_stop_phrase` | unit |
-| STT: local service (127.0.0.1:8178) | `speech/openai.rs` | `voice.blood LocalService` | unit (stub HTTP; live service pending) |
-| STT: bundled faster-whisper/whisper.cpp | — | `voice.blood BundledWhisper` | unit (argv; binaries pending) |
-| TTS: Piper/Kokoro/FFmpeg-flite/OpenAI speech | `voice_output.rs` | `voice.blood LocalTts/PiperTts/FliteFallback` | unit (argv/PCM parse; live TTS pending) |
-| Interruptible speech | `audio flush` | `voice.blood` chunked + gate cancel | unit |
-| Self-hearing guard (half-duplex) | `PlaybackEcho` | `voice.blood PlaybackGate` | unit |
-| Speak only finalized visible responses | — | `voice.blood filter_internal_text/speak_response` | unit |
+| STT: local service (127.0.0.1:8178) | `speech/openai.rs` | `voice.blood LocalService` | unit + integrated (--voice flag; live service pending) |
+| STT: bundled faster-whisper/whisper.cpp | — | `voice.blood BundledWhisper` | unit + integrated (binaries pending) |
+| TTS: Piper/Kokoro/FFmpeg-flite/OpenAI speech | `voice_output.rs` | `voice.blood LocalTts/PiperTts/FliteFallback` | unit + integrated (live engines pending) |
+| Interruptible speech | `audio flush` | `voice.blood` chunked + gate cancel + cancel_speech wired in voice_loop | unit + integrated |
+| Self-hearing guard (half-duplex) | `PlaybackEcho` | `voice.blood PlaybackGate` (echo_suppression default ON) | unit + integrated |
+| Speak only finalized visible responses | — | `voice.blood filter_internal_text/speak_response` (wired in voice_loop) | unit + live (Basalt summaries spoken) |
 | Mic disconnect/recovery | `audio voice_device_state` | `voice.blood capture_with_recovery` | unit |
 | Echo suppression | `PlaybackEcho` | config field + gate seam | impl (DSP pending) |
 
@@ -165,10 +165,10 @@ Upstream reference: lymvista/deskdive @ `68349a8` (~208K LOC, 303 files).
 | Guide annotations (arrow/circle/box/label) | `overlay/canvas` | `overlay.blood preset_arrow/circle/box/label` | unit |
 | Pointer trails | `overlay` | `overlay.blood TrailPoint/trail_append` | unit |
 | Click-through + screenshot exclusion | `overlay` | `overlay.blood HudFlags` | unit |
-| Native HUD window (pkg/ui) | `overlay/x11|wayland` | Hud service seam (NullHud/HudRecorder) | impl (native layer pending) |
+| Native HUD window (pkg/ui) | `overlay/x11|wayland` | Hud service seam; config [ui] -> HudOptions bridge wired in task_command | impl (native layer pending) |
 | System tray | `tray/` | `overlay.blood TrayService/NullTray` seam | impl (zbus layer pending) |
-| TUI console (tabs/wizard/dashboard) | `tui/` | `tui.blood` (5 tabs + wizard + render core) | unit (terminal loop seam pending) |
-| i18n 9 locales | `i18n/` (460 keys) | `i18n.blood` (49 keys × 9 locales) | unit (key breadth pending) |
+| TUI console (tabs/wizard/dashboard) | `tui/` | `tui.blood`; console_frame wired into the `ui` command (live) | unit + live (full terminal loop pending) |
+| i18n 9 locales | `i18n/` (460 keys) | `i18n.blood` (49 keys × 9 locales); system_welcome wired into `ui` | unit + live (key breadth pending) |
 | Localized CLI output | `print_result_localized` | English only | impl |
 
 ## 9. Foreground agents & workflows (phase 9)

@@ -212,7 +212,7 @@ test "echo stt maps frame energy onto canned transcripts" {
 test "local tts parses a pcm speech response" {
     let gate = new_shared_gate()
     defer std.sync.Shared.release_mutex<PlaybackGate>(move gate)
-    provide { LocalTts(default_tts_endpoint(), "tts", gate), http.Client.Stub(.empty()), blooddrive.audio.Silent } {
+    provide { LocalTts(default_tts_endpoint(), "tts", std.sync.Shared.share(gate)), http.Client.Stub(.empty()), blooddrive.audio.Silent } {
         http.ClientStubCtrl.on_post("/v1/audio/speech", 200, "abcdefghijkl")
         let frame = TextToSpeech.synthesize("hello", default_voice_options())?
         assert frame.sample_rate == 24000
@@ -269,7 +269,7 @@ test "echo tts synthesize returns the deterministic placeholder frame" {
     let log = new_echo_log()
     defer std.sync.Shared.release_mutex<PlaybackGate>(move gate)
     defer std.sync.Shared.release_mutex<Vec<str>>(move log)
-    provide { EchoTTS(gate, log) } {
+    provide { EchoTTS(std.sync.Shared.share(gate), std.sync.Shared.share(log)) } {
         let frame = TextToSpeech.synthesize("anything", default_voice_options())?
         assert frame.sample_rate == 16000
         assert frame.samples.len() == 1600
@@ -282,7 +282,7 @@ test "stop speaking flags the shared gate cancelled" {
     let log = new_echo_log()
     defer std.sync.Shared.release_mutex<PlaybackGate>(move gate)
     defer std.sync.Shared.release_mutex<Vec<str>>(move log)
-    provide { EchoTTS(gate, log) } {
+    provide { EchoTTS(std.sync.Shared.share(gate), std.sync.Shared.share(log)) } {
         TextToSpeech.stop_speaking()?
         let cancelled: bool = std.sync.Shared.with_mutex<PlaybackGate, bool>(gate, |mut g: PlaybackGate| {
             g.cancelled
@@ -470,8 +470,9 @@ test "voice settings come from the phase-1 config" {
     assert s.stt_endpoint == default_stt_endpoint()
     assert s.tts_endpoint == default_tts_endpoint()
     assert s.push_to_talk == false
-    // Echo suppression follows ControlSettings.echo_suppression (default off).
-    assert !s.echo_suppression
+    // Echo suppression follows ControlSettings.echo_suppression (default on:
+    // half-duplex keeps the assistant from hearing itself).
+    assert s.echo_suppression
     // A configured speech provider maps onto the /v1/audio/* paths.
     let cfg2 = blooddrive.config.AppConfig {
         providers: [("speech1", blooddrive.config.ProviderConfig { kind: "openai-compatible", endpoint: .Some("http://127.0.0.1:9000/v1"), model: .Some("whisper-large"), api_key_env: .None, credential_name: .None, thinking: .None, timeout_secs: .None, vision_max_edge: .None })],
@@ -528,7 +529,7 @@ test "voice settings consume the ControlSettings voice fields" {
     assert s2.tts_speed == 1.0
     assert s2.tts_volume == 1.0
     assert !s2.push_to_talk
-    assert !s2.echo_suppression
+    assert s2.echo_suppression
 }
 
 test "voice_services_for composes the pipeline from the config" {
@@ -634,7 +635,7 @@ test "speak_response speaks only the filtered visible text" {
     defer std.sync.Shared.release_mutex<PlaybackGate>(move base)
     defer std.sync.Shared.release_mutex<Vec<str>>(move log)
     let pipe = new_voice_pipeline(default_voice_settings())
-    provide { EchoTTS(base, log) } {
+    provide { EchoTTS(std.sync.Shared.share(base), std.sync.Shared.share(log)) } {
         speak_response(mut pipe, "TOOL: open x\nHello there\n<internal>hmm</internal>\nBye")?
         let spoken: Vec<str> = std.sync.Shared.with_mutex<Vec<str>, Vec<str>>(log, |mut l: Vec<str>| {
             l.clone()

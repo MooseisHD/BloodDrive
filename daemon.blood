@@ -77,17 +77,17 @@ priv fn daemon_log_path() -> Option<str> needs { std.sys.Env } {
 
 /// Appends one line to the daemon log, rotating to `.1` when the file
 /// passes 2 MiB. Log failures never kill the daemon.
-pub fn daemon_log(line: str) needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+pub fn daemon_log(line: str) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio } {
     if daemon_log_path() is .Some(p) {
         let parent = std.path.parent(p) catch { std.NotFound { .. } => "." }
         if parent.len() > 0 {
-            std.sys.Fs.make_dir_all(parent) catch { std.sys.IoError { .. } => () }
+            std.sys.Fs.make_dir_all(parent) catch { std.sys.IoError { .. } => std.sys.Stdio.eprintln("warning: cannot create the log directory") }
         }
         let stamp = blooddrive.telemetry.now_rfc3339()
         let entry = "$stamp $line\n"
         let existing = std.sys.Fs.read_text(p) catch {
-            std.sys.IoError { .. } => "",
-            std.Malformed { .. } => "",
+            std.sys.IoError { .. } => { dbg("daemon log unreadable; starting fresh"); "" },
+            std.Malformed { .. } => { dbg("daemon log not UTF-8; starting fresh"); "" },
         }
         let next = if existing.len() + entry.len() > 2_097_152 {
             let _ = std.sys.Fs.copy_file(p, "$p.1") catch { std.sys.IoError { .. } => 0 }
@@ -95,7 +95,7 @@ pub fn daemon_log(line: str) needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
         } else {
             "$existing$entry"
         }
-        let _ = std.sys.write_text(p, next) catch { std.sys.IoError { .. } => () }
+        let _ = std.sys.write_text(p, next) catch { std.sys.IoError { .. } => std.sys.Stdio.eprintln("warning: cannot append the daemon log") }
     }
 }
 
@@ -113,7 +113,7 @@ priv fn read_session_state() -> (str, u64, str) needs { std.sys.Fs, std.sys.Env 
                 std.Malformed { .. } => return ("none", 0, ""),
             }
             if text.len() == 0 { return ("none", 0, "") }
-            let st = std.json.decode<blooddrive.RunState>(text) catch { e => return ("none", 0, "") }
+            let st = std.json.decode<blooddrive.RunState>(text) catch { e => { dbg("session state unreadable: ${std.text.show(e)}"); return ("none", 0, "") } }
             (st.status.clone(), st.turns, st.summary.clone())
         },
         .None => ("none", 0, ""),
@@ -121,7 +121,7 @@ priv fn read_session_state() -> (str, u64, str) needs { std.sys.Fs, std.sys.Env 
 }
 
 /// Writes a session state file (`run/session.json`); false on failure.
-priv fn write_session_state(status: str, turns: u64, summary: str) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+priv fn write_session_state(status: str, turns: u64, summary: str) -> bool needs { std.sys.Fs, std.sys.Env } {
     match daemon_dir() {
         .None => false,
         .Some(d) => {
@@ -149,7 +149,7 @@ priv fn write_control(cmd: blooddrive.policy.ControlCommand) -> bool needs { std
 /// Handles one IPC request: the session lifecycle writes control commands,
 /// the memory operations hit the profile store, recording is an honest
 /// stub until phase 10 lands.
-pub fn handle_request(req: IpcRequest) -> IpcResponse needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+pub fn handle_request(req: IpcRequest) -> IpcResponse needs { std.sys.Fs, std.sys.Env } {
     match req {
         .StatusCurrent => {
             let (st, turns, summary) = read_session_state()
@@ -188,14 +188,14 @@ pub fn handle_request(req: IpcRequest) -> IpcResponse needs { std.sys.Fs, std.sy
         }
         .MemoryRead { .. } => {
             let dir = blooddrive.config.config_dir() ?? "."
-            let entries = blooddrive.config.load_memory(dir) catch { e => Vec.new<str>() }
+            let entries = blooddrive.config.load_memory(dir) catch { e => { dbg("memory store unavailable: ${std.text.show(e)}"); Vec.new<str>() } }
             IpcResponse.Memory { entries: entries }
         }
         .MemoryAppend { entry, .. } => {
             let dir = blooddrive.config.config_dir() ?? "."
-            let entries = blooddrive.config.load_memory(dir) catch { e => Vec.new<str>() }
+            let entries = blooddrive.config.load_memory(dir) catch { e => { dbg("memory store unavailable: ${std.text.show(e)}"); Vec.new<str>() } }
             entries.push(entry.clone())
-            let ok = try { blooddrive.config.save_memory(dir, entries)?; true } catch { e => false }
+            let ok = try { blooddrive.config.save_memory(dir, entries)?; true } catch { e => { dbg("state write failed: ${std.text.show(e)}"); false } }
             if ok {
                 IpcResponse.Ok { detail: "memory entry appended" }
             } else {
@@ -204,7 +204,7 @@ pub fn handle_request(req: IpcRequest) -> IpcResponse needs { std.sys.Fs, std.sy
         }
         .MemoryForget { index, .. } => {
             let dir = blooddrive.config.config_dir() ?? "."
-            let entries = blooddrive.config.load_memory(dir) catch { e => Vec.new<str>() }
+            let entries = blooddrive.config.load_memory(dir) catch { e => { dbg("memory store unavailable: ${std.text.show(e)}"); Vec.new<str>() } }
             if index >= entries.len() {
                 return IpcResponse.Error { detail: "no memory entry at index $index" }
             }
@@ -214,7 +214,7 @@ pub fn handle_request(req: IpcRequest) -> IpcResponse needs { std.sys.Fs, std.sy
                 if i != index { kept.push(entries[i].clone()) }
                 i = i + 1
             }
-            let ok = try { blooddrive.config.save_memory(dir, kept)?; true } catch { e => false }
+            let ok = try { blooddrive.config.save_memory(dir, kept)?; true } catch { e => { dbg("state write failed: ${std.text.show(e)}"); false } }
             if ok {
                 IpcResponse.Ok { detail: "memory entry $index forgotten" }
             } else {
@@ -223,7 +223,7 @@ pub fn handle_request(req: IpcRequest) -> IpcResponse needs { std.sys.Fs, std.sy
         }
         .MemoryReload => {
             let dir = blooddrive.config.config_dir() ?? "."
-            let entries = blooddrive.config.load_memory(dir) catch { e => Vec.new<str>() }
+            let entries = blooddrive.config.load_memory(dir) catch { e => { dbg("memory store unavailable: ${std.text.show(e)}"); Vec.new<str>() } }
             IpcResponse.Memory { entries: entries }
         }
         .RecordStart => IpcResponse.Record { recording: true, detail: "recording state marked; frame capture lands in phase 10" },
@@ -251,7 +251,7 @@ pub fn read_daemon_process() -> Option<DaemonProcess> needs { std.sys.Fs, std.sy
                 std.Malformed { .. } => return .None,
             }
             if text.len() == 0 { return .None }
-            .Some(std.json.decode<DaemonProcess>(text) catch { e => return .None })
+            .Some(std.json.decode<DaemonProcess>(text) catch { e => { dbg("daemon marker unreadable: ${std.text.show(e)}"); return .None } })
         },
         .None => .None,
     }
@@ -264,16 +264,16 @@ pub fn pid_alive(pid: u64) -> bool needs { std.sys.Fs } {
 }
 
 /// Clears the daemon marker (empty file = no daemon, per the reader).
-priv fn clear_marker() needs { std.sys.Fs, std.sys.Env } {
+priv fn clear_marker() needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
     if daemon_json_path() is .Some(p) {
-        let _ = std.sys.write_text(p, "") catch { std.sys.IoError { .. } => () }
+        let _ = std.sys.write_text(p, "") catch { std.sys.IoError { .. } => std.sys.Stdio.eprintln("warning: cannot clear the daemon marker") }
     }
 }
 
 /// The resident daemon loop (foreground): write `daemon.json`, then serve
 /// the queued IPC request until a Stop request arrives or the marker is
 /// cleared from outside. Single-slot IPC, 200 ms cadence.
-pub fn daemon_run() needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+pub fn daemon_run() needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio } {
     let dir = match daemon_dir() {
         .Some(d) => d,
         .None => {
@@ -281,11 +281,11 @@ pub fn daemon_run() needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
             return
         },
     }
-    std.sys.Fs.make_dir_all("$dir/ipc/requests") catch { std.sys.IoError { .. } => () }
-    std.sys.Fs.make_dir_all("$dir/ipc/responses") catch { std.sys.IoError { .. } => () }
+    std.sys.Fs.make_dir_all("$dir/ipc/requests") catch { std.sys.IoError { .. } => std.sys.Stdio.eprintln("warning: cannot create the IPC request directory") }
+    std.sys.Fs.make_dir_all("$dir/ipc/responses") catch { std.sys.IoError { .. } => std.sys.Stdio.eprintln("warning: cannot create the IPC response directory") }
     let pid = std.os.current_pid().to_u64()
     let marker = std.json.encode(DaemonProcess { pid: pid, started_ns: std.perf.now_ns(), state: "running" })
-    let _ = std.sys.write_text("$dir/daemon.json", marker) catch { std.sys.IoError { .. } => () }
+    let _ = std.sys.write_text("$dir/daemon.json", marker) catch { std.sys.IoError { .. } => std.sys.Stdio.eprintln("warning: cannot write the daemon marker") }
     daemon_log("daemon started (pid $pid)")
     let running = true
     while running {
@@ -309,16 +309,16 @@ pub fn daemon_run() needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
         let req = std.json.decode<IpcRequest>(text) catch { e => {
             let err = IpcResponse.Error { detail: "bad IPC request: ${std.text.show(e)}" }
             if response_path() is .Some(rp) {
-                let _ = std.sys.write_text(rp, std.json.encode(err)) catch { std.sys.IoError { .. } => () }
+                let _ = std.sys.write_text(rp, std.json.encode(err)) catch { std.sys.IoError { .. } => std.sys.Stdio.eprintln("warning: cannot write the IPC error response") }
             }
-            let _ = std.sys.write_text(req_p, "") catch { std.sys.IoError { .. } => () }
+            let _ = std.sys.write_text(req_p, "") catch { std.sys.IoError { .. } => std.sys.Stdio.eprintln("warning: cannot clear the IPC request slot") }
             continue
         } }
         let resp = handle_request(req)
         if response_path() is .Some(rp) {
-            let _ = std.sys.write_text(rp, std.json.encode(resp)) catch { std.sys.IoError { .. } => () }
+            let _ = std.sys.write_text(rp, std.json.encode(resp)) catch { std.sys.IoError { .. } => std.sys.Stdio.eprintln("warning: cannot write the IPC response") }
         }
-        let _ = std.sys.write_text(req_p, "") catch { std.sys.IoError { .. } => () }
+        let _ = std.sys.write_text(req_p, "") catch { std.sys.IoError { .. } => std.sys.Stdio.eprintln("warning: cannot clear the IPC request slot") }
         daemon_log("served ${std.text.show(req)}")
         if req is .Stop {
             daemon_log("stop request: shutting down")
@@ -331,7 +331,7 @@ pub fn daemon_run() needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
 
 /// Starts the resident daemon detached (nohup through sh) and reports the
 /// outcome. The daemon writes its own pid marker on start.
-pub fn daemon_start(binary: str) -> IpcResponse needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock } {
+pub fn daemon_start(binary: str) -> IpcResponse needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
     match daemon_dir() {
         .None => IpcResponse.Error { detail: "no runtime directory (HOME unset)" },
         .Some(d) => {
@@ -349,7 +349,7 @@ pub fn daemon_start(binary: str) -> IpcResponse needs { std.sys.Process, std.sys
             std.sys.arg(mut cmd, "-c")
             std.sys.arg(mut cmd, "nohup ${binary} daemon run >> ${d}/logs/daemon-start.log 2>&1 &")
             // The redirect target must exist before sh starts the daemon.
-            std.sys.Fs.make_dir_all("$d/logs") catch { std.sys.IoError { .. } => () }
+            std.sys.Fs.make_dir_all("$d/logs") catch { std.sys.IoError { .. } => std.sys.Stdio.eprintln("warning: cannot create the daemon log directory") }
             let started = try {
                 std.sys.Process.run(cmd)?
                 IpcResponse.Ok { detail: "daemon starting (detached)" }
@@ -364,7 +364,7 @@ pub fn daemon_start(binary: str) -> IpcResponse needs { std.sys.Process, std.sys
 
 /// Stops the resident daemon: post the Stop request through the IPC slot
 /// (graceful) or clear a stale marker.
-pub fn daemon_stop() -> IpcResponse needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+pub fn daemon_stop() -> IpcResponse needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
     match read_daemon_process() {
         .None => IpcResponse.Ok { detail: "daemon not running" },
         .Some(dp) => {
@@ -374,10 +374,10 @@ pub fn daemon_stop() -> IpcResponse needs { std.sys.Fs, std.sys.Env, std.sys.Clo
             }
             if request_path() is .Some(rp) {
                 if daemon_dir() is .Some(d) {
-                    std.sys.Fs.make_dir_all("$d/ipc/requests") catch { std.sys.IoError { .. } => () }
+                    std.sys.Fs.make_dir_all("$d/ipc/requests") catch { std.sys.IoError { .. } => std.sys.Stdio.eprintln("warning: cannot create the IPC request directory") }
                 }
                 let req = std.json.encode(IpcRequest.Stop)
-                let _ = std.sys.write_text(rp, req) catch { std.sys.IoError { .. } => () }
+                let _ = std.sys.write_text(rp, req) catch { std.sys.IoError { .. } => std.sys.Stdio.eprintln("warning: cannot post the stop request") }
             }
             IpcResponse.Ok { detail: "stop requested (pid ${dp.pid})" }
         },
@@ -385,7 +385,7 @@ pub fn daemon_stop() -> IpcResponse needs { std.sys.Fs, std.sys.Env, std.sys.Clo
 }
 
 /// Reports the daemon status: pid, state, liveness and the live session.
-pub fn daemon_status() -> IpcResponse needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+pub fn daemon_status() -> IpcResponse needs { std.sys.Fs, std.sys.Env } {
     match read_daemon_process() {
         .None => IpcResponse.Status { status: "none", turns: 0, summary: "", daemon: "not running" },
         .Some(dp) => {
@@ -407,8 +407,8 @@ pub fn daemon_logs(lines: u64) -> Vec<str> needs { std.sys.Fs, std.sys.Env } {
             let exists = std.sys.Fs.exists(p) catch { std.sys.IoError { .. } => false }
             if !exists { return Vec.new<str>() }
             let text = std.sys.Fs.read_text(p) catch {
-                std.sys.IoError { .. } => return Vec.new<str>(),
-                std.Malformed { .. } => return Vec.new<str>(),
+                std.sys.IoError { .. } => { dbg("daemon log unreadable"); return Vec.new<str>() },
+                std.Malformed { .. } => { dbg("daemon log not UTF-8"); return Vec.new<str>() },
             }
             let all = text.lines()
             let n = all.len()

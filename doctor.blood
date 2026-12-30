@@ -113,6 +113,9 @@ pub struct ProviderReport {
     credential_present: bool,
     probe: Option<str>,
     detail: str,
+    /// Capability negotiation (models.probe_caps) + discovery count
+    /// (models.list_models); `.None` for built-in roles without endpoints.
+    caps: Option<str>,
 }
 
 /// Audio device summary from the `blooddrive.audio.Audio` service.
@@ -207,7 +210,7 @@ priv fn is_builtin_role(name: str) -> bool {
 /// endpoint probes (with credentials when `auth`) and audio devices.
 /// `session_note` describes the detected display server. Everything is
 /// soft-failed into notes/reports, like the Rust doctor.
-pub fn run_doctor(cfg: blooddrive.config.AppConfig, session_note: str, dir: Option<str>, probe: DoctorProbe, test_mic: Option<str>) -> DoctorReport needs { blooddrive.audio.Audio, http.Client, std.sys.Env, std.sys.Fs, blooddrive.desktop.Backend } {
+pub fn run_doctor(cfg: blooddrive.config.AppConfig, session_note: str, dir: Option<str>, probe: DoctorProbe, test_mic: Option<str>) -> DoctorReport needs { blooddrive.audio.Audio, http.Client, std.sys.Env, std.sys.Fs, blooddrive.desktop.Backend, std.tasks.Tasks } {
     let notes = Vec.new<str>()
 
     // Config shape.
@@ -267,6 +270,26 @@ pub fn run_doctor(cfg: blooddrive.config.AppConfig, session_note: str, dir: Opti
             .None => .None,
         }
         let detail = if endpoint is .None { "no endpoint configured" } else { "probed" }
+        // Capability negotiation + model discovery for configured providers
+        // (models.probe_caps never fails; list_models falls back to empty).
+        let caps_note: Option<str> = match pc {
+            .Some(p) => {
+                let rp = blooddrive.models.ResolvedProvider {
+                    name: name.clone(),
+                    kind: p.kind.clone(),
+                    endpoint: p.endpoint.clone(),
+                    model: p.model.clone() ?? "",
+                    api_key: api_key.clone(),
+                    thinking: p.thinking ?? false,
+                    timeout_secs: p.timeout_secs,
+                    vision_max_edge: p.vision_max_edge,
+                }
+                let caps = blooddrive.models.probe_caps(rp)
+                let discovered = blooddrive.models.list_models(rp) catch { blooddrive.models.ModelError.NoProvider { .. } | blooddrive.models.ModelError.MissingCredential { .. } | blooddrive.models.ModelError.Http { .. } | blooddrive.models.ModelError.BadResponse { .. } | blooddrive.models.ModelError.Timeout { .. } | blooddrive.models.ModelError.Unsupported { .. } => Vec.new<str>() }
+                .Some("vision=${if caps.vision { "yes" } else { "no" }} tools=${if caps.tools { "yes" } else { "no" }} streaming=${if caps.streaming { "yes" } else { "no" }} context=${caps.context_tokens} discovered_models=${discovered.len()}")
+            },
+            .None => .None,
+        }
         reports.push(ProviderReport {
             name: name.clone(),
             roles: roles,
@@ -275,6 +298,7 @@ pub fn run_doctor(cfg: blooddrive.config.AppConfig, session_note: str, dir: Opti
             credential_present: api_key is .Some,
             probe: probe_result,
             detail: detail,
+            caps: caps_note,
         })
         if pc is .None && !is_builtin_role(name) { notes.push("role references missing provider '$name'") }
     }

@@ -18,7 +18,7 @@ pub struct ClientId {
 
 /// Mints a client id from the current process (stable per daemon client
 /// process; collisions across restarts are harmless for phase 7).
-pub fn client_id_for_pid(pid: u64) -> ClientId {
+priv fn client_id_for_pid(pid: u64) -> ClientId {
     ClientId { id: pid }
 }
 
@@ -52,7 +52,7 @@ pub struct SubmitOptions {
 }
 
 /// The default options: no wait cap, no client, no post-action.
-pub fn default_submit_options() -> SubmitOptions {
+priv fn default_submit_options() -> SubmitOptions {
     SubmitOptions { wait_ms: .None, client: .None, post_action: .None }
 }
 
@@ -84,7 +84,7 @@ pub service IpcHost {
 /// The single-slot file host: write the request, poll for the response
 /// until the wait budget expires (`Timeout`) or the daemon marker is gone
 /// (`NotRunning`).
-pub layer FileHost: IpcHost needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+pub layer FileHost: IpcHost needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio } {
     let poll_ms: u64 = 100
     let max_polls: u64 = 100
 
@@ -102,12 +102,12 @@ pub layer FileHost: IpcHost needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
                 }
             },
         }
-        std.sys.Fs.make_dir_all("$dir/ipc/requests") catch { std.sys.IoError { .. } => () }
-        std.sys.Fs.make_dir_all("$dir/ipc/responses") catch { std.sys.IoError { .. } => () }
+        std.sys.Fs.make_dir_all("$dir/ipc/requests") catch { std.sys.IoError { .. } => std.sys.Stdio.eprintln("warning: cannot create the IPC request directory") }
+        std.sys.Fs.make_dir_all("$dir/ipc/responses") catch { std.sys.IoError { .. } => std.sys.Stdio.eprintln("warning: cannot create the IPC response directory") }
         let req_text = std.json.encode(req)
         std.sys.write_text("$dir/ipc/requests/request.json", req_text) catch { e => return fail HostError.Io { detail: "cannot post the request: ${std.text.show(e)}" } }
         // Empty any stale response first.
-        std.sys.write_text("$dir/ipc/responses/response.json", "") catch { std.sys.IoError { .. } => () }
+        std.sys.write_text("$dir/ipc/responses/response.json", "") catch { std.sys.IoError { .. } => std.sys.Stdio.eprintln("warning: cannot clear the stale IPC response") }
         let budget = max_polls
         let n: u64 = 0
         while n < budget {
@@ -121,14 +121,14 @@ pub layer FileHost: IpcHost needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
             if text.trim().len() == 0 { continue }
             let resp = std.json.decode<blooddrive.daemon.IpcResponse>(text) catch { e => return fail HostError.Io { detail: "bad IPC response: ${std.text.show(e)}" } }
             // Consume the response so the next request starts clean.
-            std.sys.write_text("$dir/ipc/responses/response.json", "") catch { std.sys.IoError { .. } => () }
+            std.sys.write_text("$dir/ipc/responses/response.json", "") catch { std.sys.IoError { .. } => std.sys.Stdio.eprintln("warning: cannot clear the stale IPC response") }
             return resp
         }
         fail HostError.Timeout
     }
 
     fn client_id() -> ClientId {
-        ClientId { id: std.os.current_pid().to_u64() }
+        client_id_for_pid(std.os.current_pid().to_u64())
     }
 }
 
@@ -170,7 +170,7 @@ test "FileHost round-trips a request through the IPC files" {
         let rback = std.json.decode<blooddrive.daemon.IpcResponse>(rtext)?
         assert rback == blooddrive.daemon.IpcResponse.Ok { detail: "served" }
         // The FileHost layer consumes as a service.
-        provide { FileHost } {
+        provide { FileHost, std.sys.Stdio.Null } {
             let cid = IpcHost.client_id()
             assert cid.id > 0
         }

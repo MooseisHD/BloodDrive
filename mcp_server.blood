@@ -462,7 +462,7 @@ pub struct ObservationMeta {
 }
 
 /// A normalized ROI rectangle for `desktop_observe`.
-@derive(std.Json)
+@derive(Copy, std.Json)
 pub struct ObserveRoi {
     x: Option<f64> = .None,
     y: Option<f64> = .None,
@@ -481,7 +481,7 @@ pub struct ObserveArgs {
 }
 
 /// A normalized point in an `desktop_act` argument.
-@derive(std.Json)
+@derive(Copy, std.Json)
 pub struct ActPoint {
     x: Option<f64> = .None,
     y: Option<f64> = .None,
@@ -528,7 +528,7 @@ pub struct ActArgs {
 }
 
 /// `session_status` arguments (`wait_ms` is capped at 10000 upstream).
-@derive(std.Json)
+@derive(Copy, std.Json)
 pub struct StatusArgs {
     get_result: Option<bool> = .None,
     wait_ms: Option<u64> = .None,
@@ -641,7 +641,7 @@ priv fn runtime_control_path() -> Option<str> needs { std.sys.Env } {
 /// desktop_observe: one observation — a policy-masked capture (optionally
 /// ROI-cropped and max-edge resized) plus honest metadata: observation id,
 /// bounds, monitor, foreground app, pointer and the semantic seam.
-pub fn observe_desktop(args: ObserveArgs, cfg: blooddrive.config.AppConfig, mut state: ServerState) -> mcp.Tool.Result needs { blooddrive.desktop.Backend, std.sys.Clock } fails { McpError } {
+pub fn observe_desktop(args: ObserveArgs, cfg: blooddrive.config.AppConfig, mut state: ServerState) -> mcp.Tool.Result needs { blooddrive.desktop.Backend } fails { McpError } {
     let monitors = blooddrive.desktop.Backend.monitors() catch { e => fail McpError.Backend { detail: desktop_detail(e) } }
     let monitor_id: Option<str> = match args.monitor_id { .Some(m) => .Some(m.clone()), .None => cfg.control.monitor_id.clone() }
     let max_size: Option<(u32, u32)> = match args.max_size { .Some(n) => .Some((n, n)), .None => .None }
@@ -885,8 +885,8 @@ pub fn session_status_tool(args: StatusArgs) -> mcp.Tool.Result needs { std.sys.
             let exists = std.sys.Fs.exists(p) catch { std.sys.IoError { .. } => false }
             if !exists { .None } else {
                 let txt = std.sys.Fs.read_text(p) catch {
-                    std.sys.IoError { .. } => "",
-                    std.Malformed { .. } => "",
+                    std.sys.IoError { .. } => { dbg("control file unreadable"); "" },
+                    std.Malformed { .. } => { dbg("control file not UTF-8"); "" },
                 }
                 if txt.trim().len() > 0 { .Some(txt.trim()) } else { .None }
             }

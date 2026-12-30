@@ -613,6 +613,9 @@ pub fn run_session_with_records(opts: SessionOptions, cfg: blooddrive.config.App
     let applied_all: Vec<blooddrive.desktop.Primitive> = Vec.new<blooddrive.desktop.Primitive>()
     let records: Vec<TurnRecord> = Vec.new<TurnRecord>()
     let last_observed_pointer: Option<(i32, i32)> = .None
+    // The held-input registry tracks what automation keeps pressed across
+    // the turn (phase-2 engine seam): keys and buttons recorded per action.
+    let holds = blooddrive.engine.HoldRegistry.new()
     let stopped_by_user = false
     let finished_by_model = false
     let stdin_lines: Vec<str> = Vec.new<str>()
@@ -822,12 +825,34 @@ pub fn run_session_with_records(opts: SessionOptions, cfg: blooddrive.config.App
             if allowed {
                 match a {
                     .Move { point: pt } => dispatch_prim(blooddrive.desktop.Primitive.Move { point: pt }, bounds, is_run && execute_actions, mut turn_prims)?,
-                    .Click { point: pt, button: btn, count: ct } => dispatch_prim(blooddrive.desktop.Primitive.Click { point: pt, button: btn, count: ct }, bounds, is_run && execute_actions, mut turn_prims)?,
-                    .Press { button: btn } => dispatch_prim(blooddrive.desktop.Primitive.Press { button: btn }, bounds, is_run && execute_actions, mut turn_prims)?,
-                    .Release { button: btn } => dispatch_prim(blooddrive.desktop.Primitive.Release { button: btn }, bounds, is_run && execute_actions, mut turn_prims)?,
-                    .Drag { from: f, to: t, button: btn } => dispatch_prim(blooddrive.desktop.Primitive.Drag { from: f, to: t, button: btn }, bounds, is_run && execute_actions, mut turn_prims)?,
+                    .Click { point: pt, button: btn, count: ct } => {
+                        blooddrive.engine.HoldRegistry.press_button(mut holds, btn)
+                        dispatch_prim(blooddrive.desktop.Primitive.Click { point: pt, button: btn, count: ct }, bounds, is_run && execute_actions, mut turn_prims)?
+                        blooddrive.engine.HoldRegistry.release_button(mut holds, btn)
+                    }
+                    .Press { button: btn } => {
+                        blooddrive.engine.HoldRegistry.press_button(mut holds, btn)
+                        dispatch_prim(blooddrive.desktop.Primitive.Press { button: btn }, bounds, is_run && execute_actions, mut turn_prims)?
+                    }
+                    .Release { button: btn } => {
+                        blooddrive.engine.HoldRegistry.release_button(mut holds, btn)
+                        dispatch_prim(blooddrive.desktop.Primitive.Release { button: btn }, bounds, is_run && execute_actions, mut turn_prims)?
+                    }
+                    .Drag { from: f, to: t, button: btn } => {
+                        blooddrive.engine.HoldRegistry.press_button(mut holds, btn)
+                        dispatch_prim(blooddrive.desktop.Primitive.Drag { from: f, to: t, button: btn }, bounds, is_run && execute_actions, mut turn_prims)?
+                        blooddrive.engine.HoldRegistry.release_button(mut holds, btn)
+                    }
                     .Scroll { target: pt, delta: dl } => dispatch_prim(blooddrive.desktop.Primitive.Scroll { target: pt, delta: dl }, bounds, is_run && execute_actions, mut turn_prims)?,
-                    .Key { chord: ch } => dispatch_prim(blooddrive.desktop.Primitive.Key { chord: ch.clone() }, bounds, is_run && execute_actions, mut turn_prims)?,
+                    .Key { chord: ch } => {
+                        for k in ch.view_of() {
+                            blooddrive.engine.HoldRegistry.press_key(mut holds, k.clone())
+                        }
+                        dispatch_prim(blooddrive.desktop.Primitive.Key { chord: ch.clone() }, bounds, is_run && execute_actions, mut turn_prims)?
+                        for k in ch.view_of() {
+                            blooddrive.engine.HoldRegistry.release_key(mut holds, k.clone())
+                        }
+                    }
                     .Text { text: tx } => dispatch_prim(blooddrive.desktop.Primitive.Text { text: tx.clone() }, bounds, is_run && execute_actions, mut turn_prims)?,
                     .Wait { secs } => {
                         if is_run && secs > 0.0 {
@@ -873,6 +898,10 @@ pub fn run_session_with_records(opts: SessionOptions, cfg: blooddrive.config.App
             break
         }
 
+        // What automation still holds after the turn (the registry reports
+        // leaked holds; release_all on exit frees them regardless).
+        let held_key_count = blooddrive.engine.HoldRegistry.held_keys(holds).len()
+        let held_button_count = blooddrive.engine.HoldRegistry.held_buttons(holds).len()
         let base_note = if is_run && execute_actions {
             "applied ${turn_prims.len()} desktop primitive(s), waited ${waits}x"
         } else if is_run {
@@ -883,9 +912,9 @@ pub fn run_session_with_records(opts: SessionOptions, cfg: blooddrive.config.App
             "recorded ${turn_prims.len()} action(s) without side effects (guide mode)"
         }
         let note = if refusals.len() > 0 {
-            "$base_note; ${refusals.len()} policy refusal(s): ${std.text.join(refusals, "; ")}"
+            "$base_note; ${refusals.len()} policy refusal(s): ${std.text.join(refusals, "; ")}; holding ${held_key_count} key(s), ${held_button_count} button(s)"
         } else {
-            base_note
+            "$base_note; holding ${held_key_count} key(s), ${held_button_count} button(s)"
         }
 
         // Defect 3: Guide mode annotates — the recorded suggestions are

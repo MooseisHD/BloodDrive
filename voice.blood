@@ -685,7 +685,7 @@ pub fn local_tts_synthesize(endpoint: str, model: str, text: str, opts: VoiceOpt
 /// plays in 200 ms chunks and checks the shared [[PlaybackGate]] between
 /// chunks, so `stop_speaking` truncates playback within one chunk. While
 /// playing, the gate closes the mic window (half-duplex self-hearing guard).
-pub layer LocalTts(endpoint: str, model: str, gate: std.sync.Shared<std.sync.Mutex<PlaybackGate>>): TextToSpeech needs { http.Client, blooddrive.audio.Audio } {
+pub layer LocalTts(endpoint: str, model: str, move gate: std.sync.Shared<std.sync.Mutex<PlaybackGate>>): TextToSpeech needs { http.Client, blooddrive.audio.Audio } {
     fn synthesize(text: str, opts: VoiceOptions) -> blooddrive.audio.AudioFrame fails { VoiceError } {
         local_tts_synthesize(endpoint, model, text, opts)?
     }
@@ -778,7 +778,7 @@ pub fn piper_synthesize(model: str, text: str, opts: VoiceOptions, out_path: str
 /// (model path configurable), decoding its WAV output through
 /// [[blooddrive.audio.Audio]]. Like the other TTS layers it is interruptible
 /// via the shared [[PlaybackGate]] (chunked playback).
-pub layer PiperTts(model: str, gate: std.sync.Shared<std.sync.Mutex<PlaybackGate>>): TextToSpeech needs { std.sys.Process, std.sys.Fs, std.sys.Env, blooddrive.audio.Audio } {
+pub layer PiperTts(model: str, move gate: std.sync.Shared<std.sync.Mutex<PlaybackGate>>): TextToSpeech needs { std.sys.Process, std.sys.Fs, std.sys.Env, blooddrive.audio.Audio } {
     fn synthesize(text: str, opts: VoiceOptions) -> blooddrive.audio.AudioFrame fails { VoiceError } {
         piper_synthesize(model, text, opts, voice_temp_path("blooddrive-voice-piper.wav"))?
     }
@@ -869,7 +869,7 @@ pub fn flite_synthesize(text: str, opts: VoiceOptions, out_path: str) -> blooddr
 /// `ffmpeg -f lavfi -i flite` when ffmpeg is installed (voice selectable via
 /// [[VoiceOptions.voice]], default `slt`). Interruptible via the shared
 /// [[PlaybackGate]] like the other TTS layers.
-pub layer FliteFallback(gate: std.sync.Shared<std.sync.Mutex<PlaybackGate>>): TextToSpeech needs { std.sys.Process, std.sys.Fs, std.sys.Env, blooddrive.audio.Audio } {
+pub layer FliteFallback(move gate: std.sync.Shared<std.sync.Mutex<PlaybackGate>>): TextToSpeech needs { std.sys.Process, std.sys.Fs, std.sys.Env, blooddrive.audio.Audio } {
     fn synthesize(text: str, opts: VoiceOptions) -> blooddrive.audio.AudioFrame fails { VoiceError } {
         flite_synthesize(text, opts, voice_temp_path("blooddrive-voice-flite.wav"))?
     }
@@ -908,7 +908,7 @@ priv fn new_echo_log() -> std.sync.Shared<std.sync.Mutex<Vec<str>>> {
 /// *filtered* visible text (see [[filter_internal_text]]) into the shared
 /// log and toggles the [[PlaybackGate]] (begin -> log -> end), and
 /// `stop_speaking` flags the gate cancelled. No audio I/O.
-pub layer EchoTTS(gate: std.sync.Shared<std.sync.Mutex<PlaybackGate>>, log: std.sync.Shared<std.sync.Mutex<Vec<str>>>): TextToSpeech {
+pub layer EchoTTS(move gate: std.sync.Shared<std.sync.Mutex<PlaybackGate>>, move log: std.sync.Shared<std.sync.Mutex<Vec<str>>>): TextToSpeech {
     fn synthesize(text: str, opts: VoiceOptions) -> blooddrive.audio.AudioFrame fails { VoiceError } {
         let _ = (text.clone(), opts.clone())
         blooddrive.audio.AudioFrame { samples: Vec.filled<f64>(1600, 0.1), sample_rate: 16000 }

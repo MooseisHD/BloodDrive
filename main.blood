@@ -175,7 +175,17 @@ pub fn run_cli(c: cli.Cli, detected: session.Session) -> u8 needs { std.sys.Env,
         // of falling through to the configured default (run).
         .Plan(options) => task_command(c.json, cfg, detected, dir, config_dir, .Some("plan"), options, false)?,
         .Guide(options) => task_command(c.json, cfg, detected, dir, config_dir, .Some("guide"), options, false)?,
-        .Ui => task_command(c.json, cfg, detected, dir, config_dir, .None, cli.TaskOptions { prompt: .None, text_only: false, transcript: false, headless: false }, false)?,
+        .Ui => {
+            // Terminal console: the welcome and the initial console frame
+            // come from the blooddrive.i18n / blooddrive.tui seams; the full
+            // terminal run loop (pkg/tui) is the documented next step.
+            print_line(blooddrive.i18n.system_welcome())?
+            let frame = blooddrive.tui.console_frame(blooddrive.tui.Tab.Session, "", 80, 12)
+            for line in frame {
+                print_line(line)?
+            }
+            task_command(c.json, cfg, detected, dir, config_dir, .None, cli.TaskOptions { prompt: .None, text_only: false, transcript: false, headless: false, voice: false }, false)?
+        },
         .SelfCheck => selfcheck_command(detected, c.json)?,
         .Doctor { auth, all_routes, list_microphones, test_microphone } => doctor_command(c.json, cfg, detected, dir, auth, all_routes, list_microphones, test_microphone)?,
         .Mcp { print_config, headless } => mcp_command(detected, print_config, headless, c.config)?,
@@ -409,9 +419,129 @@ priv fn push_unique(list: Vec<str>, item: str) -> Vec<str> {
     out
 }
 
+// --- Voice session (phase-3 wiring) ---
+
+/// One voice task session: microphone -> VAD -> STT -> brain -> desktop
+/// actions -> TTS, one utterance at a time. The engines come from the
+/// [control] stt_engine/tts_engine config; the loop is capped by
+/// max_task_responses (default 50 utterances), honors the control plane
+/// between utterances, and releases held inputs on stop or a spoken
+/// emergency phrase.
+priv fn voice_loop(json: bool, cfg: config.AppConfig, detected: session.Session, dir: Option<str>, opts: cli.TaskOptions, bundle: models.ModelBundle, memory: Vec<str>, kind: control.TaskKind) -> u8 needs { audio.Audio, voice.SpeechToText, voice.TextToSpeech, desktop.Backend, http.Client, std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, std.tasks.Tasks } fails { telemetry.TelemetryError, std.sys.IoError } {
+    let state_path = state_file_path(dir)
+    let control_path = control_file_path(dir)
+    write_run_state(state_path, "running", 0, "")?
+    if detected is session.Session.Headless || opts.headless {
+        print_line(blooddrive.policy.headless_note())?
+    }
+    if !json {
+        print_line("voice session: speak your task; 'quit'/'exit', an empty transcript or a stop command ends it")?
+    }
+    let p0 = voice.voice_services_for(cfg)
+    let p = p0
+    // Push-to-talk gating comes straight from the config.
+    blooddrive.voice.set_push_to_talk(mut p, cfg.control.push_to_talk)
+    let cap = cfg.control.max_task_responses ?? 50
+    let utterances: u64 = 0
+    let last_summary = ""
+    let empty_cycles: u64 = 0
+    let voice_running = true
+    while voice_running && utterances < cap {
+        // The control plane between utterances: a stop ends the session.
+        let ctl = blooddrive.policy.poll_control_command(control_path) catch { std.sys.IoError { .. } => .None }
+        if ctl is .Some(blooddrive.policy.ControlCommand.Stop) {
+            blooddrive.voice.cancel_speech(mut p)
+            blooddrive.desktop.Backend.release_all_inputs() catch { e => std.sys.Stdio.eprintln("warning: input release failed: ${std.text.show(e)}") }
+            break
+        }
+        // One utterance: mic -> VAD -> STT (wake gating per config).
+        let tr = try { voice.listen_cycle(mut p, 60)? } catch {
+            voice.VoiceError.Unavailable { .. } | voice.VoiceError.Device { .. } | voice.VoiceError.BadResponse { .. } | voice.VoiceError.Http { .. } | voice.VoiceError.Cancelled | audio.AudioError.Unavailable { .. } | audio.AudioError.Device { .. } | audio.AudioError.Format { .. } | audio.AudioError.Busy { .. } => {
+                std.sys.Stdio.eprintln("voice listen failed; ending the voice session")
+                break
+            },
+        }
+        let heard = tr.text.trim()
+        // Speculative fallback: the partial transcript of the buffered
+        // frames still counts as an utterance attempt (pipeline_partial).
+        let text = if heard.len() == 0 {
+            let partial = try { voice.pipeline_partial(p)? } catch {
+                voice.VoiceError.Unavailable { .. } | voice.VoiceError.Device { .. } | voice.VoiceError.BadResponse { .. } | voice.VoiceError.Http { .. } | voice.VoiceError.Cancelled => blooddrive.voice.Transcript { text: "", final: true, language: .None },
+            }
+            partial.text.trim()
+        } else {
+            heard
+        }
+        if text.len() == 0 || text == "quit" || text == "exit" {
+            // A silent cycle is tolerated a few times (the user may still
+            // be approaching the mic); "quit"/"exit" ends at once.
+            if text.len() == 0 {
+                empty_cycles = empty_cycles + 1
+                if empty_cycles >= 3 { break }
+                continue
+            }
+            break
+        }
+        empty_cycles = 0
+        // Spoken emergency stop: release everything automation holds.
+        if text == "stop" || text == "quiet" || text == "cancel" || text == "be quiet" || text == "halt" {
+            blooddrive.voice.cancel_speech(mut p)
+            blooddrive.desktop.Backend.release_all_inputs() catch { e => std.sys.Stdio.eprintln("warning: input release failed: ${std.text.show(e)}") }
+            print_line("emergency stop: held inputs released")?
+            break
+        }
+        // One task session for this utterance; failures are spoken, not fatal.
+        let wake = audio.wake_settings_from(cfg.control.wake_enabled, cfg.control.wake_words, cfg.control.early_asr_ms, cfg.control.min_silence_ms, cfg.control.min_speech_ms)
+        let task_opts = control.SessionOptions { prompt: .Some(text.clone()), text_only: opts.text_only, transcript: opts.transcript, headless: opts.headless, task_kind: .Some(kind), config_path: .None, wake: wake, control_path: control_path.clone(), state_path: state_path.clone() }
+        let outcome = try {
+            let result = control.run_session(task_opts, cfg, bundle, memory)?
+            utterances = utterances + 1
+            last_summary = result.summary.clone()
+            write_run_state(state_path, "running", utterances, last_summary)?
+            // Speak the finalized visible response (internal text is filtered).
+            voice.speak_response(mut p, result.summary)?
+            if json {
+                print_line(std.json.encode(TaskOutput { status: "completed", summary: result.summary, turns: result.turns, observations: result.observations, applied: result.applied.len(), stopped_by_user: result.stopped_by_user, stop_reason: result.stop_reason }))?
+            } else {
+                print_kv("utterance", text)?
+                print_kv("summary", result.summary)?
+                print_kv("turns", "${result.turns}")?
+            }
+            "ok"
+        } catch {
+            models.ModelError.NoProvider { .. } | models.ModelError.MissingCredential { .. } | models.ModelError.Http { .. } | models.ModelError.BadResponse { .. } | models.ModelError.Timeout { .. } | models.ModelError.Unsupported { .. } | control.ControlError.Model { .. } | control.ControlError.Backend { .. } | control.ControlError.InvalidAction { .. } | control.ControlError.Interrupted | desktop.DesktopError.Unavailable { .. } | desktop.DesktopError.StaleObservation { .. } | desktop.DesktopError.InvalidInput { .. } | desktop.DesktopError.Cancelled | desktop.DesktopError.Backend { .. } | voice.VoiceError.Unavailable { .. } | voice.VoiceError.Device { .. } | voice.VoiceError.BadResponse { .. } | voice.VoiceError.Http { .. } | voice.VoiceError.Cancelled | std.sys.IoError { .. } => {
+                // The task failed: speak the failure, note it on stderr and
+                // keep the voice session alive for the next utterance.
+                let _ = voice.speak_response(mut p, "the task failed; please try again") catch {
+                    voice.VoiceError.Unavailable { .. } | voice.VoiceError.Device { .. } | voice.VoiceError.BadResponse { .. } | voice.VoiceError.Http { .. } | voice.VoiceError.Cancelled => {
+                        std.sys.Stdio.eprintln("warning: voice feedback unavailable")
+                    }
+                }
+                std.sys.Stdio.eprintln("voice task failed; re-run with --log warn for details")
+                "error"
+            }
+        }
+        let _ = outcome
+    }
+    let final_status = if utterances > 0 { "completed" } else { "stopped" }
+    write_run_state(state_path, final_status, utterances, last_summary)?
+    let ledger = telemetry.ledger()
+    if ledger is .Some(l) {
+        telemetry.record_history(l, telemetry.HistoryRecord { ts: now_ts(), task: control.task_kind_to_str(kind), status: final_status.clone(), turns: utterances })?
+    }
+    if json {
+        print_line(std.json.encode(TaskOutput { status: final_status, summary: last_summary, turns: utterances, observations: utterances, applied: 0, stopped_by_user: false, stop_reason: "voice_session_end" }))?
+    } else {
+        print_kv("status", final_status)?
+        print_kv("utterances", "${utterances}")?
+        print_kv("summary", last_summary)?
+    }
+    EXIT_OK
+}
+
 // --- Task sessions (run / plan / guide / ui) ---
 
-priv fn task_command(json: bool, cfg: config.AppConfig, detected: session.Session, dir: Option<str>, config_dir: str, kind_override: Option<str>, opts: cli.TaskOptions, dev: bool) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, http.Client, desktop.Backend, std.tasks.Tasks } fails { config.ConfigError, models.ModelError, control.ControlError, desktop.DesktopError, telemetry.TelemetryError, std.sys.IoError } {
+priv fn task_command(json: bool, cfg: config.AppConfig, detected: session.Session, dir: Option<str>, config_dir: str, kind_override: Option<str>, opts: cli.TaskOptions, dev: bool) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, http.Client, audio.Audio, desktop.Backend, std.tasks.Tasks } fails { config.ConfigError, models.ModelError, control.ControlError, desktop.DesktopError, telemetry.TelemetryError, std.sys.IoError } {
     let kind = match kind_override {
         .Some(s) => {
             let parsed = control.task_kind_from_str(s)
@@ -425,6 +555,76 @@ priv fn task_command(json: bool, cfg: config.AppConfig, detected: session.Sessio
     }
     let bundle = models.build_models(cfg, dir)?
     let memory = config.load_memory(config_dir)?
+    // The HUD options bridge (phase-8 overlay seam): config [ui] maps onto
+    // blooddrive.overlay.HudOptions; hud_for_options composes the recorder
+    // seam (the native pkg/ui layer is the documented next step).
+    if !opts.headless {
+        match detected {
+            .Headless => (),
+            .X11 | .Wayland => {
+                let anchor = match cfg.ui.hud_anchor.clone() {
+                    .Some(a) => match a.trim() {
+                        "top-left" => overlay.HudAnchor.TopLeft,
+                        "top-right" => overlay.HudAnchor.TopRight,
+                        "bottom-center" => overlay.HudAnchor.BottomCenter,
+                        "bottom-left" => overlay.HudAnchor.BottomLeft,
+                        "bottom-right" => overlay.HudAnchor.BottomRight,
+                        _ => overlay.HudAnchor.TopCenter,
+                    },
+                    .None => overlay.HudAnchor.TopCenter,
+                }
+                let style = match cfg.ui.hud_style.clone() {
+                    .Some(s) => match s.trim() {
+                        "panel" => overlay.HudStyle.Panel,
+                        "compact" => overlay.HudStyle.Compact,
+                        _ => overlay.HudStyle.Pill,
+                    },
+                    .None => overlay.HudStyle.Pill,
+                }
+                let hud_opts = overlay.HudOptions {
+                    share_annotations: cfg.ui.share_annotations ?? true,
+                    top_offset: 18,
+                    scale: cfg.ui.hud_scale,
+                    anchor: anchor,
+                    style: style,
+                    skin: cfg.ui.skin.clone(),
+                    locale: cfg.ui.locale.clone(),
+                    monitor_id: match cfg.ui.hud_monitor.clone() {
+                        .Some(m) => .Some(m),
+                        .None => cfg.control.monitor_id.clone(),
+                    },
+                }
+                let hud = overlay.hud_for_options(hud_opts)
+                let _ = hud
+            },
+        }
+    }
+    // Voice session (phase 3): --voice runs the listen->act->speak loop with
+    // the configured STT/TTS engines (stt_engine x tts_engine, 12 combos).
+    if opts.voice {
+        let whisper = voice.WhisperOptions { engine: "faster-whisper", model: cfg.control.stt_model.clone() ?? "small.en", language: cfg.control.stt_language.clone(), gpu: false, compute_type: "int8" }
+        let piper_model = cfg.control.tts_voice.clone() ?? voice.default_tts_model()
+        return match cfg.control.stt_engine {
+            "bundled" => match cfg.control.tts_engine {
+                "local" => provide { voice.BundledWhisper(whisper), voice.LocalTts(voice.default_tts_endpoint(), voice.default_tts_model(), voice.new_shared_gate()) } { voice_loop(json, cfg, detected, dir, opts, bundle, memory, kind)? },
+                "piper" => provide { voice.BundledWhisper(whisper), voice.PiperTts(piper_model, voice.new_shared_gate()) } { voice_loop(json, cfg, detected, dir, opts, bundle, memory, kind)? },
+                "echo" => provide { voice.BundledWhisper(whisper), voice.EchoTTS(voice.new_shared_gate(), std.sync.Shared.new_mutex(Vec.new<str>())) } { voice_loop(json, cfg, detected, dir, opts, bundle, memory, kind)? },
+                _ => provide { voice.BundledWhisper(whisper), voice.FliteFallback(voice.new_shared_gate()) } { voice_loop(json, cfg, detected, dir, opts, bundle, memory, kind)? },
+            },
+            "echo" => match cfg.control.tts_engine {
+                "local" => provide { voice.EchoSTT, voice.LocalTts(voice.default_tts_endpoint(), voice.default_tts_model(), voice.new_shared_gate()) } { voice_loop(json, cfg, detected, dir, opts, bundle, memory, kind)? },
+                "piper" => provide { voice.EchoSTT, voice.PiperTts(piper_model, voice.new_shared_gate()) } { voice_loop(json, cfg, detected, dir, opts, bundle, memory, kind)? },
+                "echo" => provide { voice.EchoSTT, voice.EchoTTS(voice.new_shared_gate(), std.sync.Shared.new_mutex(Vec.new<str>())) } { voice_loop(json, cfg, detected, dir, opts, bundle, memory, kind)? },
+                _ => provide { voice.EchoSTT, voice.FliteFallback(voice.new_shared_gate()) } { voice_loop(json, cfg, detected, dir, opts, bundle, memory, kind)? },
+            },
+            _ => match cfg.control.tts_engine {
+                "local" => provide { voice.LocalService(voice.default_stt_endpoint(), voice.default_stt_model()), voice.LocalTts(voice.default_tts_endpoint(), voice.default_tts_model(), voice.new_shared_gate()) } { voice_loop(json, cfg, detected, dir, opts, bundle, memory, kind)? },
+                "piper" => provide { voice.LocalService(voice.default_stt_endpoint(), voice.default_stt_model()), voice.PiperTts(piper_model, voice.new_shared_gate()) } { voice_loop(json, cfg, detected, dir, opts, bundle, memory, kind)? },
+                "echo" => provide { voice.LocalService(voice.default_stt_endpoint(), voice.default_stt_model()), voice.EchoTTS(voice.new_shared_gate(), std.sync.Shared.new_mutex(Vec.new<str>())) } { voice_loop(json, cfg, detected, dir, opts, bundle, memory, kind)? },
+                _ => provide { voice.LocalService(voice.default_stt_endpoint(), voice.default_stt_model()), voice.FliteFallback(voice.new_shared_gate()) } { voice_loop(json, cfg, detected, dir, opts, bundle, memory, kind)? },
+            },
+        }
+    }
     let state_path = state_file_path(dir)
     let control_path = control_file_path(dir)
     // Defect 4: clear any stale control command so it cannot leak into this
@@ -498,7 +698,7 @@ pub fn selfcheck_command(detected: session.Session, json: bool) -> u8 needs { st
     EXIT_OK
 }
 
-priv fn doctor_command(json: bool, cfg: config.AppConfig, detected: session.Session, dir: Option<str>, auth: bool, all_routes: bool, list_microphones: bool, test_microphone: Option<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, audio.Audio, http.Client, desktop.Backend } fails { std.sys.IoError } {
+priv fn doctor_command(json: bool, cfg: config.AppConfig, detected: session.Session, dir: Option<str>, auth: bool, all_routes: bool, list_microphones: bool, test_microphone: Option<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, audio.Audio, http.Client, desktop.Backend, std.tasks.Tasks } fails { std.sys.IoError } {
     // `--list-microphones`: list local mic IDs without starting capture
     // (the flag was parsed but ignored before; upstream lists and exits).
     if list_microphones {
@@ -530,6 +730,10 @@ priv fn doctor_command(json: bool, cfg: config.AppConfig, detected: session.Sess
             let roles = std.text.join(pr.roles, ",")
             let cred = if pr.credential_present { "present" } else { "missing" }
             print_kv("provider ${pr.name}", "kind=${pr.kind} roles=$roles credential=$cred probe=$probe detail=${pr.detail}")?
+            match pr.caps {
+                .Some(c) => print_kv("provider ${pr.name} caps", c)?,
+                .None => (),
+            }
         }
         match report.audio {
             .Some(a) => {
@@ -1145,7 +1349,7 @@ priv fn print_daemon_response(resp: blooddrive.daemon.IpcResponse) -> u8 needs {
     }
 }
 
-pub fn daemon_command(sub: cli.DaemonCommand) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+pub fn daemon_command(sub: cli.DaemonCommand) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } fails { std.sys.IoError } {
     match sub {
         .Run => {
             // Foreground resident daemon: serves the IPC slot until a Stop

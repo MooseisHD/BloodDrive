@@ -77,3 +77,16 @@ Every Rust module maps to a Blood home below. Status: `done` / `in progress` / `
 | Phase-1 critical defects 1–12, 15, 16 | control/main/cli/mcp/doctor/config | regression-tested + live-verified |
 
 Completion levels per feature: see `PARITY.md` (the authoritative matrix).
+
+## Wave-3 integration updates (lead)
+
+- Voice pipeline integrated: `--voice` flag on run/plan/guide (12 engine combos),
+  live-verified (mic -> echo STT -> Basalt brain -> echo TTS), push-to-talk,
+  emergency-stop phrases, partial-transcript fallback, cancel-on-stop.
+- Engine HoldRegistry wired into the session loop (held keys/buttons per action,
+  turn-end hold report); `run_bounded_turn` remains the documented composition seam.
+- Doctor reports provider capabilities (probe_caps + list_models).
+- `ui` command: i18n welcome + TUI console frame + session (live-verified).
+- HUD options bridge: config [ui] -> overlay.HudOptions in task_command.
+- Lint: 2 accepted documented seams remain (engine.run_bounded_turn,
+  models.brain_chat_stream); everything else resolved.
