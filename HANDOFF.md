@@ -1,6 +1,6 @@
 # BloodDrive handoff: current state and next work
 
-Current integration handoff: 2026-12-30, code milestone `2c3f7c0` (not pushed); this documentation handoff is committed separately.
+Current integration handoff: 2026-12-30, code milestone `6a174fc` (not pushed); this documentation handoff is committed separately.
 
 **BloodDrive is not production ready.** The current workspace passes `blood check --all-errors`,
 **493/493** uncached tests, a release build, and `blood lint` with **0 findings** under the
@@ -52,6 +52,18 @@ blanket acceptance evidence for later workspace edits.
   `./install.sh check`, `./install.sh build`, and `./install.sh install --build`.
 
 ## Verification results
+
+### Physical microphone and audio capture — commit `6a174fc`
+
+- A fresh five-second ALSA recording captured the user’s speech and faster-whisper transcribed
+  **“Hello blood drive”** repeatedly, verifying physical microphone input rather than only synthetic
+  fixtures. `doctor --test-microphone default` also captured 1000 ms with nonzero RMS and correct VAD
+  state after the sample-count fix.
+- ALSA capture now passes `-s <samples>` in both one-shot and cancellable paths, uses bounded
+  `spawn_io` raw-pipe reads, and reports concrete audio diagnostics. Full uncached tests remain
+  **493/493 PASS** with **0 lint findings**.
+- A live interactive voice loop captured a Basalt Plan turn; final spoken-response verification is
+  still being completed and is not claimed from the earlier synthetic playback attempts.
 
 ### Integrated reliability milestone — commit `2c3f7c0`
 

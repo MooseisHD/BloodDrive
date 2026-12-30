@@ -15,7 +15,7 @@ Updated 2026-12-30 by the integration lead. Status levels: 0 missing, 1 designed
 | 09 | Screenshot and vision optimization | 4 | vision_max_edge is applied in outgoing model requests; production latency/coordinate acceptance remains | Model resize tests pass |
 | 10 | Basalt and local model integration | 4 | Role routing, failover, streaming and metered usage implemented; live multi-role task remains | Basalt plan smoke test and model tests pass |
 | 11 | Advanced model providers | 4 | Responses, Anthropic, Gemini and realtime codecs implemented; realtime WebSocket transport remains | Adapter tests pass |
-| 12 | Real local speech recognition | 4 | Resident faster-whisper/whisper.cpp, device routing and reconnect diagnostics implemented; physical microphone verification pending | Voice/audio 71/71 tests pass; physical audio hardware-pending |
+| 12 | Real local speech recognition | 5 | Resident faster-whisper/whisper.cpp, device routing and reconnect diagnostics implemented; speaker and mid-task interruption acceptance remain | Physical microphone recording transcribed “Hello blood drive”; doctor captured 1000 ms with nonzero RMS; voice/audio 71/71 tests pass |
 | 13 | Real local text-to-speech | 4 | Resident Piper/Kokoro/Flite fallback, selected-output routing and 20 ms cancellation implemented; speaker verification pending | Voice/audio 71/71 tests pass; physical speaker hardware-pending |
 | 14 | Natural conversational voice | 4 | Shared playback gate, PTT dictation, device routing, echo suppression and concurrent stop watcher wired; physical conversation pending | Voice/audio 71/71 tests pass; no physical microphone/speaker verification |
 | 15 | Production daemon and IPC | 5 | Sustained multi-client soak, sleep/wake reconnect, and runtime-lock acceptance remain | Stalled-client isolation, instance-scoped replay, request watermarks, invalid scopes, and SIGKILL recovery passed |
@@ -43,6 +43,10 @@ Updated 2026-12-30 by the integration lead. Status levels: 0 missing, 1 designed
 
 ## Verification log
 
+- `6a174fc`: fixed ALSA sample-count bounds and raw-pipe capture diagnostics. A fresh physical
+  recording transcribed “Hello blood drive” repeatedly with faster-whisper; doctor captured 1000 ms
+  with nonzero RMS. A live Basalt Plan turn was captured; final spoken-response acceptance remains
+  in progress. Full uncached tests **493/493 PASS**, lint **0 findings**.
 - `2c3f7c0`: integrated daemon stalled-client isolation, instance-scoped replay and request
   watermarks, offline voice device routing/reconnect and Echo rejection, native HUD states, and the
   portal stop-delay fix. Full uncached tests **493/493 PASS**, lint **0 findings**, release build PASS.

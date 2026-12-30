@@ -8,7 +8,7 @@ BloodDrive is an **in-progress** port of [lymvista/DeskDive](https://github.com/
 `hardware verified` require the named evidence; `production ready` requires all acceptance gates.
 No subsystem is currently production ready.
 
-The current integrated run for commit `2c3f7c0` passed `blood check --all-errors`, passed **493/493**
+The current integrated run for commit `6a174fc` passed `blood check --all-errors`, passed **493/493**
 uncached project tests, and completed a release build. Targeted acceptance/platform tests passed
 **52/52 harness cases**, including expected explicit failures and hardware-pending results. `blood
 lint` passes with **0 findings** under the documented allowances in `blood-lint.json` (`sleep_in_test`,
@@ -126,9 +126,13 @@ These are release gates, not claims that the current workspace has passed them:
 
 ## Current integration handoff
 
-- Current integrated code is committed locally as `2c3f7c0`; nothing has been pushed.
+- Current integrated code is committed locally as `6a174fc`; nothing has been pushed.
 - Control, cancellation, permissions, configuration, voice, daemon, MCP, and OpenCode workstreams
   have integrated changes; the hardware gates below remain open. Lint passes with the documented allowances.
+- Commit `6a174fc` fixes ALSA sample-count bounds and raw-pipe capture diagnostics. A fresh physical
+  recording transcribed “Hello blood drive” with faster-whisper, and `doctor --test-microphone default`
+  captured 1000 ms with nonzero RMS. A live Basalt Plan turn was captured; final spoken-response
+  acceptance remains in progress.
 - Commit `2c3f7c0` integrates daemon stalled-client isolation, instance-scoped replay and request
   watermarks, offline voice device routing/reconnect, native HUD states, and the portal stop-delay fix.
   Full uncached tests are **493/493** with **0 lint findings**; physical audio and Wayland capture
