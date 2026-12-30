@@ -9,7 +9,7 @@ Updated 2026-12-30 by the integration lead. Status levels: 0 missing, 1 designed
 | 03 | Privacy and local confirmation | 4 | Genuine local console approval wired; hardware dialog verification pending | Confirmation and privacy regressions pass |
 | 04 | Configuration and data preservation | 4 | Unknown-key warning and live CLI round-trip remain | 7 config tests plus full suite pass |
 | 05 | GNOME Wayland screen capture | 5 | Native portal descriptor fix works in one live run; reconnect and per-monitor acceptance remain | Real 3-stream frames consumed; full-desktop PNGs 7680x2560, non-black and changing |
-| 06 | Multi-monitor and input control | 4 | Native portal/X11 input implemented; click/move/drag/scroll/type acceptance on all three monitors remains | Monitor metadata and input regressions pass; hardware acceptance pending |
+| 06 | Multi-monitor and input control | 4 | Fractional XTEST coordinate mapping implemented and pointer placement verified on DP-4; application-level click/type acceptance remains blocked by editor focus | Two physical monitors verified; third-monitor coverage remains synthetic |
 | 07 | Window intelligence and semantic control | 4 | Native AT-SPI tree/focus implemented; OCR, aliases and semantic discovery integration remain | AT-SPI parser/tests pass; live semantic acceptance pending |
 | 08 | Action execution and verification | 4 | Bounded workflows, lineage, receipts and post-action verification implemented; full editor-task acceptance remains | 400 project tests pass; Basalt plan smoke test passes |
 | 09 | Screenshot and vision optimization | 4 | vision_max_edge is applied in outgoing model requests; production latency/coordinate acceptance remains | Model resize tests pass |
@@ -57,4 +57,4 @@ Updated 2026-12-30 by the integration lead. Status levels: 0 missing, 1 designed
 - Explicit X11 recording captured one frame and produced a valid MP4 (`ffprobe` duration 0.5 s); raw paths now work across CLI processes.
 - Isolated install/uninstall and real systemd user start/status/stop all passed; configuration and voice models were preserved.
 - X11 capture benchmark: 20 samples, median 788.4 ms, mean 790.8 ms. Daemon idle measured 0% CPU and 8.8 MiB RSS; SIGKILL restart and graceful stop passed.
-- Current GNOME portal inhibition remains a hardware blocker; region-origin capture and per-monitor input are not claimed live-verified.
+- Current GNOME portal inhibition remains a hardware blocker; region-origin capture and per-monitor input are not claimed live-verified. Fractional XTEST mapping was verified by pointer placement on DP-4, but editor text acceptance remains unverified.
