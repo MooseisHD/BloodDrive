@@ -128,7 +128,7 @@ pub layer RetryFake(state: std.sync.Shared<std.sync.Mutex<RetryState>>): blooddr
 /// testable without waiting minutes (the real `Standard` claims live 30
 /// minutes by default). Reads time from the `std.sys.Clock` service so a
 /// fake clock (`std.sys.Clock.Test`) drives the lease deterministically.
-pub layer ShortLease: Engine needs { blooddrive.desktop.Backend, std.sys.Clock } {
+pub layer ShortLease: Engine needs { blooddrive.desktop.Backend, std.sys.Clock, std.sys.Fs } {
     let core: std.sync.Mutex<EngineCore> = std.sync.Mutex.new<EngineCore>(engine_core_empty())
 
     fn claim(holder: str) -> Result<Claim, Refusal> {
@@ -186,8 +186,10 @@ pub layer ShortLease: Engine needs { blooddrive.desktop.Backend, std.sys.Clock }
             return .Err { error: Refusal.Expired }
         }
         let applied = Vec.new<blooddrive.desktop.Primitive>()
+        let cancel = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move cancel)
         for p in prims {
-            blooddrive.control.apply_primitive(p, bounds)?
+            blooddrive.engine.apply_primitive_cancellable(p, bounds, cancel, .None)?
             applied.push(p.clone())
         }
         .Ok { value: applied }
@@ -236,7 +238,7 @@ test "exclusive ownership: second claim refuses" {
 }
 
 test "expired claim refuses" {
-    provide { blooddrive.desktop.Fake, ShortLease, std.sys.Clock.Test } {
+    provide { blooddrive.desktop.Fake, ShortLease, std.sys.Clock.Test, std.sys.MemFs } {
         let claim = claim_of(Engine.claim("cli")?)
         assert claim.token > 0
         // The 2 ms lease expires when the test clock advances 10 ms (no

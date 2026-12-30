@@ -248,49 +248,6 @@ pub fn parse_model_reply(text: str) -> ParsedReply fails { ControlError } {
 /// Press/Release -> one button edge; Drag -> move, press, move, release;
 /// Scroll -> `move_to(target)` plus `wheel(delta)`; Key -> presses the chord
 /// then releases it in reverse; Text -> `type_text`.
-pub fn apply_primitive(p: blooddrive.desktop.Primitive, bounds: blooddrive.desktop.Rect) needs { blooddrive.desktop.Backend } fails { blooddrive.desktop.DesktopError } {
-    match p {
-        .Move { point } => {
-            let (x, y) = blooddrive.desktop.norm_to_pixel(point, bounds)
-            blooddrive.desktop.Backend.move_to(x, y)?
-        }
-        .Click { point, button, count } => {
-            let (x, y) = blooddrive.desktop.norm_to_pixel(point, bounds)
-            blooddrive.desktop.Backend.move_to(x, y)?
-            let n = if count == 0 { 1 } else { count.to_u64() }
-            for _ in 0..n {
-                blooddrive.desktop.Backend.button(button, true)?
-                blooddrive.desktop.Backend.button(button, false)?
-            }
-        }
-        .Press { button } => blooddrive.desktop.Backend.button(button, true)?,
-        .Release { button } => blooddrive.desktop.Backend.button(button, false)?,
-        .Drag { from, to, button } => {
-            let (fx, fy) = blooddrive.desktop.norm_to_pixel(from, bounds)
-            blooddrive.desktop.Backend.move_to(fx, fy)?
-            blooddrive.desktop.Backend.button(button, true)?
-            let (tx, ty) = blooddrive.desktop.norm_to_pixel(to, bounds)
-            blooddrive.desktop.Backend.move_to(tx, ty)?
-            blooddrive.desktop.Backend.button(button, false)?
-        }
-        .Scroll { target, delta } => {
-            let (x, y) = blooddrive.desktop.norm_to_pixel(target, bounds)
-            blooddrive.desktop.Backend.move_to(x, y)?
-            blooddrive.desktop.Backend.wheel(delta)?
-        }
-        .Key { chord } => {
-            let n = chord.len()
-            for i in 0..n {
-                blooddrive.desktop.Backend.key(chord[i].clone(), true)?
-            }
-            for i in 0..n {
-                blooddrive.desktop.Backend.key(chord[n - 1 - i].clone(), false)?
-            }
-        }
-        .Text { text } => blooddrive.desktop.Backend.type_text(text)?,
-    }
-}
-
 /// Applies one turn's primitive when the task kind acts (`Run`), and records
 /// it either way so Plan/Guide turns still list what they would have done.
 priv fn dispatch_prim(

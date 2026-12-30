@@ -1,0 +1,164 @@
+/// Chunk 28 scripted acceptance catalog and report types.
+///
+/// `Pass` is emitted only after a scenario's real BloodDrive API assertions
+/// succeed. `Fail` is an explicit unimplemented or unaccepted workflow, and
+/// `PendingHardware` is never converted into a pass by a mock test.
+namespace blooddrive.acceptance
+
+/// Outcome of one user workflow. Hardware pending is deliberately distinct
+/// from both a scripted pass and an unimplemented failure.
+@derive(Copy, std.Eq, std.Show, std.Json)
+pub enum AcceptanceStatus { Pass, Fail, PendingHardware }
+
+/// One stable workflow in the 35-item chunk-28 acceptance script.
+@derive(std.Eq, std.Show, std.Json)
+pub struct AcceptanceWorkflow {
+    id: u8,
+    name: str,
+    expected: AcceptanceStatus,
+    script: str,
+}
+
+/// Observed result of one scripted scenario or an explicit hardware gap.
+@derive(std.Eq, std.Show, std.Json)
+pub struct AcceptanceResult {
+    id: u8,
+    workflow: str,
+    status: AcceptanceStatus,
+    evidence: str,
+}
+
+/// Aggregate acceptance evidence. Counts are derived from results, never
+/// inferred from the number of tests that happened to execute.
+@derive(std.Eq, std.Show, std.Json)
+pub struct AcceptanceReport {
+    results: Vec<AcceptanceResult>,
+    passed: u64,
+    failed: u64,
+    pending_hardware: u64,
+}
+
+/// Returns the canonical status spelling used in report output.
+pub fn status_name(status: AcceptanceStatus) -> str {
+    match status {
+        .Pass => "PASS",
+        .Fail => "FAIL",
+        .PendingHardware => "PENDING-HARDWARE",
+    }
+}
+
+/// The complete ordered CHUNK 28 user-workflow script.
+///
+/// Expected statuses describe this workspace's honest acceptance baseline:
+/// workflows 1-28 must pass with fakes, workflow 29 requires a real resident
+/// daemon, workflow 30 requires unavailable Windows/macOS backends, and
+/// workflows 31-35 require target hardware.
+pub fn workflow_catalog() -> Vec<AcceptanceWorkflow> {
+    let rows = Vec.new<AcceptanceWorkflow>()
+    rows.push(AcceptanceWorkflow { id: 1, name: "config.round-trip-and-preservation", expected: .Pass, script: "encode/decode defaults; save/edit/reload a config while retaining comments, unknown keys, credentials and memory" })
+    rows.push(AcceptanceWorkflow { id: 2, name: "providers.routes-models-vision", expected: .Pass, script: "resolve all model roles; run stub Basalt chat/discovery; verify vision resize math" })
+    rows.push(AcceptanceWorkflow { id: 3, name: "credentials.memory-round-trip", expected: .Pass, script: "set/resolve/remove credentials and save/reload/forget memory entries" })
+    rows.push(AcceptanceWorkflow { id: 4, name: "desktop.capture-input-black-frame", expected: .Pass, script: "capture and inject through Fake; refuse input after an all-black capture" })
+    rows.push(AcceptanceWorkflow { id: 5, name: "policy.blocked-and-private-apps", expected: .Pass, script: "refuse a blocked foreground app and mask a private app's capture" })
+    rows.push(AcceptanceWorkflow { id: 6, name: "policy.blocked-regions", expected: .Pass, script: "refuse points and drag paths inside blocked regions and mask capture" })
+    rows.push(AcceptanceWorkflow { id: 7, name: "task.run", expected: .Pass, script: "execute a canned model action in Run mode" })
+    rows.push(AcceptanceWorkflow { id: 8, name: "task.plan", expected: .Pass, script: "record Plan actions without applying them" })
+    rows.push(AcceptanceWorkflow { id: 9, name: "task.guide", expected: .Pass, script: "record Guide suggestions without applying them" })
+    rows.push(AcceptanceWorkflow { id: 10, name: "task.blocked-model-reply", expected: .Pass, script: "record but never execute actions attached to a blocked model reply" })
+    rows.push(AcceptanceWorkflow { id: 11, name: "confirmation.local-accept-decline", expected: .Pass, script: "apply a sensitive action only with local approval and refuse it when denied" })
+    rows.push(AcceptanceWorkflow { id: 12, name: "stop.pointer-takeover", expected: .Pass, script: "stop a session when the fake user pointer moves" })
+    rows.push(AcceptanceWorkflow { id: 13, name: "stop.control-file-and-cancel-token", expected: .Pass, script: "honor a persisted stop command and a pre-cancelled shared token" })
+    rows.push(AcceptanceWorkflow { id: 14, name: "stop.release-held-inputs", expected: .Pass, script: "release every held key/button through the backend hold registry" })
+    rows.push(AcceptanceWorkflow { id: 15, name: "recording.start-frame-stop", expected: .Pass, script: "start explicit recording, capture one fake frame, encode with a fake encoder, and read history" })
+    rows.push(AcceptanceWorkflow { id: 16, name: "recording.empty-refusal", expected: .Pass, script: "refuse to stop a zero-frame recording and publish no fake MP4" })
+    rows.push(AcceptanceWorkflow { id: 17, name: "recording.screenshot-exports", expected: .Pass, script: "export screen/region/window PNGs and privacy-safe history with Fake capture" })
+    rows.push(AcceptanceWorkflow { id: 18, name: "mcp.catalog-and-config", expected: .Pass, script: "list all MCP tools and emit a valid blooddrive server registration" })
+    rows.push(AcceptanceWorkflow { id: 19, name: "mcp.desktop-tools-policy", expected: .Pass, script: "capture, move, click, type, scroll and inspect the active window through Fake with policy enforcement" })
+    rows.push(AcceptanceWorkflow { id: 20, name: "mcp.stdio-and-session-stop", expected: .Pass, script: "run initialize/tools-list/tools-call JSON-RPC over captured stdio and persist session stop" })
+    rows.push(AcceptanceWorkflow { id: 21, name: "daemon.in-process-ipc-memory-record", expected: .Pass, script: "round-trip IPC envelopes and handle status/pause/resume/stop/reset/memory/recording requests" })
+    rows.push(AcceptanceWorkflow { id: 22, name: "daemon.logs-status-command", expected: .Pass, script: "verify daemon argv, dead-marker status and bounded log tails without claiming a resident process" })
+    rows.push(AcceptanceWorkflow { id: 23, name: "voice.local-stt", expected: .Pass, script: "transcribe a fake PCM frame through the local STT HTTP contract" })
+    rows.push(AcceptanceWorkflow { id: 24, name: "voice.local-tts", expected: .Pass, script: "synthesize and play fake PCM through the local TTS HTTP contract" })
+    rows.push(AcceptanceWorkflow { id: 25, name: "voice.wake-vad-ptt-stop", expected: .Pass, script: "exercise wake gating, VAD, PTT dictation, spoken stop, cancellation and self-hearing guards" })
+    rows.push(AcceptanceWorkflow { id: 26, name: "hosts.connect-disconnect", expected: .Pass, script: "merge and remove BloodDrive MCP registration without clobbering host settings" })
+    rows.push(AcceptanceWorkflow { id: 27, name: "agents.foreground-supervision-handoff", expected: .Pass, script: "run a preset agent through a fake process runner and verify reply/handoff parsing" })
+    rows.push(AcceptanceWorkflow { id: 28, name: "telemetry.events-memory-ui", expected: .Pass, script: "round-trip structural events/redacted memory; exercise HUD guide state, retained TUI console and nine locales" })
+    rows.push(AcceptanceWorkflow { id: 29, name: "daemon.resident-start-stop", expected: .Fail, script: "requires a real resident daemon start/status/stop/logs cycle; in-process checks are not a substitute" })
+    rows.push(AcceptanceWorkflow { id: 30, name: "platform.windows-macos", expected: .Fail, script: "Windows and macOS native backend implementations are not present" })
+    rows.push(AcceptanceWorkflow { id: 31, name: "hardware.gnome-portal-capture", expected: .PendingHardware, script: "verify repeated portal sessions, denial/closure/reconnect, current region origins/cropping and non-black frames on GNOME" })
+    rows.push(AcceptanceWorkflow { id: 32, name: "hardware.multimonitor-input", expected: .PendingHardware, script: "verify independent move/click/drag/scroll/type and pointer takeover on every physical monitor" })
+    rows.push(AcceptanceWorkflow { id: 33, name: "hardware.microphone-speaker", expected: .PendingHardware, script: "verify physical microphone/speaker round-trip, reconnect and mid-task spoken interruption" })
+    rows.push(AcceptanceWorkflow { id: 34, name: "hardware.basalt-native-confirmation", expected: .PendingHardware, script: "run a multi-step Basalt task with genuine local console approval and coordinate verification" })
+    rows.push(AcceptanceWorkflow { id: 35, name: "hardware.native-hud-guide", expected: .PendingHardware, script: "verify native HUD states, visible Guide annotations, screenshot exclusion, tray and native Wayland surface" })
+    rows
+}
+
+/// Looks up one workflow by its stable one-based id.
+pub fn workflow(id: u8) -> Option<AcceptanceWorkflow> {
+    for row in workflow_catalog() {
+        if row.id == id { return .Some(row.clone()) }
+    }
+    .None
+}
+
+/// Converts a successful boolean scenario into Pass or an explicit Fail.
+/// The pass evidence is used only when every scenario assertion succeeded.
+priv fn evaluate(id: u8, passed: bool, pass_evidence: str) -> AcceptanceResult {
+    let .Some(row) = workflow(id) else {
+        return AcceptanceResult { id, workflow: "unknown", status: .Fail, evidence: "unknown acceptance workflow id" }
+    }
+    AcceptanceResult {
+        id,
+        workflow: row.name.clone(),
+        status: if passed { .Pass } else { .Fail },
+        evidence: if passed { pass_evidence.clone() } else { "scripted scenario failed or raised an error" },
+    }
+}
+
+/// Constructs an explicit unimplemented/unaccepted workflow result.
+priv fn failed(id: u8, evidence: str) -> AcceptanceResult {
+    let .Some(row) = workflow(id) else {
+        return AcceptanceResult { id, workflow: "unknown", status: .Fail, evidence: "unknown acceptance workflow id" }
+    }
+    AcceptanceResult { id, workflow: row.name.clone(), status: .Fail, evidence: evidence.clone() }
+}
+
+/// Constructs an explicit target-hardware pending result.
+priv fn pending_hardware(id: u8, evidence: str) -> AcceptanceResult {
+    let .Some(row) = workflow(id) else {
+        return AcceptanceResult { id, workflow: "unknown", status: .Fail, evidence: "unknown acceptance workflow id" }
+    }
+    AcceptanceResult { id, workflow: row.name.clone(), status: .PendingHardware, evidence: evidence.clone() }
+}
+
+/// True when an observed result matches this workspace's declared baseline.
+priv fn matches_expected(result: AcceptanceResult) -> bool {
+    match workflow(result.id) {
+        .Some(row) => row.expected == result.status,
+        .None => false,
+    }
+}
+
+/// Derives report totals from actual observed results.
+pub fn build_report(move results: Vec<AcceptanceResult>) -> AcceptanceReport {
+    let passed = 0u64
+    let failed = 0u64
+    let pending = 0u64
+    for result in results.view_of() {
+        match result.status {
+            .Pass => passed = passed + 1,
+            .Fail => failed = failed + 1,
+            .PendingHardware => pending = pending + 1,
+        }
+    }
+    AcceptanceReport { results, passed, failed, pending_hardware: pending }
+}
+
+/// Renders one stable line per result for scripted test output or logs.
+priv fn render_report(results: Vec<AcceptanceResult>) -> str {
+    let out = std.bytes.Bytes.new()
+    for result in results {
+        out.push_str("${status_name(result.status)} ${result.id} ${result.workflow}: ${result.evidence}\n")
+    }
+    out.to_str() ?? ""
+}

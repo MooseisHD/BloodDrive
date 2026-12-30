@@ -138,7 +138,7 @@ shareable extern service PortalSys {
 /// The shared ScreenCast stream reported by the portal handshake (node id,
 /// optional pipewire serial, stream geometry, composed canvas over all
 /// shared monitors).
-@derive(std.Eq, std.Show)
+@derive(Copy, std.Eq, std.Show)
 pub struct PortalStreamInfo {
     node: u64,
     serial: Option<u64>,
@@ -185,70 +185,6 @@ pub fn parse_portal_stream_info(text: str) -> Option<PortalStreamInfo> {
         (.Some(n), .Some(w), .Some(h)) if w > 0 && h > 0 => .Some(PortalStreamInfo { node: n, serial: serial, width: w, height: h, canvas_w: canvas_w ?? 0, canvas_h: canvas_h ?? 0 }),
         _ => .None,
     }
-}
-
-/// Nearest-neighbour resample of one RGBA8 frame (src_w x src_h) onto
-/// (dst_w x dst_h) — the portal stream geometry may differ from the
-/// requested capture bounds (logical vs physical pixels). Pure.
-pub fn resample_frame_rgba(src: Vec<u8>, src_w: u32, src_h: u32, dst_w: u32, dst_h: u32) -> Vec<u8> {
-    if src_w == 0 || src_h == 0 || dst_w == 0 || dst_h == 0 { return Vec.new<u8>() }
-    let out = Vec.filled<u8>(dst_w.to_u64() * 4 * dst_h.to_u64(), 0)
-    for y in 0..dst_h.to_u64() {
-        let sy = y * src_h.to_u64() / dst_h.to_u64()
-        if sy >= src_h.to_u64() { continue }
-        for x in 0..dst_w.to_u64() {
-            let sx = x * src_w.to_u64() / dst_w.to_u64()
-            if sx >= src_w.to_u64() { continue }
-            let src_i = (sy * src_w.to_u64() + sx) * 4
-            let dst_i = (y * dst_w.to_u64() + x) * 4
-            if src_i + 3 < src.len() && dst_i + 3 < out.len() {
-                out[dst_i] = src[src_i]
-                out[dst_i + 1] = src[src_i + 1]
-                out[dst_i + 2] = src[src_i + 2]
-                out[dst_i + 3] = src[src_i + 3]
-            }
-        }
-    }
-    out
-}
-
-/// Maps a desktop-grid pixel position to the shared stream's logical
-/// coordinates (upstream remote.rs Geometry::Stream): the hit monitor's
-/// within-monitor fraction, scaled by the stream's logical size — the
-/// portal's NotifyPointerMotionAbsolute takes LOGICAL pixels, not 0..1.
-/// The stream's node id is filled by the C shim. Pure.
-pub fn stream_motion_coords(x: i32, y: i32, mons: Vec<MonitorInfo>, stream_w: u32, stream_h: u32) -> (f64, f64) {
-    if stream_w == 0 || stream_h == 0 { return (0.0, 0.0) }
-    // The monitor containing the point; else the nearest by centre distance.
-    let hit: Option<MonitorInfo> = .None
-    let best_dist: i64 = -1
-    for i in 0..mons.len() {
-        let .Some(m) = mons.get_cloned(i) else { continue }
-        let b = m.bounds
-        if x >= b.x && x < b.x + b.width.to_i32() && y >= b.y && y < b.y + b.height.to_i32() {
-            hit = .Some(m)
-            break
-        }
-        let cx = b.x + b.width.to_i32() / 2
-        let cy = b.y + b.height.to_i32() / 2
-        let dx = (x - cx).to_i64()
-        let dy = (y - cy).to_i64()
-        let dist = dx * dx + dy * dy
-        if best_dist < 0 || dist < best_dist {
-            best_dist = dist
-            hit = .Some(m)
-        }
-    }
-    let b = match hit {
-        .Some(m) => m.bounds,
-        .None => Rect { x: 0, y: 0, width: 0, height: 0 },
-    }
-    if b.width == 0 || b.height == 0 { return (0.0, 0.0) }
-    let fx = (x - b.x).to_f64() / b.width.to_f64()
-    let fy = (y - b.y).to_f64() / b.height.to_f64()
-    let cx = if fx < 0.0 { 0.0 } else if fx > 1.0 { 1.0 } else { fx }
-    let cy = if fy < 0.0 { 0.0 } else if fy > 1.0 { 1.0 } else { fy }
-    (cx * stream_w.to_f64(), cy * stream_h.to_f64())
 }
 
 // --- Output facts and placement (ported from upstream place_monitors) ---

@@ -1408,6 +1408,13 @@ pub fn execute_workflow_from(
             }
         }
         let started_ns = std.perf.now_ns()
+        let chord: Vec<str> = match p {
+            .Key { chord } => chord.clone(),
+            _ => Vec.new<str>(),
+        }
+        for k in chord.view_of() {
+            HoldRegistry.press_key(mut holds, k.clone())
+        }
         let input: Result<blooddrive.desktop.Primitive, Refusal> = try {
             let result = apply_primitive_cancellable(p.clone(), target.bounds, cancel, control_path)?
             match result {
@@ -1420,6 +1427,9 @@ pub fn execute_workflow_from(
             blooddrive.desktop.DesktopError.Backend { detail } => .Err { error: Refusal.Backend { detail: detail.clone() } },
             blooddrive.desktop.DesktopError.StaleObservation { observation_id } => .Err { error: Refusal.StaleObservation { id: observation_id } },
             blooddrive.desktop.DesktopError.Cancelled => .Err { error: Refusal.Cancelled { reason: "desktop backend cancelled" } },
+        }
+        for k in chord.view_of() {
+            HoldRegistry.release_key(mut holds, k.clone())
         }
         match input {
             .Err { error: r } => {

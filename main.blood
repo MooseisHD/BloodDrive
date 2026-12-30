@@ -179,6 +179,7 @@ pub fn run_cli(c: cli.Cli, detected: session.Session) -> u8 needs { std.sys.Env,
         .Plan(options) => task_command(c.json, cfg, detected, dir, config_dir, .Some("plan"), options, false)?,
         .Guide(options) => task_command(c.json, cfg, detected, dir, config_dir, .Some("guide"), options, false)?,
         .Ui => {
+            print_line(blooddrive.i18n.system_welcome())?
             let locale = blooddrive.i18n.locale_from_tag(cfg.ui.locale.clone() ?? "en") ?? blooddrive.i18n.Locale.En
             let config_missing = match c.config {
                 .Some(path) => !(std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => false }),
@@ -465,6 +466,8 @@ priv fn voice_loop(json: bool, cfg: config.AppConfig, detected: session.Session,
     }
     // Push-to-talk gating comes straight from the config.
     blooddrive.voice.set_push_to_talk(mut p, cfg.control.push_to_talk)
+    let voice_mode = if cfg.control.push_to_talk { voice.VoiceMode.Dictation } else { voice.VoiceMode.Commands }
+    blooddrive.voice.set_voice_mode(mut p, voice_mode)
     let cap = cfg.control.max_task_responses ?? 50
     let utterances: u64 = 0
     let last_summary = ""

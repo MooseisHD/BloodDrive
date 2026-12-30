@@ -203,18 +203,20 @@ test "task kinds round-trip through strings" {
 // --- Applying ---
 
 test "apply_primitive drives the fake backend without error" {
-    provide { blooddrive.desktop.Fake } {
+    provide { blooddrive.desktop.Fake, std.sys.MemFs } {
+        let cancel = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move cancel)
         let bounds = blooddrive.desktop.default_headless_rect()
         let mid = blooddrive.desktop.NormPoint { x: 0.5, y: 0.5 }
         let corner = blooddrive.desktop.NormPoint { x: 0.1, y: 0.9 }
-        apply_primitive(blooddrive.desktop.Primitive.Move { point: mid }, bounds)?
-        apply_primitive(blooddrive.desktop.Primitive.Click { point: mid, button: blooddrive.desktop.MouseButton.Left, count: 2 }, bounds)?
-        apply_primitive(blooddrive.desktop.Primitive.Press { button: blooddrive.desktop.MouseButton.Right }, bounds)?
-        apply_primitive(blooddrive.desktop.Primitive.Release { button: blooddrive.desktop.MouseButton.Right }, bounds)?
-        apply_primitive(blooddrive.desktop.Primitive.Drag { from: mid, to: corner, button: blooddrive.desktop.MouseButton.Left }, bounds)?
-        apply_primitive(blooddrive.desktop.Primitive.Scroll { target: mid, delta: -3 }, bounds)?
-        apply_primitive(blooddrive.desktop.Primitive.Key { chord: ["ctrl", "s"] }, bounds)?
-        apply_primitive(blooddrive.desktop.Primitive.Text { text: "hello" }, bounds)?
+        let _ = blooddrive.engine.apply_primitive_cancellable(blooddrive.desktop.Primitive.Move { point: mid }, bounds, cancel, .None)?
+        let _ = blooddrive.engine.apply_primitive_cancellable(blooddrive.desktop.Primitive.Click { point: mid, button: blooddrive.desktop.MouseButton.Left, count: 2 }, bounds, cancel, .None)?
+        let _ = blooddrive.engine.apply_primitive_cancellable(blooddrive.desktop.Primitive.Press { button: blooddrive.desktop.MouseButton.Right }, bounds, cancel, .None)?
+        let _ = blooddrive.engine.apply_primitive_cancellable(blooddrive.desktop.Primitive.Release { button: blooddrive.desktop.MouseButton.Right }, bounds, cancel, .None)?
+        let _ = blooddrive.engine.apply_primitive_cancellable(blooddrive.desktop.Primitive.Drag { from: mid, to: corner, button: blooddrive.desktop.MouseButton.Left }, bounds, cancel, .None)?
+        let _ = blooddrive.engine.apply_primitive_cancellable(blooddrive.desktop.Primitive.Scroll { target: mid, delta: -3 }, bounds, cancel, .None)?
+        let _ = blooddrive.engine.apply_primitive_cancellable(blooddrive.desktop.Primitive.Key { chord: ["ctrl", "s"] }, bounds, cancel, .None)?
+        let _ = blooddrive.engine.apply_primitive_cancellable(blooddrive.desktop.Primitive.Text { text: "hello" }, bounds, cancel, .None)?
     }
 }
 

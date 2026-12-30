@@ -1,0 +1,637 @@
+/// Pure regression tests for blooddrive.desktop_platform. These tests use no
+/// Windows or macOS hardware: they pin declarations, honest unavailable
+/// results, and coordinate math only. Native acceptance remains unperformed.
+namespace blooddrive.desktop_platform
+
+priv fn platform_monitor(id: str, x: i32, y: i32, width: u32, height: u32, scale: f64) -> blooddrive.desktop.MonitorInfo {
+    blooddrive.desktop.MonitorInfo {
+        id: id.clone(),
+        bounds: blooddrive.desktop.Rect { x, y, width, height },
+        scale_factor: scale,
+        primary: false,
+    }
+}
+
+priv fn windows_probe() -> WindowsCapabilityProbe {
+    WindowsCapabilityProbe {
+        graphics_capture: false,
+        ui_automation: false,
+        send_input: false,
+        input_monitoring: false,
+        capture_exclusion_verified: false,
+    }
+}
+
+priv fn macos_probe() -> MacOsCapabilityProbe {
+    MacOsCapabilityProbe {
+        screen_capture_kit: false,
+        quartz_display_capture: false,
+        quartz_post_event_access: false,
+        quartz_listen_event_access: false,
+        accessibility: false,
+        capture_exclusion_verified: false,
+    }
+}
+
+test "platform declarations name native APIs without claiming availability" {
+    let windows = windows_platform_contract()
+    assert windows.platform == .Windows
+    assert windows.primary_capture == .WindowsGraphicsCapture
+    assert windows.fallback_capture is .None
+    assert windows.input == .Win32SendInput
+    assert windows.semantic == .UiAutomation
+
+    let macos = macos_platform_contract()
+    assert macos.platform == .MacOs
+    assert macos.primary_capture == .ScreenCaptureKit
+    assert macos.fallback_capture == .Some(.QuartzDisplay)
+    assert macos.input == .QuartzEvent
+    assert macos.semantic == .MacOsAccessibility
+}
+
+test "Windows capabilities remain independent and map honestly" {
+    let probe = windows_probe()
+    let none = windows_capabilities(probe)
+    assert !none.capture && !none.input_injection && !none.physical_input_monitoring
+    assert !none.accessibility_tree && !none.capture_exclusion
+
+    let capture_only = windows_capabilities(WindowsCapabilityProbe { graphics_capture: true, ..probe })
+    assert capture_only.capture
+    assert !capture_only.input_injection && !capture_only.accessibility_tree
+
+    // UIA is a semantic capability, not proof of WGC or SendInput support.
+    let uia_only = windows_capabilities(WindowsCapabilityProbe { ui_automation: true, ..probe })
+    assert uia_only.accessibility_tree
+    assert !uia_only.capture && !uia_only.input_injection
+    assert !uia_only.capture_exclusion
+
+    let input = windows_capabilities(WindowsCapabilityProbe {
+        send_input: true,
+        input_monitoring: true,
+        capture_exclusion_verified: true,
+        ..probe
+    })
+    assert input.input_injection && input.physical_input_monitoring && input.capture_exclusion
+    assert !input.capture && !input.accessibility_tree
+
+    let shared = desktop_capabilities(input)
+    assert shared.capture == input.capture
+    assert shared.input_injection && shared.physical_input_monitoring
+    assert !shared.keyboard_confirmation
+}
+
+test "macOS capabilities require permissions and do not infer exclusion" {
+    let probe = macos_probe()
+    let none = macos_capabilities(probe)
+    assert !none.capture && !none.input_injection && !none.physical_input_monitoring
+    assert !none.accessibility_tree && !none.capture_exclusion
+
+    let capture_only = macos_capabilities(MacOsCapabilityProbe {
+        screen_capture_kit: true,
+        capture_exclusion_verified: true,
+        ..probe
+    })
+    assert capture_only.capture && capture_only.capture_exclusion
+    assert !capture_only.input_injection && !capture_only.physical_input_monitoring
+    assert !capture_only.accessibility_tree
+
+    // A positive Quartz Display probe can advertise fallback capture without
+    // implying ScreenCaptureKit, input, semantics or HUD exclusion.
+    let quartz_capture = macos_capabilities(MacOsCapabilityProbe {
+        quartz_display_capture: true,
+        ..probe
+    })
+    assert quartz_capture.capture
+    assert !quartz_capture.input_injection && !quartz_capture.physical_input_monitoring
+    assert !quartz_capture.accessibility_tree && !quartz_capture.capture_exclusion
+
+    // Posting and listening have separate Quartz preflights. Accessibility
+    // trust independently controls semantic tree access.
+    let without_accessibility = macos_capabilities(MacOsCapabilityProbe {
+        quartz_post_event_access: true,
+        quartz_listen_event_access: true,
+        ..probe
+    })
+    assert without_accessibility.input_injection
+    assert without_accessibility.physical_input_monitoring
+    assert !without_accessibility.accessibility_tree
+
+    let posting_only = macos_capabilities(MacOsCapabilityProbe {
+        quartz_post_event_access: true,
+        accessibility: true,
+        ..probe
+    })
+    assert posting_only.input_injection
+    assert !posting_only.physical_input_monitoring && posting_only.accessibility_tree
+
+    let listening_only = macos_capabilities(MacOsCapabilityProbe {
+        quartz_listen_event_access: true,
+        accessibility: true,
+        ..probe
+    })
+    assert !listening_only.input_injection
+    assert listening_only.physical_input_monitoring && listening_only.accessibility_tree
+
+    let shared = desktop_capabilities(posting_only)
+    assert !shared.capture && shared.input_injection
+    assert !shared.physical_input_monitoring && !shared.keyboard_confirmation
+}
+
+test "unavailable capability reports contain no true flags" {
+    let platform = unavailable_platform_capabilities()
+    assert !platform.capture && !platform.input_injection
+    assert !platform.physical_input_monitoring && !platform.accessibility_tree
+    assert !platform.capture_exclusion
+    let shared = unavailable_desktop_capabilities()
+    assert !shared.capture && !shared.input_injection
+    assert !shared.physical_input_monitoring && !shared.keyboard_confirmation
+}
+
+test "Windows unavailable backend reports every query and mutation" {
+    provide { WindowsUnavailable } {
+        assert blooddrive.desktop.Backend.name() == "windows-unavailable"
+        let capabilities = blooddrive.desktop.Backend.capabilities()
+        assert !capabilities.capture && !capabilities.input_injection
+        assert !capabilities.physical_input_monitoring && !capabilities.keyboard_confirmation
+
+        let monitors = try {
+            let _ = blooddrive.desktop.Backend.monitors()?
+            "ok"
+        } catch {
+            blooddrive.desktop.DesktopError.Unavailable { detail } => detail,
+            e => std.text.show(e),
+        }
+        assert monitors.contains("Windows Graphics Capture")
+        assert monitors.contains("UI Automation") && monitors.contains("monitor enumeration")
+
+        let capture = try {
+            let _ = blooddrive.desktop.Backend.capture(blooddrive.desktop.Rect { x: 0, y: 0, width: 8, height: 8 })?
+            "ok"
+        } catch {
+            blooddrive.desktop.DesktopError.Unavailable { detail } => detail,
+            e => std.text.show(e),
+        }
+        assert capture.contains("Windows Graphics Capture")
+
+        let pointer = try {
+            let _ = blooddrive.desktop.Backend.pointer()?
+            "ok"
+        } catch {
+            blooddrive.desktop.DesktopError.Unavailable { detail } => detail,
+            e => std.text.show(e),
+        }
+        assert pointer.contains("pointer query")
+
+        let foreground = try {
+            let _ = blooddrive.desktop.Backend.foreground_window()?
+            "ok"
+        } catch {
+            blooddrive.desktop.DesktopError.Unavailable { detail } => detail,
+            e => std.text.show(e),
+        }
+        assert foreground.contains("foreground-window query")
+    }
+}
+
+test "Windows unavailable backend refuses all input including release" {
+    provide { WindowsUnavailable } {
+        let move_result = try {
+            blooddrive.desktop.Backend.move_to(-10, 20)?
+            "ok"
+        } catch {
+            blooddrive.desktop.DesktopError.Unavailable { detail } => detail,
+            e => std.text.show(e),
+        }
+        assert move_result.contains("pointer movement")
+
+        let button_result = try {
+            blooddrive.desktop.Backend.button(blooddrive.desktop.MouseButton.Left, true)?
+            "ok"
+        } catch {
+            blooddrive.desktop.DesktopError.Unavailable { detail } => detail,
+            e => std.text.show(e),
+        }
+        assert button_result.contains("mouse input")
+
+        let key_result = try {
+            blooddrive.desktop.Backend.key("ctrl", true)?
+            "ok"
+        } catch {
+            blooddrive.desktop.DesktopError.Unavailable { detail } => detail,
+            e => std.text.show(e),
+        }
+        assert key_result.contains("keyboard input")
+
+        let text_result = try {
+            blooddrive.desktop.Backend.type_text("hello")?
+            "ok"
+        } catch {
+            blooddrive.desktop.DesktopError.Unavailable { detail } => detail,
+            e => std.text.show(e),
+        }
+        assert text_result.contains("text input")
+
+        let wheel_result = try {
+            blooddrive.desktop.Backend.wheel(1)?
+            "ok"
+        } catch {
+            blooddrive.desktop.DesktopError.Unavailable { detail } => detail,
+            e => std.text.show(e),
+        }
+        assert wheel_result.contains("wheel input")
+
+        let release_result = try {
+            blooddrive.desktop.Backend.release_all_inputs()?
+            "ok"
+        } catch {
+            blooddrive.desktop.DesktopError.Unavailable { detail } => detail,
+            e => std.text.show(e),
+        }
+        assert release_result.contains("input release")
+    }
+}
+
+test "macOS unavailable backend reports every query and mutation" {
+    provide { MacOsUnavailable } {
+        assert blooddrive.desktop.Backend.name() == "macos-unavailable"
+        let capabilities = blooddrive.desktop.Backend.capabilities()
+        assert !capabilities.capture && !capabilities.input_injection
+        assert !capabilities.physical_input_monitoring && !capabilities.keyboard_confirmation
+
+        let monitors = try {
+            let _ = blooddrive.desktop.Backend.monitors()?
+            "ok"
+        } catch {
+            blooddrive.desktop.DesktopError.Unavailable { detail } => detail,
+            e => std.text.show(e),
+        }
+        assert monitors.contains("ScreenCaptureKit")
+        assert monitors.contains("Quartz") && monitors.contains("Accessibility")
+        assert monitors.contains("display enumeration")
+
+        let capture = try {
+            let _ = blooddrive.desktop.Backend.capture(blooddrive.desktop.Rect { x: 0, y: 0, width: 8, height: 8 })?
+            "ok"
+        } catch {
+            blooddrive.desktop.DesktopError.Unavailable { detail } => detail,
+            e => std.text.show(e),
+        }
+        assert capture.contains("ScreenCaptureKit/Quartz capture")
+
+        let pointer = try {
+            let _ = blooddrive.desktop.Backend.pointer()?
+            "ok"
+        } catch {
+            blooddrive.desktop.DesktopError.Unavailable { detail } => detail,
+            e => std.text.show(e),
+        }
+        assert pointer.contains("pointer query")
+
+        let foreground = try {
+            let _ = blooddrive.desktop.Backend.foreground_window()?
+            "ok"
+        } catch {
+            blooddrive.desktop.DesktopError.Unavailable { detail } => detail,
+            e => std.text.show(e),
+        }
+        assert foreground.contains("foreground-window query")
+    }
+}
+
+test "macOS unavailable backend refuses all input including release" {
+    provide { MacOsUnavailable } {
+        let move_result = try {
+            blooddrive.desktop.Backend.move_to(-10, 20)?
+            "ok"
+        } catch {
+            blooddrive.desktop.DesktopError.Unavailable { detail } => detail,
+            e => std.text.show(e),
+        }
+        assert move_result.contains("pointer movement")
+
+        let button_result = try {
+            blooddrive.desktop.Backend.button(blooddrive.desktop.MouseButton.Right, false)?
+            "ok"
+        } catch {
+            blooddrive.desktop.DesktopError.Unavailable { detail } => detail,
+            e => std.text.show(e),
+        }
+        assert button_result.contains("mouse input")
+
+        let key_result = try {
+            blooddrive.desktop.Backend.key("cmd", true)?
+            "ok"
+        } catch {
+            blooddrive.desktop.DesktopError.Unavailable { detail } => detail,
+            e => std.text.show(e),
+        }
+        assert key_result.contains("keyboard input")
+
+        let text_result = try {
+            blooddrive.desktop.Backend.type_text("hello")?
+            "ok"
+        } catch {
+            blooddrive.desktop.DesktopError.Unavailable { detail } => detail,
+            e => std.text.show(e),
+        }
+        assert text_result.contains("text input")
+
+        let wheel_result = try {
+            blooddrive.desktop.Backend.wheel(-1)?
+            "ok"
+        } catch {
+            blooddrive.desktop.DesktopError.Unavailable { detail } => detail,
+            e => std.text.show(e),
+        }
+        assert wheel_result.contains("wheel input")
+
+        let release_result = try {
+            blooddrive.desktop.Backend.release_all_inputs()?
+            "ok"
+        } catch {
+            blooddrive.desktop.DesktopError.Unavailable { detail } => detail,
+            e => std.text.show(e),
+        }
+        assert release_result.contains("input release")
+    }
+}
+
+test "UI Automation unavailable semantic queries do not return empty trees" {
+    provide { WindowsSemanticsUnavailable } {
+        let snapshot = try {
+            let _ = SemanticAccessibility.snapshot()?
+            "ok"
+        } catch {
+            blooddrive.desktop.DesktopError.Unavailable { detail } => detail,
+            e => std.text.show(e),
+        }
+        assert snapshot.contains("UI Automation semantic snapshot")
+
+        let focused = try {
+            let _ = SemanticAccessibility.focused()?
+            "ok"
+        } catch {
+            blooddrive.desktop.DesktopError.Unavailable { detail } => detail,
+            e => std.text.show(e),
+        }
+        assert focused.contains("UI Automation focused element")
+    }
+}
+
+test "macOS Accessibility unavailable semantic queries do not return empty trees" {
+    provide { MacOsSemanticsUnavailable } {
+        let snapshot = try {
+            let _ = SemanticAccessibility.snapshot()?
+            "ok"
+        } catch {
+            blooddrive.desktop.DesktopError.Unavailable { detail } => detail,
+            e => std.text.show(e),
+        }
+        assert snapshot.contains("Accessibility semantic snapshot")
+
+        let focused = try {
+            let _ = SemanticAccessibility.focused()?
+            "ok"
+        } catch {
+            blooddrive.desktop.DesktopError.Unavailable { detail } => detail,
+            e => std.text.show(e),
+        }
+        assert focused.contains("Accessibility focused element")
+    }
+}
+
+test "Windows SendInput absolute axes preserve every physical pixel" {
+    let origin: i32 = -2560
+    let extent: u32 = 6400
+    for offset in 0..extent {
+        let axis = windows_absolute_coordinate(origin + offset.to_i32(), origin, extent)?
+        let decoded = (axis.to_u64() * extent.to_u64()) >> 16
+        assert decoded == offset.to_u64()
+    }
+
+    let single_origin: i32 = -20
+    let single = windows_absolute_coordinate(single_origin, single_origin, 1)?
+    assert single == 32768
+
+    let wide_origin: i32 = -32768
+    let wide_extent: u32 = 65536
+    for offset in [0u32, 1, 17, 32767, 32768, 65535] {
+        let axis = windows_absolute_coordinate(wide_origin + offset.to_i32(), wide_origin, wide_extent)?
+        let decoded = (axis.to_u64() * wide_extent.to_u64()) >> 16
+        assert decoded == offset.to_u64()
+    }
+}
+
+test "Windows SendInput absolute axes reject invalid extents and pixels" {
+    let zero = try {
+        let _ = windows_absolute_coordinate(0, 0, 0)?
+        false
+    } catch {
+        blooddrive.desktop.DesktopError.InvalidInput { .. } => true,
+        _ => ?,
+    }
+    assert zero
+
+    let too_wide = try {
+        let _ = windows_absolute_coordinate(0, 0, 65537)?
+        false
+    } catch {
+        blooddrive.desktop.DesktopError.InvalidInput { .. } => true,
+        _ => ?,
+    }
+    assert too_wide
+
+    let before = try {
+        let _ = windows_absolute_coordinate(-2561, -2560, 6400)?
+        false
+    } catch {
+        blooddrive.desktop.DesktopError.InvalidInput { .. } => true,
+        _ => ?,
+    }
+    assert before
+
+    let after = try {
+        let _ = windows_absolute_coordinate(3840, -2560, 6400)?
+        false
+    } catch {
+        blooddrive.desktop.DesktopError.InvalidInput { .. } => true,
+        _ => ?,
+    }
+    assert after
+}
+
+test "Quartz logical and physical points round-trip at fractional scale" {
+    let geometry = geometry_for_monitor(
+        platform_monitor("retina", -1920, -317, 3840, 2160, 1.5),
+        LogicalPoint { x: 100.0, y: -50.0 },
+    )?
+    assert geometry.monitor_id == "retina"
+    assert geometry.pixel_bounds.x == -1920 && geometry.pixel_bounds.y == -317
+
+    // The nonzero logical origin is preserved; only the local offset is scaled.
+    let point = LogicalPoint { x: 102.0, y: 50.0 }
+    let (x, y) = logical_to_pixel(point, geometry)?
+    assert x == -1917 && y == -167
+    let back = pixel_to_logical(x, y, geometry)?
+    assert back == point
+
+    let last = pixel_to_logical(1919, 1842, geometry)?
+    assert last.x == 100.0 + 3839.0 / 1.5
+    assert last.y == -50.0 + 2159.0 / 1.5
+}
+
+test "Quartz logical rectangles map both edges at 2x scale" {
+    let geometry = geometry_for_monitor(
+        platform_monitor("main", 0, 0, 200, 100, 2.0),
+        LogicalPoint { x: 100.0, y: 200.0 },
+    )?
+    let partial = logical_rect_to_pixel(
+        LogicalRect { x: 101.0, y: 201.0, width: 20.0, height: 10.0 },
+        geometry,
+    )?
+    assert partial == blooddrive.desktop.Rect { x: 2, y: 2, width: 40, height: 20 }
+
+    // The right and bottom logical boundaries are valid rectangle edges even
+    // though they are not addressable point pixels.
+    let full = logical_rect_to_pixel(
+        LogicalRect { x: 100.0, y: 200.0, width: 100.0, height: 50.0 },
+        geometry,
+    )?
+    assert full == blooddrive.desktop.Rect { x: 0, y: 0, width: 200, height: 100 }
+}
+
+test "normalized observation points map to logical display boundaries" {
+    let geometry = geometry_for_monitor(
+        platform_monitor("main", 0, 0, 200, 100, 2.0),
+        LogicalPoint { x: 100.0, y: 200.0 },
+    )?
+    let start = normalized_to_logical(blooddrive.desktop.NormPoint { x: 0.0, y: 0.0 }, geometry)?
+    assert start == LogicalPoint { x: 100.0, y: 200.0 }
+    let middle = normalized_to_logical(blooddrive.desktop.NormPoint { x: 0.5, y: 0.5 }, geometry)?
+    assert middle == LogicalPoint { x: 150.0, y: 225.0 }
+    let end = normalized_to_logical(blooddrive.desktop.NormPoint { x: 1.0, y: 1.0 }, geometry)?
+    assert end == LogicalPoint { x: 200.0, y: 250.0 }
+
+    let full = logical_rect_to_pixel(
+        LogicalRect { x: start.x, y: start.y, width: end.x - start.x, height: end.y - start.y },
+        geometry,
+    )?
+    assert full.width == 200 && full.height == 100
+}
+
+test "display geometry rejects empty bounds and invalid scales or origins" {
+    let empty = try {
+        let _ = geometry_for_monitor(
+            platform_monitor("empty", 0, 0, 0, 100, 1.0),
+            LogicalPoint { x: 0.0, y: 0.0 },
+        )?
+        false
+    } catch {
+        blooddrive.desktop.DesktopError.InvalidInput { .. } => true,
+        _ => ?,
+    }
+    assert empty
+
+    let zero_scale = try {
+        let _ = geometry_for_monitor(
+            platform_monitor("bad", 0, 0, 100, 100, 0.0),
+            LogicalPoint { x: 0.0, y: 0.0 },
+        )?
+        false
+    } catch {
+        blooddrive.desktop.DesktopError.InvalidInput { .. } => true,
+        _ => ?,
+    }
+    assert zero_scale
+
+    let nan_scale = try {
+        let _ = geometry_for_monitor(
+            platform_monitor("bad", 0, 0, 100, 100, std.f64.NAN),
+            LogicalPoint { x: 0.0, y: 0.0 },
+        )?
+        false
+    } catch {
+        blooddrive.desktop.DesktopError.InvalidInput { .. } => true,
+        _ => ?,
+    }
+    assert nan_scale
+
+    let bad_origin = try {
+        let _ = geometry_for_monitor(
+            platform_monitor("bad", 0, 0, 100, 100, 1.0),
+            LogicalPoint { x: std.f64.NAN, y: 0.0 },
+        )?
+        false
+    } catch {
+        blooddrive.desktop.DesktopError.InvalidInput { .. } => true,
+        _ => ?,
+    }
+    assert bad_origin
+}
+
+test "coordinate conversions reject points outside half-open displays" {
+    let geometry = geometry_for_monitor(
+        platform_monitor("main", -100, 200, 200, 100, 2.0),
+        LogicalPoint { x: 10.0, y: 20.0 },
+    )?
+
+    let outside_point = try {
+        let _ = logical_to_pixel(LogicalPoint { x: 210.0, y: 20.0 }, geometry)?
+        false
+    } catch {
+        blooddrive.desktop.DesktopError.InvalidInput { .. } => true,
+        _ => ?,
+    }
+    assert outside_point
+
+    let outside_pixel = try {
+        let _ = pixel_to_logical(100, 200, geometry)?
+        false
+    } catch {
+        blooddrive.desktop.DesktopError.InvalidInput { .. } => true,
+        _ => ?,
+    }
+    assert outside_pixel
+
+    let negative_pixel = try {
+        let _ = pixel_to_logical(-101, 200, geometry)?
+        false
+    } catch {
+        blooddrive.desktop.DesktopError.InvalidInput { .. } => true,
+        _ => ?,
+    }
+    assert negative_pixel
+
+    let outside_rect = try {
+        let _ = logical_rect_to_pixel(
+            LogicalRect { x: 9.0, y: 20.0, width: 2.0, height: 2.0 },
+            geometry,
+        )?
+        false
+    } catch {
+        blooddrive.desktop.DesktopError.InvalidInput { .. } => true,
+        _ => ?,
+    }
+    assert outside_rect
+
+    let empty_rect = try {
+        let _ = logical_rect_to_pixel(
+            LogicalRect { x: 10.0, y: 20.0, width: 0.0, height: 2.0 },
+            geometry,
+        )?
+        false
+    } catch {
+        blooddrive.desktop.DesktopError.InvalidInput { .. } => true,
+        _ => ?,
+    }
+    assert empty_rect
+
+    let bad_normalized = try {
+        let _ = normalized_to_logical(blooddrive.desktop.NormPoint { x: -0.1, y: 0.5 }, geometry)?
+        false
+    } catch {
+        blooddrive.desktop.DesktopError.InvalidInput { .. } => true,
+        _ => ?,
+    }
+    assert bad_normalized
+}
