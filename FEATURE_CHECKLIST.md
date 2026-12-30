@@ -6,14 +6,19 @@ BloodDrive is an **in-progress** port of [lymvista/DeskDive](https://github.com/
 
 **Status terms:** `implemented` means code exists; `unit tested`, `integration tested`, and
 `hardware verified` require the named evidence; `production ready` requires all acceptance gates.
-No subsystem is currently production ready. No build or test was run for this documentation
-update.
+No subsystem is currently production ready.
+
+The last full integrated run recorded for commit `7dd0be3` passed `blood check --all-errors`,
+passed **383/383** uncached project tests, and completed a release build. Those are named historical
+results, not a claim that every later edit has passed. The packaging pass's shell and installer
+checks are recorded in [HANDOFF.md](HANDOFF.md); its latest partial Blood test run was not green
+because of concurrent `daemon.blood` edits.
 
 ## Core agent loop
 
 | DeskDive module | BloodDrive home | Implementation state | Verification / remaining work |
 |---|---|---|---|
-| `desktop/` types and geometry | `desktop.blood` | Implemented | Historical unit coverage; current compile/test status not re-established |
+| `desktop/` types and geometry | `desktop.blood` | Implemented | Historical unit coverage; current compile/test status must be re-established for later edits |
 | `desktop/x11/` capture and input | `desktop_x11.blood`, `blooddrive_x11.c` | Implemented | Historical X11 hardware smoke; native Wayland-window limitation remains |
 | `desktop/fake/` | `desktop_fake.blood` | Implemented | Historical deterministic tests; pointer-takeover regression must remain current |
 | `config/` schema, persistence, migration | `config.blood`, `credentials.blood` | Implemented/partial | Atomic preservation changes exist; unknown-key and migration review remains |
@@ -22,7 +27,7 @@ update.
 | `control/owner`, `authority`, `gate`, `hold`, `motion`, `block`, `lineage`, `policy`, `validation`, `claim`, `instant`, `canvas`, `native`, `execution`, `work` | `control.blood`, `engine.blood`, `policy.blood` | Implemented/partial | Connect all MCP/daemon mutations; genuine local confirmation and fail-closed identity remain |
 | `cli/` | `cli.blood` | Implemented | Positional prompt syntax documented; current parser/integration tests need a fresh run |
 | `doctor.rs`, `diagnostics.rs` | `doctor.blood` | Implemented/partial | Re-run real desktop and provider diagnostics |
-| `main.rs` dispatch | `main.blood` | Implemented | Contains pre-existing uncommitted integration changes at documentation review; verify before release |
+| `main.rs` dispatch | `main.blood` | Implemented | Verify the integrated dispatch before release; no source edit was made in the packaging pass |
 | `logging/` | `logging.blood` | Implemented | Current integration check pending |
 | Runtime, screenshot, frame, and UI helper modules | `main.blood` and helpers | Partial | Record/export and native UI integration remain |
 
@@ -30,11 +35,11 @@ update.
 
 | DeskDive module | BloodDrive home | Implementation state | Verification / remaining work |
 |---|---|---|---|
-| `overlay/` | `overlay.blood` | Domain implemented | Native HUD window, tray, and visible Guide annotations remain |
-| `tui/` | `tui.blood` | Core/static frame implemented | Interactive console and settings remain |
-| `audio/` | `audio.blood` | Implemented/partial | Real STT/TTS hardware and reconnect acceptance remain |
+| `overlay/` | `overlay.blood` | Domain implemented; native X11/XWayland HUD integration exists | Native HUD window was observed during a real Basalt plan and hidden on exit; tray, native `wl_surface`, and visible Guide annotations remain |
+| `tui/` | `tui.blood` | Core/static frame and retained interactive console exist | Scripted first-run/normal consoles accepted `q` and exited 0; full interactive settings acceptance remains |
+| `audio/` | `audio.blood`, `voice.blood` | Implemented/partial | Real offline Piper synthesis and faster-whisper transcription were verified; physical microphone/speaker and mid-task interruption acceptance remain |
 | `mcp/`, `mcp.rs` | `mcp_server.blood` | Implemented/partial | Historical 14-tool and capture smoke; full protocol parity remains |
-| `connect/` | `connect.blood` | Implemented/partial | Backup/rollback and live host discovery remain |
+| `connect/` | `connect.blood` | Implemented/partial | OpenCode 2.7.0 showed live registration/discovery; backup/rollback and remaining host presets need verification |
 | Linux session detection | `session.blood` | Implemented | Current X11/Wayland/headless integration check pending |
 
 ## Platform and persistence
@@ -42,15 +47,15 @@ update.
 | DeskDive module | BloodDrive home | Implementation state | Verification / remaining work |
 |---|---|---|---|
 | `daemon/` | `daemon.blood` | Implemented/partial | Multi-client, recovery, locks, and sustained-session acceptance remain |
-| `host/` | `host.blood` | Implemented/partial | Observe tokens, receipts, and persistent sessions remain |
+| `host/` | `host.blood` | Implemented/partial | Observe tokens, receipts, and persistent sessions remain; OpenCode tool calls were verified |
 | `desktop/wayland/` | `desktop_wayland.blood`, `blooddrive_wayland.c`, `blooddrive_portal.c` | Implemented/partial | See the GNOME blocker below; per-monitor input is unverified |
 | `desktop/macos`, `desktop/win32` | — | Missing | Native backends and hardware tests |
-| `desktop/semantic/` | — | Missing | AT-SPI tree and focused-entry evidence |
+| `desktop/semantic/` | `desktop_wayland.blood` / native desktop support | Parser and tests reported; live semantic discovery pending | AT-SPI tree and focused-entry acceptance |
 | `desktop/preflight/` | `desktop.blood` types only | Missing workflow | Target stability checks before dispatch |
 | `surface/` | — | Missing | Surface bindings and gestures |
-| `recording/` | — | Missing | Recording start/stop/status |
+| `recording/` | `session.blood`, recording helpers | Implemented/partial | Recording/export tests reported; live recording acceptance remains |
 | `telemetry/`, `session_events/` | `telemetry.blood` | Partial | Event projection, retention, pricing, and live stream |
-| `shell/`, `subprocess/` | Process support in `main.blood` | Missing/partial | Foreground agents, ACP, supervision, and handoff |
+| `shell/`, `subprocess/` | Process support in `main.blood` | Implemented/partial | Foreground agents and historical ACP test reported; CLI selection and sustained supervision remain |
 | `i18n/` | `i18n.blood` | Catalog implemented | Complete translations and localized CLI output |
 | `context/` | `control.blood`, `engine.blood` | Partial | Context budgeting and receipts |
 | `private_fs/` | `credentials.blood` store | Partial | Private filesystem sandbox |
@@ -71,6 +76,23 @@ update.
   scaled or rotated monitor.
 - Portal denial, closure, stale restore tokens, and reconnection need failure-path testing.
 
+## Installation and release packaging
+
+Chunk 26 adds only the packaging/documentation surface in this pass:
+
+- `install.sh` provides user-level `install`, `uninstall`, `build`, and `check` actions;
+- installation backs up the complete existing config directory before changing files;
+- dependency detection covers Blood, a C compiler, `pkg-config`, and the native X11/Xtst/Xext,
+  Wayland-client, D-Bus, and libdrm development modules;
+- `blooddrive.service` runs `blooddrive daemon run` as a systemd **user** service and includes the
+  offline voice environment in `PATH`;
+- release commands use `blood build blooddrive.main --release -o blooddrive` after check and test;
+- uninstall removes only the installed binary and unit, preserving config, credentials, data,
+  models, and backups.
+
+These files are packaging implementation, not production-readiness evidence. The release gates
+below still require current integrated and target-hardware acceptance.
+
 ## Quality gates
 
 These are release gates, not claims that the current workspace has passed them:
@@ -78,19 +100,22 @@ These are release gates, not claims that the current workspace has passed them:
 - [ ] `blood check --all-errors` passes on the current integrated workspace.
 - [ ] `blood test` passes, including pointer-following takeover and config-preservation regressions.
 - [ ] `blood lint` passes without undocumented seams.
-- [ ] The integration lead builds the binary successfully.
+- [ ] The integration lead builds the binary successfully with `--release`.
 - [ ] `blooddrive self-check` and `blooddrive doctor` pass on the target desktop.
 - [ ] GNOME portal capture, reconnect, inhibition cleanup, and every monitor region pass hardware tests.
 - [ ] Real STT/TTS, spoken interruption, local confirmation, and config preservation pass acceptance.
-- [ ] Release packaging and third-party notices are reviewed.
+- [ ] Release packaging, installer/uninstall behavior, and third-party notices are reviewed.
 
 ## Current integration handoff
 
+- Work at commit `7dd0be3`; this packaging pass does not commit or edit Blood/C source.
 - Control, cancellation, permissions, configuration, voice, daemon, MCP, and OpenCode workstreams
   remain active; their source changes must be integrated before acceptance.
-- EchoSTT is a test stand-in, not real speech recognition.
-- HUD and tray do not provide native visible rendering; the TUI is not a complete interactive console.
+- EchoSTT/EchoTTS are test stand-ins, not real speech recognition or synthesis.
+- The native X11/XWayland HUD, OpenCode connection/tool calls, and offline Piper/faster-whisper
+  round trip are named verified results. Tray/native `wl_surface` and full Guide annotation rendering
+  remain open.
 - Earlier `done`, `live-verified`, and test-count claims in older document revisions were not
   treated as current evidence.
-- Licensing and attribution files have been added; upstream links and positional-prompt examples
-  have been corrected.
+- Licensing and attribution files are present; upstream links and positional-prompt examples are
+  documented in `README.md`.

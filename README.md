@@ -12,6 +12,27 @@ with small C shims for the native desktop APIs.
 > passes tests, works on hardware, or is ready for release. See [PARITY.md](PARITY.md) and
 > [FEATURE_CHECKLIST.md](FEATURE_CHECKLIST.md) for the evidence and remaining gaps.
 
+## Current verification snapshot
+
+The last full integrated run recorded for commit `7dd0be3` passed `blood check --all-errors`,
+passed **383/383** uncached project tests, and completed a release build. These are historical
+results for that run, not a blanket acceptance claim for later edits. The packaging pass records
+its own shell and installer checks in [HANDOFF.md](HANDOFF.md); its latest partial Blood test run
+was not green because of concurrent `daemon.blood` edits.
+
+The following native/integration results were also recorded in the verification log:
+
+- A real Basalt plan presented and hid the native X11/XWayland BloodDrive HUD window.
+- OpenCode 2.7.0 showed both `blooddrive` and `rea` connected; `move_cursor` and
+  `screen_capture` were called through OpenCode.
+- Offline voice produced a real Piper synthesis and faster-whisper transcription of
+  `Hello Blood Drive`.
+
+**GNOME portal inhibition is still a hardware blocker.** Region-origin capture and cropping,
+pointer-stream selection, and independent per-monitor input remain unverified after the region
+refactor. Microphone/speaker acceptance and mid-task voice interruption also remain open. No
+BloodDrive subsystem is marked production ready.
+
 ## Implemented areas
 
 The following Blood modules and native shims exist. Their verification levels are recorded
@@ -25,28 +46,88 @@ separately in the progress documents; no area is currently marked production-rea
 | Control engine | `control.blood`, `engine.blood` | Connect all execution paths and complete end-to-end acceptance |
 | Models | `models.blood` | Finish role routing, streaming use, failover, and verification |
 | MCP, daemon, and hosts | `mcp_server.blood`, `daemon.blood`, `host.blood`, `connect.blood` | Complete protocol parity, multi-client recovery, and live discovery |
-| Audio and voice | `audio.blood`, `voice.blood` | Verify real STT/TTS devices and mid-task interruption |
-| HUD, TUI, and i18n | `overlay.blood`, `tui.blood`, `i18n.blood` | Native rendering, interactive console, and visible Guide annotations remain |
+| Audio and voice | `audio.blood`, `voice.blood` | Verify real microphone/speaker operation and mid-task interruption |
+| HUD, TUI, and i18n | `overlay.blood`, `tui.blood`, `i18n.blood` | Native X11/XWayland HUD is verified; tray/native `wl_surface`, visible Guide annotations, and full interactive acceptance remain |
+| Installation and packaging | `install.sh`, `blooddrive.service`, release commands below | Review packaged dependencies, notices, and end-to-end acceptance |
 
-## Build and check
+## Build, check, and release
 
 Use a Blood toolchain compatible with `package.blood` and a C11 compiler. The native shims use
 X11, Xtst, Xext, Wayland client, and D-Bus; GNOME portal capture also uses GStreamer with
 `pipewiresrc` and `gst-launch-1.0`.
 
-The integration lead can run the following commands. They were **not** run during this
-documentation-only update:
+On Debian/Ubuntu, the native build dependencies are provided by `pkg-config`, a C compiler,
+`libx11-dev`, `libxtst-dev`, `libxext-dev`, `libwayland-dev`, `libdbus-1-dev`, and `libdrm-dev`. GNOME runtime
+also needs `xdg-desktop-portal-gnome`, PipeWire, and the GStreamer PipeWire plugin
+(`gstreamer1.0-pipewire` on Ubuntu). These optional runtime tools are reported by the installer;
+they are not required merely to install an already-built binary.
+
+The integration lead can run the following commands. A successful build and test run is not
+hardware verification:
 
 ```sh
 blood check --all-errors
 blood test
-blood build blooddrive.main -o blooddrive
+blood build blooddrive.main --release -o blooddrive
 ./blooddrive self-check
 ./blooddrive doctor
 ```
 
-A successful build and test run is not hardware verification. Desktop, audio, and portal claims
-must also be checked on the target machine.
+The installer exposes the same release workflow as `./install.sh check` and
+`./install.sh build`. `install --build` runs check, test, and the release build before installing.
+Do not confuse the release build with the development binary used for iteration.
+
+## User installation and removal
+
+From the source directory, with a release `blooddrive` binary already present:
+
+```sh
+./install.sh install
+# Or build and check first:
+./install.sh install --build
+```
+
+The default user-level destinations are:
+
+- binary: `$HOME/.local/bin/blooddrive` (or `$PREFIX/bin/blooddrive`);
+- service: `${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user/blooddrive.service`;
+- configuration: `${XDG_CONFIG_HOME:-$HOME/.config}/blooddrive`;
+- data and voice models: `${XDG_DATA_HOME:-$HOME/.local/share}/blooddrive`.
+
+`BLOODDRIVE_BIN_DIR` and `BLOODDRIVE_SERVICE_DIR` can override the two install destinations.
+The installer copies files through temporary files and renames them into place. Before installing
+files, it copies the complete existing BloodDrive config directory, including settings,
+`env`, `credentials`, memory, and the portal restore token, to a user-only directory under
+`${XDG_CONFIG_HOME:-$HOME/.config}/backups/blooddrive/`. It does not overwrite the active config.
+
+The installer detects missing Blood, compiler, `pkg-config`, and native development dependencies
+when building. GNOME and offline-voice tools are optional runtime dependencies and produce
+warnings rather than blocking a prebuilt installation. If `systemctl --user` is available, the
+installer reloads the user manager and enables the service; an already-active service is restarted.
+It does not start a previously inactive service automatically.
+
+Enable and start it explicitly when needed:
+
+```sh
+systemctl --user daemon-reload
+systemctl --user enable --now blooddrive.service
+systemctl --user status blooddrive.service
+journalctl --user -u blooddrive.service -b
+```
+
+The unit runs the foreground daemon with `blooddrive daemon run`. Use `blooddrive daemon stop`
+for the file/IPC control plane, or `systemctl --user stop blooddrive.service` for the service.
+
+Remove only the installed binary and unit:
+
+```sh
+./install.sh uninstall
+# Or leave systemd untouched:
+./install.sh uninstall --no-systemd
+```
+
+Uninstall preserves the configuration, credentials, backups, data, and downloaded voice models.
+It does not remove the source tree or the release binary in the repository.
 
 ## CLI
 
@@ -58,7 +139,7 @@ blooddrive plan [PROMPT] [shared task options]
 blooddrive guide [PROMPT] [shared task options]
 blooddrive mcp [--print-config] [--headless]
 blooddrive self-check
-blooddrive doctor [--auth] [--all-routes]
+blooddrive doctor [--auth] [--all-routes] [--list-microphones] [--test-microphone ID]
 blooddrive config show
 blooddrive config block-app <app>
 blooddrive config private-app <app>
@@ -80,6 +161,7 @@ blooddrive memory edit
 blooddrive memory reload
 blooddrive connect <host>
 blooddrive disconnect <host>
+blooddrive daemon run
 blooddrive daemon start
 blooddrive daemon stop
 blooddrive daemon status
@@ -100,35 +182,76 @@ blooddrive run "Describe the active window" --text-only
 ## Offline voice setup
 
 The production voice path uses a project-owned virtual environment so Ubuntu's externally managed
-system Python is not modified. The verified installation is:
+system Python is not modified. The first setup needs network access to install Python packages and
+download models; subsequent synthesis and transcription are local and do not require a model API.
 
 ```sh
-python3 -m venv ~/.local/share/blooddrive/voice-venv
-~/.local/share/blooddrive/voice-venv/bin/pip install -r requirements-voice.txt
-mkdir -p ~/.local/share/blooddrive/models
-curl -fL -o ~/.local/share/blooddrive/models/en_US-lessac-medium.onnx \
+export BLOODDRIVE_DATA="${XDG_DATA_HOME:-$HOME/.local/share}/blooddrive"
+export VOICE_VENV="$BLOODDRIVE_DATA/voice-venv"
+export PATH="$VOICE_VENV/bin:$HOME/.local/bin:$PATH"
+
+python3 -m venv "$VOICE_VENV"
+"$VOICE_VENV/bin/python" -m pip install -r requirements-voice.txt
+mkdir -p "$BLOODDRIVE_DATA/models"
+curl -fL --retry 3 -o "$BLOODDRIVE_DATA/models/en_US-lessac-medium.onnx" \
   https://huggingface.co/rhasspy/piper-voices/resolve/main/en/en_US/lessac/medium/en_US-lessac-medium.onnx
-curl -fL -o ~/.local/share/blooddrive/models/en_US-lessac-medium.onnx.json \
+curl -fL --retry 3 -o "$BLOODDRIVE_DATA/models/en_US-lessac-medium.onnx.json" \
   https://huggingface.co/rhasspy/piper-voices/resolve/main/en/en_US/lessac/medium/en_US-lessac-medium.onnx.json
-~/.local/share/blooddrive/voice-venv/bin/python -c "from faster_whisper import WhisperModel; WhisperModel('small.en', device='cpu', compute_type='int8')"
+"$VOICE_VENV/bin/python" -c "from faster_whisper import WhisperModel; WhisperModel('small.en', device='cpu', compute_type='int8')"
 ```
 
 `requirements-voice.txt` pins `av==15.1.0`; newer `av` releases are incompatible with the installed
 faster-whisper driver. The default Piper model and faster-whisper `small.en` CPU INT8 model are
-resident locally. A real Piper → faster-whisper round trip produced `Hello Blood Drive` during
-verification. Microphone/speaker and mid-task interruption still require device-level acceptance.
+resident locally after the downloads. A real Piper → faster-whisper round trip produced
+`Hello Blood Drive` during verification. Microphone/speaker and mid-task interruption still require
+device-level acceptance.
 
-## Current GNOME portal blocker
+If your home is not `/home/gumbyj`, set an absolute Piper model path in the `[control]` section of
+`~/.config/blooddrive/blooddrive.toml` (or the equivalent `$XDG_CONFIG_HOME` location):
+
+```toml
+piper_model = "/home/your-user/.local/share/blooddrive/models/en_US-lessac-medium.onnx"
+```
+
+The service adds the voice virtual environment to `PATH`. For a foreground shell, export the same
+`PATH` shown above.
+
+### Offline voice troubleshooting
+
+- On Ubuntu, install `python3-venv` and `python3-pip` if `python3 -m venv` or `pip` is unavailable.
+- Keep the pinned `av` version and reinstall with the virtual environment's own `python -m pip`.
+- Check that both Piper `.onnx` files and the faster-whisper `small.en` cache are present before
+  going offline. A missing model is a setup issue, not a network-provider failure.
+- Run `piper --help` and the faster-whisper import command above to distinguish a missing executable
+  from a missing model or audio device.
+- Use `blooddrive doctor --list-microphones` and `blooddrive doctor --test-microphone <id>` for
+  microphone diagnostics. Test speaker output separately; a successful synthesis does not prove
+  that a physical speaker or microphone is accepted.
+- EchoSTT/EchoTTS are test stand-ins, not speech recognition or synthesis.
+
+## GNOME portal troubleshooting
 
 GNOME's `xdg-desktop-portal-gnome` inhibits new RemoteDesktop sessions while earlier sessions
 are still live. BloodDrive has process-exit cleanup that closes the portal session, but repeated
 session creation, portal denial/closure, and reconnect behavior still require hardware testing.
 
-The authorized PipeWire descriptor and three-stream capture worked in one historical live run
-**before the region refactor**. Region-origin capture, cropping/compositing, and pointer-stream
-selection are implemented, but **the region refactor is not live-verified**. Per-monitor input
-acceptance is also unverified. Do not treat the earlier full-desktop capture result as acceptance
-of the current region code.
+If capture or input fails:
+
+1. Run `blooddrive self-check` and `blooddrive doctor`; inspect
+   `journalctl --user -u blooddrive.service -b` and `blooddrive daemon logs`.
+2. Confirm that `xdg-desktop-portal-gnome`, PipeWire, `gst-launch-1.0`, and the PipeWire GStreamer
+   plugin are installed and running. Accept the portal permission dialog and select the desired
+   monitors.
+3. Close other RemoteDesktop sessions and retry BloodDrive. Do not assume that process-exit cleanup
+   has recovered inhibition until repeated start/stop cycles pass on GNOME.
+4. Test full-desktop and each monitor region separately, including negative origins, gaps between
+   monitors, and scaled or rotated displays. The current region refactor is not live-verified.
+5. Exercise clicks, movement, dragging, scrolling, and typing independently on every monitor.
+   Portal RemoteDesktop input is implemented, but per-monitor acceptance is pending.
+
+A black frame or failed portal session is not evidence that the region refactor works. The earlier
+three-stream, 7680x2560 full-desktop captures predate that refactor and are not acceptance evidence
+for current region capture.
 
 ## License and attribution
 
