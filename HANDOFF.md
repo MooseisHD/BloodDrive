@@ -80,8 +80,9 @@ blanket acceptance evidence for later workspace edits.
 - The first-stop portal-delay fix avoids creating a session during input release. A 100-cycle MCP
   stop→click→text→drag→scroll regression passed with every mutation refused and local Resume between
   cycles: **p50 0.32 ms, p95 0.437 ms, maximum 2.329 ms**.
-- Updated installation matches SHA-256 `b6b40603c0f11c6b496bb9843573030df0d49039eb6191e07fc44be17532788d`;
-  OpenCode remains connected and SIGKILL recovery replaced PID `71181` with `71210`.
+- Final audio-fixed installation matches SHA-256 `f90832fb18a5eb1477d93a8cfa80d7b29a70a8618c1c82b441281021b7ec7b15`;
+  OpenCode remains connected. The earlier integrated recovery replaced PID `71181` with `71210`, and
+  the final service start/stop check also passed.
 
 ### Native HUD acceptance — agent-verified workstream
 

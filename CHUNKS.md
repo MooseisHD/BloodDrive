@@ -56,7 +56,8 @@ Updated 2026-12-30 by the integration lead. Status levels: 0 missing, 1 designed
   watermarks, offline voice device routing/reconnect and Echo rejection, native HUD states, and the
   portal stop-delay fix. Full uncached tests **493/493 PASS**, lint **0 findings**, release build PASS.
   The 100-cycle MCP stop regression passed with p50 **0.32 ms**, p95 **0.437 ms**, max **2.329 ms**.
-  Updated install matches SHA-256 `b6b40603…`; OpenCode remains connected and SIGKILL recovery passed.
+  Final audio-fixed install matches SHA-256 `f90832fb…`; OpenCode remains connected and service
+  start/stop plus earlier SIGKILL recovery passed.
 - Native HUD workstream: GNOME captures verified Listening, Thinking, Working, Paused, Stopped,
   model/task/confirmation text, and Guide canvas (`/tmp/opencode/hud-states.png` and related images).
   Overlay 27/27 and TUI 18/18 tests passed; Wayland capture exclusion remains unknown.
