@@ -102,6 +102,11 @@ pub struct UiSettings {
     hud_scale: Option<f64>,
     share_annotations: Option<bool>,
     hud_monitor: Option<str>,
+    hud_top_offset: Option<u64> = .None,
+    hud_opacity: Option<f64> = .None,
+    hud_auto_hide: Option<bool> = .None,
+    hud_always_on_top: Option<bool> = .None,
+    onboarding_completed: Option<bool> = .None,
 }
 
 /// A display-local blocked rectangle in physical pixels.
@@ -196,6 +201,11 @@ pub fn default_config() -> AppConfig {
             hud_scale: .None,
             share_annotations: .None,
             hud_monitor: .None,
+            hud_top_offset: .None,
+            hud_opacity: .None,
+            hud_auto_hide: .None,
+            hud_always_on_top: .None,
+            onboarding_completed: .None,
         },
         blocked_apps: [],
         allowed_apps: [],
@@ -683,6 +693,11 @@ pub fn decode_config(doc: toml.Value) -> AppConfig fails { ConfigError } {
         let scale = opt_f64(t, "hud_scale", "ui")?
         let share = opt_bool(t, "share_annotations", "ui")?
         let hud_monitor = opt_str(t, "hud_monitor", "ui")?
+        let top_offset = opt_u64(t, "hud_top_offset", "ui")?
+        let opacity = opt_f64(t, "hud_opacity", "ui")?
+        let auto_hide = opt_bool(t, "hud_auto_hide", "ui")?
+        let always_on_top = opt_bool(t, "hud_always_on_top", "ui")?
+        let onboarding = opt_bool(t, "onboarding_completed", "ui")?
         cfg.ui = UiSettings {
             locale: if locale is .Some(v) { .Some(v) } else { d.locale },
             hud_anchor: if anchor is .Some(v) { .Some(v) } else { d.hud_anchor },
@@ -691,9 +706,17 @@ pub fn decode_config(doc: toml.Value) -> AppConfig fails { ConfigError } {
             hud_scale: if scale is .Some(v) { .Some(v) } else { d.hud_scale },
             share_annotations: if share is .Some(v) { .Some(v) } else { d.share_annotations },
             hud_monitor: if hud_monitor is .Some(v) { .Some(v) } else { d.hud_monitor },
+            hud_top_offset: if top_offset is .Some(v) { .Some(v) } else { d.hud_top_offset },
+            hud_opacity: if opacity is .Some(v) { .Some(v) } else { d.hud_opacity },
+            hud_auto_hide: if auto_hide is .Some(v) { .Some(v) } else { d.hud_auto_hide },
+            hud_always_on_top: if always_on_top is .Some(v) { .Some(v) } else { d.hud_always_on_top },
+            onboarding_completed: if onboarding is .Some(v) { .Some(v) } else { d.onboarding_completed },
         }
         if cfg.ui.hud_scale is .Some(s) && (s < 0.5 || s > 3.0) {
             fail ConfigError.InvalidValue { key: "ui.hud_scale", detail: "expected a scale from 0.5 to 3.0" }
+        }
+        if cfg.ui.hud_opacity is .Some(a) && (a < 0.2 || a > 1.0) {
+            fail ConfigError.InvalidValue { key: "ui.hud_opacity", detail: "expected opacity from 0.2 to 1.0" }
         }
     }
 
@@ -987,6 +1010,11 @@ pub fn encode_config(cfg: AppConfig) -> str {
     if cfg.ui.hud_scale is .Some(s) { out.push_str("hud_scale = $s\n") }
     if cfg.ui.share_annotations is .Some(s) { out.push_str("share_annotations = $s\n") }
     if cfg.ui.hud_monitor is .Some(m) { out.push_str("hud_monitor = ${toml.format_toml_string(m)}\n") }
+    if cfg.ui.hud_top_offset is .Some(v) { out.push_str("hud_top_offset = $v\n") }
+    if cfg.ui.hud_opacity is .Some(v) { out.push_str("hud_opacity = $v\n") }
+    if cfg.ui.hud_auto_hide is .Some(v) { out.push_str("hud_auto_hide = $v\n") }
+    if cfg.ui.hud_always_on_top is .Some(v) { out.push_str("hud_always_on_top = $v\n") }
+    if cfg.ui.onboarding_completed is .Some(v) { out.push_str("onboarding_completed = $v\n") }
     out.to_str() ?? ""
 }
 
@@ -1341,7 +1369,7 @@ priv fn merge_document(
         doc_table(desired_doc, "ui"),
         doc_table(default_doc, "ui"),
         "ui",
-        ["locale", "hud_anchor", "hud_style", "skin", "hud_scale", "share_annotations", "hud_monitor"],
+        ["locale", "hud_anchor", "hud_style", "skin", "hud_scale", "share_annotations", "hud_monitor", "hud_top_offset", "hud_opacity", "hud_auto_hide", "hud_always_on_top", "onboarding_completed"],
     )?
     let out = sync_known_table(
         out,
@@ -1700,4 +1728,32 @@ test "a bare role route and a table route both decode" {
     let cfg = decode_config(doc)?
     assert cfg.routing.brain == RoleRoute { provider: "work", model: .None }
     assert cfg.routing.verify == RoleRoute { provider: "w", model: .Some("m") }
+}
+
+test "HUD presentation and onboarding settings round-trip" {
+    let cfg = default_config()
+    let ui = UiSettings {
+        hud_top_offset: .Some(24),
+        hud_opacity: .Some(0.85),
+        hud_auto_hide: .Some(true),
+        hud_always_on_top: .Some(true),
+        onboarding_completed: .Some(true),
+        ..cfg.ui.clone()
+    }
+    let configured = AppConfig { ui, ..cfg }
+    let decoded = decode_config(toml.parse(encode_config(configured.clone()))?)?
+    assert decoded.ui.hud_top_offset == .Some(24)
+    assert decoded.ui.hud_opacity == .Some(0.85)
+    assert decoded.ui.hud_auto_hide == .Some(true)
+    assert decoded.ui.hud_always_on_top == .Some(true)
+    assert decoded.ui.onboarding_completed == .Some(true)
+    let invalid = toml.parse("[ui]\nhud_opacity = 0.1\n")?
+    let rejected = try {
+        let _ = decode_config(invalid)?
+        false
+    } catch {
+        ConfigError.InvalidValue { key: "ui.hud_opacity" } => true,
+        e => std.text.show(e) == "unexpected",
+    }
+    assert rejected
 }

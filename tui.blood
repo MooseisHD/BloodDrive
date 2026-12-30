@@ -129,6 +129,7 @@ pub enum TuiCommand {
     SetupBack,
     SetupAnswer(str),
     TestProvider(str),
+    TestModel(str),
     ToggleSetting(str),
     SetSetting(str, str),
     SetStatus(str),
@@ -192,7 +193,7 @@ pub struct TuiState {
     active_task: str = "",
     confirmation_prompt: Option<str> = .None,
     hud_enabled: bool = true,
-    selected_provider: str = "basalt",
+    selected_provider: str = "",
     voice_lines: Vec<str>,
     provider_test_results: Vec<str>,
     activity_lines: Vec<str>,
@@ -207,53 +208,286 @@ pub struct TuiState {
     hud_anchor: str = "top-center",
     hud_scale: f64 = 1.0,
     share_annotations: bool = true,
+    /// The source configuration is retained so pure transitions can update the
+    /// same values that are later loaded and saved by the console seam.
+    config: blooddrive.config.AppConfig = blooddrive.config.default_config(),
+    config_path: Option<str> = .None,
+    /// Basalt discovery results are retained only for the onboarding session.
+    available_models: Vec<str> = [],
+    basalt_discovery_status: str = "",
+    basalt_discovery_error: str = "",
+    basalt_pending_provider: bool = false,
+    basalt_previous_brain: Option<blooddrive.config.RoleRoute> = .None,
 }
 
-/// The default provider list (local-first, mirroring the config defaults).
+/// Finds a configured provider without inventing a local example.
+fn find_provider_config(cfg: blooddrive.config.AppConfig, name: str) -> Option<blooddrive.config.ProviderConfig> {
+    for (candidate, provider) in cfg.providers.clone() {
+        if candidate == name { return .Some(provider.clone()) }
+    }
+    .None
+}
+
+/// The effective brain model comes from the role override or the selected
+/// provider. Built-in routes have no model and therefore display an empty value.
+fn brain_model(cfg: blooddrive.config.AppConfig) -> str {
+    if cfg.routing.brain.model is .Some(model) { return model.clone() }
+    let provider = find_provider_config(cfg, cfg.routing.brain.provider)
+    if provider is .Some(p) { return p.model.clone() ?? "" }
+    ""
+}
+
+/// Render only providers that are actually present in `AppConfig`.
+fn provider_lines(cfg: blooddrive.config.AppConfig) -> Vec<str> {
+    let items: Vec<str> = Vec.new<str>()
+    for (name, provider) in cfg.providers.clone() {
+        let endpoint = provider.endpoint.clone() ?? "default"
+        let model = provider.model.clone() ?? "unset"
+        items.push("${name} (${provider.kind}) — endpoint: ${endpoint}, model: ${model}")
+    }
+    items
+}
+
+fn basalt_endpoint() -> str {
+    "http://127.0.0.1:8081/v1"
+}
+
+fn basalt_resolved_provider() -> blooddrive.models.ResolvedProvider {
+    blooddrive.models.ResolvedProvider {
+        name: "basalt",
+        kind: "basalt",
+        endpoint: .Some(basalt_endpoint()),
+        model: "",
+        api_key: .None,
+        thinking: false,
+        timeout_secs: .None,
+        vision_max_edge: .None,
+    }
+}
+
+/// Adds or updates the local Basalt provider without performing any I/O.
+fn upsert_basalt_provider(move s: TuiState, model: Option<str>) -> TuiState {
+    let cfg = s.config.clone()
+    let providers: Vec<(str, blooddrive.config.ProviderConfig)> = Vec.new<(str, blooddrive.config.ProviderConfig)>()
+    let found = false
+    for (name, provider) in cfg.providers.clone() {
+        if name == "basalt" {
+            found = true
+            providers.push((name.clone(), blooddrive.config.ProviderConfig {
+                kind: "basalt",
+                endpoint: .Some(basalt_endpoint()),
+                model: model.clone(),
+                keyless: .Some(true),
+                ..provider.clone()
+            }))
+        } else {
+            providers.push((name.clone(), provider.clone()))
+        }
+    }
+    if !found {
+        providers.push(("basalt", blooddrive.config.ProviderConfig {
+            kind: "basalt",
+            protocol: .None,
+            keyless: .Some(true),
+            endpoint: .Some(basalt_endpoint()),
+            model: model.clone(),
+            api_key_env: .None,
+            credential_name: .None,
+            thinking: .None,
+            timeout_secs: .None,
+            vision_max_edge: .None,
+        }))
+    }
+    cfg.providers = providers
+    cfg.routing.brain.provider = "basalt"
+    cfg.routing.brain.model = model.clone()
+    project_config(s, cfg)
+}
+
+/// Removes an automatically added empty-discovery provider when the user skips.
+fn cancel_pending_basalt(move s: TuiState) -> TuiState {
+    if !s.basalt_pending_provider { return s }
+    let cfg = s.config.clone()
+    let providers: Vec<(str, blooddrive.config.ProviderConfig)> = Vec.new<(str, blooddrive.config.ProviderConfig)>()
+    for (name, provider) in cfg.providers.clone() {
+        if name != "basalt" { providers.push((name.clone(), provider.clone())) }
+    }
+    cfg.providers = providers
+    cfg.routing.brain = s.basalt_previous_brain.clone() ?? blooddrive.config.default_config().routing.brain
+    let projected = project_config(s, cfg)
+    TuiState {
+        available_models: [],
+        basalt_discovery_status: "",
+        basalt_discovery_error: "",
+        basalt_pending_provider: false,
+        basalt_previous_brain: .None,
+        ..projected
+    }
+}
+
+/// Selects a discovered model (or a manually entered model after an empty
+/// discovery) and updates both the provider and brain route in memory.
+fn select_basalt_model(move s: TuiState, model: str, advance: bool) -> TuiState {
+    if model.trim().len() == 0 {
+        return TuiState { notice: "model must not be empty", ..s }
+    }
+    if s.basalt_discovery_status != "ok" && s.basalt_discovery_status != "empty" {
+        return TuiState { notice: "Basalt discovery unavailable; no model selected", ..s }
+    }
+    if s.basalt_discovery_status == "ok" && !s.available_models.contains(model.clone()) {
+        return TuiState { notice: "model '${model}' was not returned by Basalt discovery", ..s }
+    }
+    let pending = s.basalt_pending_provider
+    let previous = s.basalt_previous_brain.clone()
+    let selected = upsert_basalt_provider(s, .Some(model.clone()))
+    let selected = TuiState {
+        basalt_pending_provider: if advance { false } else { pending },
+        basalt_previous_brain: if advance { .None } else { previous },
+        notice: if advance { "provider and model selected" } else { "model selected; answer basalt to continue" },
+        ..selected
+    }
+    if !advance { return selected }
+    let answers = selected.setup_answers.clone()
+    answers.push(("provider", model.clone()))
+    TuiState {
+        setup_step: .Roles,
+        setup_done: false,
+        first_run: true,
+        setup_answers: answers,
+        ..selected
+    }
+}
+
+/// Probes the existing local Basalt models endpoint. No provider is saved here.
+fn discover_basalt_models(move state: TuiState) -> TuiState needs { http.Client, std.tasks.Tasks } {
+    let cleared = cancel_pending_basalt(state)
+    let reset = TuiState {
+        available_models: [],
+        basalt_discovery_status: "",
+        basalt_discovery_error: "",
+        ..cleared
+    }
+    let ids = blooddrive.models.list_models(basalt_resolved_provider()) catch {
+        e => return TuiState {
+            available_models: [],
+            basalt_discovery_status: "unavailable",
+            basalt_discovery_error: "Basalt discovery unavailable at ${basalt_endpoint()}: ${std.text.show(e)}",
+            notice: "Basalt unavailable; answer skip to continue",
+            ..reset
+        },
+    }
+    if ids.len() == 0 {
+        let previous = reset.config.routing.brain.clone()
+        let discovered = TuiState {
+            available_models: [],
+            basalt_discovery_status: "empty",
+            basalt_discovery_error: "Basalt reachable; no model IDs returned",
+            basalt_previous_brain: .Some(previous),
+            ..reset
+        }
+        let with_provider = upsert_basalt_provider(discovered, .None)
+        return TuiState {
+            basalt_pending_provider: true,
+            notice: "Basalt reachable; enter model MODEL or answer skip",
+            ..with_provider
+        }
+    }
+    TuiState {
+        available_models: ids.clone(),
+        basalt_discovery_status: "ok",
+        basalt_discovery_error: "",
+        notice: "discovered ${ids.len()} Basalt model(s); answer MODEL_ID to select",
+        ..reset
+    }
+}
+
+fn setting_bool(value: bool) -> str {
+    if value { "on" } else { "off" }
+}
+
+/// Project the persistent UI/control fields into their terminal representation.
+/// Session-only toggles are deliberately not fabricated into this list.
+fn settings_from_config(cfg: blooddrive.config.AppConfig) -> Vec<str> {
+    let items: Vec<str> = Vec.new<str>()
+    let locale = blooddrive.i18n.locale_from_tag(cfg.ui.locale.clone() ?? "en") ?? blooddrive.i18n.Locale.En
+    let hud_style = cfg.ui.hud_style.clone() ?? "pill"
+    let hud_anchor = cfg.ui.hud_anchor.clone() ?? "top-center"
+    let hud_scale = cfg.ui.hud_scale ?? 1.0
+    let annotations = cfg.ui.share_annotations ?? true
+    let confirm = cfg.control.confirm_destructive ?? true
+    items.push("locale: ${blooddrive.i18n.locale_tag(locale)}")
+    items.push("hud-style: ${hud_style}")
+    items.push("hud-anchor: ${hud_anchor}")
+    items.push("hud-scale: ${hud_scale}")
+    items.push("annotations: ${setting_bool(annotations)}")
+    items.push("confirm: ${setting_bool(confirm)}")
+    items
+}
+
+/// The compatibility default is now derived from the real empty config.
 pub fn default_providers() -> Vec<str> {
-    let items: Vec<str> = Vec.new<str>()
-    items.push("basalt (local) — Qwen4-35B-A3B Heretic")
-    items.push("ollama (local)")
-    items.push("openai-compatible")
-    items
+    provider_lines(blooddrive.config.default_config())
 }
 
-/// The default settings toggles and floating-HUD dashboard values.
+/// The compatibility default contains only config-backed settings.
 pub fn default_settings() -> Vec<str> {
-    let items: Vec<str> = Vec.new<str>()
-    items.push("theme: dark")
-    items.push("confirm: on")
-    items.push("mic: on")
-    items.push("hud: on")
-    items.push("locale: en")
-    items.push("hud-style: pill")
-    items.push("hud-anchor: top-center")
-    items.push("hud-scale: 1.0")
-    items.push("annotations: on")
-    items
+    settings_from_config(blooddrive.config.default_config())
+}
+
+/// Replaces derived provider/settings/model fields while retaining the rest of
+/// the retained console state. This is the pure Refresh projection.
+fn project_config(move s: TuiState, cfg: blooddrive.config.AppConfig) -> TuiState {
+    let locale = blooddrive.i18n.locale_from_tag(cfg.ui.locale.clone() ?? "en") ?? blooddrive.i18n.Locale.En
+    let providers = provider_lines(cfg)
+    let settings_lines = settings_from_config(cfg)
+    let model_name = brain_model(cfg)
+    let selected_provider = cfg.routing.brain.provider.clone()
+    let hud_style = cfg.ui.hud_style.clone() ?? "pill"
+    let hud_anchor = cfg.ui.hud_anchor.clone() ?? "top-center"
+    let hud_scale = cfg.ui.hud_scale ?? 1.0
+    let share_annotations = cfg.ui.share_annotations ?? true
+    TuiState {
+        providers,
+        settings_lines,
+        locale,
+        hud_style,
+        hud_anchor,
+        hud_scale,
+        share_annotations,
+        model_name,
+        selected_provider,
+        config: cfg.clone(),
+        ..s
+    }
+}
+
+/// Builds a retained state from an already loaded configuration.
+pub fn state_from_config(tab: Tab, cfg: blooddrive.config.AppConfig) -> TuiState {
+    project_config(initial_state(tab), cfg)
 }
 
 /// Builds the initial console state for `tab` in English. Use
 /// `first_run_state` when onboarding should be shown immediately.
 pub fn initial_state(tab: Tab) -> TuiState {
-    TuiState {
+    let cfg = blooddrive.config.default_config()
+    let base = TuiState {
         tab,
         session_lines: ["Ready", "Ask BloodDrive to do something..."],
         memory: [],
-        providers: default_providers(),
+        providers: [],
         credentials: [],
-        settings_lines: default_settings(),
+        settings_lines: [],
         scroll: 0,
         setup_step: .Welcome,
         setup_done: false,
         setup_answers: [],
         dashboard_status: "Ready",
         mic_level: 0.0,
-        model_name: "Qwen4-35B-A3B Heretic",
+        model_name: "",
         active_task: "",
         confirmation_prompt: .None,
         hud_enabled: true,
-        selected_provider: "basalt",
+        selected_provider: "",
         voice_lines: [],
         provider_test_results: [],
         activity_lines: [],
@@ -268,14 +502,16 @@ pub fn initial_state(tab: Tab) -> TuiState {
         hud_anchor: "top-center",
         hud_scale: 1.0,
         share_annotations: true,
+        config: cfg.clone(),
+        config_path: .None,
     }
+    project_config(base, cfg)
 }
 
-/// Builds a first-run console state in the requested locale.
-pub fn first_run_state(tab: Tab, locale: blooddrive.i18n.Locale) -> TuiState {
-    let base = initial_state(tab)
-    let localized = TuiState { locale, ..base }
-    let settings = set_setting_value(localized, "locale", blooddrive.i18n.locale_tag(locale))
+/// Builds a first-run state from real configuration values.
+pub fn first_run_state_from_config(tab: Tab, locale: blooddrive.i18n.Locale, cfg: blooddrive.config.AppConfig) -> TuiState {
+    let base = state_from_config(tab, cfg)
+    let settings = set_setting_value(base, "locale", blooddrive.i18n.locale_tag(locale))
     TuiState {
         first_run: true,
         setup_step: .Welcome,
@@ -283,6 +519,11 @@ pub fn first_run_state(tab: Tab, locale: blooddrive.i18n.Locale) -> TuiState {
         setup_answers: [],
         ..settings
     }
+}
+
+/// Builds a first-run console state in the requested locale.
+pub fn first_run_state(tab: Tab, locale: blooddrive.i18n.Locale) -> TuiState {
+    first_run_state_from_config(tab, locale, blooddrive.config.default_config())
 }
 
 /// Advances to the next tab.
@@ -325,15 +566,24 @@ fn set_setting_value(move s: TuiState, name: str, value: str) -> TuiState {
     } else { s.locale }
     let hud_style = if name == "hud-style" { value.clone() } else { s.hud_style.clone() }
     let hud_anchor = if name == "hud-anchor" { value.clone() } else { s.hud_anchor.clone() }
-    let hud_scale = if name == "hud-scale" {
-        std.num.parse_f64(value) ?? s.hud_scale
-    } else { s.hud_scale }
+    let parsed_scale: Option<f64> = try { .Some(std.num.parse_f64(value)?) } catch {
+        std.Malformed { .. } => .None,
+    }
+    let hud_scale = if name == "hud-scale" { parsed_scale ?? s.hud_scale } else { s.hud_scale }
     let share_annotations = if name == "annotations" {
         value == "on" || value == "true" || value == "yes"
     } else { s.share_annotations }
     let hud_enabled = if name == "hud" {
         value == "on" || value == "true" || value == "yes"
     } else { s.hud_enabled }
+    let enabled = value == "on" || value == "true" || value == "yes"
+    let cfg = s.config.clone()
+    if name == "locale" { cfg.ui.locale = .Some(value.clone()) }
+    if name == "hud-style" { cfg.ui.hud_style = .Some(value.clone()) }
+    if name == "hud-anchor" { cfg.ui.hud_anchor = .Some(value.clone()) }
+    if name == "hud-scale" && parsed_scale is .Some(scale) { cfg.ui.hud_scale = .Some(scale) }
+    if name == "annotations" { cfg.ui.share_annotations = .Some(enabled) }
+    if name == "confirm" { cfg.control.confirm_destructive = .Some(enabled) }
     TuiState {
         settings_lines: items,
         locale,
@@ -342,6 +592,7 @@ fn set_setting_value(move s: TuiState, name: str, value: str) -> TuiState {
         hud_scale,
         share_annotations,
         hud_enabled,
+        config: cfg,
         ..s
     }
 }
@@ -440,6 +691,28 @@ fn setup_answer_key(step: SetupStep) -> str {
     }
 }
 
+/// Updates the brain route and its provider's own model together. Keeping both
+/// in sync makes the dashboard and the saved configuration agree.
+fn set_model_value(move s: TuiState, model: str) -> TuiState {
+    if model.trim().len() == 0 {
+        return TuiState { notice: "model must not be empty", ..s }
+    }
+    let cfg = s.config.clone()
+    cfg.routing.brain.model = .Some(model.clone())
+    let selected = cfg.routing.brain.provider.clone()
+    let providers: Vec<(str, blooddrive.config.ProviderConfig)> = Vec.new<(str, blooddrive.config.ProviderConfig)>()
+    for (name, provider) in cfg.providers.clone() {
+        if name == selected {
+            providers.push((name.clone(), blooddrive.config.ProviderConfig { model: .Some(model.clone()), ..provider.clone() }))
+        } else {
+            providers.push((name.clone(), provider.clone()))
+        }
+    }
+    cfg.providers = providers
+    let projected = project_config(s, cfg)
+    TuiState { notice: "model updated", ..projected }
+}
+
 /// Folds one command into retained state (pure; the run loop owns terminal I/O).
 pub fn apply(move s: TuiState, move cmd: TuiCommand) -> TuiState {
     match cmd {
@@ -466,16 +739,10 @@ pub fn apply(move s: TuiState, move cmd: TuiCommand) -> TuiState {
                 TuiState { memory: items, notice: "memory deleted", ..s }
             }
         }
-        .Refresh => TuiState {
-            providers: default_providers(),
-            settings_lines: default_settings(),
-            locale: .En,
-            hud_style: "pill",
-            hud_anchor: "top-center",
-            hud_scale: 1.0,
-            share_annotations: true,
-            notice: "refreshed",
-            ..s
+        .Refresh => {
+            let cfg = s.config.clone()
+            let refreshed = project_config(s, cfg)
+            TuiState { notice: "refreshed", ..refreshed }
         }
         .CycleTab => next_tab(s),
         .PrevTab => prev_tab(s),
@@ -485,6 +752,11 @@ pub fn apply(move s: TuiState, move cmd: TuiCommand) -> TuiState {
             setup_step: .Welcome,
             setup_done: false,
             setup_answers: [],
+            available_models: [],
+            basalt_discovery_status: "",
+            basalt_discovery_error: "",
+            basalt_pending_provider: false,
+            basalt_previous_brain: .None,
             notice: "setup started",
             ..s
         }
@@ -497,32 +769,77 @@ pub fn apply(move s: TuiState, move cmd: TuiCommand) -> TuiState {
         }
         .SetupAnswer(text) => {
             if s.setup_step == .Done { s } else {
-                let answers = s.setup_answers.clone()
-                answers.push((setup_answer_key(s.setup_step), text.clone()))
-                let next = setup_next(s.setup_step)
-                let locale = if s.setup_step == .Welcome {
-                    blooddrive.i18n.locale_from_tag(text) ?? s.locale
-                } else { s.locale }
-                let provider = if s.setup_step == .Provider { text.clone() } else { s.selected_provider.clone() }
-                let configured = set_setting_value(
-                    TuiState { locale, selected_provider: provider, ..s },
-                    "locale",
-                    blooddrive.i18n.locale_tag(locale),
-                )
-                TuiState {
-                    setup_step: next,
-                    setup_done: next == .Done,
-                    first_run: next != .Done,
-                    setup_answers: answers,
-                    notice: if next == .Done { "setup saved" } else { "setup answer saved" },
-                    ..configured
+                let choice = text.trim().clone()
+                if s.setup_step == .Provider && s.basalt_discovery_status == "ok" && choice != "skip" && choice != "basalt" && s.available_models.contains(choice.clone()) {
+                    return select_basalt_model(s, choice, true)
+                }
+                if s.setup_step == .Provider && s.basalt_discovery_status == "empty" && choice != "skip" && choice != "basalt" && find_provider_config(s.config, choice) is .None {
+                    return select_basalt_model(s, choice, true)
+                }
+                if s.setup_step == .Provider && choice == "basalt" && (s.basalt_discovery_status == "ok" || s.basalt_discovery_status == "empty") {
+                    let selected_model = s.model_name.clone()
+                    let discovered_model = s.available_models.get_cloned(0)
+                    if selected_model.len() > 0 && (s.basalt_discovery_status == "empty" || s.available_models.contains(selected_model.clone())) {
+                        return select_basalt_model(s, selected_model, true)
+                    }
+                    if s.available_models.len() == 1 {
+                        if discovered_model is .Some(model) {
+                            return select_basalt_model(s, model, true)
+                        }
+                    }
+                    return TuiState { notice: "choose a discovered model ID before selecting basalt", ..s }
+                }
+                if s.setup_step == .Provider && choice != "skip" && find_provider_config(s.config, choice) is .None {
+                    TuiState { notice: "unknown provider '${choice}'; choose a configured provider or skip", ..s }
+                } else if s.setup_step == .Welcome && blooddrive.i18n.locale_from_tag(choice) is .None {
+                    TuiState { notice: "unknown locale '${choice}'", ..s }
+                } else {
+                    let base = if s.setup_step == .Provider && choice == "skip" { cancel_pending_basalt(s) } else { s }
+                    let answers = base.setup_answers.clone()
+                    answers.push((setup_answer_key(base.setup_step), text.clone()))
+                    let next = setup_next(base.setup_step)
+                    let locale = if base.setup_step == .Welcome {
+                        blooddrive.i18n.locale_from_tag(choice) ?? base.locale
+                    } else { base.locale }
+                    let configured = set_setting_value(
+                        TuiState { locale, ..base },
+                        "locale",
+                        blooddrive.i18n.locale_tag(locale),
+                    )
+                    let cfg = configured.config.clone()
+                    if base.setup_step == .Provider && choice != "skip" {
+                        let provider = find_provider_config(cfg, choice)
+                        if provider is .Some(p) {
+                            cfg.routing.brain.provider = choice.clone()
+                            cfg.routing.brain.model = p.model.clone()
+                        }
+                    }
+                    if base.setup_step == .Voice && choice != "skip" {
+                        if choice == "local" || choice == "piper" || choice == "kokoro" || choice == "flite" || choice == "echo" {
+                            cfg.control.tts_engine = choice.clone()
+                        } else {
+                            cfg.control.tts_voice = .Some(choice.clone())
+                        }
+                    }
+                    let projected = project_config(configured, cfg)
+                    TuiState {
+                        setup_step: next,
+                        setup_done: next == .Done,
+                        first_run: next != .Done,
+                        setup_answers: answers,
+                        notice: if next == .Done { "setup ready to save" } else { "setup answer saved" },
+                        ..projected
+                    }
                 }
             }
         }
-        .TestProvider(name) => {
-            let items = s.provider_test_results.clone()
-            items.push("${name}: testing...")
-            TuiState { provider_test_results: items, notice: "provider test started", ..s }
+        .TestModel(model) => TuiState {
+            notice: "model test requested for '${model}'; no result recorded until the request runs",
+            ..s
+        }
+        .TestProvider(name) => TuiState {
+            notice: "provider test requested for '${name}'; no result recorded until the request runs",
+            ..s
         }
         .ToggleSetting(name) => {
             if name == "help" {
@@ -541,7 +858,15 @@ pub fn apply(move s: TuiState, move cmd: TuiCommand) -> TuiState {
             let clamped = if level < 0.0 { 0.0 } else if level > 1.0 { 1.0 } else { level }
             TuiState { mic_level: clamped, ..s }
         }
-        .SetModel(model) => TuiState { model_name: model, notice: "model updated", ..s },
+        .SetModel(model) => {
+            if s.setup_step == .Provider && (s.basalt_discovery_status == "ok" || s.basalt_discovery_status == "empty") && model != "basalt" {
+                if s.basalt_discovery_status == "empty" || s.available_models.contains(model.clone()) {
+                    return select_basalt_model(s, model, false)
+                }
+                return TuiState { notice: "model '${model}' was not returned by Basalt discovery", ..s }
+            }
+            set_model_value(s, model)
+        }
         .SetTask(task) => {
             let status = if task.trim().len() > 0 {
                 "Working"
@@ -616,6 +941,170 @@ pub fn record_provider_test(move s: TuiState, name: str, ok: bool) -> TuiState {
     }
     if !replaced { items.push("${name}: ${verdict}") }
     TuiState { provider_test_results: items, notice: "provider test finished", ..s }
+}
+
+// --- Persistent console seam ---
+
+fn config_save_failed(move s: TuiState, complete_setup: bool, detail: str) -> TuiState {
+    let label = if complete_setup { "setup save failed" } else { "configuration save failed" }
+    TuiState {
+        setup_step: if complete_setup { .Review } else { s.setup_step },
+        setup_done: if complete_setup { false } else { s.setup_done },
+        first_run: if complete_setup { true } else { s.first_run },
+        notice: "${label}: ${detail}",
+        ..s
+    }
+}
+
+/// Reloads the selected file (or the optional default file) and projects the
+/// values back into the retained state. A failed reload leaves state intact.
+fn refresh_config_state(move s: TuiState) -> TuiState needs { std.sys.Env, std.sys.Fs } {
+    let requested = s.config_path.clone()
+    let loaded = blooddrive.config.load_config(requested) catch {
+        e => return TuiState { notice: "configuration reload failed: ${std.text.show(e)}", ..s },
+    }
+    let path = match requested {
+        .Some(p) => std.Option.Some(p.clone()),
+        .None => blooddrive.config.default_config_path(),
+    }
+    let projected = project_config(s, loaded)
+    TuiState { config_path: path, notice: "configuration reloaded", ..projected }
+}
+
+/// Atomically replaces one already-saved document. This is used only for the
+/// onboarding flag until the shared config merge includes that UI key.
+fn atomic_replace_config(path: str, text: str) needs { std.sys.Fs } fails { blooddrive.config.ConfigError } {
+    let staged: std.sys.AtomicFile = std.sys.AtomicFile.create(path, 0o600) catch {
+        std.sys.IoError { .. } => fail blooddrive.config.ConfigError.Io { detail: "cannot stage '$path'" },
+    }
+    let failure: Option<std.sys.IoError> = try {
+        std.sys.AtomicFile.write_all(staged, text)?
+        .None
+    } catch {
+        e => .Some(e),
+    }
+    if failure is .Some(_) {
+        std.sys.AtomicFile.abort(move staged)
+        fail blooddrive.config.ConfigError.Io { detail: "cannot write staging file for '$path'" }
+    }
+    std.sys.AtomicFile.commit_durable(move staged, .Stable) catch {
+        std.sys.IoError { .. } => fail blooddrive.config.ConfigError.Io { detail: "cannot atomically replace '$path'" },
+    }
+}
+
+/// Saves through the shared atomic config writer, then reloads and compares the
+/// decoded document. The UI only reports success after that verification.
+fn persist_config_state(move s: TuiState, move success_notice: str, complete_setup: bool) -> TuiState needs { std.sys.Env, std.sys.Fs } {
+    let path = match s.config_path.clone() {
+        .Some(p) => p,
+        .None => {
+            let .Some(p) = blooddrive.config.default_config_path() else {
+                return config_save_failed(s, complete_setup, "no config path (HOME and XDG_CONFIG_HOME are unset)")
+            }
+            p
+        },
+    }
+    let ui = s.config.ui.clone()
+    if complete_setup { ui.onboarding_completed = .Some(true) }
+    let desired = blooddrive.config.AppConfig { version: .Some(2), ui, ..s.config.clone() }
+    blooddrive.config.save_config(path, desired) catch {
+        e => return config_save_failed(s, complete_setup, std.text.show(e)),
+    }
+    if complete_setup {
+        // Some config readers preserve unknown UI keys but do not yet merge
+        // onboarding_completed. Patch just that key atomically, then verify the
+        // complete document below rather than claiming an unverified save.
+        let current = std.sys.Fs.read_text(path) catch {
+            std.sys.IoError { .. } => return config_save_failed(s, complete_setup, "cannot read saved config for onboarding"),
+            std.Malformed { .. } => return config_save_failed(s, complete_setup, "saved config is not UTF-8"),
+        }
+        let patched = toml.set_value(current, "ui.onboarding_completed", "true") catch {
+            e => return config_save_failed(s, complete_setup, "cannot record onboarding: ${std.text.show(e)}"),
+        }
+        if patched != current {
+            atomic_replace_config(path, patched) catch {
+                e => return config_save_failed(s, complete_setup, std.text.show(e)),
+            }
+        }
+    }
+    let reloaded = blooddrive.config.load_config_file(path) catch {
+        e => return config_save_failed(s, complete_setup, "reload failed: ${std.text.show(e)}"),
+    }
+    if reloaded != desired {
+        let projected = project_config(s, reloaded)
+        return config_save_failed(projected, complete_setup, "reload verification failed")
+    }
+    let saved = project_config(s, reloaded)
+    let next_step = saved.setup_step
+    let was_done = saved.setup_done
+    let was_first_run = saved.first_run
+    TuiState {
+        config_path: .Some(path),
+        setup_step: if complete_setup { .Done } else { next_step },
+        setup_done: if complete_setup { true } else { was_done },
+        first_run: if complete_setup { false } else { was_first_run },
+        notice: success_notice,
+        ..saved
+    }
+}
+
+/// Executes one real chat request for a configured provider. Resolution errors
+/// are reported as "not run"; only an attempted chat can produce a result.
+fn run_provider_test_request(move s: TuiState, name: str) -> TuiState needs { std.sys.Env, std.sys.Fs, http.Client, std.tasks.Tasks } {
+    if name.trim().len() == 0 {
+        return TuiState { notice: "usage: test PROVIDER; no request sent", ..s }
+    }
+    let .Some(provider) = find_provider_config(s.config, name) else {
+        return TuiState { notice: "provider '${name}' is not configured; no request sent", ..s }
+    }
+    let cfg = s.config.clone()
+    let route = cfg.routing.brain.clone()
+    route.provider = name.clone()
+    route.model = provider.model.clone()
+    cfg.routing.brain = route
+    let defaults = blooddrive.config.default_config()
+    // Resolve only the brain role for this probe; the other built-in roles do
+    // not cause additional network requests.
+    cfg.routing.speech = defaults.routing.speech
+    cfg.routing.decide = defaults.routing.decide
+    cfg.routing.motor = defaults.routing.motor
+    cfg.routing.verify = defaults.routing.verify
+    let dir: Option<str> = std.Option.Some(blooddrive.config.profile_config_dir() ?? ".")
+    let bundle = blooddrive.models.build_models(cfg, dir) catch {
+        e => return TuiState { notice: "provider test not run: ${std.text.show(e)}", ..s },
+    }
+    let tested_model = bundle.brain.model.clone()
+    let messages: Vec<blooddrive.models.BrainMessage> = [
+        blooddrive.models.BrainMessage {
+            role: "user",
+            content: [blooddrive.models.BrainContent.Text { text: "Reply with OK." }],
+        },
+    ]
+    let reply = blooddrive.models.brain_chat(bundle.brain, messages) catch {
+        e => {
+            let failed = record_provider_test(s.clone(), name, false)
+            return TuiState { notice: "provider test failed: ${std.text.show(e)}", ..failed }
+        }
+    }
+    let _ = reply
+    let ok = record_provider_test(s.clone(), name, true)
+    TuiState { notice: "provider test ok (${tested_model})", ..ok }
+}
+
+/// Tests a discovered model with a real inference request. Selection remains
+/// in memory; the setup config is not saved by this operation.
+fn run_model_test_request(move s: TuiState, model: str) -> TuiState needs { std.sys.Env, std.sys.Fs, http.Client, std.tasks.Tasks } {
+    if model.trim().len() == 0 {
+        return TuiState { notice: "usage: test-model MODEL; no request sent", ..s }
+    }
+    if s.basalt_discovery_status != "ok" && s.basalt_discovery_status != "empty" {
+        return TuiState { notice: "Basalt discovery unavailable; no inference request sent", ..s }
+    }
+    if s.basalt_discovery_status == "ok" && !s.available_models.contains(model.clone()) {
+        return TuiState { notice: "model '${model}' was not returned by Basalt discovery; no request sent", ..s }
+    }
+    let selected = select_basalt_model(s, model, false)
+    run_provider_test_request(selected, "basalt")
 }
 
 // --- Render ---
@@ -704,6 +1193,7 @@ fn body_lines(s: TuiState) -> Vec<str> {
         }
         .Providers => {
             let items: Vec<str> = Vec.new<str>()
+            if s.providers.len() == 0 { items.push("no providers configured") }
             for provider in s.providers { items.push(provider.clone()) }
             for result in s.provider_test_results { items.push(result.clone()) }
             items
@@ -723,7 +1213,8 @@ fn help_lines() -> Vec<str> {
     items.push("Keys: m/h/c toggle mic/hud/confirm, ? help")
     items.push("Line commands: next/prev, memory TEXT, delete N, answer TEXT")
     items.push("Line commands: toggle NAME, set NAME VALUE, status TEXT, mic 0..1")
-    items.push("Line commands: model NAME, task TEXT, confirm TEXT, confirm clear")
+    items.push("Line commands: model NAME, test-model MODEL, discover, task TEXT")
+    items.push("Line commands: confirm TEXT, confirm clear")
     items.push("Voice controls: voice start/pause/resume/stop")
     items
 }
@@ -772,7 +1263,7 @@ pub fn render(s: TuiState, width: u64, height: u64) -> Vec<str> {
 fn setup_render(step: SetupStep, width: u64) -> Vec<str> {
     let (title, detail, hint) = match step {
         .Welcome => ("Welcome", "Welcome to BloodDrive", "press Enter to continue"),
-        .Provider => ("Provider", "Choose a provider", "basalt (local) / ollama / openai-compatible"),
+        .Provider => ("Provider", "Choose a provider or discovered model", "answer a provider/model ID, or skip"),
         .Roles => ("Roles", "Assign roles", "brain / decide / motor / verify / speech"),
         .Voice => ("Voice", "Voice setup", "wake words and microphone"),
         .Review => ("Review", "Review and finish", "press Enter to save"),
@@ -821,6 +1312,18 @@ fn setup_frame(s: TuiState, width: u64, height: u64) -> Vec<str> {
             }
         }
         .Provider => {
+            if s.basalt_discovery_status == "ok" {
+                lines.push("Basalt discovered models:")
+                for model in s.available_models.clone() { lines.push("[ ] ${model}") }
+                lines.push("answer MODEL_ID to select; test-model MODEL_ID to test")
+            } else if s.basalt_discovery_status == "empty" {
+                lines.push(s.basalt_discovery_error.clone())
+                lines.push("enter model MODEL, then answer basalt; or answer skip")
+            } else if s.basalt_discovery_status == "unavailable" {
+                lines.push(s.basalt_discovery_error.clone())
+                lines.push("discover to retry; answer skip to continue")
+            }
+            if s.providers.len() == 0 { lines.push("no providers configured; choose a model or skip") }
             for provider in s.providers.clone() { lines.push(provider.clone()) }
         }
         .Roles => {
@@ -859,6 +1362,36 @@ pub fn ConsoleSession.new(tab: Tab) -> ConsoleSession {
 /// Starts a first-run console session in `locale`.
 pub fn ConsoleSession.first_run(locale: blooddrive.i18n.Locale) -> ConsoleSession {
     ConsoleSession { state: first_run_state(.Session, locale) }
+}
+
+/// Loads the requested config (or the optional default config) before starting
+/// a normal console. The explicit-path behavior is shared with the CLI.
+pub fn ConsoleSession.load(tab: Tab, config_path: Option<str>) -> ConsoleSession needs { std.sys.Env, std.sys.Fs } fails { blooddrive.config.ConfigError } {
+    let cfg = blooddrive.config.load_config(config_path)?
+    let path = match config_path {
+        .Some(p) => std.Option.Some(p.clone()),
+        .None => blooddrive.config.default_config_path(),
+    }
+    let state = project_config(initial_state(tab), cfg)
+    ConsoleSession { state: TuiState { config_path: path, ..state } }
+}
+
+/// Loads configuration for first-run setup, including an optional explicit
+/// path. A missing default file still produces the default configuration.
+pub fn ConsoleSession.load_first_run(locale: blooddrive.i18n.Locale, config_path: Option<str>) -> ConsoleSession needs { std.sys.Env, std.sys.Fs } fails { blooddrive.config.ConfigError } {
+    // Setup may target a new explicit file; normal `load_config` requires an
+    // explicit path to exist, so handle that first-run case here.
+    let cfg = if config_path is .Some(p) && !(std.sys.Fs.exists(p) catch { std.sys.IoError { .. } => false }) {
+        blooddrive.config.default_config()
+    } else {
+        blooddrive.config.load_config(config_path)?
+    }
+    let path = match config_path {
+        .Some(p) => std.Option.Some(p.clone()),
+        .None => blooddrive.config.default_config_path(),
+    }
+    let state = first_run_state_from_config(.Session, locale, cfg)
+    ConsoleSession { state: TuiState { config_path: path, ..state } }
 }
 
 /// Whether the current session has received Quit.
@@ -915,6 +1448,10 @@ pub fn ConsoleSession.handle(move s: ConsoleSession, line: str) -> ConsoleSessio
         let text = input["answer ".len()..].clone()
         return ConsoleSession { state: apply(s.state, .SetupAnswer(text)) }
     }
+    if input.starts_with("test-model ") {
+        let model = input["test-model ".len()..].clone()
+        return ConsoleSession { state: apply(s.state, .TestModel(model)) }
+    }
     if input.starts_with("test ") {
         let name = input["test ".len()..].clone()
         return ConsoleSession { state: apply(s.state, .TestProvider(name)) }
@@ -956,6 +1493,60 @@ pub fn ConsoleSession.handle(move s: ConsoleSession, line: str) -> ConsoleSessio
     console_notice(s.state, "unknown command; ? for help")
 }
 
+/// Applies a line with the side effects that pure `handle` intentionally lacks:
+/// disk refresh/save and an actual provider chat request. Pure callers can keep
+/// using `handle` and `apply` for deterministic state-transition tests.
+pub fn ConsoleSession.handle_persistent(move s: ConsoleSession, line: str) -> ConsoleSession needs { std.sys.Env, std.sys.Fs, http.Client, std.tasks.Tasks } {
+    let input = line.trim().clone()
+    if input == "refresh" {
+        return ConsoleSession { state: refresh_config_state(s.state) }
+    }
+    let can_discover = s.state.setup_step == .Provider
+        && (s.state.config.providers.len() == 0 || s.state.basalt_pending_provider);
+    let needs_discovery = can_discover && s.state.basalt_discovery_status.len() == 0;
+    if input == "discover" && can_discover {
+        return ConsoleSession { state: discover_basalt_models(s.state) }
+    }
+    if needs_discovery {
+        s = ConsoleSession { state: discover_basalt_models(s.state) }
+    }
+    if input.starts_with("test-model ") {
+        let model = input["test-model ".len()..].clone()
+        return ConsoleSession { state: run_model_test_request(s.state, model) }
+    }
+    if input.starts_with("test ") {
+        let name = input["test ".len()..].clone()
+        return ConsoleSession { state: run_provider_test_request(s.state, name) }
+    }
+    let was_review = s.state.setup_step == .Review
+    let before_config = s.state.config.clone()
+    let next = ConsoleSession.handle(s, line)
+    if next.state.setup_step == .Provider && next.state.config.providers.len() == 0 && next.state.basalt_discovery_status.len() == 0 {
+        return ConsoleSession { state: discover_basalt_models(next.state) }
+    }
+    if input.starts_with("answer ") {
+        if was_review && next.state.setup_step == .Done {
+            return ConsoleSession { state: persist_config_state(next.state, "setup saved", true) }
+        }
+        return next
+    }
+    // Setup answers, model selection, and settings changes are all deferred
+    // until the user completes Review and explicitly saves.
+    if next.state.first_run && !next.state.setup_done { return next }
+    if input.starts_with("toggle ") || input.starts_with("set ") || input.starts_with("model ") {
+        // The schema has no theme/mic/hud fields. Those toggles remain useful
+        // for the current recorder session, but are not misreported as saved.
+        if input != "toggle help" && !input.starts_with("model ") && next.state.config == before_config {
+            return ConsoleSession { state: TuiState {
+                notice: "setting changed for this session only; the config schema has no field for it",
+                ..next.state
+            } }
+        }
+        return ConsoleSession { state: persist_config_state(next.state, "configuration saved", false) }
+    }
+    next
+}
+
 /// Reads one UTF-8 line without waiting for EOF. One-byte reads make this work
 /// with both a terminal and `Stdio.Capture`; EOF terminates the console cleanly.
 fn read_console_line() -> Option<str> needs { std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
@@ -991,8 +1582,9 @@ fn write_console_frame(s: ConsoleSession, width: u64, height: u64) -> () needs {
     if s.state.notice.len() > 0 { std.sys.Stdio.write_out("${s.state.notice}\n")? }
 }
 
-/// Runs the interactive console until Quit or EOF, retaining state between
-/// every input/render cycle. Returns the final state for embedders and tests.
+/// Legacy pure console loop. It retains state between frames but deliberately
+/// does not perform config or provider I/O; use `run_console_session_persistent`
+/// for the connected terminal seam.
 pub fn run_console_session(move session: ConsoleSession, width: u64, height: u64) -> TuiState needs { std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
     write_console_frame(session, width, height)?
     loop {
@@ -1007,12 +1599,52 @@ pub fn run_console_session(move session: ConsoleSession, width: u64, height: u64
     session.state
 }
 
-/// Runs a normal interactive console.
+/// Persistent interactive loop: refreshes from disk, saves config-backed
+/// changes, and executes provider tests through the model client.
+pub fn run_console_session_persistent(move session: ConsoleSession, width: u64, height: u64) -> TuiState needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, http.Client, std.tasks.Tasks } fails { std.sys.IoError, std.Malformed } {
+    write_console_frame(session, width, height)?
+    loop {
+        std.sys.Stdio.write_out("blooddrive> ")?
+        let line = read_console_line()?
+        if line is .None { break }
+        let .Some(text) = line else { break }
+        session = ConsoleSession.handle_persistent(session, text)
+        if session.should_quit() { break }
+        write_console_frame(session, width, height)?
+    }
+    session.state
+}
+
+/// Runs a persistent normal console with an explicit or default config path.
+/// An incomplete onboarding flag reopens the setup wizard automatically.
+pub fn run_console_with_config(tab: Tab, width: u64, height: u64, config_path: Option<str>) -> TuiState needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, http.Client, std.tasks.Tasks } fails { blooddrive.config.ConfigError, std.sys.IoError, std.Malformed } {
+    let session = ConsoleSession.load(tab, config_path)?
+    let session = if session.state.config.ui.onboarding_completed == .Some(true) {
+        session
+    } else {
+        ConsoleSession { state: TuiState {
+            first_run: true,
+            setup_step: .Welcome,
+            setup_done: false,
+            setup_answers: [],
+            ..session.state
+        } }
+    }
+    run_console_session_persistent(session, width, height)?
+}
+
+/// Legacy in-memory normal console, retained for source compatibility.
 pub fn run_console(tab: Tab, width: u64, height: u64) -> TuiState needs { std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
     run_console_session(ConsoleSession.new(tab), width, height)?
 }
 
-/// Runs the first-run interactive setup dashboard.
+/// Runs persistent first-run setup with an explicit or default config path.
+pub fn run_first_run_console_with_config(locale: blooddrive.i18n.Locale, width: u64, height: u64, config_path: Option<str>) -> TuiState needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, http.Client, std.tasks.Tasks } fails { blooddrive.config.ConfigError, std.sys.IoError, std.Malformed } {
+    let session = ConsoleSession.load_first_run(locale, config_path)?
+    run_console_session_persistent(session, width, height)?
+}
+
+/// Legacy in-memory first-run dashboard, retained for source compatibility.
 pub fn run_first_run_console(locale: blooddrive.i18n.Locale, width: u64, height: u64) -> TuiState needs { std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
     run_console_session(ConsoleSession.first_run(locale), width, height)?
 }

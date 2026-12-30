@@ -10,8 +10,54 @@ namespace blooddrive.daemon
 
 // --- Wire shapes ---
 
-/// The requests the CLI/MCP clients post to the resident session (mirrors
-/// the upstream `IpcRequest` set the CLI prints).
+/// Execution modes shared by the desktop and the persistent control config.
+@derive(Copy, std.Eq, std.Show, std.Json)
+pub enum ExecutionMode { Run, Plan, Guide }
+
+/// Scalar values accepted by `ConfigUpdate`. Arrays and nested objects stay
+/// outside this patch API until they have an explicit configuration contract.
+@derive(std.Eq, std.Show, std.Json)
+pub enum ConfigValue {
+    String { text: str },
+    Integer { number: i64 },
+    Float { number: f64 },
+    Boolean { value: bool },
+    Null,
+}
+
+/// A provider row without credential values. `api_key_env` and
+/// `credential_name` are references only; secret material is never returned.
+@derive(std.Eq, std.Show, std.Json)
+pub struct ProviderEntry {
+    name: str,
+    provider: blooddrive.config.ProviderConfig,
+}
+
+/// A decision issued by the trusted local confirmation UI. The instance id
+/// prevents a token or decision from crossing resident-daemon generations.
+@derive(std.Eq, std.Show, std.Json)
+pub struct LocalConfirmationRecord {
+    confirmation_id: str,
+    approved: bool,
+    instance_id: str,
+}
+
+/// Structural events delivered in an activity subscription batch. Activity
+/// rows reuse the session journal's privacy-safe structural event schema.
+@derive(std.Eq, std.Show, std.Json)
+pub enum IpcEvent {
+    Activity { event: blooddrive.session.SessionEvent },
+    Task { task_id: str, status: str, summary: str },
+    Recording { status: blooddrive.session.RecordingStatus },
+    Configuration { key: str },
+    Listening { active: bool },
+    Confirmation { confirmation_id: str, approved: bool },
+}
+
+/// The requests the CLI/MCP/desktop clients post to the resident session.
+/// Existing unit variants and field shapes remain wire-compatible. New desktop
+/// operations are additive so older request IDs and replay fingerprints keep
+/// their original meaning.
 @derive(std.Eq, std.Show, std.Json)
 pub enum IpcRequest {
     StatusCurrent,
@@ -31,18 +77,87 @@ pub enum IpcRequest {
     RecordStatus,
     /// Read a settled result retained for one client/request scope.
     GetResult { client_id: str, request_id: str },
+    /// Start a resident task. The current daemon has no task executor, so this
+    /// returns `Unsupported` instead of acknowledging work that cannot run.
+    StartTask { task_id: str, prompt: str, mode: ExecutionMode },
+    /// Submit another prompt to a resident task; likewise fail closed until a
+    /// task queue/executor is integrated.
+    SubmitPrompt { task_id: str, prompt: str },
+    /// Cancel the active session through the existing control latch.
+    Cancel,
+    /// Stop the session and synchronously release every held desktop input.
+    EmergencyStop,
+    SetExecutionMode { mode: ExecutionMode },
+    /// Route the brain role. `model: .None` clears the per-role model override
+    /// and lets the selected provider choose its default.
+    SetModel { provider: str, model: Option<str> },
+    /// Persist speech settings. Optional STT fields are unchanged when `.None`;
+    /// TTS voice is set to `.None` to clear the override.
+    SetVoice { engine: str, voice: Option<str>, stt_engine: Option<str>, stt_model: Option<str>, stt_language: Option<str> },
+    /// Listening requires a resident voice watch loop; no such loop is owned by
+    /// this daemon yet, so both operations return `Unsupported`.
+    ListeningStart,
+    ListeningStop,
+    /// Remote confirmation relay. A genuine token must first be issued by the
+    /// trusted local UI with `issue_local_approval_token`.
+    Approve { confirmation_id: str, approval_token: Option<str> = .None },
+    Reject { confirmation_id: str, approval_token: Option<str> = .None },
+    /// Update one scalar persistent setting. Unsupported keys and wrong value
+    /// types fail without writing the configuration.
+    ConfigUpdate { key: str, value: ConfigValue },
+    /// Return the effective persistent configuration as canonical TOML. Only
+    /// credential references are included, never resolved secret values.
+    ConfigGet,
+    /// Pull the next activity batch. Pass `next_cursor` as `after` on the next
+    /// request; this preserves the one-request/one-connection socket contract.
+    ActivitySubscribe { session_id: str, after: u64 },
+    /// Retrieve metadata retained by the telemetry history ledger. The payload
+    /// is `.None` unless a future executor stores a result payload.
+    TaskResult { task_id: str },
+    RecordingStart { output_dir: Option<str>, monitor_id: Option<str> },
+    RecordingStop,
+    RecordingStatus,
+    RecordingHistory { max_rows: u64 },
+    Diagnostics,
+    ProviderList,
+    ProviderAdd { name: str, provider: blooddrive.config.ProviderConfig },
+    ProviderUpdate { name: str, provider: blooddrive.config.ProviderConfig },
+    ProviderRemove { name: str },
+    ProviderRoute { role: str, provider: str, model: Option<str> },
 }
 
-/// The responses the daemon writes back (mirrors the variants the CLI
-/// prints upstream).
+/// The legacy responses remain unchanged so existing exhaustive CLI/MCP
+/// matches stay valid. New desktop responses travel as JSON in `Result.payload`
+/// and are decoded with `decode_desktop_result_payload`.
 @derive(std.Eq, std.Show, std.Json)
 pub enum IpcResponse {
     Status { status: str, turns: u64, summary: str, daemon: str },
     Ok { detail: str },
     Memory { entries: Vec<str> },
     Record { recording: bool, detail: str },
-    /// A JSON-encoded cached IpcResponse, retained across IPC connections.
+    /// A JSON-encoded cached IpcResponse or typed DesktopResponse.
     Result { request_id: str, payload: str },
+    Error { detail: str },
+}
+
+/// Typed payloads for the additive desktop IPC surface. The outer transport
+/// remains the backward-compatible `IpcResponse.Result` envelope.
+@derive(std.Eq, std.Show, std.Json)
+pub enum DesktopResponse {
+    /// An explicit capability gap; never a simulated success.
+    Unsupported { operation: str, detail: str },
+    Configuration { text: str },
+    ConfigurationUpdated { keys: Vec<str> },
+    Providers { providers: Vec<ProviderEntry> },
+    Activity { session_id: str, events: Vec<IpcEvent>, next_cursor: u64 },
+    TaskResult { task_id: str, status: str, turns: u64, recorded_at: str, payload: Option<str> },
+    RecordingStatus { status: blooddrive.session.RecordingStatus },
+    RecordingHistory { records: Vec<blooddrive.session.RecordingHistoryRecord> },
+    Diagnostics { self_check: blooddrive.doctor.SelfCheckResult, recording: blooddrive.session.RecordingStatus, daemon: str },
+    Confirmation { confirmation_id: str, approved: bool, trusted_local: bool },
+    /// Returned only by the direct trusted-local issuance API, never by a
+    /// remote request or a log message.
+    ApprovalToken { token: str },
     Error { detail: str },
 }
 
@@ -111,6 +226,18 @@ priv fn ipc_socket_path() -> Option<str> needs { std.sys.Env } {
 /// Per-daemon random authentication token (never printed).
 priv fn ipc_auth_path() -> Option<str> needs { std.sys.Env } {
     match daemon_dir() { .Some(d) => .Some("$d/ipc/auth.token"), .None => .None }
+}
+
+/// One pending physical confirmation. It is replaced when the local UI presents
+/// another dialog, so a remote client can never approve an older confirmation.
+priv fn local_approval_path() -> Option<str> needs { std.sys.Env } {
+    match daemon_dir() { .Some(d) => .Some("$d/ipc/local-approval.json"), .None => .None }
+}
+
+priv fn local_confirmation_path(confirmation_id: str) -> Option<str> needs { std.sys.Env } {
+    if !valid_result_client(confirmation_id) { return .None }
+    let .Some(d) = daemon_dir() else { return .None }
+    .Some("$d/confirmations/$confirmation_id.json")
 }
 
 /// The persistent lock sentinels never get unlinked. `Fs.try_lock_path` locks
@@ -270,6 +397,8 @@ priv fn cleanup_orphans_locked() -> bool needs { std.sys.Fs, std.sys.Env } {
     let cleaned = true
     if ipc_socket_path() is .Some(p) { if !remove_path(p) { cleaned = false } }
     if ipc_auth_path() is .Some(p) { if !remove_path(p) { cleaned = false } }
+    // Pending physical approvals cannot survive a daemon generation change.
+    if local_approval_path() is .Some(p) { if !remove_path(p) { cleaned = false } }
     if request_path() is .Some(p) { if !remove_path(p) { cleaned = false } }
     if response_path() is .Some(p) { if !remove_path(p) { cleaned = false } }
     if daemon_json_path() is .Some(p) { if !remove_path(p) { cleaned = false } }
@@ -304,6 +433,92 @@ fn read_ipc_auth() -> Option<str> needs { std.sys.Fs, std.sys.Env } {
     }
     let token = text.trim()
     if token.len() == 0 { .None } else { .Some(token) }
+}
+
+@derive(std.Json)
+priv struct PendingLocalApproval {
+    instance_id: str,
+    confirmation_id: str,
+    token: str,
+}
+
+/// Issues a single-use approval token for a confirmation the trusted local UI
+/// has actually presented. The token is bound to the current IPC instance and
+/// confirmation id. Keeping issuance local is what makes remote Approve/Reject
+/// safe; socket authentication alone is not treated as physical approval.
+pub fn issue_local_approval_token(confirmation_id: str) -> DesktopResponse needs { std.sys.Random, std.sys.Fs, std.sys.Env } {
+    if !valid_result_client(confirmation_id) {
+        return DesktopResponse.Error { detail: "invalid confirmation_id for local approval" }
+    }
+    let .Some(instance_id) = read_ipc_auth() else {
+        return DesktopResponse.Error { detail: "local approval requires a running daemon IPC instance" }
+    }
+    let .Some(token) = new_ipc_token() else {
+        return DesktopResponse.Error { detail: "OS randomness unavailable for local approval token" }
+    }
+    let .Some(path) = local_approval_path() else {
+        return DesktopResponse.Error { detail: "local approval runtime path unavailable" }
+    }
+    if daemon_dir() is .Some(d) {
+        std.sys.Fs.make_dir_all("$d/ipc") catch { std.sys.IoError { .. } => return DesktopResponse.Error { detail: "cannot create the local approval directory" } }
+    }
+    let pending = PendingLocalApproval { instance_id, confirmation_id: confirmation_id.clone(), token: token.clone() }
+    if !write_private_text(path, std.json.encode(pending)) {
+        return DesktopResponse.Error { detail: "cannot persist the local approval token" }
+    }
+    DesktopResponse.ApprovalToken { token }
+}
+
+priv fn read_pending_local_approval(confirmation_id: str, supplied_token: str, instance_id: str) -> bool needs { std.sys.Fs, std.sys.Env } {
+    let .Some(path) = local_approval_path() else { return false }
+    let text = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => return false,
+    }
+    if text.len() > 16_384 { return false }
+    let pending = std.json.decode<PendingLocalApproval>(text) catch { std.json.Bad { .. } => return false }
+    pending.instance_id == instance_id && pending.confirmation_id == confirmation_id && pending.token == supplied_token
+}
+
+/// Relays one decision only after its genuine local token matches. The decision
+/// is persisted for the engine/UI integration and the token is then consumed.
+priv fn handle_local_confirmation(approved: bool, confirmation_id: str, approval_token: Option<str>, instance_id: str) -> DesktopResponse needs { std.sys.Fs, std.sys.Env } {
+    if !valid_result_client(confirmation_id) {
+        return DesktopResponse.Error { detail: "invalid confirmation_id" }
+    }
+    let .Some(supplied_token) = approval_token else {
+        return DesktopResponse.Error { detail: "local_confirmation_required: trusted local approval token required" }
+    }
+    if supplied_token.len() == 0 || supplied_token.len() > 4096 || !read_pending_local_approval(confirmation_id, supplied_token, instance_id) {
+        return DesktopResponse.Error { detail: "local_confirmation_required: token is missing, stale, or not issued by the trusted local source" }
+    }
+    let record = LocalConfirmationRecord { confirmation_id: confirmation_id.clone(), approved, instance_id: instance_id.clone() }
+    let .Some(path) = local_confirmation_path(confirmation_id) else {
+        return DesktopResponse.Error { detail: "local confirmation path unavailable" }
+    }
+    if daemon_dir() is .Some(d) {
+        std.sys.Fs.make_dir_all("$d/confirmations") catch { std.sys.IoError { .. } => return DesktopResponse.Error { detail: "cannot create the local confirmation directory" } }
+    }
+    if !write_private_text(path, std.json.encode(record)) {
+        return DesktopResponse.Error { detail: "local confirmation decision could not be persisted" }
+    }
+    if local_approval_path() is .Some(pending) && !remove_path(pending) {
+        return DesktopResponse.Error { detail: "local confirmation was saved but its token could not be consumed" }
+    }
+    DesktopResponse.Confirmation { confirmation_id: confirmation_id.clone(), approved, trusted_local: true }
+}
+
+/// Reads a persisted local decision for the engine/gate integration. Missing,
+/// malformed, or invalidly scoped rows are not confirmations.
+pub fn read_local_confirmation(confirmation_id: str) -> Option<LocalConfirmationRecord> needs { std.sys.Fs, std.sys.Env } {
+    let .Some(path) = local_confirmation_path(confirmation_id) else { return .None }
+    let text = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => return .None,
+    }
+    if text.len() > 16_384 { return .None }
+    let record = std.json.decode<LocalConfirmationRecord>(text) catch { std.json.Bad { .. } => return .None }
+    let .Some(instance_id) = read_ipc_auth() else { return .None }
+    if record.confirmation_id != confirmation_id || record.instance_id != instance_id { return .None }
+    .Some(record)
 }
 
 /// A settled response and the complete request fingerprint used for idempotency.
@@ -422,6 +637,25 @@ priv fn clear_persistent_results() -> bool needs { std.sys.Fs, std.sys.Env } {
     }
 }
 
+/// Wraps one typed desktop response without expanding the legacy response
+/// enum. `request_id` here names the operation; the envelope carries the
+/// caller's numeric idempotency id separately.
+priv fn desktop_ipc_response(operation: str, response: DesktopResponse) -> IpcResponse {
+    IpcResponse.Result { request_id: operation.clone(), payload: std.json.encode(response) }
+}
+
+/// Decodes an immediate or replayed typed desktop response. For a replayed
+/// `GetResult`, first call `decode_result_payload`, then pass that legacy
+/// response to this decoder again.
+pub fn decode_desktop_result_payload(response: IpcResponse) -> Option<DesktopResponse> {
+    if response is .Result { payload: payload } {
+        let decoded = std.json.decode<DesktopResponse>(payload.clone()) catch { std.json.Bad { .. } => return .None }
+        .Some(decoded)
+    } else {
+        .None
+    }
+}
+
 /// Decodes the payload retained by IpcResponse.Result for typed host callers.
 pub fn decode_result_payload(response: IpcResponse) -> Option<IpcResponse> {
     if response is .Result { payload: payload } {
@@ -498,7 +732,8 @@ fn read_ipc_reply(fd: std.os.Fd, expected_client: str) -> Option<IpcReply> needs
 }
 
 /// Current JSON envelope version. Version 1 remains accepted for older local
-/// daemons; v2 adds the Shutdown operation without changing the wire framing.
+/// daemons; v2 adds Shutdown and typed desktop operations without changing the
+/// authenticated request/response framing or one-request connection contract.
 pub const IPC_PROTOCOL_VERSION: u64 = 2
 pub const IPC_LEGACY_PROTOCOL_VERSION: u64 = 1
 
@@ -840,6 +1075,359 @@ fn service_socket_connections(move connections: Vec<SocketConnection>, token: st
     (open_connections, shutdown)
 }
 
+// --- Desktop request adapters ---
+
+@derive(std.Show)
+priv enum ConfigPatchError {
+    Unsupported { key: str },
+    Type { key: str, expected: str },
+    Invalid { detail: str },
+}
+
+priv fn config_type_error(key: str, expected: str) -> ConfigPatchError {
+    ConfigPatchError.Type { key: key.clone(), expected: expected.clone() }
+}
+
+priv fn config_string(value: ConfigValue, key: str) -> str fails { ConfigPatchError } {
+    if value is .String { text } { text.clone() } else { fail config_type_error(key, "string") }
+}
+
+priv fn config_optional_string(value: ConfigValue, key: str) -> Option<str> fails { ConfigPatchError } {
+    match value {
+        .Null => .None,
+        .String { text } => .Some(text.clone()),
+        _ => fail config_type_error(key, "string or null"),
+    }
+}
+
+priv fn config_u64(value: ConfigValue, key: str) -> u64 fails { ConfigPatchError } {
+    if value is .Integer { number } {
+        if number < 0 { fail ConfigPatchError.Invalid { detail: "$key must be non-negative" } }
+        number.to_u64()
+    } else {
+        fail config_type_error(key, "non-negative integer")
+    }
+}
+
+priv fn config_optional_u64(value: ConfigValue, key: str) -> Option<u64> fails { ConfigPatchError } {
+    match value {
+        .Null => .None,
+        .Integer { number } => {
+            if number < 0 { fail ConfigPatchError.Invalid { detail: "$key must be non-negative" } }
+            .Some(number.to_u64())
+        },
+        _ => fail config_type_error(key, "non-negative integer or null"),
+    }
+}
+
+priv fn config_f64(value: ConfigValue, key: str) -> f64 fails { ConfigPatchError } {
+    match value {
+        .Float { number } => number,
+        .Integer { number } => number.to_f64(),
+        _ => fail config_type_error(key, "number"),
+    }
+}
+
+priv fn config_optional_f64(value: ConfigValue, key: str) -> Option<f64> fails { ConfigPatchError } {
+    match value {
+        .Null => .None,
+        .Float { number } => .Some(number),
+        .Integer { number } => .Some(number.to_f64()),
+        _ => fail config_type_error(key, "number or null"),
+    }
+}
+
+priv fn config_bool(value: ConfigValue, key: str) -> bool fails { ConfigPatchError } {
+    if value is .Boolean { value: boolean } { boolean } else { fail config_type_error(key, "boolean") }
+}
+
+priv fn config_optional_bool(value: ConfigValue, key: str) -> Option<bool> fails { ConfigPatchError } {
+    match value {
+        .Null => .None,
+        .Boolean { value: boolean } => .Some(boolean),
+        _ => fail config_type_error(key, "boolean or null"),
+    }
+}
+
+/// Applies one whitelisted scalar patch in memory. Persistence and semantic
+/// validation happen only after the complete patch has been applied.
+priv fn apply_config_patch(mut cfg: blooddrive.config.AppConfig, key: str, value: ConfigValue) -> blooddrive.config.AppConfig fails { ConfigPatchError } {
+    match key {
+        "control.task_kind" => { cfg.control.task_kind = config_string(value, key)?; },
+        "control.model_timeout_secs" => { cfg.control.model_timeout_secs = config_optional_u64(value, key)?; },
+        "control.max_task_responses" => { cfg.control.max_task_responses = config_optional_u64(value, key)?; },
+        "control.max_task_secs" => { cfg.control.max_task_secs = config_optional_u64(value, key)?; },
+        "control.monitor_id" => { cfg.control.monitor_id = config_optional_string(value, key)?; },
+        "control.default_capture_source" => { cfg.control.default_capture_source = config_string(value, key)?; },
+        "control.visible_reply_bytes" => { cfg.control.visible_reply_bytes = config_optional_u64(value, key)?; },
+        "control.wake_enabled" => { cfg.control.wake_enabled = config_bool(value, key)?; },
+        "control.early_asr_ms" => { cfg.control.early_asr_ms = config_u64(value, key)?; },
+        "control.min_silence_ms" => { cfg.control.min_silence_ms = config_u64(value, key)?; },
+        "control.min_speech_ms" => { cfg.control.min_speech_ms = config_u64(value, key)?; },
+        "control.execution_speed" => { cfg.control.execution_speed = config_optional_f64(value, key)?; },
+        "control.max_actions_per_turn" => { cfg.control.max_actions_per_turn = config_optional_u64(value, key)?; },
+        "control.confirm_destructive" => { cfg.control.confirm_destructive = config_optional_bool(value, key)?; },
+        "control.observation_ttl_ns" => { cfg.control.observation_ttl_ns = config_optional_u64(value, key)?; },
+        "control.claim_ttl_ns" => { cfg.control.claim_ttl_ns = config_optional_u64(value, key)?; },
+        "control.focus_mismatch" => { cfg.control.focus_mismatch = config_optional_string(value, key)?; },
+        "control.stt_engine" => { cfg.control.stt_engine = config_string(value, key)?; },
+        "control.stt_model" => { cfg.control.stt_model = config_optional_string(value, key)?; },
+        "control.stt_language" => { cfg.control.stt_language = config_optional_string(value, key)?; },
+        "control.tts_engine" => { cfg.control.tts_engine = config_string(value, key)?; },
+        "control.tts_voice" => { cfg.control.tts_voice = config_optional_string(value, key)?; },
+        "control.tts_speed" => { cfg.control.tts_speed = config_optional_f64(value, key)?; },
+        "control.tts_volume" => { cfg.control.tts_volume = config_optional_f64(value, key)?; },
+        "control.push_to_talk" => { cfg.control.push_to_talk = config_bool(value, key)?; },
+        "control.echo_suppression" => { cfg.control.echo_suppression = config_bool(value, key)?; },
+        "routing.prompt_target" => { cfg.routing.prompt_target = config_string(value, key)?; },
+        "routing.brain.provider" => { cfg.routing.brain.provider = config_string(value, key)?; },
+        "routing.brain.model" => { cfg.routing.brain.model = config_optional_string(value, key)?; },
+        "ui.locale" => { cfg.ui.locale = config_optional_string(value, key)?; },
+        "ui.hud_anchor" => { cfg.ui.hud_anchor = config_optional_string(value, key)?; },
+        "ui.hud_style" => { cfg.ui.hud_style = config_optional_string(value, key)?; },
+        "ui.skin" => { cfg.ui.skin = config_optional_string(value, key)?; },
+        "ui.hud_scale" => { cfg.ui.hud_scale = config_optional_f64(value, key)?; },
+        "ui.share_annotations" => { cfg.ui.share_annotations = config_optional_bool(value, key)?; },
+        "ui.hud_monitor" => { cfg.ui.hud_monitor = config_optional_string(value, key)?; },
+        "ui.hud_top_offset" => { cfg.ui.hud_top_offset = config_optional_u64(value, key)?; },
+        "ui.hud_opacity" => { cfg.ui.hud_opacity = config_optional_f64(value, key)?; },
+        "ui.hud_auto_hide" => { cfg.ui.hud_auto_hide = config_optional_bool(value, key)?; },
+        "ui.hud_always_on_top" => { cfg.ui.hud_always_on_top = config_optional_bool(value, key)?; },
+        "ui.onboarding_completed" => { cfg.ui.onboarding_completed = config_optional_bool(value, key)?; },
+        "boundaries.protect_password_managers" => { cfg.protect_password_managers = config_bool(value, key)?; },
+        "privacy.allow_desktop" => { cfg.allow_desktop = config_bool(value, key)?; },
+        "privacy.allow_primary_taskbar" => { cfg.allow_primary_taskbar = config_bool(value, key)?; },
+        _ => fail ConfigPatchError.Unsupported { key: key.clone() },
+    }
+    cfg.clone()
+}
+
+priv fn save_persistent_config(cfg: blooddrive.config.AppConfig, keys: Vec<str>) -> DesktopResponse needs { std.sys.Fs, std.sys.Env } {
+    let .Some(path) = blooddrive.config.default_config_path() else {
+        return DesktopResponse.Error { detail: "persistent configuration path unavailable (HOME/XDG_CONFIG_HOME unset)" }
+    }
+    blooddrive.config.save_config(path, cfg) catch {
+        e => return DesktopResponse.Error { detail: "configuration update refused: ${std.text.show(e)}" },
+    }
+    DesktopResponse.ConfigurationUpdated { keys: keys.clone() }
+}
+
+priv fn config_get_response() -> DesktopResponse needs { std.sys.Fs, std.sys.Env } {
+    let cfg = blooddrive.config.load_config(.None) catch {
+        e => return DesktopResponse.Error { detail: "configuration read failed: ${std.text.show(e)}" },
+    }
+    DesktopResponse.Configuration { text: blooddrive.config.encode_config(cfg) }
+}
+
+priv fn config_update_response(key: str, value: ConfigValue) -> DesktopResponse needs { std.sys.Fs, std.sys.Env } {
+    let cfg = blooddrive.config.load_config(.None) catch {
+        e => return DesktopResponse.Error { detail: "configuration read failed: ${std.text.show(e)}" },
+    }
+    let patched = apply_config_patch(mut cfg, key, value) catch {
+        ConfigPatchError.Unsupported { .. } => return DesktopResponse.Unsupported { operation: "config.update", detail: "unsupported configuration key '$key'" },
+        e => return DesktopResponse.Error { detail: "configuration update refused: ${std.text.show(e)}" },
+    }
+    save_persistent_config(patched, [key.clone()])
+}
+
+priv fn execution_mode_name(mode: ExecutionMode) -> str {
+    match mode {
+        .Run => "run",
+        .Plan => "plan",
+        .Guide => "guide",
+    }
+}
+
+priv fn set_execution_mode_response(mode: ExecutionMode) -> DesktopResponse needs { std.sys.Fs, std.sys.Env } {
+    config_update_response("control.task_kind", ConfigValue.String { text: execution_mode_name(mode) })
+}
+
+priv fn provider_known(cfg: blooddrive.config.AppConfig, name: str) -> bool {
+    if name == "disabled" || name == "passthrough" || name == "local" || name == "direct" || name == "os" { return true }
+    for (candidate, _provider) in cfg.providers.clone() {
+        if candidate == name { return true }
+    }
+    false
+}
+
+priv fn set_model_response(provider: str, model: Option<str>) -> DesktopResponse needs { std.sys.Fs, std.sys.Env } {
+    if provider.trim().len() == 0 || provider.contains(",") {
+        return DesktopResponse.Error { detail: "SetModel requires one non-empty provider; failover chains remain in persistent config" }
+    }
+    let cfg = blooddrive.config.load_config(.None) catch {
+        e => return DesktopResponse.Error { detail: "configuration read failed: ${std.text.show(e)}" },
+    }
+    if !provider_known(cfg, provider) {
+        return DesktopResponse.Error { detail: "unknown brain provider '$provider'" }
+    }
+    let updated = blooddrive.config.AppConfig {
+        routing: blooddrive.config.RoleRoutes {
+            brain: blooddrive.config.RoleRoute { provider: provider.clone(), model: model.clone() },
+            ..cfg.routing.clone()
+        },
+        ..cfg
+    }
+    save_persistent_config(updated, ["routing.brain.provider", "routing.brain.model"])
+}
+
+priv fn set_voice_response(engine: str, voice: Option<str>, stt_engine: Option<str>, stt_model: Option<str>, stt_language: Option<str>) -> DesktopResponse needs { std.sys.Fs, std.sys.Env } {
+    let cfg = blooddrive.config.load_config(.None) catch {
+        e => return DesktopResponse.Error { detail: "configuration read failed: ${std.text.show(e)}" },
+    }
+    let control = cfg.control.clone()
+    control.tts_engine = engine.clone()
+    control.tts_voice = voice.clone()
+    let keys: Vec<str> = ["control.tts_engine", "control.tts_voice"]
+    if stt_engine is .Some(value) {
+        control.stt_engine = value.clone()
+        keys.push("control.stt_engine")
+    }
+    if stt_model is .Some(value) {
+        control.stt_model = .Some(value.clone())
+        keys.push("control.stt_model")
+    }
+    if stt_language is .Some(value) {
+        control.stt_language = .Some(value.clone())
+        keys.push("control.stt_language")
+    }
+    save_persistent_config(blooddrive.config.AppConfig { control, ..cfg }, keys)
+}
+
+priv fn provider_entries(cfg: blooddrive.config.AppConfig) -> Vec<ProviderEntry> {
+    let entries = Vec.new<ProviderEntry>()
+    for (name, provider) in cfg.providers.clone() {
+        entries.push(ProviderEntry { name: name.clone(), provider: provider.clone() })
+    }
+    entries
+}
+
+priv fn providers_response() -> DesktopResponse needs { std.sys.Fs, std.sys.Env } {
+    let cfg = blooddrive.config.load_config(.None) catch {
+        e => return DesktopResponse.Error { detail: "provider configuration read failed: ${std.text.show(e)}" },
+    }
+    DesktopResponse.Providers { providers: provider_entries(cfg) }
+}
+
+priv fn provider_add_response(name: str, provider: blooddrive.config.ProviderConfig) -> DesktopResponse needs { std.sys.Fs, std.sys.Env } {
+    let cfg = blooddrive.config.load_config(.None) catch {
+        e => return DesktopResponse.Error { detail: "provider configuration read failed: ${std.text.show(e)}" },
+    }
+    for (existing, _provider) in cfg.providers.clone() {
+        if existing == name { return DesktopResponse.Error { detail: "provider '$name' already exists" } }
+    }
+    let updated = cfg.providers.clone()
+    updated.push((name.clone(), provider.clone()))
+    let path = blooddrive.config.default_config_path()
+    let .Some(path) = path else { return DesktopResponse.Error { detail: "persistent configuration path unavailable" } }
+    blooddrive.config.save_config(path, blooddrive.config.AppConfig { providers: updated, ..cfg }) catch {
+        e => return DesktopResponse.Error { detail: "provider add refused: ${std.text.show(e)}" },
+    }
+    providers_response()
+}
+
+priv fn provider_update_response(name: str, provider: blooddrive.config.ProviderConfig) -> DesktopResponse needs { std.sys.Fs, std.sys.Env } {
+    let cfg = blooddrive.config.load_config(.None) catch {
+        e => return DesktopResponse.Error { detail: "provider configuration read failed: ${std.text.show(e)}" },
+    }
+    let updated = Vec.new<(str, blooddrive.config.ProviderConfig)>()
+    let found = false
+    for (candidate, existing) in cfg.providers.clone() {
+        if candidate == name {
+            updated.push((name.clone(), provider.clone()))
+            found = true
+        } else {
+            updated.push((candidate.clone(), existing.clone()))
+        }
+    }
+    if !found { return DesktopResponse.Error { detail: "unknown provider '$name'" } }
+    let .Some(path) = blooddrive.config.default_config_path() else { return DesktopResponse.Error { detail: "persistent configuration path unavailable" } }
+    blooddrive.config.save_config(path, blooddrive.config.AppConfig { providers: updated, ..cfg }) catch {
+        e => return DesktopResponse.Error { detail: "provider update refused: ${std.text.show(e)}" },
+    }
+    providers_response()
+}
+
+priv fn provider_remove_response(name: str) -> DesktopResponse needs { std.sys.Fs, std.sys.Env } {
+    let cfg = blooddrive.config.load_config(.None) catch {
+        e => return DesktopResponse.Error { detail: "provider configuration read failed: ${std.text.show(e)}" },
+    }
+    let original = cfg.providers.len()
+    let kept = cfg.providers.clone().filter { (entry) -> bool => entry.0 != name }
+    if kept.len() == original { return DesktopResponse.Error { detail: "unknown provider '$name'" } }
+    let .Some(path) = blooddrive.config.default_config_path() else { return DesktopResponse.Error { detail: "persistent configuration path unavailable" } }
+    blooddrive.config.save_config(path, blooddrive.config.AppConfig { providers: kept, ..cfg }) catch {
+        e => return DesktopResponse.Error { detail: "provider removal refused: ${std.text.show(e)}" },
+    }
+    providers_response()
+}
+
+priv fn provider_route_response(role: str, provider: str, model: Option<str>) -> DesktopResponse needs { std.sys.Fs, std.sys.Env } {
+    if provider.trim().len() == 0 || provider.contains(",") {
+        return DesktopResponse.Error { detail: "ProviderRoute requires one non-empty provider" }
+    }
+    let valid_role = role == "speech" || role == "brain" || role == "decide" || role == "motor" || role == "verify"
+    if !valid_role { return DesktopResponse.Error { detail: "unknown provider role '$role'" } }
+    let cfg = blooddrive.config.load_config(.None) catch {
+        e => return DesktopResponse.Error { detail: "provider configuration read failed: ${std.text.show(e)}" },
+    }
+    if !provider_known(cfg, provider) {
+        return DesktopResponse.Error { detail: "unknown provider '$provider'" }
+    }
+    let route = blooddrive.config.RoleRoute { provider: provider.clone(), model: model.clone() }
+    let routing = cfg.routing.clone()
+    if role == "speech" { routing.speech = route.clone() }
+    else if role == "brain" { routing.brain = route.clone() }
+    else if role == "decide" { routing.decide = route.clone() }
+    else if role == "motor" { routing.motor = route.clone() }
+    else { routing.verify = route }
+    save_persistent_config(blooddrive.config.AppConfig { routing, ..cfg }, ["routing.$role.provider", "routing.$role.model"])
+}
+
+priv fn task_result_response(task_id: str) -> DesktopResponse needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    if task_id.trim().len() == 0 { return DesktopResponse.Error { detail: "task_id must not be empty" } }
+    let .Some(ledger) = blooddrive.telemetry.ledger() else {
+        return DesktopResponse.Error { detail: "task result history unavailable (runtime directory unset)" }
+    }
+    // History is metadata-only. Search a bounded ten-year window and report the
+    // newest matching row rather than inventing a prompt/reply payload.
+    let records = blooddrive.telemetry.history_records(ledger, 3650) catch {
+        e => return DesktopResponse.Error { detail: "task result history unreadable: ${std.text.show(e)}" },
+    }
+    let found: Option<blooddrive.telemetry.HistoryRecord> = .None
+    for record in records {
+        if record.task == task_id { found = .Some(record.clone()) }
+    }
+    if found is .Some(record) {
+        DesktopResponse.TaskResult { task_id: task_id.clone(), status: record.status.clone(), turns: record.turns, recorded_at: record.ts.clone(), payload: .None }
+    } else {
+        DesktopResponse.Error { detail: "task_result_unavailable for '$task_id'" }
+    }
+}
+
+priv fn activity_response(session_id: str, after: u64) -> DesktopResponse needs { std.sys.Fs, std.sys.Env } {
+    if session_id.trim().len() == 0 { return DesktopResponse.Error { detail: "session_id must not be empty" } }
+    let .Some(journal) = blooddrive.session.event_journal(session_id) else {
+        return DesktopResponse.Error { detail: "activity journal unavailable (runtime directory unset)" }
+    }
+    let journal_events = blooddrive.session.read_session_events_after(journal, after) catch {
+        e => return DesktopResponse.Error { detail: "activity journal unreadable: ${std.text.show(e)}" },
+    }
+    let events = Vec.new<IpcEvent>()
+    let cursor = after
+    for event in journal_events {
+        cursor = event.stamp.sequence
+        if event.session_id == session_id { events.push(IpcEvent.Activity { event: event.clone() }) }
+    }
+    DesktopResponse.Activity { session_id: session_id.clone(), events, next_cursor: cursor }
+}
+
+priv fn diagnostics_response() -> DesktopResponse needs { std.sys.Fs, std.sys.Env, blooddrive.desktop.Backend } {
+    let check = blooddrive.doctor.self_check()
+    let recording = blooddrive.session.recording_status()
+    let daemon = match read_daemon_process() { .Some(process) => process.state, .None => "unknown" }
+    DesktopResponse.Diagnostics { self_check: check, recording, daemon }
+}
+
 // --- Request handling ---
 
 /// Handles one IPC request: the session lifecycle writes control commands,
@@ -875,6 +1463,32 @@ fn handle_request_scoped(req: IpcRequest, instance_id: str) -> IpcResponse needs
                 IpcResponse.Error { detail: "cannot write the control file" }
             }
         }
+        .Cancel => {
+            if write_control(blooddrive.policy.ControlCommand.Stop) {
+                let (_, turns, summary) = read_session_state()
+                let _ = write_session_state("stopped", turns, summary)
+                IpcResponse.Ok { detail: "cancel requested; active session stopped at the next control boundary" }
+            } else {
+                IpcResponse.Error { detail: "cannot write the cancel control command" }
+            }
+        }
+        .EmergencyStop => {
+            let controlled = write_control(blooddrive.policy.ControlCommand.Stop)
+            let released = try { blooddrive.desktop.Backend.release_all_inputs()?; true } catch {
+                e => { let _ = dbg(e); false },
+            }
+            let (_, turns, summary) = read_session_state()
+            let _ = write_session_state("stopped", turns, summary)
+            if controlled && released {
+                IpcResponse.Ok { detail: "emergency stop requested; all held desktop inputs released" }
+            } else if !controlled && !released {
+                IpcResponse.Error { detail: "emergency stop failed to write the control latch and release held inputs" }
+            } else if !controlled {
+                IpcResponse.Error { detail: "emergency stop could not write the control latch; held inputs were released" }
+            } else {
+                IpcResponse.Error { detail: "emergency stop wrote the control latch but could not release every held input" }
+            }
+        }
         .Stop | .Shutdown => {
             if write_control(blooddrive.policy.ControlCommand.Stop) {
                 let (turns, summary) = match read_session_state() {
@@ -895,6 +1509,19 @@ fn handle_request_scoped(req: IpcRequest, instance_id: str) -> IpcResponse needs
                 IpcResponse.Error { detail: "cannot reset the session" }
             }
         }
+        .StartTask { .. } => desktop_ipc_response("task.start", DesktopResponse.Unsupported { operation: "task.start", detail: "the resident daemon does not own a task executor; start the task in the desktop/session runtime first" }),
+        .SubmitPrompt { .. } => desktop_ipc_response("task.submit_prompt", DesktopResponse.Unsupported { operation: "task.submit_prompt", detail: "the resident daemon has no task prompt queue" }),
+        .ListeningStart => desktop_ipc_response("listening.start", DesktopResponse.Unsupported { operation: "listening.start", detail: "the resident daemon does not own a voice watch loop" }),
+        .ListeningStop => desktop_ipc_response("listening.stop", DesktopResponse.Unsupported { operation: "listening.stop", detail: "the resident daemon does not own a voice watch loop" }),
+        .SetExecutionMode { mode } => desktop_ipc_response("settings.execution_mode", set_execution_mode_response(mode)),
+        .SetModel { provider, model } => desktop_ipc_response("settings.model", set_model_response(provider, model)),
+        .SetVoice { engine, voice, stt_engine, stt_model, stt_language } => desktop_ipc_response("settings.voice", set_voice_response(engine, voice, stt_engine, stt_model, stt_language)),
+        .Approve { confirmation_id, approval_token } => desktop_ipc_response("confirmation.approve", handle_local_confirmation(true, confirmation_id, approval_token, instance_id)),
+        .Reject { confirmation_id, approval_token } => desktop_ipc_response("confirmation.reject", handle_local_confirmation(false, confirmation_id, approval_token, instance_id)),
+        .ConfigUpdate { key, value } => desktop_ipc_response("config.update", config_update_response(key, value)),
+        .ConfigGet => desktop_ipc_response("config.get", config_get_response()),
+        .ActivitySubscribe { session_id, after } => desktop_ipc_response("activity.subscribe", activity_response(session_id, after)),
+        .TaskResult { task_id } => desktop_ipc_response("task.result", task_result_response(task_id)),
         .GetResult { client_id, request_id } => {
             if !valid_result_client(client_id) {
                 return IpcResponse.Error { detail: "invalid client_id in result lookup" }
@@ -964,6 +1591,31 @@ fn handle_request_scoped(req: IpcRequest, instance_id: str) -> IpcResponse needs
             let recording = status.state == blooddrive.session.RecordingState.Recording
             IpcResponse.Record { recording: recording, detail: "recording ${std.text.show(status.state)}; frames=${status.frames}" }
         }
+        .RecordingStart { output_dir, monitor_id } => {
+            let status = blooddrive.session.recording_start(output_dir, monitor_id) catch {
+                e => { let _ = dbg(e); return desktop_ipc_response("recording.start", DesktopResponse.Error { detail: "recording start failed" }) }
+            }
+            desktop_ipc_response("recording.start", DesktopResponse.RecordingStatus { status })
+        }
+        .RecordingStop => {
+            let status = provide { blooddrive.session.FfmpegEncoder } {
+                blooddrive.session.recording_stop() catch { e => { let _ = dbg(e.clone()); return desktop_ipc_response("recording.stop", DesktopResponse.Error { detail: "recording stop failed: ${std.text.show(e)}" }) } }
+            }
+            desktop_ipc_response("recording.stop", DesktopResponse.RecordingStatus { status })
+        }
+        .RecordingStatus => desktop_ipc_response("recording.status", DesktopResponse.RecordingStatus { status: blooddrive.session.recording_status() }),
+        .RecordingHistory { max_rows } => {
+            let records = blooddrive.session.recording_history(max_rows) catch {
+                e => return desktop_ipc_response("recording.history", DesktopResponse.Error { detail: "recording history unavailable: ${std.text.show(e)}" }),
+            }
+            desktop_ipc_response("recording.history", DesktopResponse.RecordingHistory { records })
+        }
+        .Diagnostics => desktop_ipc_response("diagnostics", diagnostics_response()),
+        .ProviderList => desktop_ipc_response("provider.list", providers_response()),
+        .ProviderAdd { name, provider } => desktop_ipc_response("provider.add", provider_add_response(name, provider)),
+        .ProviderUpdate { name, provider } => desktop_ipc_response("provider.update", provider_update_response(name, provider)),
+        .ProviderRemove { name } => desktop_ipc_response("provider.remove", provider_remove_response(name)),
+        .ProviderRoute { role, provider, model } => desktop_ipc_response("provider.route", provider_route_response(role, provider, model)),
     }
 }
 
@@ -1253,6 +1905,7 @@ priv fn daemon_run_signalled() needs { std.sys.Fs, std.sys.Env, std.sys.Clock, s
     let _ = remove_path(auth)
     if request_path() is .Some(p) { let _ = remove_path(p) }
     if response_path() is .Some(p) { let _ = remove_path(p) }
+    if local_approval_path() is .Some(p) { let _ = remove_path(p) }
     clear_marker_if_current(pid, started_ns)
     runtime.release()
     daemon_log("daemon stopped")

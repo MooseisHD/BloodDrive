@@ -1,0 +1,272 @@
+/// Focused schema and dispatch tests for the additive daemon IPC v2 surface.
+namespace blooddrive.daemon
+
+fn desktop_payload(response: IpcResponse) -> DesktopResponse {
+    let decoded = decode_desktop_result_payload(response)
+    if decoded is .Some(payload) {
+        payload
+    } else {
+        assert false
+        DesktopResponse.Error { detail: "missing typed desktop payload" }
+    }
+}
+
+fn test_provider(model: str) -> blooddrive.config.ProviderConfig {
+    blooddrive.config.ProviderConfig {
+        kind: "ollama",
+        endpoint: .Some("http://127.0.0.1:11434"),
+        model: .Some(model.clone()),
+        api_key_env: .None,
+        credential_name: .None,
+        thinking: .None,
+        timeout_secs: .None,
+        vision_max_edge: .None,
+    }
+}
+
+test "desktop IPC v2 requests and typed payloads round-trip" {
+    let requests: Vec<IpcRequest> = [
+        IpcRequest.StartTask { task_id: "task-1", prompt: "open editor", mode: .Run },
+        IpcRequest.SubmitPrompt { task_id: "task-1", prompt: "next" },
+        IpcRequest.Cancel,
+        IpcRequest.EmergencyStop,
+        IpcRequest.SetExecutionMode { mode: .Plan },
+        IpcRequest.SetModel { provider: "work", model: .Some("llama3.2") },
+        IpcRequest.SetVoice { engine: "piper", voice: .Some("alice"), stt_engine: .Some("local"), stt_model: .Some("whisper"), stt_language: .Some("en") },
+        IpcRequest.ListeningStart,
+        IpcRequest.ListeningStop,
+        IpcRequest.Approve { confirmation_id: "confirm-1", approval_token: .Some("local-token") },
+        IpcRequest.Reject { confirmation_id: "confirm-1", approval_token: .None },
+        IpcRequest.ConfigUpdate { key: "control.task_kind", value: ConfigValue.String { text: "guide" } },
+        IpcRequest.ConfigGet,
+        IpcRequest.ActivitySubscribe { session_id: "session-1", after: 4 },
+        IpcRequest.TaskResult { task_id: "task-1" },
+        IpcRequest.RecordingStart { output_dir: .Some("/recordings"), monitor_id: .None },
+        IpcRequest.RecordingStop,
+        IpcRequest.RecordingStatus,
+        IpcRequest.RecordingHistory { max_rows: 20 },
+        IpcRequest.Diagnostics,
+        IpcRequest.ProviderList,
+        IpcRequest.ProviderAdd { name: "work", provider: test_provider("llama3.2") },
+        IpcRequest.ProviderUpdate { name: "work", provider: test_provider("llama3.3") },
+        IpcRequest.ProviderRemove { name: "work" },
+        IpcRequest.ProviderRoute { role: "brain", provider: "work", model: .None },
+    ]
+    for request in requests {
+        let encoded = std.json.encode(request.clone())
+        let decoded = std.json.decode<IpcRequest>(encoded)?
+        assert decoded == request
+    }
+
+    let event = IpcEvent.Task { task_id: "task-1", status: "completed", summary: "done" }
+    let payload = DesktopResponse.Activity { session_id: "session-1", events: [event], next_cursor: 9 }
+    let outer = IpcResponse.Result { request_id: "activity.subscribe", payload: std.json.encode(payload.clone()) }
+    let decoded_outer = std.json.decode<IpcResponse>(std.json.encode(outer.clone()))?
+    let decoded_payload = decode_desktop_result_payload(decoded_outer)
+    assert decoded_payload == .Some(payload.clone())
+
+    // GetResult wraps the original IpcResponse JSON once more. Desktop clients
+    // must be able to unwrap both layers without losing the typed payload.
+    let replay_lookup = IpcResponse.Result { request_id: "7", payload: std.json.encode(outer) }
+    let replayed = decode_result_payload(replay_lookup)
+    if replayed is .Some(nested) {
+        assert decode_desktop_result_payload(nested) == .Some(payload)
+    } else {
+        assert false
+    }
+
+    let unsupported = DesktopResponse.Unsupported { operation: "task.start", detail: "no executor" }
+    let encoded = std.json.encode(unsupported.clone())
+    assert std.json.decode<DesktopResponse>(encoded)? == unsupported
+}
+
+test "task and listening operations fail closed without fake success" {
+    let env: std.sys.EnvMap = std.sys.EnvMap.from([("HOME", "/home/daemon-unsupported")])?
+    provide { std.sys.Env.Fixed(move env), std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Process.Test, blooddrive.desktop.Fake } {
+        let started = desktop_payload(handle_request(IpcRequest.StartTask { task_id: "t", prompt: "p", mode: .Run }))
+        assert started is .Unsupported { operation: "task.start", .. }
+        let submitted = desktop_payload(handle_request(IpcRequest.SubmitPrompt { task_id: "t", prompt: "p" }))
+        assert submitted is .Unsupported { operation: "task.submit_prompt", .. }
+        assert desktop_payload(handle_request(IpcRequest.ListeningStart)) is .Unsupported { operation: "listening.start", .. }
+        assert desktop_payload(handle_request(IpcRequest.ListeningStop)) is .Unsupported { operation: "listening.stop", .. }
+    }
+}
+
+test "cancel and emergency stop use the existing control latch" {
+    let env: std.sys.EnvMap = std.sys.EnvMap.from([("HOME", "/home/daemon-control")])?
+    provide { std.sys.Env.Fixed(move env), std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Process.Test, blooddrive.desktop.Fake } {
+        assert handle_request(IpcRequest.Cancel) is .Ok
+        assert std.sys.Fs.read_text("/home/daemon-control/.local/share/blooddrive/run/control")? == "stop"
+        assert handle_request(IpcRequest.EmergencyStop) is .Ok
+        assert std.sys.Fs.read_text("/home/daemon-control/.local/share/blooddrive/run/control")? == "stop"
+        let state = std.json.decode<blooddrive.RunState>(std.sys.Fs.read_text("/home/daemon-control/.local/share/blooddrive/run/session.json")?)?
+        assert state.status == "stopped"
+    }
+}
+
+test "persistent configuration updates are typed and validated" {
+    let env: std.sys.EnvMap = std.sys.EnvMap.from([("HOME", "/home/daemon-config")])?
+    provide { std.sys.Env.Fixed(move env), std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Process.Test, blooddrive.desktop.Fake } {
+        let updated = desktop_payload(handle_request(IpcRequest.ConfigUpdate { key: "control.task_kind", value: ConfigValue.String { text: "plan" } }))
+        assert updated is .ConfigurationUpdated { .. }
+        let mode = desktop_payload(handle_request(IpcRequest.SetExecutionMode { mode: .Guide }))
+        assert mode is .ConfigurationUpdated { .. }
+        let model = desktop_payload(handle_request(IpcRequest.SetModel { provider: "local", model: .None }))
+        assert model is .ConfigurationUpdated { .. }
+        let voice = desktop_payload(handle_request(IpcRequest.SetVoice { engine: "piper", voice: .Some("alice"), stt_engine: .Some("echo"), stt_model: .Some("whisper"), stt_language: .Some("en") }))
+        assert voice is .ConfigurationUpdated { .. }
+
+        let got = desktop_payload(handle_request(IpcRequest.ConfigGet))
+        if got is .Configuration { text } {
+            assert text.contains("task_kind = \"guide\"")
+            assert text.contains("brain = \"local\"")
+            assert text.contains("tts_voice = \"alice\"")
+            assert text.contains("stt_engine = \"echo\"")
+        } else {
+            assert false
+        }
+
+        let wrong_type = desktop_payload(handle_request(IpcRequest.ConfigUpdate { key: "control.early_asr_ms", value: ConfigValue.String { text: "not-a-number" } }))
+        assert wrong_type is .Error { .. }
+        let unsupported = desktop_payload(handle_request(IpcRequest.ConfigUpdate { key: "control.wake_words", value: ConfigValue.String { text: "not-supported" } }))
+        assert unsupported is .Unsupported { operation: "config.update", .. }
+        let after = desktop_payload(handle_request(IpcRequest.ConfigGet))
+        if after is .Configuration { text } {
+            assert text.contains("early_asr_ms = 250")
+            assert text.contains("task_kind = \"guide\"")
+        } else {
+            assert false
+        }
+    }
+}
+
+test "provider management persists routes and never returns secret values" {
+    let env: std.sys.EnvMap = std.sys.EnvMap.from([("HOME", "/home/daemon-providers")])?
+    provide { std.sys.Env.Fixed(move env), std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Process.Test, blooddrive.desktop.Fake } {
+        let added = desktop_payload(handle_request(IpcRequest.ProviderAdd { name: "work", provider: test_provider("llama3.2") }))
+        if added is .Providers { providers } {
+            assert providers.len() == 1
+            assert providers[0].name == "work"
+            let encoded = std.json.encode(added)
+            assert !encoded.contains("api_key =")
+        } else {
+            assert false
+        }
+        let routed = desktop_payload(handle_request(IpcRequest.ProviderRoute { role: "brain", provider: "work", model: .Some("llama3.2") }))
+        assert routed is .ConfigurationUpdated { .. }
+        let updated = desktop_payload(handle_request(IpcRequest.ProviderUpdate { name: "work", provider: test_provider("llama3.3") }))
+        if updated is .Providers { providers } {
+            assert providers.len() == 1
+            assert providers[0].provider.model == .Some("llama3.3")
+        } else {
+            assert false
+        }
+        let listed = desktop_payload(handle_request(IpcRequest.ProviderList))
+        assert listed is .Providers { .. }
+        let removed = desktop_payload(handle_request(IpcRequest.ProviderRemove { name: "work" }))
+        if removed is .Providers { providers } { assert providers.len() == 0 } else { assert false }
+        assert desktop_payload(handle_request(IpcRequest.ProviderRemove { name: "work" })) is .Error { .. }
+    }
+}
+
+test "activity subscription advances by cursor and task results use history" {
+    let env: std.sys.EnvMap = std.sys.EnvMap.from([("HOME", "/home/daemon-activity")])?
+    provide { std.sys.Env.Fixed(move env), std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Process.Test, blooddrive.desktop.Fake } {
+        let runtime = "/home/daemon-activity/.local/share/blooddrive"
+        let journal = blooddrive.session.EventJournal.at(runtime, "session-a", "session-instance")
+        blooddrive.session.append_session_event(journal, blooddrive.session.SessionEventFact.TurnClosed { turn: 1, outcome: .Completed })?
+
+        let first = desktop_payload(handle_request(IpcRequest.ActivitySubscribe { session_id: "session-a", after: 0 }))
+        let cursor = 0u64
+        if first is .Activity { events, next_cursor } {
+            assert events.len() == 1
+            assert next_cursor == 1
+            cursor = next_cursor
+        } else {
+            assert false
+        }
+        let second = desktop_payload(handle_request(IpcRequest.ActivitySubscribe { session_id: "session-a", after: cursor }))
+        if second is .Activity { events, .. } { assert events.len() == 0 } else { assert false }
+
+        let .Some(ledger) = blooddrive.telemetry.ledger() else { assert false; return }
+        blooddrive.telemetry.record_history(ledger, blooddrive.telemetry.HistoryRecord {
+            ts: blooddrive.telemetry.now_rfc3339(),
+            task: "task-42",
+            status: "completed",
+            turns: 3,
+        })?
+        let result = desktop_payload(handle_request(IpcRequest.TaskResult { task_id: "task-42" }))
+        if result is .TaskResult { task_id, status, turns, payload, .. } {
+            assert task_id == "task-42"
+            assert status == "completed"
+            assert turns == 3
+            assert payload is .None
+        } else {
+            assert false
+        }
+        assert desktop_payload(handle_request(IpcRequest.TaskResult { task_id: "missing" })) is .Error { .. }
+    }
+}
+
+test "recording and diagnostics expose real status without fabricating a recording" {
+    let env: std.sys.EnvMap = std.sys.EnvMap.from([("HOME", "/home/daemon-recording")])?
+    provide { std.sys.Env.Fixed(move env), std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Process.Test, blooddrive.desktop.Fake } {
+        let started = desktop_payload(handle_request(IpcRequest.RecordingStart { output_dir: .Some("/recordings"), monitor_id: .None }))
+        if started is .RecordingStatus { status } {
+            assert status.state == blooddrive.session.RecordingState.Recording
+        } else {
+            assert false
+        }
+        let status = desktop_payload(handle_request(IpcRequest.RecordingStatus))
+        assert status is .RecordingStatus { .. }
+        // No frames were captured, so stop must fail rather than invent an MP4.
+        assert desktop_payload(handle_request(IpcRequest.RecordingStop)) is .Error { .. }
+        let history = desktop_payload(handle_request(IpcRequest.RecordingHistory { max_rows: 10 }))
+        if history is .RecordingHistory { records } { assert records.len() == 0 } else { assert false }
+        assert desktop_payload(handle_request(IpcRequest.Diagnostics)) is .Diagnostics { .. }
+    }
+}
+
+test "remote confirmation requires a genuine instance-scoped local token" {
+    let env: std.sys.EnvMap = std.sys.EnvMap.from([("HOME", "/home/daemon-approval")])?
+    provide { std.sys.Env.Fixed(move env), std.sys.MemFs(), std.sys.Random.Fixed, std.sys.Clock.Fixed, std.sys.Process.Test, blooddrive.desktop.Fake } {
+        let run = "/home/daemon-approval/.local/share/blooddrive/run"
+        std.sys.Fs.make_dir_all("$run/ipc")?
+        std.sys.write_text("$run/ipc/auth.token", "instance-a")?
+
+        let issued = issue_local_approval_token("confirm-1")
+        let token = if issued is .ApprovalToken { token: issued_token } { issued_token } else { assert false; "" }
+        assert token.len() > 0
+        let missing = desktop_payload(handle_request(IpcRequest.Approve { confirmation_id: "confirm-1", approval_token: .None }))
+        if missing is .Error { detail } { assert detail.contains("local_confirmation_required") } else { assert false }
+        let wrong = desktop_payload(handle_request(IpcRequest.Approve { confirmation_id: "confirm-1", approval_token: .Some("wrong") }))
+        assert wrong is .Error { .. }
+
+        let approved = desktop_payload(handle_request(IpcRequest.Approve { confirmation_id: "confirm-1", approval_token: .Some(token.clone()) }))
+        if approved is .Confirmation { confirmation_id, approved: decision, trusted_local } {
+            assert confirmation_id == "confirm-1"
+            assert decision
+            assert trusted_local
+        } else {
+            assert false
+        }
+        let record = read_local_confirmation("confirm-1")
+        assert record is .Some(_)
+        if record is .Some(row) { assert row.approved && row.instance_id == "instance-a" } else { assert false }
+        assert desktop_payload(handle_request(IpcRequest.Approve { confirmation_id: "confirm-1", approval_token: .Some(token) })) is .Error { .. }
+
+        let second = issue_local_approval_token("confirm-2")
+        let second_token = if second is .ApprovalToken { token: issued_token } { issued_token } else { assert false; "" }
+        // A token issued by another daemon generation cannot approve here.
+        std.sys.write_text("$run/ipc/auth.token", "instance-b")?
+        assert desktop_payload(handle_request(IpcRequest.Reject { confirmation_id: "confirm-2", approval_token: .Some(second_token.clone()) })) is .Error { .. }
+        std.sys.write_text("$run/ipc/auth.token", "instance-a")?
+        let rejected = desktop_payload(handle_request(IpcRequest.Reject { confirmation_id: "confirm-2", approval_token: .Some(second_token) }))
+        if rejected is .Confirmation { approved: decision, trusted_local, .. } {
+            assert !decision
+            assert trusted_local
+        } else {
+            assert false
+        }
+    }
+}

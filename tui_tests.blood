@@ -137,7 +137,7 @@ test "apply walks the setup wizard through answers" {
     assert s.setup_step == .Welcome && !s.setup_done
     s = apply(s, .SetupAnswer("en"))
     assert s.setup_step == .Provider
-    s = apply(s, .SetupAnswer("basalt"))
+    s = apply(s, .SetupAnswer("skip"))
     assert s.setup_step == .Roles
     s = apply(s, .SetupAnswer("default"))
     assert s.setup_step == .Voice
@@ -145,6 +145,7 @@ test "apply walks the setup wizard through answers" {
     assert s.setup_step == .Review
     s = apply(s, .SetupAnswer("save"))
     assert s.setup_step == .Done && s.setup_done
+    assert s.notice == "setup ready to save"
     assert s.setup_answers.len() == 5
     // Done is terminal; StartSetup resets the flow.
     s = apply(s, .SetupAnswer("again"))
@@ -185,8 +186,8 @@ test "apply handles tabs, provider tests, settings toggles and voice" {
     s = apply(s, .PrevTab)
     assert s.tab == .Session
     s = apply(s, .TestProvider("basalt"))
-    assert s.provider_test_results.len() == 1
-    assert s.provider_test_results[0].contains("basalt")
+    assert s.provider_test_results.len() == 0
+    assert s.notice.contains("no result recorded")
     let tested = record_provider_test(s.clone(), "basalt", true)
     assert tested.provider_test_results[0].contains("ok")
     let failed = record_provider_test(tested, "ollama", false)
@@ -194,7 +195,9 @@ test "apply handles tabs, provider tests, settings toggles and voice" {
     assert failed.provider_test_results[1].contains("failed")
     // Toggle an existing setting and a new one.
     let toggled = apply(s.clone(), .ToggleSetting("mic"))
-    assert toggled.settings_lines[2].contains("mic: off")
+    assert setting_value(toggled, "mic") == .Some("on")
+    let toggled = apply(toggled, .ToggleSetting("mic"))
+    assert setting_value(toggled, "mic") == .Some("off")
     let added = apply(toggled.clone(), .ToggleSetting("notifications"))
     assert added.settings_lines.len() == toggled.settings_lines.len() + 1
     assert added.settings_lines[added.settings_lines.len() - 1].contains("notifications: on")
@@ -218,13 +221,13 @@ test "render shows dashboard, settings, memory, credentials and provider bodies"
     assert session[3].contains("Mic:")
     assert session[4].contains("Model:")
     let settings = render(initial_state(.Settings), 80, 10)
-    assert settings[2].contains("theme: dark")
+    assert settings[2].contains("locale: en")
     let memory = render(initial_state(.Memory), 80, 10)
     assert memory[2].contains("(no memory entries)")
     let credentials = render(initial_state(.Credentials), 80, 10)
     assert credentials[2].contains("(no credentials)")
     let providers = render(initial_state(.Providers), 80, 10)
-    assert providers[2].contains("basalt")
+    assert providers[2].contains("no providers configured")
     // The dashboard lines expose status, mic level and model name.
     let dash = dashboard_lines(initial_state(.Session))
     assert dash.len() == 3
@@ -238,6 +241,8 @@ test "console session retains line commands and settings" {
     let s = ConsoleSession.new(.Session)
     let s = ConsoleSession.handle(s, "next")
     assert s.state.tab == .Settings
+    let s = ConsoleSession.handle(s, "toggle mic")
+    assert setting_value(s.state, "mic") == .Some("on")
     let s = ConsoleSession.handle(s, "toggle mic")
     assert setting_value(s.state, "mic") == .Some("off")
     let s = ConsoleSession.handle(s, "memory remember the desktop")
@@ -261,14 +266,15 @@ test "first-run dashboard accepts answers and produces a review snapshot" {
     assert welcome.len() == 24
     assert welcome[0].contains("Willkommen")
     let s = ConsoleSession.handle(s, "answer de")
-    let s = ConsoleSession.handle(s, "answer ollama")
+    let s = ConsoleSession.handle(s, "answer skip")
     let s = ConsoleSession.handle(s, "answer default")
     let s = ConsoleSession.handle(s, "answer piper")
     let s = ConsoleSession.handle(s, "answer save")
-    assert s.state.setup_done && !s.state.first_run
+    assert s.state.setup_step == .Done && s.state.setup_done && !s.state.first_run
+    assert s.state.notice == "setup ready to save"
     let snapshot = setup_snapshot(s.state)
     assert snapshot.len() >= 5
-    assert snapshot[1].contains("provider: ollama")
+    assert snapshot[1].contains("provider: skip")
     assert snapshot[4].contains("save: save")
 }
 
@@ -326,7 +332,9 @@ test "console HUD wiring retains task confirmation and lifecycle state" {
     let stopped = apply(resumed, .StopVoice)
     assert stopped.dashboard_status == "Stopped"
     assert hud_recorder_from_tui(stopped).state == .Stopped
-    let hidden = apply(stopped, .ToggleSetting("hud"))
+    let shown = apply(stopped, .ToggleSetting("hud"))
+    assert shown.hud_enabled
+    let hidden = apply(shown, .ToggleSetting("hud"))
     assert !hidden.hud_enabled
     assert !hud_recorder_from_tui(hidden).visible
 }
@@ -344,4 +352,298 @@ test "console line commands expose task and local confirmation controls" {
     assert s.state.dashboard_status == "Paused"
     let s = ConsoleSession.handle(s, "voice resume")
     assert s.state.dashboard_status == "Listening"
+}
+
+fn persistence_config() -> blooddrive.config.AppConfig {
+    let cfg = blooddrive.config.default_config()
+    cfg.providers = [("work", blooddrive.config.ProviderConfig {
+        kind: "ollama",
+        endpoint: .None,
+        model: .Some("llama3.2"),
+        api_key_env: .None,
+        credential_name: .None,
+        thinking: .None,
+        timeout_secs: .None,
+        vision_max_edge: .None,
+    })]
+    cfg.routing.brain = blooddrive.config.RoleRoute { provider: "work", model: .Some("llama3.2") }
+    cfg.ui.locale = .Some("de")
+    cfg.ui.hud_anchor = .Some("bottom-right")
+    cfg.ui.hud_style = .Some("compact")
+    cfg.ui.hud_scale = .Some(1.25)
+    cfg.ui.share_annotations = .Some(false)
+    cfg.control.confirm_destructive = .Some(false)
+    cfg
+}
+
+test "state projection and refresh use configured providers and models" {
+    let s = state_from_config(.Providers, persistence_config())
+    assert s.selected_provider == "work"
+    assert s.model_name == "llama3.2"
+    assert s.providers.len() == 1
+    assert s.providers[0].contains("work (ollama)")
+    assert s.providers[0].contains("llama3.2")
+    assert setting_value(s, "hud-scale") == .Some("1.25")
+    assert setting_value(s, "annotations") == .Some("off")
+    assert setting_value(s, "confirm") == .Some("off")
+    let refreshed = apply(s.clone(), .Refresh)
+    assert refreshed.model_name == "llama3.2"
+    assert refreshed.selected_provider == "work"
+    let changed = apply(s, .SetModel("llama3.3"))
+    assert changed.model_name == "llama3.3"
+    assert changed.config.routing.brain.model == .Some("llama3.3")
+    assert changed.config.providers[0].1.model == .Some("llama3.3")
+    let pure_refresh = apply(changed, .Refresh)
+    assert pure_refresh.model_name == "llama3.3"
+}
+
+test "persistent settings save atomically and refresh from disk" {
+    provide { std.sys.MemFs(), std.sys.Env.Test, http.Client.Stub(.empty()), std.tasks.Tasks.Deterministic } {
+        std.sys.Env.Test.set("XDG_CONFIG_HOME", "/tui-config")
+        let path = "/tui-config/blooddrive/blooddrive.toml"
+        blooddrive.config.save_config(path, persistence_config())?
+        let session = ConsoleSession.load(.Settings, .Some(path.clone()))?
+        assert session.state.model_name == "llama3.2"
+        let session = ConsoleSession.handle_persistent(session, "model llama3.3")
+        assert session.state.notice == "configuration saved"
+        let session = ConsoleSession.handle_persistent(session, "set hud-scale 1.5")
+        assert session.state.notice == "configuration saved"
+        let saved = blooddrive.config.load_config_file(path)?
+        assert saved.routing.brain.model == .Some("llama3.3")
+        assert saved.providers[0].1.model == .Some("llama3.3")
+        assert saved.ui.hud_scale == .Some(1.5)
+        assert std.sys.Fs.exists("${path}.bak")?
+
+        // A refresh must observe an external writer, not restore TUI defaults.
+        let external = blooddrive.config.load_config_file(path)?
+        external.ui.locale = .Some("en")
+        blooddrive.config.save_config(path, external)?
+        let refreshed = ConsoleSession.handle_persistent(session, "refresh")
+        assert refreshed.state.locale == .En
+        assert refreshed.state.model_name == "llama3.3"
+        assert refreshed.state.notice == "configuration reloaded"
+    }
+}
+
+test "first-run setup writes the default config and verifies it" {
+    provide { std.sys.MemFs(), std.sys.Env.Test, http.Client.Stub(.empty()), std.tasks.Tasks.Deterministic } {
+        std.sys.Env.Test.set("XDG_CONFIG_HOME", "/first-run-config")
+        let path = "/first-run-config/blooddrive/blooddrive.toml"
+        assert !std.sys.Fs.exists(path)?
+        let session = ConsoleSession.load_first_run(.De, .None)?
+        let session = ConsoleSession.handle_persistent(session, "answer de")
+        let session = ConsoleSession.handle_persistent(session, "answer skip")
+        let session = ConsoleSession.handle_persistent(session, "answer default")
+        let session = ConsoleSession.handle_persistent(session, "answer piper")
+        let session = ConsoleSession.handle_persistent(session, "answer save")
+        assert session.state.setup_done
+        assert !session.state.first_run
+        assert session.state.notice == "setup saved"
+        assert std.sys.Fs.exists(path)?
+        let saved = blooddrive.config.load_config_file(path)?
+        assert saved.ui.locale == .Some("de")
+        assert saved.ui.onboarding_completed == .Some(true)
+        assert saved.control.tts_engine == "piper"
+
+        // Setup also completes an existing document, including its provider and
+        // onboarding flag, rather than only creating a missing file.
+        let existing_path = "/first-run-config/existing.toml"
+        blooddrive.config.save_config(existing_path, persistence_config())?
+        let existing = ConsoleSession.load_first_run(.En, .Some(existing_path.clone()))?
+        let existing = ConsoleSession.handle_persistent(existing, "answer en")
+        let existing = ConsoleSession.handle_persistent(existing, "answer work")
+        let existing = ConsoleSession.handle_persistent(existing, "answer default")
+        let existing = ConsoleSession.handle_persistent(existing, "answer skip")
+        let existing = ConsoleSession.handle_persistent(existing, "answer save")
+        assert existing.state.setup_done
+        assert existing.state.notice == "setup saved"
+        let existing_saved = blooddrive.config.load_config_file(existing_path)?
+        assert existing_saved.ui.onboarding_completed == .Some(true)
+        assert existing_saved.routing.brain.provider == "work"
+        assert existing_saved.routing.brain.model == .Some("llama3.2")
+    }
+}
+
+test "persistent first-run entry point saves captured setup input" {
+    provide { std.sys.Stdio.Capture, std.sys.MemFs(), std.sys.Env.Test, http.Client.Stub(.empty()), std.tasks.Tasks.Deterministic } {
+        std.sys.Env.Test.set("XDG_CONFIG_HOME", "/loop-config")
+        std.sys.Stdio.Capture.feed_text("answer de\nanswer skip\nanswer default\nanswer skip\nanswer save\nq\n")
+        let final = run_first_run_console_with_config(.De, 60, 8, .None)?
+        assert final.setup_done
+        assert !final.first_run
+        assert std.sys.Fs.exists("/loop-config/blooddrive/blooddrive.toml")?
+        assert std.sys.Stdio.Capture.stdin_left() == 0
+    }
+}
+
+test "provider tests record outcomes only after HTTP requests" {
+    provide { std.sys.MemFs(), std.sys.Env.Test, http.Client.Stub(.empty()), std.tasks.Tasks.Deterministic } {
+        std.sys.Env.Test.set("XDG_CONFIG_HOME", "/provider-config")
+        let session = ConsoleSession { state: state_from_config(.Providers, persistence_config()) }
+        let missing = ConsoleSession.handle_persistent(session, "test missing")
+        assert missing.state.provider_test_results.len() == 0
+        assert missing.state.notice.contains("no request sent")
+        assert http.ClientStubCtrl.request_count() == 0
+
+        http.ClientStubCtrl.on_post("/v1/chat/completions", 200, "{\"choices\":[{\"message\":{\"content\":\"OK\"}}]}")
+        let tested = ConsoleSession.handle_persistent(missing, "test work")
+        assert tested.state.provider_test_results.len() == 1
+        assert tested.state.provider_test_results[0].contains("work: ok")
+        assert http.ClientStubCtrl.request_count() == 1
+
+        http.ClientStubCtrl.clear_requests()
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.on_post("/v1/chat/completions", 500, "busy")
+        let failed = ConsoleSession.handle_persistent(tested, "test work")
+        assert failed.state.provider_test_results.len() == 1
+        assert failed.state.provider_test_results[0].contains("work: failed")
+        assert http.ClientStubCtrl.request_count() > 0
+    }
+}
+
+test "onboarding discovers Basalt IDs and persists only after setup" {
+    provide { std.sys.MemFs(), std.sys.Env.Test, http.Client.Stub(.empty()), std.tasks.Tasks.Deterministic } {
+        std.sys.Env.Test.set("XDG_CONFIG_HOME", "/discovery-config")
+        let path = "/discovery-config/blooddrive/blooddrive.toml"
+        http.ClientStubCtrl.on_get("/v1/models", 200, "{\"data\":[{\"id\":\"model-a\"},{\"id\":\"model-b\"}]}")
+        http.ClientStubCtrl.on_post("/v1/chat/completions", 200, "{\"choices\":[{\"message\":{\"content\":\"OK\"}}]}")
+        let session = ConsoleSession.load_first_run(.En, .None)?
+        let session = ConsoleSession.handle_persistent(session, "answer en")
+        assert session.state.setup_step == .Provider
+        assert session.state.basalt_discovery_status == "ok"
+        assert session.state.available_models == ["model-a", "model-b"]
+        assert session.state.config.providers.len() == 0
+        assert http.ClientStubCtrl.request_count() == 1
+        assert http.ClientStubCtrl.requests()[0].url == "http://127.0.0.1:8081/v1/models"
+        assert !std.sys.Fs.exists(path)?
+        let frame = session.render(120, 30)
+        let rendered = std.text.join(frame, "\n")
+        assert rendered.contains("model-a")
+        assert rendered.contains("model-b")
+
+        let session = ConsoleSession.handle_persistent(session, "answer model-b")
+        assert session.state.setup_step == .Roles
+        assert session.state.selected_provider == "basalt"
+        assert session.state.model_name == "model-b"
+        assert session.state.config.routing.brain.provider == "basalt"
+        assert session.state.config.routing.brain.model == .Some("model-b")
+        assert session.state.config.providers[0].1.kind == "basalt"
+        assert session.state.config.providers[0].1.keyless == .Some(true)
+        assert !std.sys.Fs.exists(path)?
+
+        // A selected discovered model can be tested before the setup save.
+        let session = ConsoleSession.handle_persistent(session, "test-model model-a")
+        assert session.state.provider_test_results.len() == 1
+        assert session.state.provider_test_results[0].contains("basalt: ok")
+        assert session.state.config.routing.brain.model == .Some("model-a")
+        assert http.ClientStubCtrl.request_count() == 2
+        assert http.ClientStubCtrl.requests()[1].method == http.Method.Post
+        assert !std.sys.Fs.exists(path)?
+
+        let session = ConsoleSession.handle_persistent(session, "answer default")
+        let session = ConsoleSession.handle_persistent(session, "answer skip")
+        let session = ConsoleSession.handle_persistent(session, "answer save")
+        assert session.state.setup_done
+        assert session.state.notice == "setup saved"
+        let saved = blooddrive.config.load_config_file(path)?
+        assert saved.routing.brain.provider == "basalt"
+        assert saved.routing.brain.model == .Some("model-a")
+        assert saved.providers[0].1.model == .Some("model-a")
+        assert saved.providers[0].1.endpoint == .Some("http://127.0.0.1:8081/v1")
+        assert saved.ui.onboarding_completed == .Some(true)
+    }
+}
+
+test "empty Basalt discovery creates a pending provider and supports skip" {
+    provide { std.sys.MemFs(), std.sys.Env.Test, http.Client.Stub(.empty()), std.tasks.Tasks.Deterministic } {
+        std.sys.Env.Test.set("XDG_CONFIG_HOME", "/empty-discovery-config")
+        let path = "/empty-discovery-config/blooddrive/blooddrive.toml"
+        http.ClientStubCtrl.on_get("/v1/models", 200, "{\"data\":[]}")
+        let session = ConsoleSession.load_first_run(.En, .None)?
+        let session = ConsoleSession.handle_persistent(session, "answer en")
+        assert session.state.basalt_discovery_status == "empty"
+        assert session.state.available_models.len() == 0
+        assert session.state.basalt_pending_provider
+        assert session.state.config.providers.len() == 1
+        assert session.state.config.providers[0].1.kind == "basalt"
+        assert session.state.config.providers[0].1.endpoint == .Some("http://127.0.0.1:8081/v1")
+        assert session.state.config.providers[0].1.keyless == .Some(true)
+        assert session.state.config.providers[0].1.model is .None
+        assert !std.sys.Fs.exists(path)?
+
+        // Skipping cancels the pending provider and restores the old route.
+        let skipped = ConsoleSession.handle_persistent(session.clone(), "answer skip")
+        assert skipped.state.setup_step == .Roles
+        assert skipped.state.config.providers.len() == 0
+        assert skipped.state.config.routing.brain.provider == "disabled"
+        assert !std.sys.Fs.exists(path)?
+
+        // A manually supplied model is retained for the final setup save.
+        let session = ConsoleSession.handle_persistent(session, "model manual-model")
+        assert session.state.model_name == "manual-model"
+        assert session.state.config.routing.brain.provider == "basalt"
+        assert session.state.config.routing.brain.model == .Some("manual-model")
+        assert session.state.basalt_pending_provider
+        let session = ConsoleSession.handle_persistent(session, "answer basalt")
+        assert session.state.setup_step == .Roles
+        let session = ConsoleSession.handle_persistent(session, "answer default")
+        let session = ConsoleSession.handle_persistent(session, "answer skip")
+        let session = ConsoleSession.handle_persistent(session, "answer save")
+        assert session.state.notice == "setup saved"
+        let saved = blooddrive.config.load_config_file(path)?
+        assert saved.providers[0].1.model == .Some("manual-model")
+        assert saved.routing.brain.model == .Some("manual-model")
+        assert saved.ui.onboarding_completed == .Some(true)
+    }
+}
+
+test "discovery updates an existing empty config through atomic save" {
+    provide { std.sys.MemFs(), std.sys.Env.Test, http.Client.Stub(.empty()), std.tasks.Tasks.Deterministic } {
+        std.sys.Env.Test.set("XDG_CONFIG_HOME", "/existing-discovery-config")
+        let path = "/existing-discovery-config/blooddrive/blooddrive.toml"
+        blooddrive.config.save_config(path, blooddrive.config.default_config())?
+        let before = std.sys.Fs.read_text(path)?
+        http.ClientStubCtrl.on_get("/v1/models", 200, "{\"data\":[{\"id\":\"existing-model\"}]}")
+        let session = ConsoleSession.load_first_run(.En, .Some(path.clone()))?
+        let session = ConsoleSession.handle_persistent(session, "answer en")
+        let session = ConsoleSession.handle_persistent(session, "answer existing-model")
+        assert session.state.setup_step == .Roles
+        assert std.sys.Fs.read_text(path)? == before
+        let session = ConsoleSession.handle_persistent(session, "answer default")
+        let session = ConsoleSession.handle_persistent(session, "answer skip")
+        let session = ConsoleSession.handle_persistent(session, "answer save")
+        assert session.state.notice == "setup saved"
+        let saved = blooddrive.config.load_config_file(path)?
+        assert saved.providers.len() == 1
+        assert saved.providers[0].1.model == .Some("existing-model")
+        assert saved.routing.brain.provider == "basalt"
+        assert saved.routing.brain.model == .Some("existing-model")
+        assert saved.ui.onboarding_completed == .Some(true)
+        assert std.sys.Fs.exists("${path}.bak")?
+    }
+}
+
+test "failed Basalt discovery is honest and skippable" {
+    provide { std.sys.MemFs(), std.sys.Env.Test, http.Client.Stub(.empty()), std.tasks.Tasks.Deterministic } {
+        std.sys.Env.Test.set("XDG_CONFIG_HOME", "/unavailable-discovery-config")
+        let session = ConsoleSession.load_first_run(.En, .None)?
+        let session = ConsoleSession.handle_persistent(session, "answer en")
+        assert session.state.setup_step == .Provider
+        assert session.state.basalt_discovery_status == "unavailable"
+        assert session.state.available_models.len() == 0
+        assert session.state.config.providers.len() == 0
+        assert session.state.basalt_discovery_error.contains("unavailable")
+        assert http.ClientStubCtrl.request_count() > 0
+        let frame = session.render(120, 30)
+        let rendered = std.text.join(frame, "\n")
+        assert rendered.contains("Basalt discovery unavailable")
+        assert rendered.contains("answer skip")
+        let before_retry = http.ClientStubCtrl.request_count()
+        let retry = ConsoleSession.handle_persistent(session.clone(), "discover")
+        assert retry.state.basalt_discovery_status == "unavailable"
+        assert http.ClientStubCtrl.request_count() > before_retry
+        let skipped = ConsoleSession.handle_persistent(retry, "answer skip")
+        assert skipped.state.setup_step == .Roles
+        assert skipped.state.config.providers.len() == 0
+    }
 }

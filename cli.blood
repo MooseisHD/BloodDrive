@@ -33,6 +33,8 @@ pub struct ProviderFields {
     api_key_env: Option<str>,
     @cli.Command(help: "Credential name in the private credentials file")
     credential_name: Option<str>,
+    @cli.Command(help: "Allow keyless access even for a non-loopback endpoint")
+    keyless: Option<bool>,
     @cli.Command(help: "Enable thinking/reasoning output")
     thinking: Option<bool>,
 }
@@ -126,11 +128,16 @@ pub enum ProviderCommand {
         @cli.Command(help: "Per-role model override")
         model: Option<str>,
     },
-    /// Check connectivity without sending credentials.
+    /// Discover the model identifiers actually served by a provider.
+    Models {
+        @cli.Command(positional: true, help: "Provider name")
+        name: str,
+    },
+    /// Send a real local inference request to test the provider.
     Test {
         @cli.Command(positional: true, help: "Provider name")
         name: str,
-        @cli.Command(help: "Role to test against")
+        @cli.Command(help: "Role to test against (reserved for routing diagnostics)")
         role: Option<str>,
     },
 }
@@ -219,6 +226,9 @@ pub enum RecordCommand {
 
 @derive(cli.Command)
 pub enum Command {
+    /// Internal bare-launch action; main chooses TUI only for a terminal.
+    @cli.Command(root: true)
+    Bare,
     /// Stream session events.
     Events {
         @cli.Command(help: "Emit JSONL")
@@ -234,6 +244,8 @@ pub enum Command {
     Credential(CredentialCommand),
     /// Open the terminal console.
     Ui,
+    /// Open and run the persistent floating desktop controller.
+    Hud,
     /// Manage the resident daemon.
     Daemon(DaemonCommand),
     /// Manage persistent profile memory.
@@ -349,14 +361,16 @@ pub struct Cli {
     skin: Option<str>,
     @cli.Command(help: "Load model routes and profiles from a TOML file")
     config: Option<str>,
-    @cli.Command(default: "18", help: "Distance in pixels from the top of the display to the HUD pill")
-    hud_top_offset: u64,
+    @cli.Command(help: "Distance in pixels from the top of the display to the HUD pill")
+    hud_top_offset: Option<u64>,
     @cli.Command(help: "Override automatic HUD scaling (0.5 to 3.0)")
     hud_scale: Option<f64>,
     @cli.Command(help: "Display server to use: wayland or x11")
     session: Option<str>,
     @cli.Command(help: "Forget a display server choice saved at the prompt, then continue")
     forget_session: bool,
+    /// Bare invocation produces the internal Bare action; the desktop launcher
+    /// uses the explicit `hud` subcommand for the floating controller.
     command: Command,
 }
 
@@ -381,17 +395,26 @@ test "global flags and a subcommand parse together" {
     let full = cli.parse<Cli>(["--json", "--config", "blooddrive.toml", "doctor", "--auth"])?
     assert full.json
     assert full.config == .Some("blooddrive.toml")
-    assert full.hud_top_offset == 18
-    if full.command is .Doctor { auth, all_routes, list_microphones, test_microphone } {
+    assert full.hud_top_offset is .None
+    let command = full.command
+    if command is .Doctor { auth, all_routes, list_microphones, test_microphone } {
         assert auth && !all_routes && !list_microphones && test_microphone is .None
     } else {
         assert false
     }
 }
 
+test "bare launch and floating HUD subcommand parse" {
+    let bare = cli.parse<Cli>([])?
+    assert bare.command is .Bare
+    let hud = cli.parse<Cli>(["hud"])?
+    assert hud.command is .Hud
+}
+
 test "nested subcommand groups parse" {
     let c = cli.parse<Cli>(["config", "block-region", "DP-1", "10", "20", "100", "50"])?
-    if c.command is .Config(sub) {
+    let command = c.command
+    if command is .Config(sub) {
         if sub is .BlockRegion { display: d, x, y, width, height } {
             assert d == "DP-1" && x == 10 && y == 20 && width == 100 && height == 50
         } else {

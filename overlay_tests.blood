@@ -172,6 +172,79 @@ test "button actions pause, resume and stop" {
     assert hud_button_next(.Paused, .Resume) == .Idle
     assert hud_button_next(.Thinking, .Resume) == .Thinking
     assert hud_button_next(.Executing, .Stop) == .Stopped
+    assert hud_button_next(.Listening, .Expand) == .Listening
+    assert hud_button_next(.Listening, .Microphone) == .Listening
+}
+
+test "collapsed controls hit only buttons and emit explicit intents" {
+    let desktop = blooddrive.desktop.Rect { x: 0, y: 0, width: 1920, height: 1080 }
+    let monitor = blooddrive.desktop.Rect { x: 0, y: 0, width: 1920, height: 1080 }
+    let layout = pill_layout(default_hud_options(), desktop, monitor)
+    assert hud_is_collapsed_layout(layout)
+    let controls = hud_control_rects(.Idle, layout)
+    assert controls.len() == 4
+    assert controls[0].button == .Expand
+    assert controls[1].button == .Microphone
+    assert controls[2].button == .Pause
+    assert controls[3].button == .Stop
+    for control in controls.clone() {
+        let x = layout.x + control.x + control.width / 2
+        let y = layout.y + control.y + control.height / 2
+        assert hud_hit_button(.Idle, layout, x, y) == .Some(control.button)
+    }
+    assert hud_hit_button(.Idle, layout, layout.x + 1, layout.y + 1) is .None
+    assert hud_hit_button(.Idle, layout, layout.x + controls[0].x + controls[0].width + 1, layout.y + controls[0].y + controls[0].height / 2) is .None
+    let paused_controls = hud_control_rects(.Paused, layout)
+    assert paused_controls[2].button == .Resume
+    let stopped_controls = hud_control_rects(.Stopped, layout)
+    assert stopped_controls[3].button == .Stop
+    let panel = pill_layout(HudOptions { style: .Panel, ..default_hud_options() }, desktop, monitor)
+    assert !hud_is_collapsed_layout(panel)
+    assert hud_control_rects(.Idle, panel).len() == 0
+    assert hud_hit_button(.Idle, panel, panel.x + 2, panel.y + 2) is .None
+    let compact = pill_layout(HudOptions { style: .Compact, ..default_hud_options() }, desktop, monitor)
+    let compact_controls = hud_control_rects(.Stopped, compact)
+    assert hud_is_collapsed_layout(compact) && compact_controls.len() == 4
+    assert compact_controls[3].x + compact_controls[3].width <= compact.width.to_i32()
+    assert hud_hit_button(.Stopped, compact, compact.x + compact_controls[3].x + compact_controls[3].width / 2, compact.y + compact_controls[3].y + compact_controls[3].height / 2) == .Some(.Stop)
+}
+
+test "button intents and native codes include expand microphone and drag" {
+    assert hud_button_intent(.Idle, .Expand) == .Expand
+    assert hud_button_intent(.Idle, .Microphone) == .MicrophoneOn
+    assert hud_button_intent(.Listening, .Microphone) == .MicrophoneOff
+    assert hud_button_intent(.Paused, .Resume) == .Resume
+    assert hud_button_intent(.Working, .Stop) == .Stop
+    assert hud_intent_code(.Expand) == 1
+    assert hud_intent_code(.MicrophoneOn) == 2
+    assert hud_intent_code(.MicrophoneOff) == 3
+    assert hud_intent_code(.Pause) == 4
+    assert hud_intent_code(.Resume) == 5
+    assert hud_intent_code(.Stop) == 6
+    assert hud_intent_code(.Drag) == 7
+    assert hud_intent_from_code(2) == .Some(.MicrophoneOn)
+    assert hud_intent_from_code(99) is .None
+}
+
+test "native event decoding retains coordinates text and unknown codes" {
+    assert hud_native_event_from_code(0, 1, 2, "none") is .None
+    let closed = hud_native_event_from_code(-1, 100, 200, "hide")
+    if closed is .Some(e) {
+        assert e.code == -1 && e.intent is .None
+        assert e.x == 100 && e.y == 200 && e.text == "hide"
+    } else { assert false }
+    let event = hud_native_event_from_code(2, 41, -9, "mic_on")
+    if event is .Some(e) {
+        assert e.code == 2
+        assert e.intent == .Some(.MicrophoneOn)
+        assert e.x == 41 && e.y == -9
+        assert e.text == "mic_on"
+    } else { assert false }
+    let unknown = hud_native_event_from_code(99, 3, 4, "future")
+    if unknown is .Some(e) {
+        assert e.code == 99 && e.intent is .None
+        assert e.text == "future"
+    } else { assert false }
 }
 
 test "legacy annotation layer literals keep default source bounds" {
@@ -280,6 +353,8 @@ test "NullHud satisfies the Hud service seam" {
         Hud.set_status("Ready")?
         Hud.set_content(hud_content_new())?
         Hud.set_state(.Listening)?
+        Hud.set_confirmation(.Some("Delete?"))?
+        Hud.set_panel("Home", "first line\nsecond line")?
     }
 }
 
@@ -315,6 +390,20 @@ test "hud_for_options composes a visible recorder-backed HUD state" {
     } else { assert false }
 }
 
+test "hud_for_options_at uses real monitor bounds and legacy wrapper keeps fallback" {
+    let monitor = blooddrive.desktop.Rect { x: 100, y: 50, width: 800, height: 600 }
+    let opts = HudOptions { top_offset: 0, anchor: .TopLeft, ..default_hud_options() }
+    let r = hud_for_options_at(opts, monitor)
+    assert r.monitor == monitor
+    if r.render() is .Some(frame) {
+        assert frame.pill.bounds.x >= monitor.x && frame.pill.bounds.y >= monitor.y
+        assert frame.pill.bounds.x + frame.pill.bounds.width.to_i32() <= monitor.x + monitor.width.to_i32()
+        assert frame.pill.bounds.y + frame.pill.bounds.height.to_i32() <= monitor.y + monitor.height.to_i32()
+    } else { assert false }
+    let legacy = hud_for_options(opts)
+    assert legacy.monitor == blooddrive.desktop.Rect { x: 0, y: 0, width: 1920, height: 1080 }
+}
+
 test "floating HUD renders RGBA pill and annotation canvas mocks" {
     let monitor = blooddrive.desktop.Rect { x: 10, y: 20, width: 320, height: 200 }
     let layer = annotation_layer_at(monitor)
@@ -342,12 +431,34 @@ test "floating HUD renders RGBA pill and annotation canvas mocks" {
     } else { assert false }
 }
 
+test "collapsed renderer rounds the pill and keeps stop visible" {
+    let monitor = blooddrive.desktop.Rect { x: 0, y: 0, width: 640, height: 480 }
+    let opts = HudOptions { top_offset: 0, ..default_hud_options() }
+    let r = HudRecorder.at(monitor)
+    let r = HudRecorder.show(r, opts)
+    let r = HudRecorder.set_state(r, .Stopped)
+    if r.render() is .Some(frame) {
+        assert frame.pill.pixels[3] == 0
+        let layout = recorder_layout(r)
+        let controls = hud_control_rects(r.state, layout)
+        let stop = controls[3]
+        let x = stop.x + stop.width / 2
+        let y = stop.y + 2
+        let at = (y.to_u64() * layout.width.to_u64() + x.to_u64()) * 4
+        assert frame.pill.pixels[at + 3] == 255
+        assert frame.pill.pixels[at] == 0x9F
+        assert frame.pill.pixels[at + 1] == 0x12 && frame.pill.pixels[at + 2] == 0x39
+    } else { assert false }
+}
+
 test "HUD clicks pause and drag offsets stay inside the monitor" {
     let monitor = blooddrive.desktop.Rect { x: 0, y: 0, width: 640, height: 480 }
     let r = HudRecorder.at(monitor)
     let r = HudRecorder.show(r, default_hud_options())
     let layout = recorder_layout(r)
-    let paused = HudRecorder.click(r, layout.x + 2, layout.y + layout.height.to_i32() - 2)
+    let controls = hud_control_rects(r.state, layout)
+    let pause = controls[2]
+    let paused = HudRecorder.click(r, layout.x + pause.x + pause.width / 2, layout.y + pause.y + pause.height / 2)
     assert paused.state == .Paused
     let dragged = HudRecorder.drag_to(paused, 99999, 99999)
     if dragged.render() is .Some(frame) {
@@ -412,6 +523,93 @@ test "capture exclusion and annotation sharing are not inferred from hints" {
     let flags = default_hud_flags()
     assert flags.click_through
     assert flags.exclude_from_capture
+}
+
+test "expanded panel geometry contains eleven tabs and all actions" {
+    let monitor = blooddrive.desktop.Rect { x: 0, y: 0, width: 1920, height: 1080 }
+    let opts = HudOptions { style: .Panel, top_offset: 0, ..default_hud_options() }
+    let layout = pill_layout(opts, monitor, monitor)
+    assert layout.width == 520 && layout.height == 640
+    assert hud_is_expanded_layout(layout) && !hud_is_collapsed_layout(layout)
+    let content = hud_content_new()
+    let controls = panel_control_rects(layout, content)
+    assert controls.len() == 18
+    for index in 0..11 {
+        assert controls[index].control == panel_tab_control(index)
+        assert panel_tab_name(index).len() > 0
+    }
+    assert panel_tab_name(0) == "Home"
+    assert panel_tab_name(10) == "Diagnostics"
+    assert panel_tab_index("diagnostics") == 10
+    assert panel_tab_index(" Home ") == 0
+    assert panel_tab_index("unknown") == 11
+    assert controls[11].control == .Prompt
+    assert controls[12].control == .Submit && !controls[12].enabled
+    assert controls[13].control == .Approve && !controls[13].enabled
+    assert controls[14].control == .Reject && !controls[14].enabled
+    assert controls[15].control == .PauseResume
+    assert controls[16].control == .Stop && controls[16].enabled
+    assert controls[17].control == .Close && controls[17].enabled
+    let prompted = set_panel_prompt(content.clone(), "first line\nsecond line")
+    let confirmed = set_confirmation_text(prompted, .Some("Delete this file?"))
+    let enabled = panel_control_rects(layout, confirmed)
+    assert enabled[12].enabled && enabled[13].enabled && enabled[14].enabled
+    let collapsed = pill_layout(default_hud_options(), monitor, monitor)
+    assert panel_control_rects(collapsed, hud_content_new()).len() == 0
+}
+
+test "panel intents use stable codes and retain multiline text" {
+    assert hud_intent_code(.PanelClose) == 8
+    assert hud_intent_code(.Tab) == 9
+    assert hud_intent_code(.PromptSubmit) == 10
+    assert hud_intent_code(.Approve) == 11
+    assert hud_intent_code(.Reject) == 12
+    assert hud_intent_from_code(8) == .Some(.PanelClose)
+    assert hud_intent_from_code(9) == .Some(.Tab)
+    assert hud_intent_from_code(10) == .Some(.PromptSubmit)
+    assert hud_intent_from_code(11) == .Some(.Approve)
+    assert hud_intent_from_code(12) == .Some(.Reject)
+    let event = hud_native_event_from_code(10, 20, 30, "one\ntwo")
+    if event is .Some(e) {
+        assert e.intent == .Some(.PromptSubmit)
+        assert e.text == "one\ntwo" && e.x == 20 && e.y == 30
+    } else { assert false }
+    let tab = hud_native_event_from_code(9, 0, 0, "Diagnostics")
+    if tab is .Some(e) {
+        assert e.intent == .Some(.Tab) && e.text == "Diagnostics"
+    } else { assert false }
+}
+
+test "panel hit testing excludes padding and disabled controls" {
+    let monitor = blooddrive.desktop.Rect { x: 10, y: 20, width: 900, height: 800 }
+    let opts = HudOptions { style: .Panel, top_offset: 0, anchor: .TopLeft, ..default_hud_options() }
+    let layout = pill_layout(opts, monitor, monitor)
+    let empty = hud_content_new()
+    let home = panel_control_rects(layout, empty)[0]
+    assert hud_hit_panel_control(layout, empty, layout.x + home.x + 2, layout.y + home.y + 2) == .Some(.Home)
+    assert hud_hit_panel_control(layout, empty, layout.x + 2, layout.y + 2) is .None
+    let submit = panel_control_rects(layout, empty)[12]
+    assert hud_hit_panel_control(layout, empty, layout.x + submit.x + 2, layout.y + submit.y + 2) is .None
+    let prompted = set_panel_prompt(empty, "a task")
+    assert hud_hit_panel_control(layout, prompted, layout.x + submit.x + 2, layout.y + submit.y + 2) == .Some(.Submit)
+}
+
+test "panel recorder renders authoritative tab and multiline prompt" {
+    let monitor = blooddrive.desktop.Rect { x: 0, y: 0, width: 1280, height: 900 }
+    let opts = HudOptions { style: .Panel, top_offset: 0, anchor: .TopLeft, ..default_hud_options() }
+    let r = HudRecorder.show(HudRecorder.at(monitor), opts)
+    let r = HudRecorder.set_panel(r, "Diagnostics", "first line\nsecond line")
+    assert r.content.panel_tab == "Diagnostics"
+    assert r.content.panel_prompt == "first line\nsecond line"
+    if r.render() is .Some(frame) {
+        assert frame.pill.bounds.width == 520 && frame.pill.bounds.height == 640
+        assert frame.pill.pixels.len() == 520 * 640 * 4
+        let background = (100u64 * 520u64 + 100u64) * 4
+        assert frame.pill.pixels[background + 3] == 255
+    } else { assert false }
+    let content = set_panel_tab(hud_content_new(), "Voice")
+    let content = set_panel_prompt(content, "voice prompt")
+    assert content.panel_tab == "Voice" && content.panel_prompt == "voice prompt"
 }
 
 test "headless tray controls fail honestly instead of claiming execution" {

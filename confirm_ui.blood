@@ -1,0 +1,136 @@
+/// blooddrive.confirm_ui: trusted-local confirmation transport between the
+/// execution engine and the native floating controller. Remote clients never
+/// write these answer files directly; the HUD creates them from physical events.
+namespace blooddrive.confirm_ui
+
+priv fn runtime_dir() -> Option<str> needs { std.sys.Env } {
+    blooddrive.telemetry.runtime_dir()
+}
+
+priv fn pending_path() -> Option<str> needs { std.sys.Env } {
+    if runtime_dir() is .Some(d) { .Some("$d/run/confirmation.pending") } else { .None }
+}
+
+priv fn answer_path() -> Option<str> needs { std.sys.Env } {
+    if runtime_dir() is .Some(d) { .Some("$d/run/confirmation.answer") } else { .None }
+}
+
+priv fn control_path() -> Option<str> needs { std.sys.Env } {
+    if runtime_dir() is .Some(d) { .Some("$d/run/control") } else { .None }
+}
+
+priv fn remove_if_present(path: Option<str>) needs { std.sys.Fs } {
+    if path is .Some(p) {
+        std.sys.Fs.remove(p) catch {
+            std.sys.IoError { kind, .. } => if kind is .NotFound { () },
+        }
+    }
+}
+
+/// The exact pending identifier shared with the native HUD. Answers for an
+/// older prompt are rejected even if a newer confirmation is already visible.
+pub fn confirmation_pending_id() -> Option<str> needs { std.sys.Fs, std.sys.Env } {
+    let .Some(path) = pending_path() else { return .None }
+    let text = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => return .None
+    }
+    let lines = text.split("\n")
+    if lines.len() == 0 || lines[0].trim().len() == 0 { .None } else { .Some(lines[0].trim().clone()) }
+}
+
+/// Writes one physical HUD decision for the currently pending prompt.
+pub fn answer_confirmation(approved: bool) -> bool needs { std.sys.Fs, std.sys.Env } {
+    let .Some(id) = confirmation_pending_id() else { return false }
+    let .Some(path) = answer_path() else { return false }
+    let decision = if approved { "approve" } else { "reject" }
+    try { std.sys.write_text(path, "${id} ${decision}")?; true } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn confirmation_id(prompt: str) -> str {
+    let nonce = std.perf.now_ns() ^ (std.os.current_pid().to_u64() << 32)
+    std.text.show(blooddrive.models.fnv1a64("${prompt}-${nonce}"))
+}
+
+priv fn read_confirmation_answer() -> Option<(str, bool)> needs { std.sys.Fs, std.sys.Env } {
+    let .Some(path) = answer_path() else { return .None }
+    let text = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => return .None
+    }
+    let fields = text.trim().split(" ")
+    if fields.len() != 2 { return .None }
+    let id = fields.get_cloned(0) ?? ""
+    let decision = fields.get_cloned(1) ?? ""
+    if decision == "approve" {
+        .Some((id, true))
+    } else if decision == "reject" {
+        .Some((id, false))
+    } else {
+        .None
+    }
+}
+
+priv fn finish_confirmation() needs { std.sys.Fs, std.sys.Env, blooddrive.overlay.Hud } {
+    remove_if_present(answer_path())
+    remove_if_present(pending_path())
+    blooddrive.overlay.Hud.set_confirmation(.None) catch { e => { let _ = dbg(e); () } }
+}
+
+/// ConfirmGate backed by the trusted local HUD. The wait is bounded and every
+/// exit fails closed unless the answer exactly matches the pending identifier.
+pub layer UiConfirm: blooddrive.engine.ConfirmGate needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, blooddrive.overlay.Hud } {
+    fn confirm(prompt: str) -> bool {
+        let .Some(path) = pending_path() else {
+            std.sys.Stdio.eprintln("[confirm] no runtime directory; refused")
+            return false
+        }
+        let parent = std.path.parent(path) catch { std.NotFound { .. } => "." }
+        if parent.len() > 0 {
+            std.sys.Fs.make_dir_all(parent) catch { std.sys.IoError { .. } => {
+                std.sys.Stdio.eprintln("[confirm] cannot create runtime directory; refused")
+                return false
+            } }
+        }
+        remove_if_present(answer_path())
+        let id = confirmation_id(prompt)
+        let pending = "${id}\n${prompt}"
+        try { std.sys.write_text(path, pending)?; } catch { std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("[confirm] cannot publish pending action; refused")
+            return false
+        } }
+        blooddrive.overlay.Hud.show_confirmation(prompt) catch { e => { let _ = dbg(e); () } }
+        let started = std.perf.now_ns()
+        loop {
+            if read_confirmation_answer() is .Some((answer_id, approved)) {
+                if answer_id == id {
+                    finish_confirmation()
+                    return approved
+                }
+            }
+            if blooddrive.policy.peek_control_command(control_path()) is .Some(.Stop) ||
+               blooddrive.policy.peek_control_command(control_path()) is .Some(.Pause) {
+                finish_confirmation()
+                std.sys.Stdio.eprintln("[confirm] session stopped or paused; action refused")
+                return false
+            }
+            if std.perf.now_ns().saturating_sub(started) > 60_000_000_000u64 {
+                finish_confirmation()
+                std.sys.Stdio.eprintln("[confirm] local confirmation timed out; action refused")
+                return false
+            }
+            std.time.sleep(std.time.millis(20))
+        }
+    }
+}
+
+test "confirmation answers are single-use and prompt-scoped" {
+    let env: std.sys.EnvMap = std.sys.EnvMap.from([("HOME", "/home/confirm-ui")])?
+    provide { std.sys.MemFs(), std.sys.Env.Fixed(move env), blooddrive.overlay.NullHud } {
+        assert answer_confirmation(true) == false
+        std.sys.Fs.make_dir_all("/home/confirm-ui/.local/share/blooddrive/run")?
+        std.sys.write_text("/home/confirm-ui/.local/share/blooddrive/run/confirmation.pending", "prompt-1\nClick Save")?
+        assert confirmation_pending_id() == .Some("prompt-1")
+        assert answer_confirmation(true)
+        let answer = std.sys.Fs.read_text("/home/confirm-ui/.local/share/blooddrive/run/confirmation.answer")?
+        assert answer == "prompt-1 approve"
+    }
+}

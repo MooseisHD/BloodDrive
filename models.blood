@@ -537,19 +537,45 @@ priv struct WireModelArch {
 @derive(std.Eq, std.Show, std.Json)
 priv struct WireModelEntry {
     id: Option<str>,
+    name: Option<str>,
+    model: Option<str>,
     meta: Option<WireModelMeta>,
     architecture: Option<WireModelArch>,
     n_ctx: Option<u64>,
     context_length: Option<u64>,
 }
 
-/// `{"object":"list","data":[...]}` — the plain OpenAI shape and Basalt's
-/// meta-rich shape both decode; Basalt also sends a duplicate `models` array
-/// which is tolerated but not read.
+/// OpenAI/Basalt `data`, Basalt's duplicate `models`, and Ollama's `models`
+/// array are all accepted. Missing arrays remain empty rather than failing the
+/// entire catalog response.
 @derive(std.Eq, std.Show, std.Json)
 priv struct WireModelList {
-    data: Vec<WireModelEntry>,
+    data: Option<Vec<WireModelEntry>>,
     models: Option<Vec<WireModelEntry>>,
+}
+
+priv fn model_entries(list: WireModelList) -> Vec<WireModelEntry> {
+    let entries = Vec.new<WireModelEntry>()
+    if list.data is .Some(items) {
+        for entry in items { entries.push(entry.clone()) }
+    }
+    if list.models is .Some(items) {
+        for entry in items { entries.push(entry.clone()) }
+    }
+    entries
+}
+
+/// Normalizes the identifier forms emitted by Basalt, OpenAI-compatible
+/// servers, and Ollama (`name`/`model`, sometimes prefixed with `models/`).
+priv fn model_identifier(entry: WireModelEntry) -> str {
+    let raw = if entry.id.clone() is .Some(id) && id.len() > 0 {
+        id
+    } else if entry.name.clone() is .Some(name) && name.len() > 0 {
+        name
+    } else {
+        entry.model.clone() ?? ""
+    }
+    if raw.starts_with("models/") { raw["models/".len()..].clone() } else { raw }
 }
 
 // --- Endpoint normalization (defect 14) ---
@@ -1033,6 +1059,12 @@ priv fn provider_adapter(p: ResolvedProvider) -> str {
 priv fn provider_models_url(p: ResolvedProvider) -> str fails { ModelError } {
     let .Some(base) = p.endpoint.clone() else {
         fail ModelError.Http { detail: "provider '${p.name}' has no endpoint" }
+    }
+    if p.kind == "ollama" {
+        let catalog = strip_chat_suffix(base)
+        let root = if catalog.ends_with("/v1") { catalog[0..catalog.len() - 3].clone() } else { catalog }
+        if root.ends_with("/api") { return "$root/tags" }
+        return "$root/api/tags"
     }
     let adapter = provider_adapter(p)
     if adapter == "realtime" {
@@ -2186,10 +2218,10 @@ pub fn list_models(p: ResolvedProvider) -> Vec<str> needs { http.Client, std.tas
                     std.json.Bad { field: f, .. } => fail ModelError.BadResponse { detail: "models list JSON error at field '$f'" },
                 }
                 let ids: Vec<str> = Vec.new()
-                for entry in list.data {
-                    let id = entry.id ?? ""
-                    if id.len() > 0 && !ids.contains(id) {
-                        ids.push(id.clone())
+                for entry in model_entries(list) {
+                    let id = model_identifier(entry)
+                    if id.len() > 0 && !ids.contains(id.clone()) {
+                        ids.push(id)
                     }
                 }
                 return ids
@@ -2293,8 +2325,8 @@ pub fn probe_caps(p: ResolvedProvider) -> ModelCaps needs { http.Client } {
     let list = std.json.decode<WireModelList>(text) catch {
         std.json.Bad { .. } => return defaults,
     }
-    for entry in list.data {
-        let id = entry.id ?? ""
+    for entry in model_entries(list) {
+        let id = model_identifier(entry)
         if id != p.model {
             continue
         }
@@ -2399,4 +2431,16 @@ pub fn frame_to_png_resized(f: blooddrive.desktop.Frame, max_edge: Option<u32>) 
 /// delegates to `frame_to_png_resized` with no edge limit.
 pub fn frame_to_png_bytes(f: blooddrive.desktop.Frame) -> Vec<u8> fails { ModelError } {
     frame_to_png_resized(f, .None)?
+}
+
+test "model catalogs accept data models and Ollama identifier forms" {
+    let basalt = std.json.decode<WireModelList>("{\"data\":[{\"id\":\"models/mistral\"}],\"models\":[{\"id\":\"qwen\"}]}")?
+    let entries = model_entries(basalt)
+    assert entries.len() == 2
+    assert model_identifier(entries[0].clone()) == "mistral"
+    assert model_identifier(entries[1].clone()) == "qwen"
+    let ollama = std.json.decode<WireModelList>("{\"models\":[{\"name\":\"qwen3:latest\",\"model\":\"qwen3:latest\"}]}")?
+    let entries = model_entries(ollama)
+    assert entries.len() == 1
+    assert model_identifier(entries[0].clone()) == "qwen3:latest"
 }

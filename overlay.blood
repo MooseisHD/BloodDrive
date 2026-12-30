@@ -12,9 +12,10 @@
 namespace blooddrive.overlay
 
 /// Native X11/XWayland presentation for retained HUD RGBA frames. Both windows
-/// are override-redirect and click-through; native wl_surface support remains a
-/// separate Wayland integration task.  The C shim also retains the small native
-/// chrome needed for lifecycle, context, confirmation and Guide-canvas updates.
+/// are override-redirect; the collapsed pill receives pointer input only in its
+/// rounded control shapes, while the Guide canvas remains click-through. Native
+/// wl_surface support remains a separate Wayland integration task. The C shim
+/// retains lifecycle/context/confirmation chrome and queues nonblocking intents.
 shareable extern service HudSys {
     fn blooddrive_hud_show(x: i32, y: i32, width: u32, height: u32, pixels: [u8]) -> i64 = "blooddrive_hud_show";
     fn blooddrive_hud_hide() -> i64 = "blooddrive_hud_hide";
@@ -24,9 +25,21 @@ shareable extern service HudSys {
     fn blooddrive_hud_set_status(status: Option<std.ffi.CStr>) -> i64 = "blooddrive_hud_set_status";
     fn blooddrive_hud_set_context(model: Option<std.ffi.CStr>, task: Option<std.ffi.CStr>) -> i64 = "blooddrive_hud_set_context";
     fn blooddrive_hud_set_confirmation(prompt: Option<std.ffi.CStr>) -> i64 = "blooddrive_hud_set_confirmation";
+    fn blooddrive_hud_set_panel_tab(tab: Option<std.ffi.CStr>) -> i64 = "blooddrive_hud_set_panel_tab";
+    fn blooddrive_hud_set_panel_prompt(prompt: Option<std.ffi.CStr>) -> i64 = "blooddrive_hud_set_panel_prompt";
     fn blooddrive_hud_confirmation_pending() -> i64 = "blooddrive_hud_confirmation_pending";
     fn blooddrive_hud_set_annotations_shared(shared: i32) -> i64 = "blooddrive_hud_set_annotations_shared";
+    fn blooddrive_hud_set_opacity(value: f64) -> i64 = "blooddrive_hud_set_opacity";
     fn blooddrive_hud_annotations_shared() -> i64 = "blooddrive_hud_annotations_shared";
+    /// Drain pending X11 events and return the next intent code, 0 when the
+    /// queue is empty, or -1 when the native HUD was hidden. This never blocks
+    /// and never executes a backend action.
+    fn blooddrive_hud_poll_event() -> i32 = "blooddrive_hud_poll_event";
+    /// Button root-pointer coordinates, or the surface origin for drag/hide.
+    fn blooddrive_hud_event_x() -> i32 = "blooddrive_hud_event_x";
+    fn blooddrive_hud_event_y() -> i32 = "blooddrive_hud_event_y";
+    /// Copy the latest intent's stable ASCII name into a mutable byte buffer.
+    fn blooddrive_hud_event_text(mut dst: [u8]) -> i64 = "blooddrive_hud_event_text";
     /// 1 = excluded by an actual X11 root-capture probe, 0 = present in the
     /// probe, -1 = unknown (including Wayland/XWayland and translucent frames).
     fn blooddrive_hud_capture_exclusion() -> i32 = "blooddrive_hud_capture_exclusion";
@@ -117,6 +130,7 @@ pub struct HudOptions {
     locale: Option<str>,
     /// The HUD's display, independent of the capture monitor.
     monitor_id: Option<str>,
+    opacity: Option<f64> = .None,
 }
 
 /// The Rust default: centered pill, 18px offset, no annotations shared.
@@ -136,16 +150,16 @@ pub fn default_hud_options() -> HudOptions {
 /// Presentation flags requested from the native layer.
 @derive(Copy, std.Eq, std.Show)
 pub struct HudFlags {
-    /// The X11/XWayland fallback is click-through; a future native surface may
-    /// opt into controls instead.
+    /// Non-button surface and Guide-canvas pixels remain click-through. The
+    /// collapsed pill's rounded control shapes are the only pointer targets.
     click_through: bool,
     /// Request compositor skip-pager/skip-taskbar hints.  This is not, by
     /// itself, proof that screenshots or recordings exclude the window.
     exclude_from_capture: bool,
 }
 
-/// The native fallback is click-through and requests capture-exclusion hints.
-/// Actual exclusion is probed separately and may be unknown.
+/// The native fallback is click-through outside its controls and requests
+/// capture-exclusion hints. Actual exclusion is probed separately and may be unknown.
 pub fn default_hud_flags() -> HudFlags {
     HudFlags { click_through: true, exclude_from_capture: true }
 }
@@ -191,14 +205,14 @@ fn clamp_i32(v: i32, lo: i32, hi: i32) -> i32 {
 /// scale clamped to [0.5, 3.0] like the Rust layout).
 fn style_size(opts: HudOptions) -> (u32, u32) {
     let base_w: u32 = match opts.style {
-        .Pill => 240,
-        .Panel => 360,
-        .Compact => 160,
+        .Pill => 400,
+        .Panel => 520,
+        .Compact => 250,
     }
     let base_h: u32 = match opts.style {
-        .Pill => 44,
-        .Panel => 140,
-        .Compact => 32,
+        .Pill => 72,
+        .Panel => 640,
+        .Compact => 60,
     }
     let scale = opts.scale ?? 1.0
     if scale < 0.5 { scale = 0.5 }
@@ -642,15 +656,180 @@ priv fn hud_button_next(current: HudState, button: HudButton) -> HudState {
             _ => current,
         },
         .Stop => .Stopped,
+        .Expand | .Microphone => current,
     }
 }
 
-/// The HUD surface buttons.
+/// The HUD surface buttons. Expand and Microphone are intents; Pause/Resume
+/// and Stop also drive the retained pure state machine.
 @derive(Copy, std.Eq, std.Show)
 pub enum HudButton {
+    Expand,
+    Microphone,
     Pause,
     Resume,
     Stop,
+}
+
+/// Backend-independent intent emitted by a native HUD control. C never claims
+/// that the corresponding backend action completed.
+@derive(Copy, std.Eq, std.Show)
+pub enum HudIntent {
+    Expand,
+    MicrophoneOn,
+    MicrophoneOff,
+    Pause,
+    Resume,
+    Stop,
+    Drag,
+    /// Close the expanded panel and restore the collapsed recorder.
+    PanelClose,
+    /// Select a tab; `HudNativeEvent.text` contains the canonical tab name.
+    Tab,
+    /// Submit the multiline prompt; `HudNativeEvent.text` contains its UTF-8 bytes.
+    PromptSubmit,
+    Approve,
+    Reject,
+}
+
+/// Stable integer codes shared with `blooddrive_hud.c`.
+pub fn hud_intent_code(intent: HudIntent) -> i32 {
+    match intent {
+        .Expand => 1,
+        .MicrophoneOn => 2,
+        .MicrophoneOff => 3,
+        .Pause => 4,
+        .Resume => 5,
+        .Stop => 6,
+        .Drag => 7,
+        .PanelClose => 8,
+        .Tab => 9,
+        .PromptSubmit => 10,
+        .Approve => 11,
+        .Reject => 12,
+    }
+}
+
+/// Decodes a native code. Unknown future codes remain representable by the
+/// raw-code event even though they have no known intent yet.
+pub fn hud_intent_from_code(code: i32) -> Option<HudIntent> {
+    match code {
+        1 => .Some(.Expand),
+        2 => .Some(.MicrophoneOn),
+        3 => .Some(.MicrophoneOff),
+        4 => .Some(.Pause),
+        5 => .Some(.Resume),
+        6 => .Some(.Stop),
+        7 => .Some(.Drag),
+        8 => .Some(.PanelClose),
+        9 => .Some(.Tab),
+        10 => .Some(.PromptSubmit),
+        11 => .Some(.Approve),
+        12 => .Some(.Reject),
+        _ => .None,
+    }
+}
+
+/// Maps a control to the exact backend intent it requests. Microphone state is
+/// derived from the retained listening state, not from backend success.
+pub fn hud_button_intent(state: HudState, button: HudButton) -> HudIntent {
+    match button {
+        .Expand => .Expand,
+        .Microphone => if state == .Listening { .MicrophoneOff } else { .MicrophoneOn },
+        .Pause => .Pause,
+        .Resume => .Resume,
+        .Stop => .Stop,
+    }
+}
+
+/// One native event returned by `hud_poll_event`. `code` is retained even for
+/// unknown future intent codes and the -1 hide/close notification. Button
+/// coordinates are root/desktop pixels; drag coordinates are the dragged
+/// surface's new desktop origin.
+@derive(std.Eq, std.Show)
+pub struct HudNativeEvent {
+    code: i32,
+    intent: Option<HudIntent>,
+    x: i32,
+    y: i32,
+    text: str,
+}
+
+/// Pure decoder for native event payloads, also useful for integration tests.
+pub fn hud_native_event_from_code(code: i32, x: i32, y: i32, move text: str) -> Option<HudNativeEvent> {
+    if code == 0 { return .None }
+    .Some(HudNativeEvent { code, intent: hud_intent_from_code(code), x, y, text })
+}
+
+/// Nonblocking native event drain. Each call drains pending X11 events and
+/// returns at most one queued intent. No backend action is executed here.
+pub fn hud_poll_event() -> Option<HudNativeEvent> needs { HudSys } {
+    let code = HudSys.blooddrive_hud_poll_event()
+    if code == 0 { return .None }
+    let x = HudSys.blooddrive_hud_event_x()
+    let y = HudSys.blooddrive_hud_event_y()
+    let buf = Vec.filled<u8>(1024, 0)
+    let n = HudSys.blooddrive_hud_event_text(mut buf)
+    let text = if n > 0 && n <= 1024 { std.text.from_utf8(buf.slice(0, n.to_u64())) ?? "" } else { "" }
+    hud_native_event_from_code(code, x, y, move text)
+}
+
+/// A local control rectangle in the collapsed pill's coordinate space.
+@derive(Copy, std.Eq, std.Show)
+pub struct HudControlRect {
+    button: HudButton,
+    x: i32,
+    y: i32,
+    width: i32,
+    height: i32,
+}
+
+/// True for the wide, short pill/compact surface, false for panels and Guide
+/// metadata canvases. This predicate mirrors the native ShapeInput decision.
+pub fn hud_is_collapsed_layout(layout: PillLayout) -> bool {
+    let w = layout.width.to_i32()
+    let h = layout.height.to_i32()
+    w >= 140 && h >= 28 && w >= h * 7 / 2
+}
+
+/// True for the scaled 520x640 expanded control panel. The aspect check keeps
+/// old wide metadata surfaces distinct while supporting fractional UI scales.
+pub fn hud_is_expanded_layout(layout: PillLayout) -> bool {
+    let w = layout.width.to_i32()
+    let h = layout.height.to_i32()
+    !hud_is_collapsed_layout(layout) && w >= 100 && h >= 200 &&
+        w * 5 >= h * 4 && w * 5 <= h * 6
+}
+
+fn hud_max_i32(a: i32, b: i32) -> i32 {
+    if a > b { a } else { b }
+}
+
+/// Shared collapsed-pill geometry: expand, microphone, pause/resume, then the
+/// always-visible emergency stop. Rectangles are window-local physical pixels.
+pub fn hud_control_rects(state: HudState, layout: PillLayout) -> Vec<HudControlRect> {
+    let items: Vec<HudControlRect> = Vec.new<HudControlRect>()
+    if !hud_is_collapsed_layout(layout) { return items }
+    let w = layout.width.to_i32()
+    let h = layout.height.to_i32()
+    let pad = hud_max_i32(3, h / 11)
+    let safe_pad = if pad > h / 4 { h / 4 } else { pad }
+    let button_h = h - safe_pad * 2
+    if button_h <= 0 { return items }
+    let gap = hud_max_i32(3, w / 60)
+    let safe_gap = if gap > safe_pad { safe_pad } else { gap }
+    let expand_w = hud_max_i32(30, w * 15 / 100)
+    let mic_w = hud_max_i32(28, w * 14 / 100)
+    let stop_w = hud_max_i32(36, w * 16 / 100)
+    let pause_button: HudButton = if state == .Paused { .Resume } else { .Pause }
+    let x = safe_pad
+    items.push(HudControlRect { button: .Expand, x, y: safe_pad, width: expand_w, height: button_h })
+    let mic_x = x + expand_w + safe_gap
+    items.push(HudControlRect { button: .Microphone, x: mic_x, y: safe_pad, width: mic_w, height: button_h })
+    let pause_x = mic_x + mic_w + safe_gap
+    items.push(HudControlRect { button: pause_button, x: pause_x, y: safe_pad, width: mic_w, height: button_h })
+    items.push(HudControlRect { button: .Stop, x: w - safe_pad - stop_w, y: safe_pad, width: stop_w, height: button_h })
+    items
 }
 
 /// Keyboard shortcuts as a pure map: chord -> action (the native layer
@@ -699,6 +878,10 @@ pub struct HudContent {
     model: str,
     task: str,
     confirmation: Option<str>,
+    /// Authoritative expanded-panel selection (Home, Task, ... Diagnostics).
+    panel_tab: str = "Home",
+    /// Authoritative multiline prompt editor contents.
+    panel_prompt: str = "",
 }
 
 /// Empty content (status unset, mic silent, no context or confirmation).
@@ -740,6 +923,183 @@ pub fn set_task_context(move content: HudContent, move task: str) -> HudContent 
 /// approval is inferred from a redraw or from closing the HUD.
 pub fn set_confirmation_text(move content: HudContent, move prompt: Option<str>) -> HudContent {
     HudContent { confirmation: prompt, ..content }
+}
+
+/// Selects the authoritative expanded-panel tab without emitting an intent.
+pub fn set_panel_tab(move content: HudContent, move tab: str) -> HudContent {
+    HudContent { panel_tab: tab, ..content }
+}
+
+/// Replaces the authoritative multiline prompt editor contents.
+pub fn set_panel_prompt(move content: HudContent, move prompt: str) -> HudContent {
+    HudContent { panel_prompt: prompt, ..content }
+}
+
+// --- Expanded panel geometry ---
+
+/// Every interactive expanded-panel region, in native keyboard order.
+@derive(Copy, std.Eq, std.Show)
+pub enum HudPanelControl {
+    Home,
+    Task,
+    Models,
+    Voice,
+    Desktop,
+    Automation,
+    Connections,
+    Memory,
+    History,
+    Settings,
+    Diagnostics,
+    Prompt,
+    Submit,
+    Approve,
+    Reject,
+    PauseResume,
+    Stop,
+    Close,
+}
+
+/// A local physical-pixel panel region. Disabled regions stay renderable and
+/// in the native input shape, but are not hit-testable activations.
+@derive(Copy, std.Eq, std.Show)
+pub struct HudPanelRect {
+    control: HudPanelControl,
+    x: i32,
+    y: i32,
+    width: i32,
+    height: i32,
+    enabled: bool,
+}
+
+/// Canonical tab text shared by native events and the RGBA recorder.
+pub fn panel_tab_name(index: u64) -> str {
+    match index {
+        0 => "Home",
+        1 => "Task",
+        2 => "Models",
+        3 => "Voice",
+        4 => "Desktop",
+        5 => "Automation",
+        6 => "Connections",
+        7 => "Memory",
+        8 => "History",
+        9 => "Settings",
+        10 => "Diagnostics",
+        _ => "",
+    }
+}
+
+/// Case-insensitive tab lookup used by authoritative callers that store IDs in
+/// lowercase. Eleven is the unknown-tab sentinel.
+pub fn panel_tab_index(tab: str) -> u64 {
+    match std.text.ascii_lower_str(tab.trim()) {
+        "home" => 0,
+        "task" => 1,
+        "models" => 2,
+        "voice" => 3,
+        "desktop" => 4,
+        "automation" => 5,
+        "connections" => 6,
+        "memory" => 7,
+        "history" => 8,
+        "settings" => 9,
+        "diagnostics" => 10,
+        _ => 11,
+    }
+}
+
+priv fn panel_tab_control(index: u64) -> HudPanelControl {
+    match index {
+        0 => .Home,
+        1 => .Task,
+        2 => .Models,
+        3 => .Voice,
+        4 => .Desktop,
+        5 => .Automation,
+        6 => .Connections,
+        7 => .Memory,
+        8 => .History,
+        9 => .Settings,
+        10 => .Diagnostics,
+        _ => .Home,
+    }
+}
+
+fn panel_rect_at(
+    layout: PillLayout,
+    control: HudPanelControl,
+    dx: i32,
+    dy: i32,
+    dw: i32,
+    dh: i32,
+    enabled: bool,
+) -> HudPanelRect {
+    let w = layout.width.to_i32()
+    let h = layout.height.to_i32()
+    HudPanelRect {
+        control,
+        x: dx * w / 520,
+        y: dy * h / 640,
+        width: hud_max_i32(1, dw * w / 520),
+        height: hud_max_i32(1, dh * h / 640),
+        enabled,
+    }
+}
+
+/// The eleven tabs, prompt, Submit, Approve, Reject, Pause/Resume, Stop and
+/// Close. Coordinates are the same 520x640 design grid as `blooddrive_hud.c`.
+pub fn panel_control_rects(layout: PillLayout, content: HudContent) -> Vec<HudPanelRect> {
+    let items: Vec<HudPanelRect> = Vec.new<HudPanelRect>()
+    if !hud_is_expanded_layout(layout) { return items }
+    let index: u64 = 0
+    while index < 11 {
+        let column = (index % 4).to_i32()
+        let row = (index / 4).to_i32()
+        items.push(panel_rect_at(
+            layout,
+            panel_tab_control(index),
+            12 + column * 125,
+            56 + row * 32,
+            121,
+            28,
+            true,
+        ))
+        index = index + 1
+    }
+    items.push(panel_rect_at(layout, .Prompt, 12, 358, 496, 104, true))
+    let has_prompt = content.panel_prompt.trim().len() > 0
+    items.push(panel_rect_at(layout, .Submit, 12, 474, 156, 36, has_prompt))
+    let has_confirmation = match content.confirmation.clone() {
+        .Some(prompt) => prompt.trim().len() > 0,
+        .None => false,
+    }
+    items.push(panel_rect_at(layout, .Approve, 182, 474, 156, 36, has_confirmation))
+    items.push(panel_rect_at(layout, .Reject, 352, 474, 156, 36, has_confirmation))
+    items.push(panel_rect_at(layout, .PauseResume, 12, 518, 156, 36, true))
+    items.push(panel_rect_at(layout, .Stop, 182, 518, 156, 36, true))
+    items.push(panel_rect_at(layout, .Close, 352, 518, 156, 36, true))
+    items
+}
+
+/// Hit-tests only enabled expanded-panel controls in absolute desktop pixels.
+pub fn hud_hit_panel_control(
+    layout: PillLayout,
+    content: HudContent,
+    x: i32,
+    y: i32,
+) -> Option<HudPanelControl> {
+    for control in panel_control_rects(layout, content) {
+        if !control.enabled { continue }
+        let bounds = blooddrive.desktop.Rect {
+            x: layout.x + control.x,
+            y: layout.y + control.y,
+            width: control.width.to_u32(),
+            height: control.height.to_u32(),
+        }
+        if blooddrive.desktop.rect_contains(bounds, x, y) { return .Some(control.control) }
+    }
+    .None
 }
 
 // --- Pointer trails ---
@@ -798,6 +1158,10 @@ pub enum OverlayError {
 pub service Hud {
     /// Shows the HUD with `opts` (placement resolved per monitor).
     fn show(opts: HudOptions) fails { OverlayError };
+    /// Presents an already positioned recorder and drains native intents through
+    /// the same service boundary used by headless tests and the controller.
+    fn show_surface(recorder: HudRecorder) fails { OverlayError };
+    fn poll_event() -> Option<HudNativeEvent>;
     /// Hides the surface (the tray keeps the session alive).
     fn hide() fails { OverlayError };
     /// Pushes guide-mode content: the plan preview plus annotations.
@@ -808,6 +1172,14 @@ pub service Hud {
     fn set_content(content: HudContent) fails { OverlayError };
     /// Sets the lifecycle state (drives the orb color and phase text).
     fn set_state(state: HudState) fails { OverlayError };
+    /// Publishes or clears the exact local confirmation prompt. Clearing never
+    /// implies approval; the confirmation gate consumes the separate answer.
+    fn set_confirmation(prompt: Option<str>) fails { OverlayError };
+    fn show_confirmation(prompt: str) fails { OverlayError };
+    /// Sets the authoritative expanded-panel tab and multiline prompt. This
+    /// updates presentation state only; Submit remains a separate intent.
+    fn set_panel(tab: str, prompt: str) fails { OverlayError };
+    fn set_opacity(value: f64) fails { OverlayError };
 }
 
 /// The stateless test/headless HUD: every method succeeds and does nothing
@@ -817,6 +1189,12 @@ pub layer NullHud: Hud {
     fn show(opts: HudOptions) fails { OverlayError } {
         let _ = opts
     }
+
+    fn show_surface(recorder: HudRecorder) fails { OverlayError } {
+        let _ = recorder
+    }
+
+    fn poll_event() -> Option<HudNativeEvent> { .None }
 
     fn hide() fails { OverlayError } {
         ()
@@ -836,6 +1214,22 @@ pub layer NullHud: Hud {
 
     fn set_state(state: HudState) fails { OverlayError } {
         let _ = state
+    }
+
+    fn set_confirmation(prompt: Option<str>) fails { OverlayError } {
+        let _ = prompt
+    }
+
+    fn show_confirmation(prompt: str) fails { OverlayError } {
+        let _ = prompt.len()
+    }
+
+    fn set_panel(tab: str, prompt: str) fails { OverlayError } {
+        let _ = (tab.clone(), prompt.clone())
+    }
+
+    fn set_opacity(value: f64) fails { OverlayError } {
+        let _ = value
     }
 }
 
@@ -860,16 +1254,21 @@ priv fn sync_native_content(move content: HudContent) needs { HudSys, std.mem.Ar
     let model = hud_cstr(content.model)?
     let task = hud_cstr(content.task)?
     let confirmation = hud_optional_cstr(content.confirmation.clone())?
+    let panel_tab = hud_cstr(content.panel_tab)?
+    let panel_prompt = hud_cstr(content.panel_prompt)?
     if HudSys.blooddrive_hud_set_status(.Some(status)) < 0 ||
        HudSys.blooddrive_hud_set_context(.Some(model), .Some(task)) < 0 ||
-       HudSys.blooddrive_hud_set_confirmation(confirmation) < 0 {
+       HudSys.blooddrive_hud_set_confirmation(confirmation) < 0 ||
+       HudSys.blooddrive_hud_set_panel_tab(.Some(panel_tab)) < 0 ||
+       HudSys.blooddrive_hud_set_panel_prompt(.Some(panel_prompt)) < 0 {
         fail OverlayError.Unavailable { detail: "cannot update native HUD content" }
     }
 }
 
 /// X11/XWayland HUD presentation. The pure Hud service keeps headless tests
-/// independent of the host-provided extern service.  The native fallback keeps
-/// its click-through behavior and redraws state/content through the C shim.
+/// independent of the host-provided extern service. The native fallback keeps
+/// non-button/Guide pixels click-through and redraws state/content through the
+/// C shim. Use `hud_poll_event` to drain intent events without blocking.
 pub layer NativeHud: Hud needs { HudSys, std.mem.Arena } {
     fn show(opts: HudOptions) fails { OverlayError } {
         let recorder = hud_for_options(opts.clone())
@@ -880,7 +1279,27 @@ pub layer NativeHud: Hud needs { HudSys, std.mem.Arena } {
         let exclusion = capture_exclusion_from_code(HudSys.blooddrive_hud_capture_exclusion())
         let shared = hud_shared_annotations_allowed(opts.share_annotations, exclusion)
         let _ = HudSys.blooddrive_hud_set_annotations_shared(if shared { 1 } else { 0 })
+        let _ = HudSys.blooddrive_hud_set_opacity(opts.opacity ?? 1.0)
     }
+    fn show_surface(recorder: HudRecorder) fails { OverlayError } {
+        if !present_hud(recorder) {
+            fail OverlayError.Unavailable { detail: "cannot present the positioned HUD" }
+        }
+        sync_native_content(recorder.content.clone())?
+        let requested = match recorder.opts.clone() {
+            .Some(opts) => opts.share_annotations,
+            .None => false,
+        }
+        let opacity = match recorder.opts.clone() {
+            .Some(opts) => opts.opacity ?? 1.0,
+            .None => 1.0,
+        }
+        let exclusion = capture_exclusion_from_code(HudSys.blooddrive_hud_capture_exclusion())
+        let shared = hud_shared_annotations_allowed(requested, exclusion)
+        let _ = HudSys.blooddrive_hud_set_annotations_shared(if shared { 1 } else { 0 })
+        let _ = HudSys.blooddrive_hud_set_opacity(opacity)
+    }
+    fn poll_event() -> Option<HudNativeEvent> { hud_poll_event() }
     fn hide() fails { OverlayError } {
         if HudSys.blooddrive_hud_hide() < 0 || HudSys.blooddrive_hud_hide_canvas() < 0 {
             fail OverlayError.Unavailable { detail: "cannot hide the native HUD" }
@@ -909,6 +1328,31 @@ pub layer NativeHud: Hud needs { HudSys, std.mem.Arena } {
     fn set_state(state: HudState) fails { OverlayError } {
         if HudSys.blooddrive_hud_set_state(hud_state_code(state)) < 0 {
             fail OverlayError.Unavailable { detail: "cannot update native HUD state" }
+        }
+    }
+    fn set_confirmation(prompt: Option<str>) fails { OverlayError } {
+        let cprompt = hud_optional_cstr(prompt.clone())?
+        if HudSys.blooddrive_hud_set_confirmation(cprompt) < 0 {
+            fail OverlayError.Unavailable { detail: "cannot update native HUD confirmation" }
+        }
+    }
+    fn show_confirmation(prompt: str) fails { OverlayError } {
+        let cprompt = hud_cstr(prompt)?
+        if HudSys.blooddrive_hud_set_confirmation(.Some(cprompt)) < 0 {
+            fail OverlayError.Unavailable { detail: "cannot show native HUD confirmation" }
+        }
+    }
+    fn set_panel(tab: str, prompt: str) fails { OverlayError } {
+        let ctab = hud_cstr(tab)?
+        let cprompt = hud_cstr(prompt)?
+        if HudSys.blooddrive_hud_set_panel_tab(.Some(ctab)) < 0 ||
+           HudSys.blooddrive_hud_set_panel_prompt(.Some(cprompt)) < 0 {
+            fail OverlayError.Unavailable { detail: "cannot update native HUD panel" }
+        }
+    }
+    fn set_opacity(value: f64) fails { OverlayError } {
+        if HudSys.blooddrive_hud_set_opacity(value) < 0 {
+            fail OverlayError.Unavailable { detail: "cannot update native HUD opacity" }
         }
     }
 }
@@ -1076,6 +1520,14 @@ pub fn HudRecorder.set_task(move r: HudRecorder, move task: str) -> HudRecorder 
     r
 }
 
+/// Records authoritative expanded-panel state for a subsequent Panel render.
+pub fn HudRecorder.set_panel(move r: HudRecorder, move tab: str, move prompt: str) -> HudRecorder {
+    r.content = set_panel_tab(r.content, tab)
+    r.content = set_panel_prompt(r.content, prompt)
+    r.calls.push("set_panel")
+    r
+}
+
 /// Records a local confirmation request; it is never an approval.
 pub fn HudRecorder.request_confirmation(move r: HudRecorder, move prompt: str) -> HudRecorder {
     r.content = set_confirmation_text(r.content, .Some(prompt))
@@ -1138,6 +1590,46 @@ fn fill_local(mut pixels: Vec<u8>, width: u32, height: u32, x: i32, y: i32, w: i
     while py < h {
         let px: i32 = 0
         while px < w {
+            set_pixel(mut pixels, width, height, x + px, y + py, color)
+            px = px + 1
+        }
+        py = py + 1
+    }
+}
+
+/// Integer circle inset used by the deterministic rounded-pill rasterizer.
+fn rounded_inset(radius: i32, row: i32) -> i32 {
+    let dy = radius - row
+    let inset: i32 = 0
+    while inset < radius {
+        let dx = radius - inset
+        if dx * dx + dy * dy <= radius * radius { break }
+        inset = inset + 1
+    }
+    inset
+}
+
+/// Fills a clipped rounded rectangle with straight-alpha RGBA pixels.
+fn fill_rounded_local(
+    mut pixels: Vec<u8>,
+    width: u32,
+    height: u32,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    radius: i32,
+    color: u32,
+) {
+    if w <= 0 || h <= 0 { return }
+    let r = if radius > w / 2 { w / 2 } else if radius > h / 2 { h / 2 } else { radius }
+    if r < 1 { return }
+    let py: i32 = 0
+    while py < h {
+        let edge = if py < r { py } else if py >= h - r { h - 1 - py } else { r }
+        let inset = if edge < r { rounded_inset(r, edge) } else { 0 }
+        let px = inset
+        while px < w - inset {
             set_pixel(mut pixels, width, height, x + px, y + py, color)
             px = px + 1
         }
@@ -1240,6 +1732,7 @@ fn glyph_rows(c: u32) -> [u8; 5] {
         45 => [0, 0, 7, 0, 0],
         46 => [0, 0, 0, 0, 2],
         58 => [0, 2, 0, 2, 0],
+        62 => [4, 2, 1, 2, 4], // >
         _ => [7, 5, 5, 5, 7],
     }
 }
@@ -1266,6 +1759,21 @@ fn draw_local_text(mut pixels: Vec<u8>, width: u32, height: u32, x: i32, y: i32,
         }
         cursor = cursor + 4
     }
+}
+
+/// Centers deterministic control labels inside one local button rectangle.
+fn draw_control_text(
+    mut pixels: Vec<u8>,
+    width: u32,
+    height: u32,
+    control: HudControlRect,
+    text: str,
+    color: u32,
+) {
+    let text_w = text.len().to_i32() * 4 - 1
+    let x = control.x + (control.width - text_w) / 2
+    let y = control.y + (control.height - 5) / 2
+    draw_local_text(mut pixels, width, height, x, y, text, color)
 }
 
 /// Draws a small filled orb used as the lifecycle indicator.
@@ -1296,6 +1804,206 @@ fn hud_state_text(state: HudState) -> str {
     }
 }
 
+fn panel_rgba(alpha: u32, color: u32) -> u32 {
+    (alpha << 24) | (color & 0x00FFFFFF)
+}
+
+/// Clipped deterministic text for panel content and long authoritative values.
+fn draw_local_text_clipped(
+    mut pixels: Vec<u8>,
+    width: u32,
+    height: u32,
+    x: i32,
+    y: i32,
+    max_width: i32,
+    text: str,
+    color: u32,
+) {
+    if max_width <= 0 { return }
+    let cursor: i32 = x
+    let end = x + max_width
+    for scalar in std.text.chars(text) {
+        if scalar == 10 { continue }
+        if cursor + 3 > end { break }
+        let c: u32 = if scalar >= 97u32 && scalar <= 122u32 { scalar - 32u32 } else if scalar > 127u32 { 63u32 } else { scalar }
+        let rows = glyph_rows(c)
+        let row: u64 = 0
+        while row < 5 {
+            let col: u64 = 0
+            while col < 3 {
+                let bit: u8 = if col == 0 { 4 } else if col == 1 { 2 } else { 1 }
+                if (rows[row] & bit) != 0 {
+                    set_pixel(mut pixels, width, height, cursor + col.to_i32(), y + row.to_i32(), color)
+                }
+                col = col + 1
+            }
+            row = row + 1
+        }
+        cursor = cursor + 4
+    }
+}
+
+fn draw_local_multiline(
+    mut pixels: Vec<u8>,
+    width: u32,
+    height: u32,
+    x: i32,
+    y: i32,
+    max_width: i32,
+    max_lines: u64,
+    line_height: i32,
+    text: str,
+    color: u32,
+) {
+    let line_index: u64 = 0
+    for line in text.lines() {
+        if line_index >= max_lines { break }
+        draw_local_text_clipped(mut pixels, width, height, x, y + (line_index * line_height.to_u64()).to_i32(), max_width, line, color)
+        line_index = line_index + 1
+    }
+}
+
+fn draw_panel_button(
+    mut pixels: Vec<u8>,
+    width: u32,
+    height: u32,
+    control: HudPanelRect,
+    label: str,
+    selected: bool,
+    alpha: u32,
+) {
+    let rim = if !control.enabled { 0xFF4B4B52 } else if selected { 0xFFE11D48 } else if control.control == .Stop { 0xFFF43F5E } else { 0xFF9F1239 }
+    let fill = if !control.enabled { 0xFF29282D } else if selected { 0xFF9F1239 } else if control.control == .Stop { 0xFF9F1239 } else { 0xFF451B29 }
+    let text = if control.enabled { 0xFFF4F1EA } else { 0xFF77777F }
+    let radius = if control.height / 4 > 8 { 8 } else { control.height / 4 }
+    fill_rounded_local(mut pixels, width, height, control.x, control.y, control.width, control.height, radius, panel_rgba(alpha, rim))
+    fill_rounded_local(mut pixels, width, height, control.x + 1, control.y + 1, control.width - 2, control.height - 2, if radius > 1 { radius - 1 } else { 1 }, panel_rgba(alpha, fill))
+    let text_width = label.len().to_i32() * 4 - 1
+    let text_x = control.x + (control.width - text_width) / 2
+    let text_y = control.y + (control.height - 5) / 2
+    draw_local_text_clipped(mut pixels, width, height, text_x, text_y, control.width - 8, label, panel_rgba(alpha, text))
+}
+
+fn panel_tab_hint(tab: str) -> str {
+    match std.text.ascii_lower_str(tab.trim()) {
+        "home" => "TASK PROMPT AND SESSION STATUS",
+        "task" => "ACTIVE TASK AND CONFIRMATION",
+        "models" => "ACTIVE MODEL CONTEXT",
+        "voice" => "VOICE INPUT AND TRANSCRIPT",
+        "desktop" => "DESKTOP AND GUIDE ANNOTATIONS",
+        "automation" => "AUTOMATION AND TASK CONTROL",
+        "connections" => "LOCAL CONNECTIONS",
+        "memory" => "RETAINED MEMORY CONTEXT",
+        "history" => "LOCAL TASK HISTORY",
+        "settings" => "HUD PRESENTATION SETTINGS",
+        "diagnostics" => "NATIVE HUD DIAGNOSTICS",
+        _ => "BLOODDRIVE CONTROL PANEL",
+    }
+}
+
+/// Pure RGBA rendering of the expanded native control panel. It deliberately
+/// emits presentation only; button clicks are recorded as separate intents.
+fn render_expanded_panel(
+    layout: PillLayout,
+    state: HudState,
+    content: HudContent,
+    preview: Option<PlanPreview>,
+    alpha: u32,
+    native_chrome: bool,
+) -> Vec<u8> {
+    // Draw into an independent design-resolution buffer. The incoming pixel
+    // vector has the destination stride and cannot be sampled as 520x640.
+    let width: u32 = 520
+    let height: u32 = 640
+    let pixels = Vec.filled<u8>(width.to_u64() * height.to_u64() * 4, 0)
+    fill_local(mut pixels, width, height, 0, 0, width.to_i32(), height.to_i32(), panel_rgba(alpha, 0x00181519))
+    fill_local(mut pixels, width, height, 0, 0, width.to_i32(), (48 * height.to_i32() / 640), panel_rgba(alpha, 0x00241820))
+    draw_local_rect(mut pixels, width, height, (0, 0), (width.to_i32() - 1, height.to_i32() - 1), panel_rgba(alpha, 0x009F1239))
+    if native_chrome {
+        // Native C chrome is the sole renderer for controls and text. Avoid
+        // drawing a second, slightly misaligned copy into the scaled bitmap.
+        return blooddrive.desktop.resample_frame_rgba(pixels, 520, 640, layout.width, layout.height)
+    }
+    let status = if content.confirmation is .Some(_) { "CONFIRMATION REQUIRED" } else if content.status.trim().len() > 0 { content.status.clone() } else { hud_state_text(state) }
+    draw_local_text_clipped(mut pixels, width, height, 16, 22, width.to_i32() - 32, "BLOODDRIVE CONTROL", panel_rgba(alpha, 0x00F4F1EA))
+    draw_local_text_clipped(mut pixels, width, height, 16, 40, width.to_i32() - 32, status, panel_rgba(alpha, 0x00C2BFB8))
+
+    let controls = panel_control_rects(layout, content)
+    if controls.len() == 18 {
+        let selected_tab = panel_tab_index(content.panel_tab)
+        let tab_index: u64 = 0
+        while tab_index < 11 {
+            let selected = selected_tab == tab_index
+            draw_panel_button(mut pixels, width, height, controls[tab_index], panel_tab_name(tab_index), selected, alpha)
+            tab_index = tab_index + 1
+        }
+
+        fill_local(mut pixels, width, height, 12, 160, 496, 54, panel_rgba(alpha, 0x00211D24))
+        if selected_tab < 11 {
+            draw_local_text_clipped(mut pixels, width, height, 24, 180, 472, panel_tab_name(selected_tab), panel_rgba(alpha, 0x00FFD094))
+        } else {
+            draw_local_text_clipped(mut pixels, width, height, 24, 180, 472, content.panel_tab, panel_rgba(alpha, 0x00FFD094))
+        }
+        draw_local_text_clipped(mut pixels, width, height, 24, 200, 472, panel_tab_hint(content.panel_tab), panel_rgba(alpha, 0x00C2BFB8))
+        fill_local(mut pixels, width, height, 12, 214, 496, 66, panel_rgba(alpha, 0x00211D24))
+        draw_local_text_clipped(mut pixels, width, height, 24, 232, 472, status, panel_rgba(alpha, 0x00F4F1EA))
+        if content.model.trim().len() > 0 {
+            draw_local_text_clipped(mut pixels, width, height, 24, 252, 472, "MODEL ${content.model}", panel_rgba(alpha, 0x00C2BFB8))
+        }
+        if content.task.trim().len() > 0 {
+            draw_local_text_clipped(mut pixels, width, height, 24, 272, 472, "TASK ${content.task}", panel_rgba(alpha, 0x00C2BFB8))
+        }
+        if content.confirmation is .Some(prompt) {
+            draw_local_text_clipped(mut pixels, width, height, 24, 292, 472, prompt, panel_rgba(alpha, 0x00FFD094))
+        } else {
+            if content.partial.trim().len() > 0 {
+                draw_local_text_clipped(mut pixels, width, height, 24, 292, 472, content.partial, panel_rgba(alpha, 0x00C2BFB8))
+            } else if content.final.len() > 0 {
+                draw_local_text_clipped(mut pixels, width, height, 24, 292, 472, content.final, panel_rgba(alpha, 0x00C2BFB8))
+            }
+        }
+        if preview is .Some(p) {
+            let step: u64 = 0
+            for line in p.steps.clone() {
+                if step >= 1 { break }
+                draw_local_text_clipped(mut pixels, width, height, 24, 312, 472, line, panel_rgba(alpha, 0x00FFD094))
+                step = step + 1
+            }
+        }
+
+        draw_local_text_clipped(mut pixels, width, height, 12, 330, 496, "PROMPT  (ENTER = NEWLINE; CTRL+ENTER = SUBMIT)", panel_rgba(alpha, 0x00C2BFB8))
+        let entry = controls[11]
+        fill_rounded_local(mut pixels, width, height, entry.x, entry.y, entry.width, entry.height, 7, panel_rgba(alpha, 0x00E11D48))
+        fill_rounded_local(mut pixels, width, height, entry.x + 1, entry.y + 1, entry.width - 2, entry.height - 2, 6, panel_rgba(alpha, 0x000F1115))
+        if content.panel_prompt.len() == 0 {
+            draw_local_text_clipped(mut pixels, width, height, entry.x + 10, entry.y + 18, entry.width - 20, "Type a multiline task...", panel_rgba(alpha, 0x0077777F))
+        } else {
+            draw_local_multiline(mut pixels, width, height, entry.x + 10, entry.y + 18, entry.width - 20, 4, 20, content.panel_prompt, panel_rgba(alpha, 0x00F4F1EA))
+        }
+
+        let action_index: u64 = 12
+        while action_index < 18 {
+            let control = controls[action_index]
+            let label = match control.control {
+                .Submit => "Submit",
+                .Approve => "Approve",
+                .Reject => "Reject",
+                .PauseResume => if state == .Paused { "Resume" } else { "Pause" },
+                .Stop => "Stop",
+                .Close => "Close",
+                _ => "",
+            }
+            draw_panel_button(mut pixels, width, height, control, label, false, alpha)
+            action_index = action_index + 1
+        }
+    }
+    draw_local_text_clipped(mut pixels, width, height, 16, 584, width.to_i32() - 32, "TAB / ARROWS NAVIGATE   ESC CLOSE", panel_rgba(alpha, 0x009A929A))
+    draw_local_text_clipped(mut pixels, width, height, 16, 606, width.to_i32() - 32, status, panel_rgba(alpha, 0x00C2BFB8))
+    // The design canvas is 520x640. Scale the completed RGBA image so every
+    // control and glyph grows together at fractional UI scales.
+    blooddrive.desktop.resample_frame_rgba(pixels, 520, 640, layout.width, layout.height)
+}
+
 /// Rasterizes the floating pill/panel surface into tight RGBA8 pixels.
 fn render_surface(
     layout: PillLayout,
@@ -1303,13 +2011,21 @@ fn render_surface(
     content: HudContent,
     preview: Option<PlanPreview>,
     skin: Skin,
+    native_chrome: bool,
 ) -> blooddrive.desktop.Frame {
     let width = layout.width
     let height = layout.height
     let pixels = Vec.filled<u8>(width.to_u64() * height.to_u64() * 4, 0)
     let alpha = (skin_alpha(skin) * 255.0).to_u32()
-    let background = (alpha << 24) | 0x00141518
-    fill_local(mut pixels, width, height, 0, 0, width.to_i32(), height.to_i32(), background)
+    if hud_is_expanded_layout(layout) {
+        let panel_pixels = render_expanded_panel(layout, state, content, preview, alpha, native_chrome)
+        return blooddrive.desktop.Frame {
+            bounds: blooddrive.desktop.Rect { x: layout.x, y: layout.y, width, height },
+            pixels: panel_pixels,
+        }
+    }
+    let compact = hud_is_collapsed_layout(layout)
+    let background = (alpha << 24) | (if compact { 0x00191B20 } else { 0x00141518 })
     let confirmation = match content.confirmation.clone() {
         .Some(prompt) => "CONFIRM: ${prompt}",
         .None => "",
@@ -1325,35 +2041,75 @@ fn render_surface(
             _ => 0xFF74747B,
         }
     }
-    draw_local_rect(mut pixels, width, height, (0, 0), (width.to_i32() - 1, height.to_i32() - 1), rim)
-    let orb = if state == .Paused || confirmation.len() > 0 { 0xFFFFC148 } else if state == .Idle { 0xFFF4F1EA } else { rim }
-    draw_orb(mut pixels, width, height, 14, height.to_i32() / 2, orb)
-    let status = if confirmation.len() > 0 { confirmation.clone() } else if content.status.trim().len() > 0 { content.status.clone() } else { hud_state_text(state) }
-    draw_local_text(mut pixels, width, height, 28, 7, status, if confirmation.len() > 0 { 0xFFFFC148 } else { 0xFFF4F1EA })
-    if height.to_i32() > 40 {
-        if confirmation.len() > 0 {
-            draw_local_text(mut pixels, width, height, 28, 25, confirmation, 0xFFFFD094)
-        } else if content.model.trim().len() > 0 {
-            draw_local_text(mut pixels, width, height, 28, 25, "MODEL ${content.model}", 0xFFC2BFB8)
-        } else {
-            let transcript = if content.partial.trim().len() > 0 { content.partial.clone() } else { content.final.clone() }
-            draw_local_text(mut pixels, width, height, 28, 25, transcript, 0xFFC2BFB8)
-        }
+    if compact {
+        let surface_rim = if confirmation.len() > 0 { 0xFFFFC148 } else { 0xFF9F1239 }
+        fill_rounded_local(mut pixels, width, height, 0, 0, width.to_i32(), height.to_i32(), height.to_i32() / 2, (alpha << 24) | (surface_rim & 0x00FFFFFF))
+        fill_rounded_local(mut pixels, width, height, 1, 1, width.to_i32() - 2, height.to_i32() - 2, height.to_i32() / 2 - 1, background)
+    } else {
+        fill_local(mut pixels, width, height, 0, 0, width.to_i32(), height.to_i32(), background)
+        draw_local_rect(mut pixels, width, height, (0, 0), (width.to_i32() - 1, height.to_i32() - 1), rim)
+        let orb = if state == .Paused || confirmation.len() > 0 { 0xFFFFC148 } else if state == .Idle { 0xFFF4F1EA } else { rim }
+        draw_orb(mut pixels, width, height, 14, height.to_i32() / 2, orb)
     }
-    if height.to_i32() > 70 {
-        if content.task.trim().len() > 0 {
-            draw_local_text(mut pixels, width, height, 28, 43, "TASK ${content.task}", 0xFFC2BFB8)
+    let status = if confirmation.len() > 0 { confirmation.clone() } else if content.status.trim().len() > 0 { content.status.clone() } else { hud_state_text(state) }
+    if compact {
+        let controls = hud_control_rects(state, layout)
+        if controls.len() == 4 {
+            let status_x = controls[2].x + controls[2].width + 4
+            let status_w = controls[3].x - 4 - status_x
+            if status_w >= 36 {
+                draw_local_text(mut pixels, width, height, status_x, height.to_i32() / 2 - 2, status, if confirmation.len() > 0 { 0xFFFFC148 } else { 0xFFF4F1EA })
+            }
         }
-        if confirmation.len() > 0 {
-            draw_local_text(mut pixels, width, height, 28, 61, confirmation, 0xFFFFD094)
+        for control in controls.clone() {
+            let local = HudControlRect {
+                button: control.button,
+                x: control.x,
+                y: control.y,
+                width: control.width,
+                height: control.height,
+            }
+            let radius = if local.height / 3 > 9 { 9 } else { local.height / 3 }
+            let surface_rim = if control.button == .Stop { 0xFFF43F5E } else { 0xFF9F1239 }
+            let fill = if control.button == .Stop { 0xFF9F1239 } else if control.button == .Microphone && state == .Listening { 0xFFBE123C } else { 0xFF451B29 }
+            fill_rounded_local(mut pixels, width, height, local.x, local.y, local.width, local.height, radius, (alpha << 24) | (surface_rim & 0x00FFFFFF))
+            fill_rounded_local(mut pixels, width, height, local.x + 1, local.y + 1, local.width - 2, local.height - 2, if radius > 1 { radius - 1 } else { 1 }, (alpha << 24) | (fill & 0x00FFFFFF))
+            let label = match control.button {
+                .Expand => "BD",
+                .Microphone => if state == .Listening { "ON" } else if control.width >= 34 { "MIC" } else { "M" },
+                .Pause => "II",
+                .Resume => ">",
+                .Stop => "STOP",
+            }
+            draw_control_text(mut pixels, width, height, local, label, 0xFFF4F1EA)
         }
-        if preview is .Some(p) {
-            let step: u64 = 0
-            let preview_y: i32 = if content.task.trim().len() > 0 || confirmation.len() > 0 { 88 } else { 48 }
-            for line in p.steps.clone() {
-                if step >= 3 { break }
-                draw_local_text(mut pixels, width, height, 12, preview_y + (step * 18).to_i32(), line, 0xFFFFD094)
-                step = step + 1
+    } else {
+        draw_local_text(mut pixels, width, height, 28, 7, status, if confirmation.len() > 0 { 0xFFFFC148 } else { 0xFFF4F1EA })
+        if height.to_i32() > 40 {
+            if confirmation.len() > 0 {
+                draw_local_text(mut pixels, width, height, 28, 25, confirmation, 0xFFFFD094)
+            } else if content.model.trim().len() > 0 {
+                draw_local_text(mut pixels, width, height, 28, 25, "MODEL ${content.model}", 0xFFC2BFB8)
+            } else {
+                let transcript = if content.partial.trim().len() > 0 { content.partial.clone() } else { content.final.clone() }
+                draw_local_text(mut pixels, width, height, 28, 25, transcript, 0xFFC2BFB8)
+            }
+        }
+        if height.to_i32() > 70 {
+            if content.task.trim().len() > 0 {
+                draw_local_text(mut pixels, width, height, 28, 43, "TASK ${content.task}", 0xFFC2BFB8)
+            }
+            if confirmation.len() > 0 {
+                draw_local_text(mut pixels, width, height, 28, 61, confirmation, 0xFFFFD094)
+            }
+            if preview is .Some(p) {
+                let step: u64 = 0
+                let preview_y: i32 = if content.task.trim().len() > 0 || confirmation.len() > 0 { 88 } else { 48 }
+                for line in p.steps.clone() {
+                    if step >= 3 { break }
+                    draw_local_text(mut pixels, width, height, 12, preview_y + (step * 18).to_i32(), line, 0xFFFFD094)
+                    step = step + 1
+                }
             }
         }
     }
@@ -1468,14 +2224,22 @@ fn recorder_layout(r: HudRecorder) -> PillLayout {
 }
 
 /// Pure composition of retained HUD state into uploadable RGBA frames.
-pub fn render_hud(r: HudRecorder) -> Option<HudFrame> {
+fn render_hud_internal(r: HudRecorder, native_chrome: bool) -> Option<HudFrame> {
     if !r.visible { return .None }
     let opts = r.opts.clone() ?? default_hud_options()
     let layout = recorder_layout(r)
     let skin = skin_from_str(opts.skin.clone() ?? "dark") ?? .Dark
-    let pill = render_surface(layout, r.state, r.content, r.preview, skin)
+    let pill = render_surface(layout, r.state, r.content, r.preview, skin, native_chrome)
     let canvas = render_annotations(r.annotations, r.preview)
     .Some(HudFrame { generation: r.calls.len(), pill, canvas })
+}
+
+pub fn render_hud(r: HudRecorder) -> Option<HudFrame> {
+    render_hud_internal(r, false)
+}
+
+priv fn render_hud_native(r: HudRecorder) -> Option<HudFrame> {
+    render_hud_internal(r, true)
 }
 
 /// Renders the current recorder snapshot without consuming it.
@@ -1486,7 +2250,7 @@ pub fn HudRecorder.render(r: HudRecorder) -> Option<HudFrame> {
 /// Uploads the retained pill and Guide canvas to the native click-through
 /// windows.  An empty annotation canvas is explicitly hidden.
 pub fn present_hud(r: HudRecorder) -> bool needs { HudSys } {
-    if render_hud(r) is .Some(frame) {
+    if render_hud_native(r) is .Some(frame) {
         let b = frame.pill.bounds
         if HudSys.blooddrive_hud_show(b.x, b.y, b.width, b.height, frame.pill.pixels) <= 0 {
             return false
@@ -1506,17 +2270,17 @@ pub fn hide_hud() needs { HudSys } {
     let _ = HudSys.blooddrive_hud_hide_canvas()
 }
 
-/// Hit-tests the mock pause/resume and stop controls in physical pixels.
+/// Hit-tests only the collapsed pill's rounded control bounds in physical
+/// pixels. Gaps, surface padding, panels and the Guide canvas return None.
 pub fn hud_hit_button(state: HudState, layout: PillLayout, x: i32, y: i32) -> Option<HudButton> {
-    let bounds = blooddrive.desktop.Rect { x: layout.x, y: layout.y, width: layout.width, height: layout.height }
-    if !blooddrive.desktop.rect_contains(bounds, x, y) { return .None }
-    let local_x = x - layout.x
-    let local_y = y - layout.y
-    if local_y >= layout.height.to_i32() - 24 && local_x >= layout.width.to_i32() - 64 {
-        return .Some(.Stop)
-    }
-    if local_x < 48 {
-        return .Some(if state == .Paused { .Resume } else { .Pause })
+    for control in hud_control_rects(state, layout) {
+        let bounds = blooddrive.desktop.Rect {
+            x: layout.x + control.x,
+            y: layout.y + control.y,
+            width: control.width.to_u32(),
+            height: control.height.to_u32(),
+        }
+        if blooddrive.desktop.rect_contains(bounds, x, y) { return .Some(control.button) }
     }
     .None
 }
@@ -1524,10 +2288,59 @@ pub fn hud_hit_button(state: HudState, layout: PillLayout, x: i32, y: i32) -> Op
 /// Applies a physical HUD click to pause/resume/stop state.
 pub fn HudRecorder.click(move r: HudRecorder, x: i32, y: i32) -> HudRecorder {
     let layout = recorder_layout(r)
+    if hud_is_expanded_layout(layout) {
+        if hud_hit_panel_control(layout, r.content, x, y) is .Some(control) {
+            match control {
+                .Home | .Task | .Models | .Voice | .Desktop | .Automation |
+                .Connections | .Memory | .History | .Settings | .Diagnostics => {
+                    r.calls.push("intent:tab")
+                },
+                .Prompt => r.calls.push("focus:prompt"),
+                .Submit => r.calls.push("intent:prompt_submit"),
+                .Approve => r.calls.push("intent:approve"),
+                .Reject => r.calls.push("intent:reject"),
+                .PauseResume => {
+                    if r.state == .Paused {
+                        r = HudRecorder.set_state(r, .Idle)
+                        r.calls.push("intent:resume")
+                    } else {
+                        r = HudRecorder.set_state(r, .Paused)
+                        r.calls.push("intent:pause")
+                    }
+                },
+                .Stop => {
+                    r = HudRecorder.set_state(r, .Stopped)
+                    r.calls.push("intent:stop")
+                },
+                .Close => r.calls.push("intent:panel_close"),
+            }
+        }
+        return r
+    }
     if hud_hit_button(r.state, layout, x, y) is .Some(button) {
-        let next = hud_button_next(r.state, button)
-        r = HudRecorder.set_state(r, next)
-        r.calls.push("click")
+        match hud_button_intent(r.state, button) {
+            .Expand => r.calls.push("intent:expand"),
+            .MicrophoneOn => r.calls.push("intent:mic_on"),
+            .MicrophoneOff => r.calls.push("intent:mic_off"),
+            .Pause => {
+                r = HudRecorder.set_state(r, .Paused)
+                r.calls.push("click")
+            }
+            .Resume => {
+                r = HudRecorder.set_state(r, .Idle)
+                r.calls.push("click")
+            }
+            .Stop => {
+                r = HudRecorder.set_state(r, .Stopped)
+                r.calls.push("click")
+            }
+            .Drag => r.calls.push("intent:drag"),
+            .PanelClose => r.calls.push("intent:panel_close"),
+            .Tab => r.calls.push("intent:tab"),
+            .PromptSubmit => r.calls.push("intent:prompt_submit"),
+            .Approve => r.calls.push("intent:approve"),
+            .Reject => r.calls.push("intent:reject"),
+        }
     }
     r
 }
@@ -1553,14 +2366,20 @@ pub fn HudRecorder.add_trail_point(move r: HudRecorder, point: TrailPoint) -> Hu
 /// pushes an empty Guide preview through the `HudRecorder` seam.  Lifecycle,
 /// model/task and confirmation updates then use the same retained content;
 /// no microphone or model activity is invented just because the HUD opened.
-pub fn hud_for_options(move opts: HudOptions) -> HudRecorder {
-    let monitor = blooddrive.desktop.Rect { x: 0, y: 0, width: 1920, height: 1080 }
+pub fn hud_for_options_at(opts: HudOptions, monitor: blooddrive.desktop.Rect) -> HudRecorder {
     let locale = blooddrive.i18n.I18nCatalog.from_tag(opts.locale.clone() ?? "en")
     let preview = plan_preview_from_actions_at([], monitor)
     let recorder = HudRecorder.at(monitor)
-    let shown = HudRecorder.show(recorder, opts)
+    let shown = HudRecorder.show(recorder, opts.clone())
     let idle = HudRecorder.set_state(shown, .Idle)
     let with_status = HudRecorder.set_status(idle, locale.text(.StatusReady))
     let with_content = HudRecorder.set_content(with_status, hud_content_new())
     HudRecorder.update(with_content, preview, annotation_layer_at(monitor))
+}
+
+/// Compatibility wrapper for existing callers. New integration code should use
+/// `hud_for_options_at` with the real monitor bounds instead of this fallback.
+pub fn hud_for_options(move opts: HudOptions) -> HudRecorder {
+    let monitor = blooddrive.desktop.Rect { x: 0, y: 0, width: 1920, height: 1080 }
+    hud_for_options_at(opts, monitor)
 }

@@ -9,6 +9,8 @@ PROGRAM=${0##*/}
 SOURCE_DIR=$(CDPATH='' cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
 SOURCE_BINARY=$SOURCE_DIR/blooddrive
 SOURCE_SERVICE=$SOURCE_DIR/blooddrive.service
+SOURCE_DESKTOP=$SOURCE_DIR/blooddrive.desktop
+SOURCE_ICON=$SOURCE_DIR/blooddrive.svg
 
 usage() {
     cat <<EOF
@@ -29,9 +31,10 @@ Options:
   --build         Build a release binary before installing it.
   --no-systemd    Install files without contacting systemctl --user.
 
-Paths can be overridden with PREFIX, BLOODDRIVE_BIN_DIR, and
-BLOODDRIVE_SERVICE_DIR. XDG_CONFIG_HOME and XDG_DATA_HOME are honored.
-Configuration, credentials, data, voice models, and backups are preserved.
+Paths can be overridden with PREFIX, BLOODDRIVE_BIN_DIR,
+BLOODDRIVE_SERVICE_DIR, BLOODDRIVE_DESKTOP_DIR, and BLOODDRIVE_ICON_DIR.
+XDG_CONFIG_HOME and XDG_DATA_HOME are honored. Configuration, credentials,
+data, voice models, and backups are preserved.
 EOF
 }
 
@@ -148,18 +151,26 @@ install_files() {
     [[ -f $SOURCE_BINARY && -x $SOURCE_BINARY ]] ||
         die "release binary is missing or not executable: $SOURCE_BINARY (run $PROGRAM build or $PROGRAM install --build)"
     [[ -f $SOURCE_SERVICE ]] || die "service template is missing: $SOURCE_SERVICE"
+    [[ -f $SOURCE_DESKTOP ]] || die "desktop entry is missing: $SOURCE_DESKTOP"
+    [[ -f $SOURCE_ICON ]] || die "application icon is missing: $SOURCE_ICON"
     [[ $INSTALLED_BINARY == /* ]] || die "BLOODDRIVE_BIN_DIR/PREFIX must be absolute"
     [[ $INSTALLED_SERVICE == /* ]] || die "BLOODDRIVE_SERVICE_DIR must be absolute"
+    [[ $INSTALLED_DESKTOP == /* ]] || die "BLOODDRIVE_DESKTOP_DIR must be absolute"
+    [[ $INSTALLED_ICON == /* ]] || die "BLOODDRIVE_ICON_DIR must be absolute"
 
     [[ $INSTALLED_BINARY != "$SOURCE_BINARY" ]] || die "refusing to overwrite the source binary"
     [[ $INSTALLED_SERVICE != "$SOURCE_SERVICE" ]] || die "refusing to overwrite the source service template"
+    [[ $INSTALLED_DESKTOP != "$SOURCE_DESKTOP" ]] || die "refusing to overwrite the source desktop entry"
+    [[ $INSTALLED_ICON != "$SOURCE_ICON" ]] || die "refusing to overwrite the source icon"
 
-    mkdir -p -- "$BIN_DIR" "$SERVICE_DIR"
-    local tmp_binary='' tmp_service='' unit
+    mkdir -p -- "$BIN_DIR" "$SERVICE_DIR" "$DESKTOP_DIR" "$ICON_DIR"
+    local tmp_binary='' tmp_service='' tmp_desktop='' tmp_icon='' unit desktop_entry exec_line
     tmp_binary=$(mktemp "$BIN_DIR/.blooddrive.XXXXXX")
     # Remove partial temporaries if a copy or generation step fails.
-    trap 'rm -f -- "$tmp_binary" "$tmp_service"' EXIT
+    trap 'rm -f -- "$tmp_binary" "$tmp_service" "$tmp_desktop" "$tmp_icon"' EXIT
     tmp_service=$(mktemp "$SERVICE_DIR/.blooddrive.service.XXXXXX")
+    tmp_desktop=$(mktemp "$DESKTOP_DIR/.blooddrive.desktop.XXXXXX")
+    tmp_icon=$(mktemp "$ICON_DIR/.blooddrive.svg.XXXXXX")
 
     cp -- "$SOURCE_BINARY" "$tmp_binary"
     chmod 0755 -- "$tmp_binary"
@@ -175,13 +186,43 @@ install_files() {
     printf '%s\n' "$unit" >"$tmp_service"
     chmod 0644 -- "$tmp_service"
 
+    # Launch the floating controller, not a bare command with no subcommand.
+    # Quote the executable when a custom PREFIX contains whitespace.
+    desktop_entry=$(<"$SOURCE_DESKTOP")
+    exec_line="Exec=$INSTALLED_BINARY hud"
+    if [[ $INSTALLED_BINARY == *[[:space:]]* ]]; then
+        exec_line="Exec=\"$INSTALLED_BINARY\" hud"
+    fi
+    desktop_entry=${desktop_entry//Exec=blooddrive hud/$exec_line}
+    printf '%s\n' "$desktop_entry" >"$tmp_desktop"
+    chmod 0644 -- "$tmp_desktop"
+    cp -- "$SOURCE_ICON" "$tmp_icon"
+    chmod 0644 -- "$tmp_icon"
+
     backup_config
     mv -f -- "$tmp_binary" "$INSTALLED_BINARY"
     mv -f -- "$tmp_service" "$INSTALLED_SERVICE"
+    mv -f -- "$tmp_desktop" "$INSTALLED_DESKTOP"
+    mv -f -- "$tmp_icon" "$INSTALLED_ICON"
     trap - EXIT
+
+    refresh_desktop_metadata
 
     log "installed binary: $INSTALLED_BINARY"
     log "installed user service: $INSTALLED_SERVICE"
+    log "installed desktop launcher: $INSTALLED_DESKTOP"
+    log "installed application icon: $INSTALLED_ICON"
+}
+
+refresh_desktop_metadata() {
+    if have update-desktop-database; then
+        update-desktop-database "$DESKTOP_DIR" >/dev/null 2>&1 ||
+            warn "could not refresh the desktop entry database"
+    fi
+    if have gtk-update-icon-cache && [[ -f $DATA_HOME/icons/hicolor/index.theme ]]; then
+        gtk-update-icon-cache -q -f "$DATA_HOME/icons/hicolor" >/dev/null 2>&1 ||
+            warn "could not refresh the icon cache"
+    fi
 }
 
 enable_service() {
@@ -212,8 +253,9 @@ uninstall_files() {
         fi
     fi
 
-    rm -f -- "$INSTALLED_BINARY" "$INSTALLED_SERVICE"
-    log "removed installed binary and user service"
+    rm -f -- "$INSTALLED_BINARY" "$INSTALLED_SERVICE" "$INSTALLED_DESKTOP" "$INSTALLED_ICON"
+    refresh_desktop_metadata
+    log "removed installed binary, user service, desktop launcher, and icon"
     log "preserved configuration: $CONFIG_DIR"
     log "preserved data and voice models: $DATA_HOME/blooddrive"
 }
@@ -261,18 +303,26 @@ if [[ $ACTION == install || $ACTION == uninstall ]]; then
     PREFIX=${PREFIX:-$HOME/.local}
     BIN_DIR=${BLOODDRIVE_BIN_DIR:-$PREFIX/bin}
     SERVICE_DIR=${BLOODDRIVE_SERVICE_DIR:-$CONFIG_HOME/systemd/user}
-    [[ $CONFIG_HOME == /* && $DATA_HOME == /* && $BIN_DIR == /* && $SERVICE_DIR == /* ]] ||
-        die "XDG_CONFIG_HOME, XDG_DATA_HOME, PREFIX/BLOODDRIVE_BIN_DIR, and BLOODDRIVE_SERVICE_DIR must be absolute"
+    DESKTOP_DIR=${BLOODDRIVE_DESKTOP_DIR:-$DATA_HOME/applications}
+    ICON_DIR=${BLOODDRIVE_ICON_DIR:-$DATA_HOME/icons/hicolor/scalable/apps}
+    [[ $CONFIG_HOME == /* && $DATA_HOME == /* && $BIN_DIR == /* && $SERVICE_DIR == /* && $DESKTOP_DIR == /* && $ICON_DIR == /* ]] ||
+        die "XDG_CONFIG_HOME, XDG_DATA_HOME, PREFIX/BLOODDRIVE_BIN_DIR, BLOODDRIVE_SERVICE_DIR, BLOODDRIVE_DESKTOP_DIR, and BLOODDRIVE_ICON_DIR must be absolute"
     have realpath || die "realpath is required to validate install destinations"
     CONFIG_HOME=$(realpath -m -- "$CONFIG_HOME")
     DATA_HOME=$(realpath -m -- "$DATA_HOME")
     BIN_DIR=$(realpath -m -- "$BIN_DIR")
     SERVICE_DIR=$(realpath -m -- "$SERVICE_DIR")
+    DESKTOP_DIR=$(realpath -m -- "$DESKTOP_DIR")
+    ICON_DIR=$(realpath -m -- "$ICON_DIR")
     INSTALLED_BINARY=$BIN_DIR/blooddrive
     INSTALLED_SERVICE=$SERVICE_DIR/blooddrive.service
+    INSTALLED_DESKTOP=$DESKTOP_DIR/blooddrive.desktop
+    INSTALLED_ICON=$ICON_DIR/blooddrive.svg
     CONFIG_DIR=$CONFIG_HOME/blooddrive
     [[ $INSTALLED_BINARY != "$SOURCE_BINARY" ]] || die "refusing to use the source binary as an install destination"
     [[ $INSTALLED_SERVICE != "$SOURCE_SERVICE" ]] || die "refusing to use the source service template as an install destination"
+    [[ $INSTALLED_DESKTOP != "$SOURCE_DESKTOP" ]] || die "refusing to use the source desktop entry as an install destination"
+    [[ $INSTALLED_ICON != "$SOURCE_ICON" ]] || die "refusing to use the source icon as an install destination"
 fi
 
 case $ACTION in

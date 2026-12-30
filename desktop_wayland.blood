@@ -944,16 +944,43 @@ priv fn parse_x11_dimension(text: str) -> u32 {
     n.to_u32()
 }
 
+priv fn x11_sign_at(text: str, start: u64) -> Option<u64> {
+    let i = start
+    while i < text.len() {
+        let b = text.byte(i)
+        if b == 43u8 || b == 45u8 { return .Some(i) }
+        i = i + 1
+    }
+    .None
+}
+
+/// Parses `WIDTHxHEIGHT+X+Y`, including negative X/Y origins used by rotated
+/// and vertically arranged multi-monitor layouts.
+priv fn parse_x11_geometry(geometry: str) -> Option<Rect> {
+    let x_at = geometry.find("x") catch { std.NotFound { .. } => return .None }
+    let width = parse_x11_dimension(geometry[0..x_at])
+    let rest = geometry[(x_at + 1)..geometry.len()]
+    let x_sep = x11_sign_at(rest, 0) ?? return .None
+    let height = parse_x11_dimension(rest[0..x_sep])
+    let coordinates = rest[x_sep..rest.len()]
+    let y_sep = x11_sign_at(coordinates, 1) ?? return .None
+    let x = std.num.parse_i32(coordinates[0..y_sep]) catch { std.Malformed { .. } | std.Overflow { .. } => return .None }
+    let y = std.num.parse_i32(coordinates[y_sep..coordinates.len()]) catch { std.Malformed { .. } | std.Overflow { .. } => return .None }
+    if width == 0 || height == 0 { return .None }
+    .Some(Rect { x, y, width, height })
+}
+
 /// Physical monitor rectangles from XRandR, keyed by the same output names as
-/// the Wayland output facts. This is used only by the XTEST fallback.
-priv fn x11_monitor_rects() -> Vec<(str, Rect)> needs { std.sys.Process } fails { DesktopError } {
+/// the Wayland output facts. This is used for XTEST fallback and X11 HUD
+/// presentation, whose root coordinates can differ from Wayland capture.
+pub fn x11_monitor_rects() -> Vec<MonitorInfo> needs { std.sys.Process } fails { DesktopError } {
     let cmd = std.sys.command("xrandr")
     std.sys.arg(mut cmd, "--query")
     let out = std.sys.Process.run(cmd) catch {
         std.sys.IoError { .. } => fail DesktopError.Unavailable { detail: "xrandr could not run for input coordinate mapping" },
         std.sys.Nonzero { .. } => fail DesktopError.Backend { detail: "xrandr --query failed" },
     }
-    let records = Vec.new<(str, Rect)>()
+    let records = Vec.new<MonitorInfo>()
     for line in out.stdout.lines() {
         if !std.text.contains(line, " connected") { continue }
         let fields = line.split(" ")
@@ -961,22 +988,19 @@ priv fn x11_monitor_rects() -> Vec<(str, Rect)> needs { std.sys.Process } fails 
         let geometry: Option<str> = .None
         for i in 0..fields.len() {
             let field = fields.get_cloned(i) ?? ""
-            if std.text.contains(field, "x") && std.text.contains(field, "+") {
+            if std.text.contains(field, "x") && (std.text.contains(field, "+") || std.text.contains(field, "-")) {
                 geometry = .Some(field)
                 break
             }
         }
         let .Some(g) = geometry else { continue }
-        let wh = g.split("x")
-        let width = parse_x11_dimension(wh.get_cloned(0) ?? "")
-        let rest = wh.get_cloned(1) ?? ""
-        let xyz = rest.split("+")
-        let height = parse_x11_dimension(xyz.get_cloned(0) ?? "")
-        let x = parse_x11_dimension(xyz.get_cloned(1) ?? "")
-        let y = parse_x11_dimension(xyz.get_cloned(2) ?? "")
-        if width > 0 && height > 0 {
-            records.push((name, Rect { x: x.to_i32(), y: y.to_i32(), width: width, height: height }))
-        }
+        let .Some(bounds) = parse_x11_geometry(g) else { continue }
+        records.push(MonitorInfo {
+            id: name,
+            bounds,
+            scale_factor: 1.0,
+            primary: std.text.contains(line, " primary"),
+        })
     }
     records
 }
@@ -992,9 +1016,9 @@ priv fn x11_fallback_point(x: i32, y: i32) -> (i32, i32) needs { WaylandSys, std
         if x >= b.x && x < b.x + b.width.to_i32() && y >= b.y && y < b.y + b.height.to_i32() {
             let matched: Option<Rect> = .None
             for j in 0..physical.len() {
-                let .Some(pair) = physical.get_view(j) else { continue }
-                if pair.0 == m.id {
-                    matched = .Some(pair.1)
+                let .Some(candidate) = physical.get_view(j) else { continue }
+                if candidate.id == m.id {
+                    matched = .Some(candidate.bounds)
                     break
                 }
             }
