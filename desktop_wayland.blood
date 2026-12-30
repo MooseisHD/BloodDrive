@@ -66,6 +66,7 @@ shareable extern service WaylandSys {
     fn blooddrive_atspi_tree(mut dst: [u8]) -> i64 = "blooddrive_atspi_tree";
     fn blooddrive_atspi_focus(mut dst: [u8]) -> i64 = "blooddrive_atspi_focus";
     fn blooddrive_atspi_foreground(mut dst: [u8]) -> i64 = "blooddrive_atspi_foreground";
+    fn blooddrive_atspi_insert_text(text: std.ffi.CStr) -> i64 = "blooddrive_atspi_insert_text";
 }
 
 // --- XWayland / XTEST ABI (the X11 fallback surface) ---
@@ -78,7 +79,7 @@ shareable extern service WaylandX11Sys {
     fn XCloseDisplay(dpy: std.ffi.MutPtr<u8>) -> i32 = "XCloseDisplay";
     fn XDefaultRootWindow(dpy: std.ffi.MutPtr<u8>) -> u64 = "XDefaultRootWindow";
     fn XSync(dpy: std.ffi.MutPtr<u8>, discard: i32) -> i32 = "XSync";
-    fn XTestFakeMotionEvent(dpy: std.ffi.MutPtr<u8>, screen: i32, x: i32, y: i32, delay: u64) -> i32 = "XTestFakeMotionEvent";
+    fn XWarpPointer(dpy: std.ffi.MutPtr<u8>, src_w: u64, dest_w: u64, src_x: i32, src_y: i32, src_width: u32, src_height: u32, dest_x: i32, dest_y: i32) -> i32 = "XWarpPointer";
     fn XTestFakeButtonEvent(dpy: std.ffi.MutPtr<u8>, button: u32, is_press: i32, delay: u64) -> i32 = "XTestFakeButtonEvent";
     fn XTestFakeKeyEvent(dpy: std.ffi.MutPtr<u8>, keycode: u32, is_press: i32, delay: u64) -> i32 = "XTestFakeKeyEvent";
     fn XKeysymToKeycode(dpy: std.ffi.MutPtr<u8>, keysym: u64) -> u8 = "XKeysymToKeycode";
@@ -1237,6 +1238,15 @@ priv fn capture_spectacle_frame(bounds: Rect) -> Frame needs { std.sys.Env, std.
     Frame { bounds: Rect { x: 0, y: 0, width: img.w, height: img.h }, pixels: img.pixels }
 }
 
+priv fn warp_x11_fallback(x: i32, y: i32) needs { WaylandSys, WaylandX11Sys, std.sys.Process, std.sys.Env } fails { DesktopError } {
+    let dpy = x11_for_input()?
+    let (px, py) = x11_fallback_point(x, y)
+    let root = WaylandX11Sys.XDefaultRootWindow(dpy)
+    WaylandX11Sys.XWarpPointer(dpy, 0, root, 0, 0, 0, 0, px, py)
+    WaylandX11Sys.XSync(dpy, 0)
+    let _ = WaylandX11Sys.XCloseDisplay(dpy)
+}
+
 // --- Runtime capability probes ---
 
 /// True only when XWayland can actually be opened for XTEST, not merely when
@@ -1313,13 +1323,10 @@ pub layer Wayland: Backend needs { WaylandSys, WaylandX11Sys, PortalSys, std.sys
             if r < 0 {
                 fail DesktopError.Backend { detail: "portal pointer motion failed: ${portal_error_text()}" }
             }
+            if x11_input_available() { warp_x11_fallback(x, y)? }
             return
         }
-        let dpy = x11_for_input()?
-        let (px, py) = x11_fallback_point(x, y)
-        WaylandX11Sys.XTestFakeMotionEvent(dpy, 0, px, py, 0)
-        WaylandX11Sys.XSync(dpy, 0)
-        let _ = WaylandX11Sys.XCloseDisplay(dpy)
+        warp_x11_fallback(x, y)?
     }
 
     fn button(button: MouseButton, pressed: bool) fails { DesktopError } {
@@ -1367,6 +1374,13 @@ pub layer Wayland: Backend needs { WaylandSys, WaylandX11Sys, PortalSys, std.sys
     }
 
     fn type_text(text: str) fails { DesktopError } {
+        // Literal Unicode insertion through AT-SPI avoids dropped XTEST
+        // key events in Wayland editors. Fall back to portal/XTEST keys when
+        // no editable text box is available.
+        let ctext = std.ffi.CStr.from_str(text) catch {
+            _ => fail DesktopError.InvalidInput { detail: "text is not valid UTF-8 for AT-SPI insertion" }
+        }
+        if WaylandSys.blooddrive_atspi_insert_text(ctext) == 0 { return }
         if portal_input_available() {
             // ASCII upper case presses Shift around the key (the XTEST
             // path's rule, mirrored for the portal keysym events). A failed

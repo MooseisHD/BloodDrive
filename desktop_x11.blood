@@ -17,7 +17,7 @@ extern service X11Sys {
     fn XCloseDisplay(dpy: std.ffi.MutPtr<u8>) -> i32 = "XCloseDisplay";
     fn XDefaultRootWindow(dpy: std.ffi.MutPtr<u8>) -> u64 = "XDefaultRootWindow";
     fn XSync(dpy: std.ffi.MutPtr<u8>, discard: i32) -> i32 = "XSync";
-    fn XTestFakeMotionEvent(dpy: std.ffi.MutPtr<u8>, screen: i32, x: i32, y: i32, delay: u64) -> i32 = "XTestFakeMotionEvent";
+    fn XWarpPointer(dpy: std.ffi.MutPtr<u8>, src_w: u64, dest_w: u64, src_x: i32, src_y: i32, src_width: u32, src_height: u32, dest_x: i32, dest_y: i32) -> i32 = "XWarpPointer";
     fn XTestFakeButtonEvent(dpy: std.ffi.MutPtr<u8>, button: u32, is_press: i32, delay: u64) -> i32 = "XTestFakeButtonEvent";
     fn XTestFakeKeyEvent(dpy: std.ffi.MutPtr<u8>, keycode: u32, is_press: i32, delay: u64) -> i32 = "XTestFakeKeyEvent";
     fn XQueryPointer(dpy: std.ffi.MutPtr<u8>, w: u64, mut root: u64, mut parent: u64, mut root_x: i32, mut root_y: i32, mut win_x: i32, mut win_y: i32, mut mask: u32) -> i32 = "XQueryPointer";
@@ -136,7 +136,8 @@ pub layer X11: Backend needs { X11Sys } {
 
     fn move_to(x: i32, y: i32) fails { DesktopError } {
         let dpy = x11_connect()?
-        X11Sys.XTestFakeMotionEvent(dpy, 0, x, y, 0)
+        let root = X11Sys.XDefaultRootWindow(dpy)
+        X11Sys.XWarpPointer(dpy, 0, root, 0, 0, 0, 0, x, y)
         X11Sys.XSync(dpy, 0)
         let _ = X11Sys.XCloseDisplay(dpy)
     }

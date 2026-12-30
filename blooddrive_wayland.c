@@ -1174,6 +1174,8 @@ typedef struct {
     int (*state_contains)(void *, int);
     void *(*get_component)(void *); // atspi_accessible_get_component has no GError parameter
     void *(*component_extents)(void *, int, void **);
+    void *(*get_editable_text)(void *);
+    int (*editable_insert_text)(void *, int, const char *, int, void **);
     void (*object_unref)(void *);
     void (*free_mem)(void *);
 } BdAtSpiApi;
@@ -1218,6 +1220,10 @@ static int bd_atspi_load(void) {
     BD_ATSPI_LOAD(state_contains, bd_atspi.atspi, "atspi_state_set_contains");
     BD_ATSPI_LOAD(get_component, bd_atspi.atspi, "atspi_accessible_get_component");
     BD_ATSPI_LOAD(component_extents, bd_atspi.atspi, "atspi_component_get_extents");
+    // Editable-text insertion is optional: tree/focus queries remain available
+    // on AT-SPI implementations without the EditableText interface.
+    *(void **)(&bd_atspi.get_editable_text) = dlsym(bd_atspi.atspi, "atspi_accessible_get_editable_text");
+    *(void **)(&bd_atspi.editable_insert_text) = dlsym(bd_atspi.atspi, "atspi_editable_text_insert_text");
     BD_ATSPI_LOAD(object_unref, bd_atspi.gobject, "g_object_unref");
     BD_ATSPI_LOAD(free_mem, bd_atspi.glib, "g_free");
 #undef BD_ATSPI_LOAD
@@ -1396,6 +1402,73 @@ static void bd_atspi_walk(BdAtSpiWalk *walk, void *object, int depth,
     free(role);
     free(name);
     free(description);
+}
+
+static void *bd_atspi_find_editable(void *object, int depth, int focused_only) {
+    if (!object || depth > BD_ATSPI_MAX_DEPTH || !bd_atspi.get_editable_text) return NULL;
+    char *role = bd_atspi_take_string(bd_atspi.role_name(object, NULL));
+    int is_text_box = role && (strstr(role, "text box") != NULL || strcmp(role, "text") == 0 ||
+                               strstr(role, "edit") != NULL || strcmp(role, "entry") == 0);
+    int focused = 0;
+    if (is_text_box) {
+        void *states = bd_atspi.state_set(object);
+        if (states) {
+            // AT-SPI implementations differ in whether they expose focus on
+            // the text box or only on its containing window. Accept either
+            // the documented focused bit or the commonly used bit 17.
+            focused = bd_atspi.state_contains(states, BD_ATSPI_STATE_FOCUSED) ||
+                      bd_atspi.state_contains(states, 17);
+            bd_atspi.object_unref(states);
+        }
+        if ((!focused_only || focused) && bd_atspi.editable_insert_text) {
+            void *editable = bd_atspi.get_editable_text(object);
+            if (editable) {
+                free(role);
+                return editable;
+            }
+        }
+    }
+    free(role);
+    int children = bd_atspi.child_count(object, NULL);
+    for (int i = 0; i < children; i++) {
+        void *child = bd_atspi.child_at(object, i, NULL);
+        if (!child) continue;
+        void *found = bd_atspi_find_editable(child, depth + 1, focused_only);
+        bd_atspi.object_unref(child);
+        if (found) return found;
+    }
+    return NULL;
+}
+
+long blooddrive_atspi_insert_text(const char *text) {
+    if (!text) {
+        bd_set_error("AT-SPI text insertion received a null string");
+        return -1;
+    }
+    if (!bd_atspi_load()) return -1;
+    if (!bd_atspi.get_editable_text || !bd_atspi.editable_insert_text) {
+        bd_set_error("AT-SPI EditableText insertion is unavailable");
+        return -1;
+    }
+    void *desktop = bd_atspi.get_desktop(0);
+    if (!desktop) {
+        bd_set_error("libatspi returned no desktop for text insertion");
+        return -1;
+    }
+    void *editable = bd_atspi_find_editable(desktop, 0, 1);
+    if (!editable) editable = bd_atspi_find_editable(desktop, 0, 0);
+    bd_atspi.object_unref(desktop);
+    if (!editable) {
+        bd_set_error("no editable AT-SPI text box is available");
+        return -1;
+    }
+    int ok = bd_atspi.editable_insert_text(editable, 0, text, (int)strlen(text), NULL);
+    bd_atspi.object_unref(editable);
+    if (!ok) {
+        bd_set_error("AT-SPI EditableText.InsertText failed");
+        return -1;
+    }
+    return 0;
 }
 
 static const char *bd_atspi_mode_name(BdAtSpiMode mode) {
