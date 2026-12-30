@@ -8,12 +8,13 @@ BloodDrive is an **in-progress** port of [lymvista/DeskDive](https://github.com/
 `hardware verified` require the named evidence; `production ready` requires all acceptance gates.
 No subsystem is currently production ready.
 
-The current integrated run for commit `d3c4c61` passed `blood check --all-errors`, passed **470/470**
+The current integrated run for commit `0233f34` passed `blood check --all-errors`, passed **474/474**
 uncached project tests, and completed a release build. Targeted acceptance/platform tests passed
 **52/52 harness cases**, including expected explicit failures and hardware-pending results. `blood
 lint` passes with **0 findings** under the documented allowances in `blood-lint.json` (`sleep_in_test`,
-`swappable_str_params`, and `unwired_export`). The rebuilt self-check/doctor still report GNOME
-capture unavailable after three attempts. The earlier `7dd0be3` run (383/383) is historical evidence
+`swappable_str_params`, and `unwired_export`). The rebuilt self-check/doctor captured **1920x1080**
+successfully in three consecutive cycles; real MCP full-desktop and per-monitor captures also passed.
+The earlier `7dd0be3` run (383/383) is historical evidence
 only. Packaging shell and installer checks are recorded in [HANDOFF.md](HANDOFF.md).
 
 ## Core agent loop
@@ -77,9 +78,10 @@ only. Packaging shell and installer checks are recorded in [HANDOFF.md](HANDOFF.
 - Independent clicks, movement, dragging, scrolling, and typing still need acceptance on every
   scaled or rotated monitor.
 - Portal denial, closure, stale restore tokens, and reconnection need failure-path testing.
-- The rebuilt `383ee66` self-check also reported `capture_ok:false` after three attempts;
-  the 36-byte mode-`0600` restore token was preserved with unchanged SHA-256. GNOME lock state was
-  not toggled by this milestone.
+- The rebuilt `0233f34` self-check and doctor captured **1920x1080** successfully in three
+  consecutive cycles; full-desktop MCP captures were **7680x2920** and changed between calls.
+  DP-4, DP-5, and rotated HDMI-3 observations passed with correct labels. The 36-byte mode-`0600`
+  restore token was preserved with unchanged SHA-256; GNOME lock state was not toggled.
 - DP-4 pointer and AT-SPI editor-buffer acceptance passed at `b659647`; native Wayland focus,
   other monitors, and the editor's on-disk save remain unverified.
 
@@ -104,20 +106,23 @@ below still require current integrated and target-hardware acceptance.
 
 These are release gates, not claims that the current workspace has passed them:
 
-- [x] `blood check --all-errors` passes on commit `d3c4c61`.
-- [x] Uncached `blood test` passes **470/470**, including pointer-following takeover, config-preservation, profile-directory, and MCP stop/resume regressions.
+- [x] `blood check --all-errors` passes on commit `0233f34`.
+- [x] Uncached `blood test` passes **474/474**, including pointer-following takeover, config-preservation, profile-directory, MCP stop/resume, confirmation, and cross-process authority regressions.
 - [x] `blood lint` passes with **0 findings** under the documented allowances in `blood-lint.json`.
-- [x] The integration lead builds the binary successfully with `--release` on commit `d3c4c61`.
-- [ ] `blooddrive self-check` and `blooddrive doctor` pass on the target desktop — the rebuilt binary reports `capture_ok:false` after three attempts.
+- [x] The integration lead builds the binary successfully with `--release` on commit `0233f34`.
+- [x] `blooddrive self-check` and `blooddrive doctor` capture **1920x1080** successfully on the target desktop; three consecutive cycles passed. Brain-provider configuration and the remaining hardware workflows are still open.
 - [ ] GNOME portal capture, reconnect, inhibition cleanup, and every monitor region pass hardware tests.
 - [ ] Real STT/TTS, spoken interruption, local confirmation, and config preservation pass acceptance.
 - [ ] Release packaging, installer/uninstall behavior, and third-party notices are reviewed.
 
 ## Current integration handoff
 
-- Current integrated code is committed locally as `d3c4c61`; nothing has been pushed.
+- Current integrated code is committed locally as `0233f34`; nothing has been pushed.
 - Control, cancellation, permissions, configuration, voice, daemon, MCP, and OpenCode workstreams
   have integrated changes; the hardware gates below remain open. Lint passes with the documented allowances.
+- Commits `0f2e5a9`/`0233f34` add kernel-locked cross-process execution authority, fail-closed MCP
+  confirmation, and correct observation labels. Live 1920x1080 self-check/doctor and 7680x2920
+  full-desktop MCP captures passed; DP-4, DP-5, and rotated HDMI-3 were captured with correct labels.
 - Commit `d3c4c61` propagates the shared control latch into MCP primitive execution and waits;
   `open_url` also enforces the exact `xdg-open` shell allowlist.
 - The OpenCode executable still needs the installed `/home/gumbyj/.local/bin/blooddrive` path after

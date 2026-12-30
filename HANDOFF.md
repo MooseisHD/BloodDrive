@@ -1,19 +1,21 @@
 # BloodDrive handoff: current state and next work
 
-Current integration handoff: 2026-12-30, code milestone `d3c4c61` (not pushed); this documentation handoff is committed separately.
+Current integration handoff: 2026-12-30, code milestone `0233f34` (not pushed); this documentation handoff is committed separately.
 
 **BloodDrive is not production ready.** The current workspace passes `blood check --all-errors`,
-**470/470** uncached tests, a release build, and `blood lint` with **0 findings** under the
+**474/474** uncached tests, a release build, and `blood lint` with **0 findings** under the
 documented allowances in `blood-lint.json`. The targeted acceptance/platform run passes
 **52/52 harness cases**, but its baseline explicitly contains two failures and five hardware-pending
 workflows.
 
-The rebuilt binary's latest self-check returned `capture_ok:false` after three attempts; doctor
-reported `config_ok:true` but no configured brain provider. The 36-byte portal restore token remains
-mode `0600` with unchanged SHA-256. GNOME was not locked or unlocked by this milestone. DP-4 pointer
-movement and AT-SPI editor-buffer text insertion remain verified historically; on-disk editor save,
-GNOME region capture, physical audio, Windows/macOS native backends, and the remaining hardware
-workflows are not verified.
+The rebuilt binary's self-check and doctor now capture a real **1920x1080** frame successfully;
+three consecutive self-check/doctor cycles also passed on the first attempt. Real MCP full-desktop
+captures were **7680x2920** and changed between calls; DP-4, DP-5, and rotated HDMI-3 observations
+were captured with correct labels. Doctor still reports `config_ok:true` but no configured brain
+provider. The 36-byte portal restore token remains mode `0600` with unchanged SHA-256. GNOME lock
+state was not toggled. DP-4 pointer movement and AT-SPI editor-buffer text insertion remain verified
+historically; on-disk editor save, physical audio, Windows/macOS native backends, and the remaining
+hardware workflows are not verified.
 
 ## CHUNK 26 packaging delivered (historical `7dd0be3` review)
 
@@ -50,6 +52,21 @@ blanket acceptance evidence for later workspace edits.
   `./install.sh check`, `./install.sh build`, and `./install.sh install --build`.
 
 ## Verification results
+
+### Authority, confirmation, and live-capture evidence — `0f2e5a9` / `0233f34`
+
+- Cross-process execution claims use a kernel-locked raw descriptor. Independent engine instances
+  exclude one another, and MCP mutations refuse input while a CLI claim is held; releasing the claim
+  permits the next action. Sensitive MCP text, printable-key chords, paste/save chords, Shift+Insert,
+  and drags fail closed until genuine local confirmation.
+- Observation labels now follow the requested monitor and honest fallback. Real MCP captures verified
+  full-desktop **7680x2920** images with different hashes, plus DP-4, DP-5, and rotated HDMI-3 frames.
+  Unknown DP-3 falls back to DP-5 rather than being mislabeled.
+- Three consecutive self-check/doctor cycles passed first-attempt **1920x1080** capture. The acceptance
+  harness remains **52/52** with its original two explicit failures and five pending hardware entries;
+  these named live results do not erase the other pending workflows.
+- Verification on the final source: compiler PASS, uncached tests **474/474 PASS**, lint **0 findings**,
+  release build PASS, packaging shell checks PASS. No push was performed.
 
 ### Cancellation propagation increment — commit `d3c4c61`
 

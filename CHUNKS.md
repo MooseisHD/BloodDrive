@@ -8,10 +8,10 @@ Updated 2026-12-30 by the integration lead. Status levels: 0 missing, 1 designed
 | 02 | Unified desktop permission engine | 4 | Allow-list schema and daemon target checks need final review | Plan/Guide/app/region/MCP tests pass |
 | 03 | Privacy and local confirmation | 4 | Genuine local console approval wired; hardware dialog verification pending | Confirmation and privacy regressions pass |
 | 04 | Configuration and data preservation | 4 | Live CLI round-trip and migration review remain | 12 config tests pass; BloodDrive profile directories, boundaries/privacy, memory and credentials regressions pass |
-| 05 | GNOME Wayland screen capture | 5 | Native portal descriptor fix works in one historical live run; reconnect and current region acceptance remain | Real 3-stream frames consumed; full-desktop PNGs 7680x2560, non-black and changing; final self-check capture remains blocked by the active lock screen |
+| 05 | GNOME Wayland screen capture | 5 | Denial/cancellation, negative-origin gaps, and remaining region/reconnect cases remain | Three consecutive 1920x1080 self-check/doctor cycles passed; real 7680x2920 full-desktop MCP frames changed between calls; DP-4/DP-5/rotated HDMI-3 captured with correct labels |
 | 06 | Multi-monitor and input control | 5 | XWarpPointer fixes pointer motion; DP-4 normalized click and AT-SPI text insertion verified in a temporary editor. Other monitors, native Wayland focus, and on-disk save remain pending | Current xrandr reports DP-3/DP-4/DP-5; DP-4 pointer reached (5500,899) and the editor buffer contained `BloodDrive X11 acceptance` |
 | 07 | Window intelligence and semantic control | 4 | Native AT-SPI tree/focus implemented; OCR, aliases and semantic discovery integration remain | AT-SPI parser/tests pass; live semantic acceptance pending |
-| 08 | Action execution and verification | 4 | Bounded workflows, lineage, receipts and post-action verification implemented; full editor-task acceptance remains | 450 project tests pass; Basalt plan smoke test passes |
+| 08 | Action execution and verification | 4 | Bounded workflows, lineage, receipts and post-action verification implemented; full editor-task acceptance remains | 474 project tests pass; Basalt plan smoke test passes |
 | 09 | Screenshot and vision optimization | 4 | vision_max_edge is applied in outgoing model requests; production latency/coordinate acceptance remains | Model resize tests pass |
 | 10 | Basalt and local model integration | 4 | Role routing, failover, streaming and metered usage implemented; live multi-role task remains | Basalt plan smoke test and model tests pass |
 | 11 | Advanced model providers | 4 | Responses, Anthropic, Gemini and realtime codecs implemented; realtime WebSocket transport remains | Adapter tests pass |
@@ -31,7 +31,7 @@ Updated 2026-12-30 by the integration lead. Status levels: 0 missing, 1 designed
 | 25 | Reliability and error recovery | 4 | Portal cleanup/retry, fail-closed capture and agent recovery implemented; sustained failure testing remains | Portal and ACP recovery tests pass; SIGKILL recovery passed |
 | 26 | Installation, packaging and documentation | 5 | MIT/Apache notices, voice setup and parity docs added; final notice/release review remains | Isolated install/uninstall and real systemd start/status/stop passed |
 | 27 | Cross-platform parity | 3 | Windows/macOS native backends are not integrated; only contracts and honest unavailable layers exist | 17 platform contract tests pass; no Windows/macOS hardware verification |
-| 28 | End-to-end acceptance testing | 4 | Scripted harness passes its expected baseline; workflow 29 is not accepted by the harness, workflow 30 is unimplemented, and hardware workflows 31-35 remain pending | 52/52 targeted harness cases and 470/470 full project tests pass; 28 scripted Pass, 2 Fail, 5 Pending-Hardware |
+| 28 | End-to-end acceptance testing | 4 | Scripted harness passes its expected baseline; workflow 29 is not accepted by the harness, workflow 30 is unimplemented, and hardware workflows 31-35 remain pending | 52/52 targeted harness cases and 474/474 full project tests pass; 28 scripted Pass, 2 Fail, 5 Pending-Hardware |
 
 ## Active workstreams
 
@@ -43,6 +43,13 @@ Updated 2026-12-30 by the integration lead. Status levels: 0 missing, 1 designed
 
 ## Verification log
 
+- `0f2e5a9`/`0233f34`: kernel-locked execution claims exclude independent CLI/MCP owners; MCP
+  sensitive actions fail closed pending local confirmation; observation labels honor requested
+  monitors and honest fallback. Compiler, **474/474** uncached tests, lint, release build, and
+  packaging checks pass. Three self-check/doctor cycles captured 1920x1080 on the first attempt;
+  real MCP full-desktop 7680x2920 frames changed between calls, and DP-4/DP-5/rotated HDMI-3
+  observations passed. Acceptance harness remains 52/52 with its documented expected failures and
+  five hardware-pending entries.
 - `d3c4c61`: MCP primitive execution and waits now consume the shared stop/pause control path;
   flat-tool and `desktop_act` stop/resume regressions pass, and `open_url` enforces its shell
   allowlist. Compiler, **470/470** uncached tests, lint, and release build pass; self-check/doctor

@@ -20,16 +20,18 @@ hardware verification, and hardware verification is not production readiness.
 
 ## Verification evidence ledger
 
-The current integrated run for commit `d3c4c61` reports:
+The current integrated run for commit `0233f34` reports:
 
 - `blood check --all-errors` passed;
-- uncached `blood test` passed **470/470** project tests;
+- uncached `blood test` passed **474/474** project tests;
 - the release build succeeded (with the existing release `dbg` warning);
 - targeted acceptance/platform tests passed **52/52 harness cases**, including two expected explicit
   failures and five hardware-pending results;
 - `blood lint` **passed with 0 findings** under the documented allowances in `blood-lint.json`;
-- the rebuilt self-check/doctor both report GNOME capture unavailable after three attempts; this is
-  a failed hardware check, not a passing capture result.
+- the rebuilt self-check/doctor captured **1920x1080** successfully; three consecutive cycles passed
+  on the first attempt. Real MCP full-desktop captures were **7680x2920** and changed between calls;
+  DP-4, DP-5, and rotated HDMI-3 observations were captured with correct labels. Other hardware
+  workflows remain pending.
 
 The earlier `7dd0be3` run reported 383/383 tests and a successful build; it remains historical
 evidence, not proof for the current workspace. The packaging pass separately records shell syntax,
@@ -46,6 +48,10 @@ Additional named integration/hardware evidence from the verification log:
 - at `383ee66`, local memory/reset commands, BloodDrive-specific profile directories, structured
   boundaries/privacy, IPC v2 persistent results, and MCP stop/resume regressions passed in the full
   suite; portal C/fd/region smoke tests and 37 Wayland tests passed without claiming live capture;
+- at `0f2e5a9`/`0233f34`, kernel-locked execution claims exclude independent CLI/MCP owners;
+  sensitive MCP actions fail closed pending local confirmation, and observation labels follow the
+  requested monitor or an honest fallback. Live full-desktop and per-monitor capture evidence is
+  recorded above; input, audio, and remaining hardware acceptance are still open.
 - at `d3c4c61`, shared stop state reaches MCP primitive execution and waits; flat-tool and
   `desktop_act` refusal/resume regressions pass, and `open_url` enforces the exact shell allowlist;
 - at `b659647`, a temporary DP-4 editor received a normalized click at physical pointer `(5500,899)`
@@ -63,8 +69,8 @@ claim is made from the tests or smoke tests above.
 |---|---|---|---|
 | X11 capture, XTEST input, EWMH focus | `desktop_x11.blood`, `blooddrive_x11.c` | Implemented; historical unit, integration, and hardware smoke tests are reported | Re-run on the current workspace; native Wayland windows remain outside plain X11 root capture |
 | Fake desktop backend | `desktop_fake.blood` | Implemented; historical unit and Fake-backend integration coverage | Keep pointer-following and takeover regressions in the current suite |
-| GNOME ScreenCast portal capture | `desktop_wayland.blood`, `blooddrive_portal.c` | Implemented; historical unit tests and one pre-region-refactor live run consumed three streams | Reconnect, denial/closure recovery, inhibition cleanup, and current region capture need hardware verification |
-| Region-origin capture and cropping | `desktop_wayland.blood`, `blooddrive_portal.c` | **Implemented; not live-verified** | Verify full desktop and every monitor region after the refactor, including negative origins and gaps |
+| GNOME ScreenCast portal capture | `desktop_wayland.blood`, `blooddrive_portal.c` | Implemented; three consecutive 1920x1080 self-check/doctor cycles and real 7680x2920 changing full-desktop MCP captures passed | Denial/cancellation, negative-origin gaps, and remaining region/reconnect cases need hardware verification |
+| Region-origin capture and cropping | `desktop_wayland.blood`, `blooddrive_portal.c` | Implemented; full-desktop and DP-4/DP-5/rotated HDMI-3 MCP captures passed with correct labels | Verify negative origins, gaps, and every remaining region/scale case |
 | Portal RemoteDesktop input | `desktop_wayland.blood`, `blooddrive_portal.c`, `blooddrive_wayland.c` | Notify paths plus XWarpPointer synchronization and AT-SPI EditableText insertion; DP-4 pointer and editor-buffer acceptance verified | Independent click, move, drag, scroll, native Wayland focus, and on-disk save acceptance on every monitor |
 | GNOME session inhibition recovery | `blooddrive_portal.c` | Implemented process-exit `Close` cleanup | GNOME inhibits new RemoteDesktop sessions while earlier sessions remain live; repeated-session and restart behavior is unverified |
 | KWin ScreenShot2 capture | `desktop_wayland.blood` | Implemented seam/fallback; portal path is used on GNOME | KWin-specific live capture remains unverified |
