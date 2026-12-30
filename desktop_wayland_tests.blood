@@ -15,6 +15,14 @@ priv fn test_out() -> WaylandOutput {
     WaylandOutput { name: "", logical: Rect { x: 0, y: 0, width: 0, height: 0 }, native: (0, 0), integer_scale: 0 }
 }
 
+priv fn test_node() -> SemanticNode {
+    SemanticNode { id: "", app: "", role: "", name: "", description: "", depth: 0, active: false, focused: false, showing: false, visible: false, bounds: .None }
+}
+
+priv fn test_tree() -> SemanticTree {
+    SemanticTree { backend: "", mode: "", truncated: false, nodes: Vec.new<SemanticNode>() }
+}
+
 // --- scale + coordinate translation ---
 
 test "effective_scale handles fractional and integer scales" {
@@ -400,4 +408,74 @@ test "portal token load trims whitespace" {
             assert false
         }
     }
+}
+
+// --- Native AT-SPI records and runtime capabilities ---
+
+test "parse native AT-SPI tree and foreground semantics" {
+    let text = "H\x1fatspi-v1\x1fbackend=libatspi\x1fmode=tree\x1ftruncated=0\x1eN\x1f2\x1fatspi-000003\x1fgnome-shell\x1fwindow\x1fMain stage\x1flock semantics\x1f1\x1f0\x1f0\x1f1\x1f0\x1f56\x1f184\x1f57\x1e"
+    let tree = parse_atspi_tree(text) ?? test_tree()
+    assert tree.backend == "libatspi" && tree.mode == "tree" && !tree.truncated
+    assert tree.nodes.len() == 1
+    let node = tree.nodes.get_cloned(0) ?? test_node()
+    assert node.id == "atspi-000003" && node.app == "gnome-shell"
+    assert node.role == "window" && node.name == "Main stage"
+    assert node.active && !node.focused && node.visible
+    assert node.bounds == .Some(Rect { x: 0, y: 56, width: 184, height: 57 })
+    let foreground = atspi_foreground_from_text(text) ?? test_node()
+    assert foreground.name == "Main stage"
+}
+
+test "native AT-SPI focus and truncation are explicit" {
+    let focused = "H\x1fatspi-v1\x1fbackend=libatspi\x1fmode=focus\x1ftruncated=0\x1eN\x1f7\x1fatspi-000042\x1fapp\x1ftext\x1fSearch\x1f\x1f0\x1f1\x1f1\x1f1\x1f10\x1f20\x1f300\x1f40\x1e"
+    let node = atspi_focus_from_text(focused) ?? test_node()
+    assert node.focused && node.depth == 7 && node.bounds == .Some(Rect { x: 10, y: 20, width: 300, height: 40 })
+    let partial = "H\x1fatspi-v1\x1fbackend=libatspi\x1fmode=tree\x1ftruncated=1\x1e"
+    let tree = parse_atspi_tree(partial) ?? test_tree()
+    assert tree.truncated && tree.nodes.len() == 0
+    assert parse_atspi_tree("not an AT-SPI result") is .None
+}
+
+test "runtime capabilities require a real native mechanism" {
+    let none = wayland_capabilities_from_probe(false, false, false, false, false)
+    assert !none.capture && !none.input_injection
+    let kms = wayland_capabilities_from_probe(false, true, false, false, false)
+    assert kms.capture && !kms.input_injection
+    let portal = wayland_capabilities_from_probe(false, false, true, true, false)
+    assert portal.capture && portal.input_injection
+    let xtest = wayland_capabilities_from_probe(false, false, false, false, true)
+    assert !xtest.capture && xtest.input_injection
+    // X11 root capture alone is not reported as native Wayland capture.
+    assert !xtest.capture
+}
+
+/// Crops a quarter-sized rectangle from a synthetic native monitor. The source
+/// pixel encodes its x/y coordinates, so a wrong origin is observable.
+priv fn crop_sample(w: u32, h: u32) -> (u8, u8) {
+    let src = Vec.filled<u8>(w.to_u64() * 4 * h.to_u64(), 0)
+    for y in 0..h.to_u64() {
+        for x in 0..w.to_u64() {
+            let i = (y * w.to_u64() + x) * 4
+            src[i] = (y % 256).to_u8()
+            src[i + 1] = (x % 256).to_u8()
+            src[i + 2] = 99
+            src[i + 3] = 255
+        }
+    }
+    let cw = w / 4
+    let ch = h / 4
+    let canvas = Vec.filled<u8>(cw.to_u64() * 4 * ch.to_u64(), 0)
+    let dx = -(w / 4).to_i32()
+    let dy = -(h / 4).to_i32()
+    copy_region(mut canvas, cw, src, w, dx, dy)
+    (canvas[0], canvas[1])
+}
+
+test "per-monitor crop coordinates at 1920x1080, 3072x1728 and 1440x2560" {
+    let a = crop_sample(1920, 1080)
+    assert a.0 == 14 && a.1 == 224
+    let b = crop_sample(3072, 1728)
+    assert b.0 == 176 && b.1 == 0
+    let c = crop_sample(1440, 2560)
+    assert c.0 == 128 && c.1 == 104
 }

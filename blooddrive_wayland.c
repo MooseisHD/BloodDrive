@@ -42,6 +42,12 @@
 #include <X11/Xatom.h>
 
 #include <poll.h>
+#include <fcntl.h>
+#include <dlfcn.h>
+#include <sys/ioctl.h>
+#include <libdrm/drm.h>
+#include <libdrm/drm_mode.h>
+#include <linux/fb.h>
 #include <stdarg.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -632,6 +638,824 @@ static long bd_serialize_outputs(struct bd_ctx *ctx, char *dst, size_t cap) {
             dst[used++] = '\x1e';
     }
     return (long)used;
+}
+
+// =====================================================================
+// Linux KMS framebuffer fallback (GNOME while a portal session is inhibited).
+// =====================================================================
+
+#define BD_DRM_FORMAT_XRGB8888 0x34325258u
+#define BD_DRM_FORMAT_ARGB8888 0x34325241u
+
+static void bd_kms_connector_name(const struct drm_mode_get_connector *conn,
+                                  char *dst, size_t cap) {
+    const char *kind = "Unknown";
+    switch (conn->connector_type) {
+        case DRM_MODE_CONNECTOR_VGA: kind = "VGA"; break;
+        case DRM_MODE_CONNECTOR_DVII: kind = "DVI-I"; break;
+        case DRM_MODE_CONNECTOR_DVID: kind = "DVI-D"; break;
+        case DRM_MODE_CONNECTOR_DVIA: kind = "DVI-A"; break;
+        case DRM_MODE_CONNECTOR_Composite: kind = "Composite"; break;
+        case DRM_MODE_CONNECTOR_9PinDIN: kind = "DIN"; break;
+        case DRM_MODE_CONNECTOR_DisplayPort: kind = "DP"; break;
+        case DRM_MODE_CONNECTOR_HDMIA: kind = "HDMI-A"; break;
+        case DRM_MODE_CONNECTOR_HDMIB: kind = "HDMI-B"; break;
+        case DRM_MODE_CONNECTOR_TV: kind = "TV"; break;
+        case DRM_MODE_CONNECTOR_eDP: kind = "eDP"; break;
+        case DRM_MODE_CONNECTOR_VIRTUAL: kind = "Virtual"; break;
+        case DRM_MODE_CONNECTOR_DSI: kind = "DSI"; break;
+        case DRM_MODE_CONNECTOR_DPI: kind = "DPI"; break;
+        case DRM_MODE_CONNECTOR_WRITEBACK: kind = "Writeback"; break;
+        default: break;
+    }
+    snprintf(dst, cap, "%s-%u", kind, conn->connector_type_id);
+}
+
+static int bd_kms_resources(int fd, struct drm_mode_card_res *res,
+                            uint32_t **crtcs, uint32_t **connectors) {
+    memset(res, 0, sizeof(*res));
+    if (ioctl(fd, DRM_IOCTL_MODE_GETRESOURCES, res) != 0)
+        return -1;
+    if (res->count_crtcs == 0 || res->count_crtcs > 256 ||
+        res->count_connectors > 256)
+        return -1;
+    uint32_t *cs = calloc(res->count_crtcs, sizeof(*cs));
+    uint32_t *os = calloc(res->count_connectors ? res->count_connectors : 1, sizeof(*os));
+    if (!cs || !os) {
+        free(cs);
+        free(os);
+        return -1;
+    }
+    res->crtc_id_ptr = (uintptr_t)cs;
+    res->connector_id_ptr = (uintptr_t)os;
+    res->fb_id_ptr = 0;
+    res->encoder_id_ptr = 0;
+    res->count_fbs = 0;
+    res->count_encoders = 0;
+    if (ioctl(fd, DRM_IOCTL_MODE_GETRESOURCES, res) != 0) {
+        free(cs);
+        free(os);
+        return -1;
+    }
+    *crtcs = cs;
+    *connectors = os;
+    return 0;
+}
+
+// Copies and, when Wayland's logical/native scale differs, resamples one active
+// CRTC framebuffer. PRIME_HANDLE_TO_FD exports the GEM handle as a dmabuf for
+// mmap; no libdrm dependency is needed beyond the kernel UAPI headers.
+static long bd_kms_copy_fb(int fd, uint32_t fb_id,
+                           uint32_t src_x, uint32_t src_y,
+                           uint32_t src_w, uint32_t src_h,
+                           unsigned char *dst, size_t dst_len,
+                           uint32_t out_w, uint32_t out_h) {
+    if (!out_w || !out_h || (size_t)out_w * out_h * 4u > dst_len) {
+        bd_set_error("KMS capture buffer too small for %ux%u RGBA", out_w, out_h);
+        return -1;
+    }
+    struct drm_mode_fb_cmd2 fb;
+    memset(&fb, 0, sizeof(fb));
+    fb.fb_id = fb_id;
+    if (ioctl(fd, DRM_IOCTL_MODE_GETFB2, &fb) != 0) {
+        // Older drivers expose only the original 32-bpp GETFB shape.
+        struct drm_mode_fb_cmd old;
+        memset(&old, 0, sizeof(old));
+        old.fb_id = fb_id;
+        if (ioctl(fd, DRM_IOCTL_MODE_GETFB, &old) != 0 || old.bpp != 32) {
+            bd_set_error("KMS GETFB/GETFB2 failed for framebuffer %u", fb_id);
+            return -1;
+        }
+        fb.width = old.width;
+        fb.height = old.height;
+        fb.pixel_format = BD_DRM_FORMAT_XRGB8888;
+        fb.handles[0] = old.handle;
+        fb.pitches[0] = old.pitch;
+    }
+    if ((fb.pixel_format != BD_DRM_FORMAT_XRGB8888 &&
+         fb.pixel_format != BD_DRM_FORMAT_ARGB8888) ||
+        !fb.handles[0] || fb.pitches[0] < fb.width * 4u ||
+        !fb.width || !fb.height) {
+        bd_set_error("unsupported KMS framebuffer format 0x%x (%ux%u pitch %u)",
+                     fb.pixel_format, fb.width, fb.height, fb.pitches[0]);
+        return -1;
+    }
+    if ((fb.flags & DRM_MODE_FB_MODIFIERS) && fb.modifier[0] != 0) {
+        bd_set_error("tiled KMS framebuffer modifier 0x%llx is not linear",
+                     (unsigned long long)fb.modifier[0]);
+        return -1;
+    }
+    if (!src_w || !src_h) {
+        src_x = 0;
+        src_y = 0;
+        src_w = fb.width;
+        src_h = fb.height;
+    }
+    if (src_x >= fb.width || src_y >= fb.height ||
+        src_w > fb.width - src_x || src_h > fb.height - src_y) {
+        bd_set_error("KMS plane source rectangle exceeds its framebuffer");
+        return -1;
+    }
+    size_t map_size = (size_t)fb.offsets[0] + (size_t)fb.pitches[0] * fb.height;
+    if (map_size == 0 || map_size > (size_t)BD_MAX_PIXELS * 4u) {
+        bd_set_error("implausible KMS framebuffer mapping size %zu", map_size);
+        return -1;
+    }
+    struct drm_prime_handle prime;
+    memset(&prime, 0, sizeof(prime));
+    prime.handle = fb.handles[0];
+    prime.flags = O_RDONLY;
+    if (ioctl(fd, DRM_IOCTL_PRIME_HANDLE_TO_FD, &prime) != 0 || prime.fd < 0) {
+        bd_set_error("KMS PRIME_HANDLE_TO_FD failed: %s", strerror(errno));
+        return -1;
+    }
+    unsigned char *mem = mmap(NULL, map_size, PROT_READ, MAP_SHARED, prime.fd, 0);
+    if (mem == MAP_FAILED) {
+        bd_set_error("KMS framebuffer mmap failed: %s", strerror(errno));
+        close(prime.fd);
+        return -1;
+    }
+    close(prime.fd);
+    for (uint32_t y = 0; y < out_h; y++) {
+        uint32_t sy = src_y + (uint32_t)((uint64_t)y * src_h / out_h);
+        if (sy >= src_y + src_h) sy = src_y + src_h - 1;
+        const unsigned char *src = mem + fb.offsets[0] + (size_t)sy * fb.pitches[0];
+        unsigned char *out = dst + (size_t)y * out_w * 4u;
+        for (uint32_t x = 0; x < out_w; x++) {
+            uint32_t sx = src_x + (uint32_t)((uint64_t)x * src_w / out_w);
+            if (sx >= src_x + src_w) sx = src_x + src_w - 1;
+            const unsigned char *p = src + (size_t)sx * 4u;
+            out[x * 4 + 0] = p[2];
+            out[x * 4 + 1] = p[1];
+            out[x * 4 + 2] = p[0];
+            out[x * 4 + 3] = fb.pixel_format == BD_DRM_FORMAT_ARGB8888 ? p[3] : 255;
+        }
+    }
+    munmap(mem, map_size);
+    return (long)((size_t)out_w * out_h * 4u);
+}
+
+static uint32_t bd_kms_connector_crtc(int fd, const struct drm_mode_get_connector *conn) {
+    struct drm_mode_obj_get_properties props;
+    memset(&props, 0, sizeof(props));
+    props.obj_id = conn->connector_id;
+    props.obj_type = DRM_MODE_OBJECT_CONNECTOR;
+    if (ioctl(fd, DRM_IOCTL_MODE_OBJ_GETPROPERTIES, &props) != 0 ||
+        props.count_props == 0 || props.count_props > 1024)
+        return 0;
+    uint32_t *ids = calloc(props.count_props, sizeof(*ids));
+    uint64_t *values = calloc(props.count_props, sizeof(*values));
+    if (!ids || !values) {
+        free(ids);
+        free(values);
+        return 0;
+    }
+    props.props_ptr = (uintptr_t)ids;
+    props.prop_values_ptr = (uintptr_t)values;
+    if (ioctl(fd, DRM_IOCTL_MODE_OBJ_GETPROPERTIES, &props) != 0) {
+        free(ids);
+        free(values);
+        return 0;
+    }
+    uint32_t crtc = 0;
+    for (uint32_t i = 0; i < props.count_props; i++) {
+        struct drm_mode_get_property prop;
+        memset(&prop, 0, sizeof(prop));
+        prop.prop_id = ids[i];
+        if (ioctl(fd, DRM_IOCTL_MODE_GETPROPERTY, &prop) == 0 &&
+            strcmp(prop.name, "CRTC_ID") == 0) {
+            crtc = (uint32_t)values[i];
+            break;
+        }
+    }
+    free(ids);
+    free(values);
+    return crtc;
+}
+
+typedef struct {
+    uint32_t fb_id;
+    uint32_t crtc_w, crtc_h;
+    uint32_t src_x, src_y, src_w, src_h;
+} BdKmsPlane;
+
+static int bd_kms_plane_properties(int fd, uint32_t plane_id, BdKmsPlane *out) {
+    struct drm_mode_get_plane plane;
+    memset(&plane, 0, sizeof(plane));
+    plane.plane_id = plane_id;
+    if (ioctl(fd, DRM_IOCTL_MODE_GETPLANE, &plane) != 0)
+        return 0;
+    struct drm_mode_obj_get_properties props;
+    memset(&props, 0, sizeof(props));
+    props.obj_id = plane_id;
+    props.obj_type = DRM_MODE_OBJECT_PLANE;
+    if (ioctl(fd, DRM_IOCTL_MODE_OBJ_GETPROPERTIES, &props) != 0 ||
+        props.count_props == 0 || props.count_props > 1024)
+        return 0;
+    uint32_t *ids = calloc(props.count_props, sizeof(*ids));
+    uint64_t *values = calloc(props.count_props, sizeof(*values));
+    if (!ids || !values) {
+        free(ids);
+        free(values);
+        return 0;
+    }
+    props.props_ptr = (uintptr_t)ids;
+    props.prop_values_ptr = (uintptr_t)values;
+    if (ioctl(fd, DRM_IOCTL_MODE_OBJ_GETPROPERTIES, &props) != 0) {
+        free(ids);
+        free(values);
+        return 0;
+    }
+    uint32_t crtc_id = 0;
+    memset(out, 0, sizeof(*out));
+    for (uint32_t i = 0; i < props.count_props; i++) {
+        struct drm_mode_get_property prop;
+        memset(&prop, 0, sizeof(prop));
+        prop.prop_id = ids[i];
+        if (ioctl(fd, DRM_IOCTL_MODE_GETPROPERTY, &prop) != 0)
+            continue;
+        uint64_t value = values[i];
+        if (strcmp(prop.name, "FB_ID") == 0) out->fb_id = (uint32_t)value;
+        else if (strcmp(prop.name, "CRTC_ID") == 0) crtc_id = (uint32_t)value;
+        else if (strcmp(prop.name, "CRTC_W") == 0) out->crtc_w = (uint32_t)value;
+        else if (strcmp(prop.name, "CRTC_H") == 0) out->crtc_h = (uint32_t)value;
+        else if (strcmp(prop.name, "SRC_X") == 0) out->src_x = (uint32_t)(value >> 16);
+        else if (strcmp(prop.name, "SRC_Y") == 0) out->src_y = (uint32_t)(value >> 16);
+        else if (strcmp(prop.name, "SRC_W") == 0) out->src_w = (uint32_t)(value >> 16);
+        else if (strcmp(prop.name, "SRC_H") == 0) out->src_h = (uint32_t)(value >> 16);
+    }
+    free(ids);
+    free(values);
+    return crtc_id != 0 && out->fb_id != 0 && out->crtc_w != 0 && out->crtc_h != 0;
+}
+
+// NVIDIA and some other atomic-only drivers do not expose legacy CRTC_ID or
+// fb_id through GETCRTC. Match a unique active plane by its native dimensions;
+// never guess when two outputs have the same geometry.
+static long bd_kms_copy_plane(int fd, unsigned char *dst, size_t dst_len,
+                              uint32_t out_w, uint32_t out_h) {
+    struct drm_mode_get_plane_res res;
+    memset(&res, 0, sizeof(res));
+    if (ioctl(fd, DRM_IOCTL_MODE_GETPLANERESOURCES, &res) != 0 ||
+        res.count_planes == 0 || res.count_planes > 256)
+        return -1;
+    uint32_t *planes = calloc(res.count_planes, sizeof(*planes));
+    if (!planes) return -1;
+    res.plane_id_ptr = (uintptr_t)planes;
+    if (ioctl(fd, DRM_IOCTL_MODE_GETPLANERESOURCES, &res) != 0) {
+        free(planes);
+        return -1;
+    }
+    BdKmsPlane selected;
+    int matches = 0;
+    for (uint32_t i = 0; i < res.count_planes; i++) {
+        BdKmsPlane candidate;
+        if (!bd_kms_plane_properties(fd, planes[i], &candidate))
+            continue;
+        if (candidate.crtc_w != out_w || candidate.crtc_h != out_h)
+            continue;
+        selected = candidate;
+        matches++;
+    }
+    free(planes);
+    if (matches != 1) {
+        bd_set_error("KMS active-plane match for %ux%u is %s (%d candidates)",
+                     out_w, out_h, matches == 0 ? "missing" : "ambiguous", matches);
+        return -1;
+    }
+    return bd_kms_copy_fb(fd, selected.fb_id, selected.src_x, selected.src_y,
+                          selected.src_w, selected.src_h, dst, dst_len, out_w, out_h);
+}
+
+// Returns 1 on capture, 0 when this card has no matching connector, -1 on a
+// matching connector whose active framebuffer could not be read.
+static long bd_kms_try_card(int fd, const char *name, unsigned char *dst,
+                            size_t dst_len, uint32_t out_w, uint32_t out_h,
+                            int *found) {
+    struct drm_mode_card_res res;
+    uint32_t *crtcs = NULL, *connectors = NULL;
+    if (bd_kms_resources(fd, &res, &crtcs, &connectors) != 0)
+        return 0;
+    long rc = 0;
+    int want_first = !name || !name[0];
+    for (uint32_t i = 0; i < res.count_connectors; i++) {
+        struct drm_mode_get_connector conn;
+        memset(&conn, 0, sizeof(conn));
+        conn.connector_id = connectors[i];
+        if (ioctl(fd, DRM_IOCTL_MODE_GETCONNECTOR, &conn) != 0)
+            continue;
+        char connector_name[64];
+        bd_kms_connector_name(&conn, connector_name, sizeof(connector_name));
+        if (!want_first && strcmp(connector_name, name) != 0)
+            continue;
+        *found = 1;
+        if (conn.connection != 1) {
+            bd_set_error("KMS connector '%s' is not connected", connector_name);
+            rc = -1;
+            break;
+        }
+        uint32_t crtc_id = bd_kms_connector_crtc(fd, &conn);
+        int captured = 0;
+        if (!crtc_id) {
+            // Atomic-only NVIDIA path: dimensions provide a conservative
+            // mapping when the connector has no legacy CRTC property.
+            rc = bd_kms_copy_plane(fd, dst, dst_len, out_w, out_h);
+            captured = rc > 0;
+        } else {
+            for (uint32_t j = 0; j < res.count_crtcs; j++) {
+                if (crtcs[j] != crtc_id) continue;
+                struct drm_mode_crtc crtc;
+                memset(&crtc, 0, sizeof(crtc));
+                crtc.crtc_id = crtc_id;
+                if (ioctl(fd, DRM_IOCTL_MODE_GETCRTC, &crtc) != 0 || !crtc.fb_id)
+                    continue;
+                long n = bd_kms_copy_fb(fd, crtc.fb_id, 0, 0, 0, 0,
+                                        dst, dst_len, out_w, out_h);
+                if (n < 0) {
+                    rc = -1;
+                    break;
+                }
+                rc = n;
+                captured = 1;
+                break;
+            }
+        }
+        if (!captured && rc == 0)
+            bd_set_error("KMS connector '%s' has no active framebuffer", connector_name);
+        if (!captured) rc = -1;
+        break;
+    }
+    free(crtcs);
+    free(connectors);
+    return rc;
+}
+
+long blooddrive_wl_capture_kms(const char *name, unsigned char *dst, size_t dst_len,
+                               uint32_t width, uint32_t height) {
+    if (!dst || !width || !height) {
+        bd_set_error("KMS capture arguments are empty");
+        return -1;
+    }
+    int found = 0;
+    for (int card = 0; card < 16; card++) {
+        char path[64];
+        snprintf(path, sizeof(path), "/dev/dri/card%d", card);
+        int fd = open(path, O_RDONLY | O_CLOEXEC);
+        if (fd < 0) continue;
+        long rc = bd_kms_try_card(fd, name, dst, dst_len, width, height, &found);
+        close(fd);
+        if (rc > 0) return rc;
+        if (rc < 0) return -1;
+    }
+    if (!found)
+        bd_set_error("no KMS connector named '%s' (tried /dev/dri/card0-15)", name ? name : "");
+    return -1;
+}
+
+static uint32_t bd_fb_channel(uint32_t pixel, const struct fb_bitfield *field) {
+    if (!field->length || field->offset + field->length > 32) return 0;
+    uint32_t mask = field->length == 32 ? UINT32_MAX : (1u << field->length) - 1u;
+    uint32_t value = (pixel >> field->offset) & mask;
+    if (field->length == 8) return value;
+    if (field->length > 8) return value >> (field->length - 8);
+    uint32_t max = (1u << field->length) - 1u;
+    return (value * 255u + max / 2u) / max;
+}
+
+// Linux fbdev fallback for drivers (notably NVIDIA on this host) whose KMS
+// legacy/atomic queries do not expose an active framebuffer. The caller uses
+// this for the primary output only; secondary outputs still require KMS.
+long blooddrive_wl_capture_fb(unsigned char *dst, size_t dst_len,
+                              uint32_t out_w, uint32_t out_h) {
+    if (!dst || !out_w || !out_h || (size_t)out_w * out_h * 4u > dst_len) {
+        bd_set_error("fbdev capture arguments or buffer are invalid");
+        return -1;
+    }
+    int fd = open("/dev/fb0", O_RDONLY | O_CLOEXEC);
+    if (fd < 0) {
+        bd_set_error("cannot open /dev/fb0: %s (root:video 0660 or video-group membership required)",
+                     strerror(errno));
+        return -1;
+    }
+    struct fb_var_screeninfo var;
+    struct fb_fix_screeninfo fixed;
+    memset(&var, 0, sizeof(var));
+    memset(&fixed, 0, sizeof(fixed));
+    if (ioctl(fd, FBIOGET_VSCREENINFO, &var) != 0 ||
+        ioctl(fd, FBIOGET_FSCREENINFO, &fixed) != 0) {
+        bd_set_error("fbdev screen-info ioctl failed: %s", strerror(errno));
+        close(fd);
+        return -1;
+    }
+    if (var.bits_per_pixel != 32 || !var.xres || !var.yres ||
+        fixed.line_length < var.xres * 4u || fixed.smem_len == 0) {
+        bd_set_error("unsupported fbdev layout: %ux%u bpp=%u stride=%u",
+                     var.xres, var.yres, var.bits_per_pixel, fixed.line_length);
+        close(fd);
+        return -1;
+    }
+    size_t map_size = fixed.smem_len;
+    if ((size_t)fixed.line_length * var.yres > map_size) {
+        bd_set_error("fbdev framebuffer is smaller than its reported geometry");
+        close(fd);
+        return -1;
+    }
+    unsigned char *mem = mmap(NULL, map_size, PROT_READ, MAP_SHARED, fd, 0);
+    close(fd);
+    if (mem == MAP_FAILED) {
+        bd_set_error("fbdev mmap failed: %s", strerror(errno));
+        return -1;
+    }
+    for (uint32_t y = 0; y < out_h; y++) {
+        uint32_t sy = (uint32_t)((uint64_t)y * var.yres / out_h);
+        if (sy >= var.yres) sy = var.yres - 1;
+        const unsigned char *src = mem + (size_t)sy * fixed.line_length;
+        unsigned char *out = dst + (size_t)y * out_w * 4u;
+        for (uint32_t x = 0; x < out_w; x++) {
+            uint32_t sx = (uint32_t)((uint64_t)x * var.xres / out_w);
+            if (sx >= var.xres) sx = var.xres - 1;
+            const unsigned char *p = src + (size_t)sx * 4u;
+            uint32_t pixel = (uint32_t)p[0] | ((uint32_t)p[1] << 8) |
+                             ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+            // fb_var_screeninfo offsets are bit offsets within the native
+            // 32-bit pixel. Scale non-8-bit channels rather than rejecting them.
+            uint32_t channels[4];
+            const struct fb_bitfield *fields[4] = {
+                &var.red, &var.green, &var.blue, &var.transp
+            };
+            for (int c = 0; c < 4; c++)
+                channels[c] = bd_fb_channel(pixel, fields[c]);
+            out[x * 4 + 0] = (unsigned char)channels[0];
+            out[x * 4 + 1] = (unsigned char)channels[1];
+            out[x * 4 + 2] = (unsigned char)channels[2];
+            out[x * 4 + 3] = var.transp.length ? (unsigned char)channels[3] : 255;
+        }
+    }
+    munmap(mem, map_size);
+    return (long)((size_t)out_w * out_h * 4u);
+}
+
+static int bd_kms_active_planes(int fd) {
+    struct drm_mode_get_plane_res res;
+    memset(&res, 0, sizeof(res));
+    if (ioctl(fd, DRM_IOCTL_MODE_GETPLANERESOURCES, &res) != 0 ||
+        res.count_planes == 0 || res.count_planes > 256)
+        return 0;
+    uint32_t *planes = calloc(res.count_planes, sizeof(*planes));
+    if (!planes) return 0;
+    res.plane_id_ptr = (uintptr_t)planes;
+    int active = 0;
+    if (ioctl(fd, DRM_IOCTL_MODE_GETPLANERESOURCES, &res) == 0) {
+        for (uint32_t i = 0; i < res.count_planes; i++) {
+            BdKmsPlane plane;
+            if (bd_kms_plane_properties(fd, planes[i], &plane)) {
+                active = 1;
+                break;
+            }
+        }
+    }
+    free(planes);
+    return active;
+}
+
+// Bit 0: zwlr_screencopy; bit 1: a readable fbdev or an active KMS plane.
+// This is a non-interactive capability probe and never claims a frame was read.
+long blooddrive_wl_capabilities(void) {
+    long caps = 0;
+    struct bd_ctx *ctx = bd_ctx_new();
+    if (ctx) {
+        if (bd_roundtrip(ctx, BD_ROUNDTRIP_MS) == 0 &&
+            bd_find_global(ctx, "zwlr_screencopy_manager_v1"))
+            caps |= 1;
+        bd_ctx_free(ctx);
+    }
+    int fb_fd = open("/dev/fb0", O_RDONLY | O_CLOEXEC);
+    if (fb_fd >= 0) {
+        caps |= 2;
+        close(fb_fd);
+    }
+    if (!(caps & 2)) {
+        for (int card = 0; card < 16 && !(caps & 2); card++) {
+            char path[64];
+            snprintf(path, sizeof(path), "/dev/dri/card%d", card);
+            int fd = open(path, O_RDONLY | O_CLOEXEC);
+            if (fd < 0) continue;
+            if (bd_kms_active_planes(fd)) caps |= 2;
+            close(fd);
+        }
+    }
+    return caps;
+}
+
+// =====================================================================
+// AT-SPI through native libatspi (dynamically loaded; no new link dependency).
+// =====================================================================
+
+#define BD_ATSPI_MAX_NODES 8192
+#define BD_ATSPI_MAX_DEPTH 32
+#define BD_ATSPI_STATE_ACTIVE 1
+#define BD_ATSPI_STATE_FOCUSED 13
+#define BD_ATSPI_STATE_SHOWING 28
+#define BD_ATSPI_STATE_VISIBLE 30
+
+typedef struct {
+    void *atspi;
+    void *gobject;
+    void *glib;
+    int (*init)(void);
+    int (*exit)(void);
+    void *(*get_desktop)(int);
+    int (*child_count)(void *, void **);
+    void *(*child_at)(void *, int, void **);
+    char *(*name)(void *, void **);
+    char *(*description)(void *, void **);
+    char *(*role_name)(void *, void **);
+    void *(*state_set)(void *);
+    int (*state_contains)(void *, int);
+    void *(*get_component)(void *); // atspi_accessible_get_component has no GError parameter
+    void *(*component_extents)(void *, int, void **);
+    void (*object_unref)(void *);
+    void (*free_mem)(void *);
+} BdAtSpiApi;
+
+static BdAtSpiApi bd_atspi;
+static int bd_atspi_load_state = 0; // 0 unloaded, 1 loaded, -1 unavailable
+
+static void bd_atspi_cleanup(void) {
+    if (bd_atspi_load_state == 1 && bd_atspi.exit) bd_atspi.exit();
+}
+
+static int bd_atspi_load(void) {
+    if (bd_atspi_load_state == 1) return 1;
+    if (bd_atspi_load_state < 0) return 0;
+    memset(&bd_atspi, 0, sizeof(bd_atspi));
+    bd_atspi.atspi = dlopen("libatspi.so.0", RTLD_NOW | RTLD_LOCAL);
+    bd_atspi.gobject = dlopen("libgobject-2.0.so.0", RTLD_NOW | RTLD_LOCAL);
+    bd_atspi.glib = dlopen("libglib-2.0.so.0", RTLD_NOW | RTLD_LOCAL);
+    if (!bd_atspi.atspi || !bd_atspi.gobject || !bd_atspi.glib) {
+        bd_set_error("AT-SPI libraries unavailable: %s", dlerror());
+        bd_atspi_load_state = -1;
+        return 0;
+    }
+#define BD_ATSPI_LOAD(field, library, symbol) \
+    do { \
+        *(void **)(&bd_atspi.field) = dlsym(library, symbol); \
+        if (!bd_atspi.field) { \
+            bd_set_error("libatspi symbol %s is unavailable", symbol); \
+            bd_atspi_load_state = -1; \
+            return 0; \
+        } \
+    } while (0)
+    BD_ATSPI_LOAD(init, bd_atspi.atspi, "atspi_init");
+    BD_ATSPI_LOAD(exit, bd_atspi.atspi, "atspi_exit");
+    BD_ATSPI_LOAD(get_desktop, bd_atspi.atspi, "atspi_get_desktop");
+    BD_ATSPI_LOAD(child_count, bd_atspi.atspi, "atspi_accessible_get_child_count");
+    BD_ATSPI_LOAD(child_at, bd_atspi.atspi, "atspi_accessible_get_child_at_index");
+    BD_ATSPI_LOAD(name, bd_atspi.atspi, "atspi_accessible_get_name");
+    BD_ATSPI_LOAD(description, bd_atspi.atspi, "atspi_accessible_get_description");
+    BD_ATSPI_LOAD(role_name, bd_atspi.atspi, "atspi_accessible_get_role_name");
+    BD_ATSPI_LOAD(state_set, bd_atspi.atspi, "atspi_accessible_get_state_set");
+    BD_ATSPI_LOAD(state_contains, bd_atspi.atspi, "atspi_state_set_contains");
+    BD_ATSPI_LOAD(get_component, bd_atspi.atspi, "atspi_accessible_get_component");
+    BD_ATSPI_LOAD(component_extents, bd_atspi.atspi, "atspi_component_get_extents");
+    BD_ATSPI_LOAD(object_unref, bd_atspi.gobject, "g_object_unref");
+    BD_ATSPI_LOAD(free_mem, bd_atspi.glib, "g_free");
+#undef BD_ATSPI_LOAD
+    int init_rc = bd_atspi.init();
+    if (init_rc < 0 || init_rc > 1) { // 0 initialized, 1 already initialized
+        bd_set_error("libatspi initialization failed (accessibility bus unavailable)");
+        bd_atspi_load_state = -1;
+        return 0;
+    }
+    bd_atspi_load_state = 1;
+    (void)atexit(bd_atspi_cleanup);
+    return 1;
+}
+
+typedef struct {
+    char *data;
+    size_t len;
+    size_t cap;
+    int failed;
+} BdAtSpiText;
+
+static void bd_atspi_text_reserve(BdAtSpiText *text, size_t extra) {
+    if (text->failed || extra > 4 * 1024 * 1024 - text->len) {
+        text->failed = 1;
+        return;
+    }
+    size_t need = text->len + extra + 1;
+    if (need <= text->cap) return;
+    size_t cap = text->cap ? text->cap : 65536;
+    while (cap < need) cap *= 2;
+    char *data = realloc(text->data, cap);
+    if (!data) {
+        text->failed = 1;
+        return;
+    }
+    text->data = data;
+    text->cap = cap;
+}
+
+static void bd_atspi_text_append(BdAtSpiText *text, const char *fmt, ...) {
+    if (text->failed) return;
+    va_list ap;
+    va_start(ap, fmt);
+    va_list copy;
+    va_copy(copy, ap);
+    int n = vsnprintf(NULL, 0, fmt, copy);
+    va_end(copy);
+    if (n < 0) {
+        text->failed = 1;
+        va_end(ap);
+        return;
+    }
+    bd_atspi_text_reserve(text, (size_t)n);
+    if (!text->failed) {
+        vsnprintf(text->data + text->len, text->cap - text->len, fmt, ap);
+        text->len += (size_t)n;
+    }
+    va_end(ap);
+}
+
+static char *bd_atspi_take_string(char *value) {
+    if (!value) return strdup("");
+    char *copy = strdup(value);
+    bd_atspi.free_mem(value);
+    if (!copy) bd_set_error("out of memory copying an AT-SPI string");
+    return copy ? copy : strdup("");
+}
+
+static void bd_atspi_clean(char *value) {
+    if (!value) return;
+    for (char *p = value; *p; p++) {
+        if (*p == '\x1f' || *p == '\x1e' || *p == '\r' || *p == '\n') *p = ' ';
+    }
+}
+
+typedef enum {
+    BD_ATSPI_TREE,
+    BD_ATSPI_FOCUS,
+    BD_ATSPI_FOREGROUND_ACTIVE,
+    BD_ATSPI_FOREGROUND_FOCUSED,
+} BdAtSpiMode;
+
+typedef struct {
+    BdAtSpiMode mode;
+    BdAtSpiText text;
+    unsigned nodes;
+    int truncated;
+    int found;
+} BdAtSpiWalk;
+
+typedef struct {
+    int x, y, width, height;
+} BdAtSpiRect;
+
+static int bd_atspi_window_role(const char *role) {
+    return strcmp(role, "frame") == 0 || strcmp(role, "window") == 0 ||
+           strcmp(role, "dialog") == 0 || strcmp(role, "alert") == 0;
+}
+
+static BdAtSpiRect bd_atspi_extents(void *object) {
+    BdAtSpiRect rect = {0, 0, 0, 0};
+    void *component = bd_atspi.get_component(object);
+    if (!component) return rect;
+    // AtspiRect is a four-gint boxed value; ATSPI_COORD_TYPE_SCREEN == 0.
+    int *value = bd_atspi.component_extents(component, 0, NULL);
+    if (value) {
+        rect.x = value[0];
+        rect.y = value[1];
+        rect.width = value[2];
+        rect.height = value[3];
+        bd_atspi.free_mem(value);
+    }
+    bd_atspi.object_unref(component);
+    return rect;
+}
+
+static void bd_atspi_walk(BdAtSpiWalk *walk, void *object, int depth,
+                          const char *inherited_app) {
+    if (!object || walk->found || walk->truncated) return;
+    if (walk->nodes >= BD_ATSPI_MAX_NODES) {
+        walk->truncated = 1;
+        return;
+    }
+    walk->nodes++;
+    char *role = bd_atspi_take_string(bd_atspi.role_name(object, NULL));
+    char *name = bd_atspi_take_string(bd_atspi.name(object, NULL));
+    char *description = bd_atspi_take_string(bd_atspi.description(object, NULL));
+    if (!role || !name || !description) {
+        free(role); free(name); free(description);
+        walk->truncated = 1;
+        return;
+    }
+    bd_atspi_clean(role);
+    bd_atspi_clean(name);
+    bd_atspi_clean(description);
+    const char *app = inherited_app;
+    if (strcmp(role, "application") == 0) app = name;
+
+    int active = 0, focused = 0, showing = 0, visible = 0;
+    void *states = bd_atspi.state_set(object);
+    if (states) {
+        active = bd_atspi.state_contains(states, BD_ATSPI_STATE_ACTIVE);
+        focused = bd_atspi.state_contains(states, BD_ATSPI_STATE_FOCUSED);
+        showing = bd_atspi.state_contains(states, BD_ATSPI_STATE_SHOWING);
+        visible = bd_atspi.state_contains(states, BD_ATSPI_STATE_VISIBLE);
+        bd_atspi.object_unref(states);
+    }
+    int window = bd_atspi_window_role(role);
+    int match = (walk->mode == BD_ATSPI_FOCUS && focused) ||
+                (walk->mode == BD_ATSPI_FOREGROUND_ACTIVE && window && active) ||
+                (walk->mode == BD_ATSPI_FOREGROUND_FOCUSED && window && focused);
+    if (walk->mode == BD_ATSPI_TREE || match) {
+        BdAtSpiRect rect = bd_atspi_extents(object);
+        bd_atspi_text_append(&walk->text,
+            "N\x1f%d\x1f" "atspi-%06u\x1f%s\x1f%s\x1f%s\x1f%s\x1f%d\x1f%d\x1f%d\x1f%d\x1f%d\x1f%d\x1f%d\x1f%d\x1e",
+            depth, walk->nodes, app ? app : "", role, name, description,
+            active != 0, focused != 0, showing != 0, visible != 0,
+            rect.x, rect.y, rect.width, rect.height);
+        if (walk->text.failed) walk->truncated = 1;
+    }
+    if (match) walk->found = 1;
+
+    if (!walk->found && !walk->truncated) {
+        int children = bd_atspi.child_count(object, NULL);
+        if (children > 0 && depth >= BD_ATSPI_MAX_DEPTH) {
+            walk->truncated = 1;
+        } else {
+            for (int i = 0; i < children && !walk->found && !walk->truncated; i++) {
+                void *child = bd_atspi.child_at(object, i, NULL);
+                if (!child) continue;
+                bd_atspi_walk(walk, child, depth + 1, app);
+                bd_atspi.object_unref(child);
+            }
+        }
+    }
+    free(role);
+    free(name);
+    free(description);
+}
+
+static const char *bd_atspi_mode_name(BdAtSpiMode mode) {
+    switch (mode) {
+        case BD_ATSPI_FOCUS: return "focus";
+        case BD_ATSPI_FOREGROUND_ACTIVE: return "foreground-active";
+        case BD_ATSPI_FOREGROUND_FOCUSED: return "foreground-focused";
+        default: return "tree";
+    }
+}
+
+static long bd_atspi_run(BdAtSpiMode mode, char *dst, size_t cap, int *found) {
+    if (found) *found = 0;
+    if (!dst || !cap) {
+        bd_set_error("AT-SPI output buffer is empty");
+        return -1;
+    }
+    if (!bd_atspi_load()) return -1;
+    void *desktop = bd_atspi.get_desktop(0);
+    if (!desktop) {
+        bd_set_error("libatspi returned no desktop (accessibility bus unavailable)");
+        return -1;
+    }
+    BdAtSpiWalk walk;
+    memset(&walk, 0, sizeof(walk));
+    walk.mode = mode;
+    bd_atspi_walk(&walk, desktop, 0, "");
+    bd_atspi.object_unref(desktop);
+
+    BdAtSpiText out = {0};
+    bd_atspi_text_append(&out, "H\x1f" "atspi-v1\x1f" "backend=libatspi\x1f" "mode=%s\x1f" "truncated=%d\x1e",
+                         bd_atspi_mode_name(mode), walk.truncated);
+    if (walk.text.len) bd_atspi_text_append(&out, "%s", walk.text.data);
+    free(walk.text.data);
+    if (out.failed || out.len >= cap) {
+        free(out.data);
+        bd_set_error("AT-SPI %s result is too large or truncated", bd_atspi_mode_name(mode));
+        return -1;
+    }
+    memcpy(dst, out.data, out.len);
+    dst[out.len] = 0;
+    size_t written = out.len;
+    free(out.data);
+    if (found) *found = walk.found;
+    return (long)written;
+}
+
+long blooddrive_atspi_tree(char *dst, size_t cap) {
+    return bd_atspi_run(BD_ATSPI_TREE, dst, cap, NULL);
+}
+
+long blooddrive_atspi_focus(char *dst, size_t cap) {
+    return bd_atspi_run(BD_ATSPI_FOCUS, dst, cap, NULL);
+}
+
+long blooddrive_atspi_foreground(char *dst, size_t cap) {
+    int found = 0;
+    long n = bd_atspi_run(BD_ATSPI_FOREGROUND_ACTIVE, dst, cap, &found);
+    if (n < 0 || found) return n;
+    return bd_atspi_run(BD_ATSPI_FOREGROUND_FOCUSED, dst, cap, NULL);
 }
 
 // =====================================================================

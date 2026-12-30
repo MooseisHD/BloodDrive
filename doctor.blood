@@ -241,7 +241,11 @@ pub fn run_doctor(cfg: blooddrive.config.AppConfig, session_note: str, dir: Opti
     let bounds = blooddrive.desktop.capture_bounds(blooddrive.desktop.CaptureRequest { monitor_id: .None, max_size: .None, full_desktop: false }, mons)
     let cap_note = try {
         let f = blooddrive.desktop.Backend.capture(bounds)?
-        "desktop capture ok at ${f.bounds.width}x${f.bounds.height} via ${blooddrive.desktop.Backend.name()}"
+        if black_pixel_fraction(f.pixels) >= 0.999 {
+            "desktop capture returned an all-black frame at ${f.bounds.width}x${f.bounds.height} via ${blooddrive.desktop.Backend.name()}; treating capture as failed"
+        } else {
+            "desktop capture ok at ${f.bounds.width}x${f.bounds.height} via ${blooddrive.desktop.Backend.name()}"
+        }
     } catch {
         blooddrive.desktop.DesktopError.Unavailable { .. } | blooddrive.desktop.DesktopError.StaleObservation { .. } | blooddrive.desktop.DesktopError.InvalidInput { .. } | blooddrive.desktop.DesktopError.Cancelled | blooddrive.desktop.DesktopError.Backend { .. } => "desktop capture failed via ${blooddrive.desktop.Backend.name()}",
     }

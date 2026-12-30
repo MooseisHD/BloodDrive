@@ -631,8 +631,6 @@ static int portal_ensure_session(DBusConnection *conn) {
         return -1;
     }
     fcntl(bd_pw_fd, F_SETFD, FD_CLOEXEC);
-    for (int i = 0; i < bd_stream_count; i++) {
-    }
     return 0;
 }
 
@@ -1039,6 +1037,51 @@ static void portal_cleanup(void) {
         bd_conn = NULL;
     }
     portal_retire_session();
+}
+
+// Capability probe. Bits: 1 ScreenCast interface, 2 RemoteDesktop interface,
+// 4 combined session live, 8 session unavailable/inhibited. The combined
+// session is ensured so a successful probe also covers consent/restore; a
+// locked GNOME session returns bit 8 instead of advertising usable capture.
+int64_t blooddrive_portal_capabilities(void) {
+    int64_t caps = 0;
+    if (bd_session[0] != '\0') caps |= 4;
+    DBusConnection *conn = portal_open();
+    if (conn == NULL) return -1;
+    const char *interfaces[2] = { BD_PORTAL_CAST, BD_PORTAL_REMOTE };
+    const char *properties[2] = { "AvailableSourceTypes", "AvailableDeviceTypes" };
+    for (int i = 0; i < 2; i++) {
+        DBusMessage *msg = dbus_message_new_method_call(BD_PORTAL_SERVICE, BD_PORTAL_ROOT,
+                                                         "org.freedesktop.DBus.Properties", "Get");
+        if (msg == NULL) return -1;
+        DBusMessageIter iter;
+        dbus_message_iter_init_append(msg, &iter);
+        dbus_message_iter_append_basic(&iter, DBUS_TYPE_STRING, &interfaces[i]);
+        dbus_message_iter_append_basic(&iter, DBUS_TYPE_STRING, &properties[i]);
+        DBusError err;
+        dbus_error_init(&err);
+        DBusMessage *reply = dbus_connection_send_with_reply_and_block(conn, msg, 3000, &err);
+        dbus_message_unref(msg);
+        if (reply == NULL) {
+            dbus_error_free(&err);
+            continue;
+        }
+        DBusMessageIter outer, variant;
+        if (dbus_message_iter_init(reply, &outer) &&
+            dbus_message_iter_get_arg_type(&outer) == DBUS_TYPE_VARIANT) {
+            dbus_message_iter_recurse(&outer, &variant);
+            if (dbus_message_iter_get_arg_type(&variant) == DBUS_TYPE_UINT32) {
+                uint32_t value = 0;
+                dbus_message_iter_get_basic(&variant, &value);
+                if (i == 0 && (value & 1u)) caps |= 1;
+                if (i == 1 && (value & 3u)) caps |= 2;
+            }
+        }
+        dbus_message_unref(reply);
+    }
+    if (portal_ensure_session(conn) == 0) caps |= 7;
+    else caps |= 8;
+    return caps;
 }
 
 // --- Restore-token handoff ------------------------------------------------

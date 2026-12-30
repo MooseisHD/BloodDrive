@@ -17,9 +17,9 @@
 ///       - GNOME/COSMIC (Portal tool): the XDG Desktop Portal ScreenCast
 ///         capture is implemented (blooddrive_portal.c: CreateSession ->
 ///         SelectSources -> Start over libdbus-1, one gst-launch-1.0
-///         pipewiresrc frame per call resampled onto the bounds). The
-///         X11/XWayland root capture is the fallback when the portal is
-///         unavailable, with an honest note.
+///         pipewiresrc frame per call resampled onto the bounds). If GNOME
+///         inhibits the portal (notably while locked), the native Linux
+///         KMS atomic-plane / fbdev framebuffer path is the fallback.
 ///       - KDE (KWin tool): the KWin ScreenShot2 seam is documented; the
 ///         `spectacle` shell-out fallback is implemented (PNG decoded with
 ///         pkg/image).
@@ -28,16 +28,16 @@
 ///     native Wayland windows; XTEST through XWayland is the fallback when
 ///     the portal is absent (pure-Wayland sessions without a portal report
 ///     input honestly).
-///   * Active window: EWMH `_NET_ACTIVE_WINDOW` over XWayland; Wayland-native
-///     tracking (portal / ext-workspace-manager) is a documented seam;
-///     honest .None otherwise — never fabricated.
-///   * AT-SPI: semantic seam with honest detection (phase-4 scope).
+///   * Active window: native AT-SPI active/focused window semantics first,
+///     then EWMH `_NET_ACTIVE_WINDOW` over XWayland; honest .None otherwise.
+///   * AT-SPI: native libatspi tree/focus/semantic records with bounded walks,
+///     explicit truncation and no fabricated focus when none is reported.
 ///   * Cursor + own-UI exclusion: the X11 fallback reads the XWayland cursor
 ///     via XQueryPointer (pointer()); BloodDrive's own overlay is excluded by
 ///     marking it skip-capture / compositing it out (overlay workstream).
 ///
-/// One connection per call (phase-1 pattern, like desktop_x11.blood;
-/// persistent connections land with the daemon phase).
+/// Wayland connections are short-lived; the native AT-SPI library stays
+/// loaded for the process lifetime so repeated semantic walks share its cache.
 namespace blooddrive.desktop
 
 // --- Wayland ABI (the C shim) ---
@@ -56,6 +56,16 @@ shareable extern service WaylandSys {
     fn blooddrive_wl_foreground() -> u64 = "blooddrive_wl_foreground";
     /// _NET_WM_NAME / WM_NAME of a window as NUL-terminated UTF-8.
     fn blooddrive_wl_window_title(win: u64, mut dst: [u8]) -> i64 = "blooddrive_wl_window_title";
+    /// Capture one KMS output at the requested native RGBA geometry.
+    fn blooddrive_wl_capture_kms(name: Option<std.ffi.CStr>, mut dst: [u8], width: u32, height: u32) -> i64 = "blooddrive_wl_capture_kms";
+    /// Capture the primary Linux fbdev output at the requested RGBA geometry.
+    fn blooddrive_wl_capture_fb(mut dst: [u8], width: u32, height: u32) -> i64 = "blooddrive_wl_capture_fb";
+    /// Non-interactive native capture probe: bit 0 zwlr, bit 1 fbdev/KMS.
+    fn blooddrive_wl_capabilities() -> i64 = "blooddrive_wl_capabilities";
+    /// Bounded native AT-SPI tree, focus and active-window records.
+    fn blooddrive_atspi_tree(mut dst: [u8]) -> i64 = "blooddrive_atspi_tree";
+    fn blooddrive_atspi_focus(mut dst: [u8]) -> i64 = "blooddrive_atspi_focus";
+    fn blooddrive_atspi_foreground(mut dst: [u8]) -> i64 = "blooddrive_atspi_foreground";
 }
 
 // --- XWayland / XTEST ABI (the X11 fallback surface) ---
@@ -87,6 +97,8 @@ shareable extern service WaylandX11Sys {
 shareable extern service PortalSys {
     /// Copy the last portal error string; bytes or negative.
     fn blooddrive_portal_error(mut dst: [u8]) -> i64 = "blooddrive_portal_error";
+    /// Session probe: bit 0 ScreenCast, bit 1 RemoteDesktop, bit 2 live, bit 3 inhibited.
+    fn blooddrive_portal_capabilities() -> i64 = "blooddrive_portal_capabilities";
     /// The combined session handshake (RemoteDesktop CreateSession ->
     /// SelectDevices -> ScreenCast SelectSources -> RemoteDesktop Start ->
     /// OpenPipeWireRemote); writes "node=<n> width=<w> height=<h> canvas_w=<cw>
@@ -577,12 +589,17 @@ pub fn pick_backend(session: blooddrive.session.Session) -> BackendPick {
     }
 }
 
-/// Wayland-layer capabilities (pure): capture always works (shm capture or
-/// the documented portal/spectacle fallback); input injection only when an
-/// X server (XWayland) is reachable for the XTEST path — a pure-Wayland
-/// session without DISPLAY has no wired injection mechanism this phase.
+/// Session-level fallback capabilities (pure). The live layer uses
+/// `runtime_wayland_capabilities` instead: native zwlr/KMS/portal probes and
+/// an actually opened XTEST display determine the reported capabilities.
 pub fn wayland_capabilities(has_display: bool) -> Capabilities {
     Capabilities { capture: true, input_injection: has_display, physical_input_monitoring: false, keyboard_confirmation: false }
+}
+
+/// Runtime Wayland capabilities from actual native probes. X11 root capture is
+/// deliberately excluded: on GNOME it can be black for native Wayland windows.
+pub fn wayland_capabilities_from_probe(shm: bool, kms: bool, portal_capture: bool, portal_input: bool, xtest: bool) -> Capabilities {
+    Capabilities { capture: shm || kms || portal_capture, input_injection: portal_input || xtest, physical_input_monitoring: false, keyboard_confirmation: false }
 }
 
 /// What each layer reports per session type (pure, for tests and doctor):
@@ -690,7 +707,7 @@ priv fn bgra_to_rgba(pixels: Vec<u8>) -> Vec<u8> {
 
 /// The honest note for the portal capture path (capability/error reporting).
 pub fn portal_capture_note() -> str {
-    "Wayland ScreenCast portal capture: CreateSession -> SelectSources -> Start (libdbus-1 C shim), one gst-launch-1.0 pipewiresrc frame per call resampled onto the requested bounds; the X11/XWayland root capture is the fallback when the portal is unavailable."
+    "Wayland ScreenCast portal capture: CreateSession -> SelectSources -> Start (libdbus-1 C shim), one gst-launch-1.0 pipewiresrc frame per call resampled onto the requested bounds; if GNOME inhibits the portal, native KMS/fbdev framebuffer capture is attempted and any failure is reported."
 }
 
 /// True when the session bus answers for the ScreenCast portal service
@@ -705,15 +722,146 @@ pub fn spectacle_args(path: str) -> Vec<str> {
     ["--background", "--nonotify", "--fullscreen", "--new-instance", "--output", path.clone()]
 }
 
-// --- AT-SPI semantic seam (phase-4 scope: detection + seam) ---
+// --- AT-SPI semantic tree, focus and window semantics ---
 
-/// What the semantic seam found (honest: .None means Unavailable).
+/// One bounded native AT-SPI record. `bounds` is present only for a valid
+/// screen-coordinate component extent; unknown extents stay .None.
+@derive(std.Eq, std.Show)
+pub struct SemanticNode {
+    id: str,
+    app: str,
+    role: str,
+    name: str,
+    description: str,
+    depth: u64,
+    active: bool,
+    focused: bool,
+    showing: bool,
+    visible: bool,
+    bounds: Option<Rect>,
+}
+
+/// A native tree walk. `truncated` is true when the node/depth bound stopped
+/// the walk; callers must not describe it as a complete accessibility tree.
+@derive(std.Eq, std.Show)
+pub struct SemanticTree {
+    backend: str,
+    mode: str,
+    truncated: bool,
+    nodes: Vec<SemanticNode>,
+}
+
+/// Summary retained for diagnostics and older callers.
 @derive(std.Eq, std.Show)
 pub struct SemanticTreeRoot {
-    /// Which AT-SPI path answered: "at-spi2-dbus" or "pyatspi".
     backend: str,
-    /// What this seam can do this phase (full tree walk is a stub).
     note: str,
+}
+
+/// Parses one `N`-record emitted by blooddrive_wayland.c. The wire fields are
+/// depth,id,app,role,name,description,active,focused,showing,visible,x,y,w,h.
+pub fn parse_atspi_node(record: str) -> Option<SemanticNode> {
+    if !record.starts_with("N\x1f") { return .None }
+    let fields = record.split("\x1f")
+    if fields.len() < 15 { return .None }
+    let depth = std.num.parse_u64(fields.get_cloned(1) ?? "") catch { std.Malformed { .. } | std.Overflow { .. } => 0 }
+    let x = std.num.parse_i32(fields.get_cloned(11) ?? "") catch { std.Malformed { .. } | std.Overflow { .. } => 0 }
+    let y = std.num.parse_i32(fields.get_cloned(12) ?? "") catch { std.Malformed { .. } | std.Overflow { .. } => 0 }
+    let w = std.num.parse_i32(fields.get_cloned(13) ?? "") catch { std.Malformed { .. } | std.Overflow { .. } => 0 }
+    let h = std.num.parse_i32(fields.get_cloned(14) ?? "") catch { std.Malformed { .. } | std.Overflow { .. } => 0 }
+    let bounds: Option<Rect> = .None
+    if w > 0 && h > 0 && x != -2147483648 && y != -2147483648 {
+        bounds = .Some(Rect { x: x, y: y, width: w.to_u32(), height: h.to_u32() })
+    }
+    .Some(SemanticNode {
+        id: fields.get_cloned(2) ?? "",
+        app: fields.get_cloned(3) ?? "",
+        role: fields.get_cloned(4) ?? "",
+        name: fields.get_cloned(5) ?? "",
+        description: fields.get_cloned(6) ?? "",
+        depth: depth,
+        active: (fields.get_cloned(7) ?? "0") == "1",
+        focused: (fields.get_cloned(8) ?? "0") == "1",
+        showing: (fields.get_cloned(9) ?? "0") == "1",
+        visible: (fields.get_cloned(10) ?? "0") == "1",
+        bounds: bounds,
+    })
+}
+
+/// Parses the native `H` header and all complete `N` records. Malformed or
+/// foreign text returns .None instead of fabricating semantic information.
+pub fn parse_atspi_tree(text: str) -> Option<SemanticTree> {
+    let records = text.split("\x1e")
+    let header = records.get_cloned(0) ?? ""
+    if !header.starts_with("H\x1f") { return .None }
+    let fields = header.split("\x1f")
+    if fields.len() < 5 { return .None }
+    let backend_field = fields.get_cloned(2) ?? ""
+    let mode_field = fields.get_cloned(3) ?? ""
+    let backend = if backend_field.starts_with("backend=") { backend_field[8..backend_field.len()].clone() } else { "unknown" }
+    let mode = if mode_field.starts_with("mode=") { mode_field[5..mode_field.len()].clone() } else { "unknown" }
+    let truncated = (fields.get_cloned(4) ?? "") == "truncated=1"
+    let nodes = Vec.new<SemanticNode>()
+    for i in 1..records.len() {
+        let .Some(record) = records.get_cloned(i) else { continue }
+        if record.len() == 0 || record.starts_with("H\x1f") { continue }
+        let .Some(node) = parse_atspi_node(record) else { continue }
+        nodes.push(node)
+    }
+    .Some(SemanticTree { backend: backend, mode: mode, truncated: truncated, nodes: nodes })
+}
+
+/// Selects the focused semantic node, if the accessibility bus exposes one.
+pub fn atspi_focus_from_text(text: str) -> Option<SemanticNode> {
+    let .Some(tree) = parse_atspi_tree(text) else { return .None }
+    for i in 0..tree.nodes.len() {
+        let .Some(node) = tree.nodes.get_cloned(i) else { continue }
+        if node.focused { return .Some(node) }
+    }
+    .None
+}
+
+/// Selects an active/focused top-level window from a native foreground walk.
+pub fn atspi_foreground_from_text(text: str) -> Option<SemanticNode> {
+    let .Some(tree) = parse_atspi_tree(text) else { return .None }
+    for i in 0..tree.nodes.len() {
+        let .Some(node) = tree.nodes.get_cloned(i) else { continue }
+        let window = node.role == "frame" || node.role == "window" || node.role == "dialog" || node.role == "alert"
+        if window && (node.active || node.focused) { return .Some(node) }
+    }
+    .None
+}
+
+/// Native bounded tree walk through libatspi. .None means unavailable or an
+/// over-large result; `truncated` distinguishes a partial successful walk.
+pub fn semantic_tree() -> Option<SemanticTree> needs { WaylandSys } {
+    let buf = Vec.filled<u8>(4194304, 0)
+    let n = WaylandSys.blooddrive_atspi_tree(mut buf)
+    if n <= 0 { return .None }
+    let text = std.text.from_utf8(buf.slice(0, n.to_u64())) ?? ""
+    parse_atspi_tree(text)
+}
+
+/// Native focused-entry query. Empty means no AT-SPI focused accessible was
+/// reported (which is common while GNOME is locked); it is not a fabricated
+/// focus fallback.
+pub fn semantic_focus() -> Option<SemanticNode> needs { WaylandSys } {
+    let buf = Vec.filled<u8>(1048576, 0)
+    let n = WaylandSys.blooddrive_atspi_focus(mut buf)
+    if n <= 0 { return .None }
+    let text = std.text.from_utf8(buf.slice(0, n.to_u64())) ?? ""
+    atspi_focus_from_text(text)
+}
+
+/// Native active-window semantics, including application, title and extents.
+pub fn atspi_foreground_window() -> Option<WindowInfo> needs { WaylandSys } {
+    let buf = Vec.filled<u8>(1048576, 0)
+    let n = WaylandSys.blooddrive_atspi_foreground(mut buf)
+    if n <= 0 { return .None }
+    let text = std.text.from_utf8(buf.slice(0, n.to_u64())) ?? ""
+    let .Some(node) = atspi_foreground_from_text(text) else { return .None }
+    let app: Option<str> = if node.app.len() > 0 { .Some(node.app.clone()) } else { .None }
+    .Some(WindowInfo { id: node.id.clone(), title: node.name.clone(), app: app, bounds: node.bounds })
 }
 
 /// Runs a tool to completion; true when it exits zero.
@@ -729,36 +877,37 @@ priv fn run_tool_ok(program: str, args: Vec<str>) -> bool needs { std.sys.Proces
     }
 }
 
-/// True when org.a11y.atspi.Registry is an active session-bus name.
+/// True when org.a11y.atspi.Registry is an active *session*-bus name. GNOME's
+/// accessibility registry normally lives on the separate AT-SPI bus instead;
+/// native libatspi detection above is the authoritative path.
 pub fn atspi_registry_active() -> bool needs { std.sys.Process } {
     run_tool_ok("busctl", ["--user", "status", "org.a11y.atspi.Registry"])
 }
 
-/// True when the registry activates on demand (a Peer.Ping call forces
-/// D-Bus activation if the name is activatable).
+/// True when the registry activates on demand on the session bus.
 pub fn atspi_ping_ok() -> bool needs { std.sys.Process } {
     run_tool_ok("gdbus", ["call", "--session", "--dest", "org.a11y.atspi.Registry", "--object-path", "/org/a11y/atspi/registry", "--method", "org.freedesktop.DBus.Peer.Ping"])
 }
 
-/// True when python3 + pyatspi can walk the tree (the documented full-walk
-/// path: pyatspi.Registry.get_desktop(0) children enumeration).
+/// True when python3 + pyatspi can walk the tree (optional fallback only).
 pub fn pyatspi_importable() -> bool needs { std.sys.Process } {
     run_tool_ok("python3", ["-c", "import pyatspi"])
 }
 
-/// Detects the AT-SPI2 semantic seam (upstream `semantic::platform`'s Linux
-/// path). Honest .None when no path answers; the full tree walk is a
-/// documented phase-4 stub (focused-entry enumeration via pyatspi or the
-/// org.a11y.atspi.Registry D-Bus interfaces).
-pub fn semantic_tree_root() -> Option<SemanticTreeRoot> needs { std.sys.Process } {
+/// Native tree summary with honest process-based fallbacks. The native walk is
+/// attempted first because AT-SPI uses its own bus on GNOME.
+pub fn semantic_tree_root() -> Option<SemanticTreeRoot> needs { WaylandSys, std.sys.Process } {
+    if semantic_tree() is .Some(tree) {
+        return .Some(SemanticTreeRoot { backend: tree.backend.clone(), note: "native libatspi tree: ${tree.nodes.len()} node(s), truncated=${tree.truncated}" })
+    }
     if atspi_registry_active() {
-        return .Some(SemanticTreeRoot { backend: "at-spi2-dbus", note: "org.a11y.atspi.Registry is active; full tree walk is a phase-4 stub" })
+        return .Some(SemanticTreeRoot { backend: "at-spi2-dbus", note: "session-bus registry active; native AT-SPI tree unavailable" })
     }
     if atspi_ping_ok() {
-        return .Some(SemanticTreeRoot { backend: "at-spi2-dbus", note: "org.a11y.atspi.Registry activates on demand; full tree walk is a phase-4 stub" })
+        return .Some(SemanticTreeRoot { backend: "at-spi2-dbus", note: "session-bus registry activates on demand; native AT-SPI tree unavailable" })
     }
     if pyatspi_importable() {
-        return .Some(SemanticTreeRoot { backend: "pyatspi", note: "python3 + pyatspi importable; full tree walk is a phase-4 stub" })
+        return .Some(SemanticTreeRoot { backend: "pyatspi", note: "python3 + pyatspi importable; native AT-SPI tree unavailable" })
     }
     .None
 }
@@ -967,6 +1116,40 @@ priv fn capture_shm(bounds: Rect) -> Frame needs { WaylandSys, std.mem.Arena } f
     Frame { bounds, pixels: canvas }
 }
 
+/// Linux framebuffer fallback for GNOME/NVIDIA when the portal is inhibited.
+/// The primary output uses fbdev; secondary outputs use named KMS connectors.
+/// Every requested monitor is captured and composed at its physical-grid origin.
+priv fn capture_kms(bounds: Rect) -> Frame needs { WaylandSys, std.mem.Arena } fails { DesktopError } {
+    let mons = shm_monitors()?
+    let hits = Vec.new<MonitorInfo>()
+    for i in 0..mons.len() {
+        let .Some(m) = mons.get_cloned(i) else { continue }
+        if rect_overlaps(m.bounds, bounds) { hits.push(m) }
+    }
+    if hits.len() == 0 {
+        fail DesktopError.Backend { detail: "KMS capture bounds are outside every monitor" }
+    }
+    let canvas = Vec.filled<u8>(bounds.width.to_u64() * 4 * bounds.height.to_u64(), 0)
+    for i in 0..hits.len() {
+        let .Some(m) = hits.get_cloned(i) else { continue }
+        let w = m.bounds.width
+        let h = m.bounds.height
+        let buf = Vec.filled<u8>(w.to_u64() * 4 * h.to_u64(), 0)
+        let mid = m.id.clone()
+        let cname = std.ffi.CStr.from_str(mid) catch { _ => fail DesktopError.InvalidInput { detail: "monitor id is not valid UTF-8 for a C string" } }
+        let n = if m.primary {
+            WaylandSys.blooddrive_wl_capture_fb(mut buf, w, h)
+        } else {
+            WaylandSys.blooddrive_wl_capture_kms(.Some(cname), mut buf, w, h)
+        }
+        if n < 0 {
+            fail DesktopError.Backend { detail: "KMS/fbdev capture failed for '$mid': ${wayland_error_text()}" }
+        }
+        copy_region(mut canvas, bounds.width, buf, w, m.bounds.x - bounds.x, m.bounds.y - bounds.y)
+    }
+    Frame { bounds, pixels: canvas }
+}
+
 /// KWin path: the documented KWin ScreenShot2 seam (org.kde.KWin.ScreenShot2
 /// CaptureScreen over D-Bus with an fd-passed QImage) is the native KDE
 /// capture; this wave falls back to `spectacle` when installed.
@@ -978,61 +1161,39 @@ priv fn capture_kwin(bounds: Rect) -> Frame needs { std.sys.Env, std.sys.Process
     fail DesktopError.Unavailable { detail: "KDE Wayland capture: the KWin ScreenShot2 seam (org.kde.KWin.ScreenShot2 CaptureScreen, fd-passed QImage over D-Bus) is documented but unwired this phase; install `spectacle` (apt install spectacle / pacman -S spectacle) or use the ScreenCast portal" }
 }
 
-/// Portal path (GNOME/COSMIC): the ScreenCast portal capture (upstream
-/// portal.rs): the C shim runs CreateSession -> SelectSources -> Start,
-/// consumes one gst-launch frame per call and resamples it onto the
-/// requested bounds. Falls back to X11/XWayland root capture (with the
-/// honest note) when the portal handshake is unavailable.
-priv fn capture_portal(bounds: Rect) -> Frame needs { PortalSys, WaylandX11Sys, std.sys.Env, std.sys.Fs, std.mem.Arena } fails { DesktopError } {
-    // Seed the shim's cached token from the user-only file (startup load)
-    // before the handshake; the ScreenCast portal capture first: real
-    // pixels on GNOME, where the X11 root capture sees only black.
+/// Portal path (GNOME/COSMIC): ScreenCast is preferred, with a real Linux
+/// KMS/fbdev framebuffer fallback when GNOME inhibits portal sessions (for
+/// example while its lock screen is active). X11 root capture is not used as a
+/// silent fallback because it can be black for native Wayland windows.
+priv fn capture_portal(bounds: Rect) -> Frame needs { PortalSys, WaylandSys, std.sys.Env, std.sys.Fs, std.mem.Arena } fails { DesktopError } {
     portal_session_seed()
     let desc = Vec.filled<u8>(256, 0)
     let n = PortalSys.blooddrive_portal_screencast(mut desc)
     if n > 0 {
-        // Start succeeded: replace the saved token with the new one.
         portal_session_persist()
         let text = std.text.from_utf8(desc.slice(0, n.to_u64())) ?? ""
         match parse_portal_stream_info(text) {
             .Some(info) => {
-                // Compose only the requested rectangle. This keeps per-monitor
-                // captures independent instead of squeezing the whole desktop
-                // into every monitor's bounds.
                 let pixels = Vec.filled<u8>(bounds.width.to_u64() * 4 * bounds.height.to_u64(), 0)
                 let m = PortalSys.blooddrive_portal_capture_region(mut pixels, bounds.width.to_i64(), bounds.height.to_i64(), bounds.x.to_i64(), bounds.y.to_i64())
                 if m > 0 {
                     return Frame { bounds, pixels }
                 }
-                // The handshake worked but the frame failed: report honestly.
                 let detail = portal_error_text()
                 fail DesktopError.Backend { detail: "ScreenCast portal capture failed: $detail" }
             },
-            .None => (), // malformed descriptor: fall through to the X11 root
+            .None => (), // malformed descriptor: try the native framebuffer path
         }
     }
-    // Handshake failure or a malformed descriptor falls through to the
-    // X11/XWayland root capture (the X11 layer's pattern; the
-    // existing shim symbol blooddrive_capture_rgba is already linked).
-    let display = std.sys.Env.var("DISPLAY")
-    if display is .None {
-        let _ = bounds
-        fail DesktopError.Unavailable { detail: portal_capture_note() }
+    let portal_detail = portal_error_text()
+    let frame: Option<Frame> = try {
+        .Some(capture_kms(bounds)?)
+    } catch {
+        blooddrive.desktop.DesktopError.Unavailable { .. } | blooddrive.desktop.DesktopError.StaleObservation { .. } | blooddrive.desktop.DesktopError.InvalidInput { .. } | blooddrive.desktop.DesktopError.Cancelled | blooddrive.desktop.DesktopError.Backend { .. } => .None,
     }
-    let d = WaylandX11Sys.XOpenDisplay(.None)
-    let .Some(dpy) = d else {
-        let _ = bounds
-        fail DesktopError.Unavailable { detail: "Wayland portal capture fallback: no X11 display (XWayland) to fall back to" }
-    }
-    let root = WaylandX11Sys.XDefaultRootWindow(dpy)
-    let pixels = Vec.filled<u8>(bounds.width.to_u64() * 4 * bounds.height.to_u64(), 0)
-    let status = WaylandX11Sys.blooddrive_capture_rgba(dpy, root, bounds.x, bounds.y, bounds.width, bounds.height, mut pixels)
-    WaylandX11Sys.XCloseDisplay(dpy)
-    if status != 0 {
-        let note = xwayland_note()
-        fail DesktopError.Backend { detail: "XWayland fallback capture failed: $note" }
-    }
-    Frame { bounds, pixels }
+    if frame is .Some(f) { return f }
+    let kms_detail = wayland_error_text()
+    fail DesktopError.Unavailable { detail: "ScreenCast portal unavailable ($portal_detail); KMS/fbdev capture unavailable ($kms_detail); GNOME may be locked or /dev/fb0 may be unreadable" }
 }
 
 /// Spectacle one-shot: shell out, read the PNG, decode with pkg/image.
@@ -1054,19 +1215,41 @@ priv fn capture_spectacle_frame(bounds: Rect) -> Frame needs { std.sys.Env, std.
     Frame { bounds: Rect { x: 0, y: 0, width: img.w, height: img.h }, pixels: img.pixels }
 }
 
+// --- Runtime capability probes ---
+
+/// True only when XWayland can actually be opened for XTEST, not merely when
+/// DISPLAY happens to be present in the environment.
+priv fn x11_input_available() -> bool needs { WaylandX11Sys, std.sys.Env } {
+    if !xwayland_present(std.sys.Env.var("WAYLAND_DISPLAY"), std.sys.Env.var("DISPLAY")) { return false }
+    let d = WaylandX11Sys.XOpenDisplay(.None)
+    let .Some(dpy) = d else { return false }
+    let _ = WaylandX11Sys.XCloseDisplay(dpy)
+    true
+}
+
+/// Probes each capture/input mechanism without creating a portal session.
+priv fn runtime_wayland_capabilities() -> Capabilities needs { WaylandSys, PortalSys, WaylandX11Sys, std.sys.Env } {
+    let native = WaylandSys.blooddrive_wl_capabilities()
+    let portal = PortalSys.blooddrive_portal_capabilities()
+    let shm = native > 0 && (native & 1) != 0
+    let kms = native > 0 && (native & 2) != 0
+    // Interface-presence bits alone are not enough while GNOME is locked;
+    // only a live combined session advertises portal capture/input.
+    let portal_capture = portal > 0 && (portal & 4) != 0
+    let portal_input = portal > 0 && (portal & 4) != 0
+    wayland_capabilities_from_probe(shm, kms, portal_capture, portal_input, x11_input_available())
+}
+
 // --- The layer ---
 
 /// The live Wayland backend: xdg-output monitors + zwlr_screencopy shm
-/// capture (portal/spectacle/X11 fallbacks documented), XTEST input through
-/// XWayland, EWMH foreground window. One connection per call (phase 1).
+/// capture, ScreenCast with KMS/fbdev fallback, portal/XTEST input, and
+/// native AT-SPI foreground semantics with EWMH fallback.
 pub layer Wayland: Backend needs { WaylandSys, WaylandX11Sys, PortalSys, std.sys.Env, std.sys.Process, std.sys.Fs, std.mem.Arena } {
     fn name() -> str { "wayland" }
 
     fn capabilities() -> Capabilities {
-        let display = std.sys.Env.var("DISPLAY")
-        // Report through the session-level composition so one function
-        // answers "what does this session get" for every layer.
-        capabilities_for_session(.Wayland, display is .Some(_))
+        runtime_wayland_capabilities()
     }
 
     fn monitors() -> Vec<MonitorInfo> fails { DesktopError } {
@@ -1276,13 +1459,11 @@ pub layer Wayland: Backend needs { WaylandSys, WaylandX11Sys, PortalSys, std.sys
     }
 
     fn foreground_window() -> Option<WindowInfo> fails { DesktopError } {
+        // AT-SPI sees native Wayland windows and supplies semantics/extents;
+        // EWMH is only a fallback for XWayland windows.
+        if atspi_foreground_window() is .Some(w) { return .Some(w) }
         let win = WaylandSys.blooddrive_wl_foreground()
-        if win == 0 {
-            // No XWayland EWMH answer: Wayland-native active-window tracking
-            // (portal / ext-workspace-manager) is a documented seam; honest
-            // None — never fabricated.
-            return .None
-        }
+        if win == 0 { return .None }
         let buf = Vec.filled<u8>(512, 0)
         let n = WaylandSys.blooddrive_wl_window_title(win, mut buf)
         let title: str = if n > 0 { std.text.from_utf8(buf.slice(0, n.to_u64())) ?? "" } else { "" }
