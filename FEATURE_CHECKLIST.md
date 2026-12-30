@@ -116,6 +116,8 @@ These are release gates, not claims that the current workspace has passed them:
 - [x] Uncached `blood test` passes **474/474**, including pointer-following takeover, config-preservation, profile-directory, MCP stop/resume, confirmation, and cross-process authority regressions.
 - [x] `blood lint` passes with **0 findings** under the documented allowances in `blood-lint.json`.
 - [x] The integration lead builds the binary successfully with `--release` on commit `cfeef73`.
+- [x] CI workflow `dd67909` pins Blood `v0.0.26` and covers check, uncached tests, lint, release build, native C syntax, installer/service verification, and diff hygiene.
+- [ ] Primary and full-desktop capture performance targets are met consistently: primary median 100.41 ms/p95 146.01 ms; full-desktop median 1665.88 ms/p95 1990.70 ms.
 - [x] `blooddrive self-check` and `blooddrive doctor` capture **1920x1080** successfully on the target desktop; three consecutive cycles passed. Brain-provider configuration and the remaining hardware workflows are still open.
 - [ ] GNOME portal capture, reconnect, inhibition cleanup, and every monitor region pass hardware tests.
 - [ ] Real STT/TTS, spoken interruption, local confirmation, and config preservation pass acceptance.
