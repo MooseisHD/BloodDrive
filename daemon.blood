@@ -103,6 +103,21 @@ priv fn ipc_auth_path() -> Option<str> needs { std.sys.Env } {
     match daemon_dir() { .Some(d) => .Some("$d/ipc/auth.token"), .None => .None }
 }
 
+/// The persistent lock sentinels never get unlinked. `Fs.try_lock_path` locks
+/// `<dir>/.<leaf>.lock`, so a crashed daemon releases the kernel lock without
+/// splitting waiters across replacement socket inodes.
+priv fn runtime_lock_sentinel() -> Option<str> needs { std.sys.Env } {
+    match daemon_dir() { .Some(d) => .Some("$d/ipc/.daemon.sock.lock"), .None => .None }
+}
+
+priv fn start_lock_target() -> Option<str> needs { std.sys.Env } {
+    match daemon_dir() { .Some(d) => .Some("$d/ipc/daemon-start"), .None => .None }
+}
+
+priv fn start_lock_sentinel() -> Option<str> needs { std.sys.Env } {
+    match daemon_dir() { .Some(d) => .Some("$d/ipc/.daemon-start.lock"), .None => .None }
+}
+
 priv fn daemon_log_path() -> Option<str> needs { std.sys.Env } {
     match blooddrive.telemetry.runtime_dir() { .Some(d) => .Some("$d/logs/daemon.log"), .None => .None }
 }
@@ -180,25 +195,87 @@ priv fn write_control(cmd: blooddrive.policy.ControlCommand) -> bool needs { std
 
 // --- Authenticated Unix-socket IPC ---
 
-priv fn remove_path(path: str) needs { std.sys.Fs } {
-    let _ = try { std.sys.Fs.remove(path)?; true } catch { std.sys.IoError { .. } => false }
+priv fn remove_path(path: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.remove(path)?; true } catch {
+        std.sys.IoError { kind, .. } => kind is .NotFound,
+    }
 }
 
-/// Removes socket/auth/legacy-slot orphans when no live daemon marker exists.
-/// Returns false without touching files when the marker names a live process.
+/// Creates or tightens a lock/token file without following a final symlink.
+priv fn prepare_private_file(path: str) -> bool needs { std.sys.Fs } {
+    let fd: std.os.Fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .ReadWriteCreateNoFollow, 0o600) catch { std.sys.IoError { .. } => return false }
+    defer std.sys.Fs.close_quiet(move fd)
+    let stat = std.sys.Fs.stat_fd(fd) catch { std.sys.IoError { .. } => return false }
+    if !(stat.kind is std.sys.FileKind.File) { return false }
+    if std.sys.Fs.native_fd(fd) is .Some(_) {
+        std.sys.set_file_mode(fd, 0o600) catch { std.sys.IoError { .. } => return false }
+    }
+    true
+}
+
+/// Writes a complete private file. The daemon marker uses an atomic rename;
+/// the token is written before the marker publishes readiness.
+priv fn write_private_text(path: str, text: str) -> bool needs { std.sys.Fs } {
+    if !prepare_private_file(path) { return false }
+    let fd: std.os.Fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .ReadWriteCreateNoFollow, 0o600) catch { std.sys.IoError { .. } => return false }
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.truncate(fd, 0) catch { std.sys.IoError { .. } => return false }
+    if std.sys.Fs.native_fd(fd) is .Some(_) {
+        std.sys.set_file_mode(fd, 0o600) catch { std.sys.IoError { .. } => return false }
+    }
+    try { std.sys.Fs.write_all(fd, std.bytes.of_str(text))?; true } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn acquire_runtime_lock() -> Option<std.sys.Fs.Lock> needs { std.sys.Fs, std.sys.Env } {
+    let .Some(socket) = ipc_socket_path() else { return .None }
+    let .Some(sentinel) = runtime_lock_sentinel() else { return .None }
+    if !prepare_private_file(sentinel) { return .None }
+    let attempt = try { std.sys.Fs.try_lock_path(socket)? } catch { std.sys.IoError { .. } => return .None }
+    match move attempt {
+        .Some(guard) => {
+            if !prepare_private_file(sentinel) {
+                guard.release()
+                return .None
+            }
+            .Some(guard)
+        },
+        .None => .None,
+    }
+}
+
+priv fn acquire_start_lock() -> Option<std.sys.Fs.Lock> needs { std.sys.Fs, std.sys.Env } {
+    let .Some(target) = start_lock_target() else { return .None }
+    let .Some(sentinel) = start_lock_sentinel() else { return .None }
+    if !prepare_private_file(sentinel) { return .None }
+    let guard = std.sys.Fs.lock_path(target) catch { std.sys.IoError { .. } => return .None }
+    if !prepare_private_file(sentinel) {
+        guard.release()
+        return .None
+    }
+    .Some(guard)
+}
+
+/// Cleanup under the runtime lock already held by the resident daemon.
+priv fn cleanup_orphans_locked() -> bool needs { std.sys.Fs, std.sys.Env } {
+    let cleaned = true
+    if ipc_socket_path() is .Some(p) { if !remove_path(p) { cleaned = false } }
+    if ipc_auth_path() is .Some(p) { if !remove_path(p) { cleaned = false } }
+    if request_path() is .Some(p) { if !remove_path(p) { cleaned = false } }
+    if response_path() is .Some(p) { if !remove_path(p) { cleaned = false } }
+    if daemon_json_path() is .Some(p) { if !remove_path(p) { cleaned = false } }
+    cleaned
+}
+
+/// Removes socket/auth/legacy-slot/marker orphans only when the runtime lock
+/// is free. A locked runtime, or a live legacy marker, is never unlinked.
 pub fn cleanup_orphans() -> bool needs { std.sys.Fs, std.sys.Env } {
+    let .Some(_lock) = acquire_runtime_lock() else { return false }
+    defer _lock.release()
     match read_daemon_process() {
         .Some(dp) => if pid_alive(dp.pid) { return false },
         .None => (),
     }
-    if ipc_socket_path() is .Some(p) { remove_path(p) }
-    if ipc_auth_path() is .Some(p) { remove_path(p) }
-    if request_path() is .Some(p) { remove_path(p) }
-    if response_path() is .Some(p) { remove_path(p) }
-    if daemon_json_path() is .Some(p) {
-        let _ = try { std.sys.write_text(p, "")?; true } catch { std.sys.IoError { .. } => false }
-    }
-    true
+    cleanup_orphans_locked()
 }
 
 /// Creates a fresh per-daemon bearer token from OS entropy.
@@ -462,17 +539,58 @@ pub fn read_daemon_process() -> Option<DaemonProcess> needs { std.sys.Fs, std.sy
     }
 }
 
-/// Whether a pid is alive (Linux `/proc` probe; unreadable means alive).
+/// Whether a pid is alive. Linux exposes exited but unreaped children as
+/// zombies; `/proc/<pid>` alone therefore gives false "live" markers after a
+/// forced daemon failure. An unreadable proc entry remains fail-live.
 pub fn pid_alive(pid: u64) -> bool needs { std.sys.Fs } {
+    if pid == 0 { return false }
     let path = "/proc/$pid"
-    std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => true }
+    let exists = std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => true }
+    if !exists { return false }
+    let status = std.sys.Fs.read_text("/proc/$pid/status") catch { std.sys.IoError { .. } => return true, std.Malformed { .. } => return true }
+    for line in status.lines() {
+        if line.starts_with("State:") {
+            return !line.contains("Z (zombie)") && !line.contains("X (dead)")
+        }
+    }
+    true
 }
 
-/// Clears the daemon marker (empty file = no daemon, per the reader).
-priv fn clear_marker() needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
-    if daemon_json_path() is .Some(p) {
-        let _ = std.sys.write_text(p, "") catch { std.sys.IoError { .. } => std.sys.Stdio.eprintln("warning: cannot clear the daemon marker") }
+/// Clears only this daemon's marker; a replaced marker belongs to its owner.
+priv fn clear_marker_if_current(pid: u64, started_ns: u64) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    match read_daemon_process() {
+        .Some(current) => {
+            if current.pid == pid && current.started_ns == started_ns {
+                if daemon_json_path() is .Some(p) {
+                    let _ = remove_path(p)
+                }
+            }
+        },
+        .None => {
+            if daemon_json_path() is .Some(p) { let _ = remove_path(p) }
+        },
     }
+}
+
+/// Every owned daemon exit revokes the active session and releases synthetic
+/// inputs before the marker/lock disappears. Duplicate daemon launches return
+/// before calling this helper and therefore never stop the incumbent session.
+priv fn shutdown_session() needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, blooddrive.desktop.Backend } {
+    let _ = write_control(blooddrive.policy.ControlCommand.Stop)
+    blooddrive.desktop.Backend.release_all_inputs() catch {
+        e => std.sys.Stdio.eprintln("warning: cannot release held inputs during daemon shutdown: ${std.text.show(e)}")
+    }
+}
+
+/// Writes the compatibility request slot. This deliberately targets
+/// `requests/request.json`; writing the response slot can never be served.
+priv fn write_legacy_request(req: blooddrive.daemon.IpcRequest) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    let .Some(path) = request_path() else { return false }
+    if daemon_dir() is .Some(d) {
+        std.sys.Fs.make_dir_all("$d/ipc/requests") catch { std.sys.IoError { .. } => return false }
+    }
+    let text = std.json.encode(req)
+    try { std.sys.write_text(path, text)?; true } catch { std.sys.IoError { .. } => false }
 }
 
 /// Serves the legacy single-slot request once. Returns true for Stop so the
@@ -505,17 +623,32 @@ fn serve_legacy_ipc() -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Clock, st
     daemon_log("served ${std.text.show(req)}")
     if req is .Stop {
         daemon_log("stop request: shutting down")
-        clear_marker()
         return true
     }
     false
 }
 
-/// The resident daemon loop (foreground): write a private marker/token, listen
-/// on a mode-0600 Unix socket, accept multiple independent clients, and retain
-/// the legacy file slot as a compatibility fallback. Every exit closes the
-/// listener and removes socket/auth/slot orphans before clearing the marker.
+priv fn daemon_signal_requested(watcher: std.sys.SignalWatcher) -> bool needs { std.sys.Signals } {
+    let signal = std.sys.Signals.try_recv(watcher) catch { _ => return true }
+    signal is .Some
+}
+
+/// The resident daemon loop (foreground). The runtime lock is held for the
+/// whole process lifetime; SIGINT/SIGTERM, IPC Stop and external marker clearing
+/// all converge on the same input-release and orphan-cleanup path.
 pub fn daemon_run() needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Unix, std.sys.Net, std.sys.Random, std.sys.Process, blooddrive.desktop.Backend } {
+    provide { std.sys.Signals.Live } { daemon_run_signalled() }
+}
+
+priv fn daemon_run_signalled() needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Unix, std.sys.Net, std.sys.Random, std.sys.Process, std.sys.Signals, blooddrive.desktop.Backend } {
+    let watched: Vec<std.sys.Signal> = [std.sys.Signal.Term, std.sys.Signal.Int]
+    let watcher = std.sys.Signals.open(watched) catch {
+        _ => {
+            std.sys.Stdio.eprintln("warning: cannot watch daemon shutdown signals")
+            return
+        }
+    }
+    defer { std.sys.Signals.close(move watcher) ?? () }
     let dir = match daemon_dir() {
         .Some(d) => d,
         .None => {
@@ -526,70 +659,99 @@ pub fn daemon_run() needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdi
     std.sys.Fs.make_dir_all("$dir/ipc/requests") catch { std.sys.IoError { .. } => std.sys.Stdio.eprintln("warning: cannot create the IPC request directory") }
     std.sys.Fs.make_dir_all("$dir/ipc/responses") catch { std.sys.IoError { .. } => std.sys.Stdio.eprintln("warning: cannot create the IPC response directory") }
     std.sys.Fs.make_dir_all("$dir/logs") catch { std.sys.IoError { .. } => std.sys.Stdio.eprintln("warning: cannot create the daemon log directory") }
+    let .Some(runtime) = acquire_runtime_lock() else {
+        daemon_log("daemon already holds the runtime lock")
+        return
+    }
     match read_daemon_process() {
         .Some(dp) => if pid_alive(dp.pid) {
             daemon_log("daemon already running (pid ${dp.pid})")
+            runtime.release()
             return
         },
         .None => (),
     }
-    // A missing/dead marker must not make us unlink a live recovery peer.
+    // Preserve a responding pre-lock daemon instead of unlinking its endpoint.
     let socket_exists = ipc_socket_path() is .Some(p) && (std.sys.Fs.exists(p) catch { std.sys.IoError { .. } => false })
     let auth_exists = ipc_auth_path() is .Some(p) && (std.sys.Fs.exists(p) catch { std.sys.IoError { .. } => false })
     if socket_exists && auth_exists {
         let probe = ipc_request("recovery-${std.os.current_pid().to_u64()}", IpcRequest.StatusCurrent)
         if !(probe is .Error) {
             daemon_log("recovered a responding daemon; not starting a duplicate")
+            runtime.release()
             return
         }
     }
-    let _ = cleanup_orphans()
+    if !cleanup_orphans_locked() {
+        daemon_log("cannot start: cannot remove stale daemon IPC files")
+        runtime.release()
+        return
+    }
     let .Some(token) = new_ipc_token() else {
         daemon_log("cannot start: OS randomness unavailable for IPC authentication")
+        runtime.release()
         return
     }
-    let .Some(socket) = ipc_socket_path() else { return }
-    let .Some(auth) = ipc_auth_path() else { return }
+    let .Some(socket) = ipc_socket_path() else { runtime.release(); return }
+    let .Some(auth) = ipc_auth_path() else { runtime.release(); return }
     if socket.len() > 100 {
         daemon_log("cannot start: runtime path is too long for a Unix socket")
+        runtime.release()
         return
     }
-    std.sys.Fs.write(auth, std.bytes.of_str(token.clone())) catch {
-        std.sys.IoError { .. } => {
-            daemon_log("cannot start: cannot write the private IPC token")
-            return
-        }
+    if !write_private_text(auth.clone(), token.clone()) {
+        remove_path(auth)
+        daemon_log("cannot start: cannot write the private IPC token")
+        runtime.release()
+        return
     }
     let listener = std.sys.Unix.listen_with_mode(socket.clone(), 16, 0o600u32) catch {
         std.sys.IoError { .. } => {
-            remove_path(auth)
+            let _ = remove_path(auth)
             daemon_log("cannot start: Unix socket is already in use or unsupported")
+            runtime.release()
             return
         }
     }
     std.sys.Net.set_nonblocking(listener, true) catch {
         std.sys.IoError { .. } => {
             std.sys.Net.close_quiet(move listener)
-            remove_path(socket)
-            remove_path(auth)
+            let _ = remove_path(socket)
+            let _ = remove_path(auth)
+            runtime.release()
             return
         }
     }
     let pid = std.os.current_pid().to_u64()
-    let marker = std.json.encode(DaemonProcess { pid: pid, started_ns: std.perf.now_ns(), state: "running" })
-    std.sys.Fs.write("$dir/daemon.json", std.bytes.of_str(marker)) catch {
-        std.sys.IoError { .. } => {
-            std.sys.Net.close_quiet(move listener)
-            remove_path(socket)
-            remove_path(auth)
-            daemon_log("cannot start: cannot write the daemon marker")
-            return
-        }
+    let started_ns = std.perf.now_ns()
+    let marker = std.json.encode(DaemonProcess { pid: pid, started_ns: started_ns, state: "running" })
+    let marker_path = "$dir/daemon.json"
+    if !prepare_private_file(marker_path) {
+        std.sys.Net.close_quiet(move listener)
+        let _ = remove_path(socket)
+        let _ = remove_path(auth)
+        runtime.release()
+        daemon_log("cannot start: cannot prepare the daemon marker")
+        return
+    }
+    let marker_written = try { std.sys.Fs.write_atomic(marker_path, std.bytes.of_str(marker))?; true } catch { std.sys.IoError { .. } => false }
+    if !marker_written {
+        std.sys.Net.close_quiet(move listener)
+        let _ = remove_path(socket)
+        let _ = remove_path(auth)
+        runtime.release()
+        daemon_log("cannot start: cannot write the daemon marker")
+        return
     }
     daemon_log("daemon started (pid $pid)")
     let running = true
     let connection_id = 0u64
     while running {
+        if daemon_signal_requested(watcher) {
+            daemon_log("shutdown signal: shutting down")
+            running = false
+            continue
+        }
         // Graceful external stop: an emptied/missing marker ends the loop.
         match read_daemon_process() {
             .None => break,
@@ -617,12 +779,14 @@ pub fn daemon_run() needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdi
         }
         std.time.sleep(std.time.millis(50))
     }
+    shutdown_session()
     std.sys.Net.close_quiet(move listener)
-    remove_path(socket)
-    remove_path(auth)
-    if request_path() is .Some(p) { remove_path(p) }
-    if response_path() is .Some(p) { remove_path(p) }
-    clear_marker()
+    let _ = remove_path(socket)
+    let _ = remove_path(auth)
+    if request_path() is .Some(p) { let _ = remove_path(p) }
+    if response_path() is .Some(p) { let _ = remove_path(p) }
+    clear_marker_if_current(pid, started_ns)
+    runtime.release()
     daemon_log("daemon stopped")
 }
 
@@ -635,17 +799,61 @@ pub fn daemon_command(binary: str) -> std.sys.Command {
     cmd
 }
 
-/// Starts the resident daemon directly with `spawn_io`, detached session,
-/// null stdin and append-only merged log output. No shell interprets `binary`.
+priv enum DaemonStartWait {
+    Ready { pid: u64 },
+    Exited,
+    TimedOut,
+}
+
+/// Waits for this child (or a foreground peer that won the runtime lock) to
+/// publish a marker and answer IPC. The child remains owned by the caller so a
+/// failed start can abort and reap its entire process group before detaching.
+priv fn wait_for_daemon_start(mut child: std.sys.IoChild, pid: u64) -> DaemonStartWait needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Unix, std.sys.Net, std.sys.Clock } {
+    let began = std.perf.now_ns()
+    loop {
+        let exited = std.sys.IoChild.try_wait(mut child) catch { _ => return DaemonStartWait.Exited }
+        if exited is .Some { return DaemonStartWait.Exited }
+        match read_daemon_process() {
+            .Some(current) => {
+                if current.pid != pid {
+                    let peer = ipc_request("start-peer-${std.os.current_pid().to_u64()}", IpcRequest.StatusCurrent)
+                    if peer is .Status { return DaemonStartWait.Ready { pid: current.pid } }
+                } else if pid_alive(current.pid) {
+                    let ready = ipc_request("start-ready-${pid}", IpcRequest.StatusCurrent)
+                    if ready is .Status { return DaemonStartWait.Ready { pid: pid } }
+                }
+            },
+            .None => (),
+        }
+        if std.perf.now_ns().saturating_sub(began) > 5_000_000_000u64 {
+            return DaemonStartWait.TimedOut
+        }
+        std.time.sleep(std.time.millis(50))
+    }
+}
+
+/// Starts the resident daemon directly with `spawn_io`, null stdin and
+/// append-only merged log output. Startup is serialized by a separate lock;
+/// the runtime lock excludes foreground peers. The child is detached only
+/// after it is ready, so early failure cannot leave an orphan process.
 pub fn daemon_start(binary: str) -> IpcResponse needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Unix, std.sys.Net, std.sys.Clock } {
-    match daemon_dir() {
-        .None => IpcResponse.Error { detail: "no runtime directory (HOME unset)" },
-        .Some(d) => {
+    let .Some(d) = daemon_dir() else { return IpcResponse.Error { detail: "no runtime directory (HOME unset)" } }
+    std.sys.Fs.make_dir_all("$d/ipc/requests") catch { std.sys.IoError { .. } => return IpcResponse.Error { detail: "cannot create the daemon IPC request directory" } }
+    std.sys.Fs.make_dir_all("$d/ipc/responses") catch { std.sys.IoError { .. } => return IpcResponse.Error { detail: "cannot create the daemon IPC response directory" } }
+    std.sys.Fs.make_dir_all("$d/logs") catch { std.sys.IoError { .. } => return IpcResponse.Error { detail: "cannot create the daemon log directory" } }
+    let .Some(startup) = acquire_start_lock() else { return IpcResponse.Error { detail: "cannot lock daemon startup" } }
+    defer startup.release()
+    match acquire_runtime_lock() {
+        .None => {
+            let probe = ipc_request("start-locked-${std.os.current_pid().to_u64()}", IpcRequest.StatusCurrent)
+            if probe is .Status { return IpcResponse.Ok { detail: "daemon already responding on its IPC socket" } }
+            return IpcResponse.Error { detail: "another process holds the daemon runtime lock" }
+        },
+        .Some(runtime) => {
             match read_daemon_process() {
-                .Some(dp) => {
-                    if pid_alive(dp.pid) {
-                        return IpcResponse.Ok { detail: "daemon already running (pid ${dp.pid})" }
-                    }
+                .Some(dp) => if pid_alive(dp.pid) {
+                    runtime.release()
+                    return IpcResponse.Ok { detail: "daemon already running (pid ${dp.pid})" }
                 },
                 .None => (),
             }
@@ -653,92 +861,180 @@ pub fn daemon_start(binary: str) -> IpcResponse needs { std.sys.Process, std.sys
             let auth_exists = ipc_auth_path() is .Some(p) && (std.sys.Fs.exists(p) catch { std.sys.IoError { .. } => false })
             if socket_exists && auth_exists {
                 let probe = ipc_request("start-probe-${std.os.current_pid().to_u64()}", IpcRequest.StatusCurrent)
-                if !(probe is .Error) {
+                if probe is .Status {
+                    runtime.release()
                     return IpcResponse.Ok { detail: "daemon already responding on its IPC socket" }
                 }
             }
-            // Remove dead markers, stale sockets and old single-slot orphans.
-            let _ = cleanup_orphans()
-            std.sys.Fs.make_dir_all("$d/ipc/requests") catch { std.sys.IoError { .. } => std.sys.Stdio.eprintln("warning: cannot create the IPC request directory") }
-            std.sys.Fs.make_dir_all("$d/ipc/responses") catch { std.sys.IoError { .. } => std.sys.Stdio.eprintln("warning: cannot create the IPC response directory") }
-            std.sys.Fs.make_dir_all("$d/logs") catch { std.sys.IoError { .. } => std.sys.Stdio.eprintln("warning: cannot create the daemon log directory") }
-            let cmd = daemon_command(binary)
-            let options = std.sys.SpawnOptions {
-                stdin: std.sys.StdinMode.Null,
-                stdout: std.sys.Stream.File { path: "$d/logs/daemon-start.log", append: true },
-                stderr: std.sys.Stream.MergeStdout,
-                own_group: true,
-                reset_sigpipe: true,
-                detached: true,
-            }
-            let child = std.sys.spawn_io(cmd, options) catch {
-                std.sys.IoError { path, .. } => return IpcResponse.Error { detail: "cannot start the daemon directly: $path" },
+            let cleaned = cleanup_orphans_locked()
+            runtime.release()
+            if !cleaned { return IpcResponse.Error { detail: "cannot remove stale daemon IPC files" } }
+        },
+    }
+    let .Some(socket) = ipc_socket_path() else { return IpcResponse.Error { detail: "daemon IPC socket path unavailable" } }
+    if socket.len() > 100 { return IpcResponse.Error { detail: "runtime path is too long for a Unix socket" } }
+    let cmd = daemon_command(binary)
+    let options = std.sys.SpawnOptions {
+        stdin: std.sys.StdinMode.Null,
+        stdout: std.sys.Stream.File { path: "$d/logs/daemon-start.log", append: true },
+        stderr: std.sys.Stream.MergeStdout,
+        own_group: false,
+        reset_sigpipe: true,
+        detached: true,
+    }
+    let child = std.sys.spawn_io(cmd, options) catch {
+        std.sys.IoError { path, .. } => return IpcResponse.Error { detail: "cannot start the daemon directly: $path" },
+    }
+    let pid = std.sys.IoChild.pid(child).to_u64()
+    if pid == 0 {
+        std.sys.IoChild.abort(move child)
+        let _ = cleanup_orphans()
+        return IpcResponse.Error { detail: "daemon process exited during spawn" }
+    }
+    match wait_for_daemon_start(mut child, pid) {
+        DaemonStartWait.Ready { pid: ready_pid } => {
+            if ready_pid != pid {
+                std.sys.IoChild.abort(move child)
+                let _ = cleanup_orphans()
+                return IpcResponse.Ok { detail: "daemon already running (pid $ready_pid)" }
             }
             match std.sys.IoChild.detach(move child) {
-                .Ok(pid) => IpcResponse.Ok { detail: "daemon starting (detached pid $pid)" },
+                .Ok(detached_pid) => {
+                    if detached_pid == 0 {
+                        let _ = cleanup_orphans()
+                        IpcResponse.Error { detail: "daemon exited before it could be detached" }
+                    } else {
+                        IpcResponse.Ok { detail: "daemon started (detached pid $detached_pid)" }
+                    }
+                },
                 .Err(std.sys.IoDetachError { child, .. }) => {
                     std.sys.IoChild.abort(move child)
+                    let _ = cleanup_orphans()
                     IpcResponse.Error { detail: "cannot detach the daemon process" }
                 },
             }
         },
+        DaemonStartWait.Exited => {
+            std.sys.IoChild.abort(move child)
+            let cleaned = cleanup_orphans()
+            if cleaned {
+                IpcResponse.Error { detail: "daemon exited before becoming ready; IPC orphans cleaned" }
+            } else {
+                IpcResponse.Error { detail: "daemon exited before becoming ready; another daemon holds the runtime lock" }
+            }
+        },
+        DaemonStartWait.TimedOut => {
+            std.sys.IoChild.abort(move child)
+            let _ = cleanup_orphans()
+            IpcResponse.Error { detail: "daemon did not become ready within five seconds; process group aborted" }
+        },
     }
 }
 
-/// Waits for graceful exit, also accepting a replaced marker or a dead pid.
-fn wait_daemon_exit(pid: u64) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
-    let started = std.perf.now_ns()
+/// Waits for the exact daemon generation. Graceful waits require both process
+/// death and marker cleanup; forced waits accept a dead pid with its stale
+/// marker so the caller can remove that marker afterwards.
+fn wait_daemon_exit(pid: u64, started_ns: u64, timeout_ns: u64, require_marker_clear: bool) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    let began = std.perf.now_ns()
     loop {
-        match read_daemon_process() {
-            .None => return true,
-            .Some(current) => {
-                if current.pid != pid || !pid_alive(current.pid) { return true }
-            },
+        let marker_cleared = match read_daemon_process() {
+            .None => true,
+            .Some(current) => current.pid != pid || current.started_ns != started_ns,
         }
-        if std.perf.now_ns().saturating_sub(started) > 2_000_000_000u64 { return false }
+        if !pid_alive(pid) && (!require_marker_clear || marker_cleared) { return true }
+        if std.perf.now_ns().saturating_sub(began) >= timeout_ns { return false }
         std.time.sleep(std.time.millis(50))
     }
 }
 
-/// Stops through authenticated socket IPC, falls back to the legacy slot, and
-/// waits for graceful exit. Dead markers and orphaned socket/slot files are
-/// cleaned up; stopping an already stopped daemon is an idempotent success.
-pub fn daemon_stop() -> IpcResponse needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Unix, std.sys.Net, std.sys.Clock } {
+/// A released runtime lock means signal/stop cleanup has run. This also covers
+/// a Stop reply arriving just before the daemon clears its marker.
+fn wait_runtime_lock_free(timeout_ns: u64) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    let began = std.perf.now_ns()
+    loop {
+        match acquire_runtime_lock() {
+            .Some(lock) => {
+                lock.release()
+                return true
+            },
+            .None => (),
+        }
+        if std.perf.now_ns().saturating_sub(began) >= timeout_ns { return false }
+        std.time.sleep(std.time.millis(50))
+    }
+}
+
+fn signal_daemon(pid: u64, started_ns: u64, sig: i32) -> bool needs { std.sys.Process, std.sys.Fs, std.sys.Env } {
+    match read_daemon_process() {
+        .Some(current) => if current.pid != pid || current.started_ns != started_ns { return false },
+        .None => (),
+    }
+    std.sys.Process.kill(pid, sig) catch {
+        std.os.Errno { code } => return code == std.os.ESRCH,
+    }
+    true
+}
+
+/// Stops through authenticated socket IPC, falls back to the real legacy
+/// request slot, and waits for process death plus cleanup. A wedged daemon is
+/// terminated rather than left behind with held inputs and orphan files.
+pub fn daemon_stop() -> IpcResponse needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Unix, std.sys.Net, std.sys.Clock } {
     match read_daemon_process() {
         .None => {
             let probe = ipc_request("stop-probe-${std.os.current_pid().to_u64()}", IpcRequest.Stop)
-            if !(probe is .Error) {
-                return IpcResponse.Ok { detail: "daemon stopped gracefully" }
+            let socket_delivered = !(probe is .Error)
+            let legacy_delivered = if socket_delivered { false } else { write_legacy_request(IpcRequest.Stop) }
+            if socket_delivered || legacy_delivered {
+                if wait_runtime_lock_free(2_000_000_000u64) {
+                    if cleanup_orphans() {
+                        return IpcResponse.Ok { detail: "daemon stopped gracefully" }
+                    }
+                    return IpcResponse.Error { detail: "daemon exited but its IPC orphans could not be cleaned" }
+                }
+                return IpcResponse.Error { detail: "daemon did not release its runtime lock after Stop" }
             }
-            let _ = cleanup_orphans()
-            IpcResponse.Ok { detail: "daemon not running" }
+            if wait_runtime_lock_free(250_000_000u64) {
+                match read_daemon_process() {
+                    .Some(current) => if pid_alive(current.pid) {
+                        return IpcResponse.Error { detail: "daemon started while stop was requested (pid ${current.pid})" }
+                    },
+                    .None => (),
+                }
+                let _ = cleanup_orphans()
+                return IpcResponse.Ok { detail: "daemon not running" }
+            }
+            IpcResponse.Error { detail: "cannot deliver stop: daemon runtime is locked but IPC is unavailable" }
         },
         .Some(dp) => {
             if !pid_alive(dp.pid) {
-                let _ = cleanup_orphans()
-                return IpcResponse.Ok { detail: "daemon was dead; cleared stale IPC orphans" }
+                if cleanup_orphans() {
+                    return IpcResponse.Ok { detail: "daemon was dead; cleared stale IPC orphans" }
+                }
+                return IpcResponse.Error { detail: "dead daemon marker remains locked by another process" }
             }
             let client_id = "stop-${dp.pid}-${dp.started_ns}"
             let socket_response = ipc_request(client_id, IpcRequest.Stop)
-            let socket_delivered = !(socket_response is .Error)
-            let legacy_delivered = false
-            if !socket_delivered {
-                if request_path() is .Some(rp) {
-                    if daemon_dir() is .Some(d) {
-                        std.sys.Fs.make_dir_all("$d/ipc/requests") catch { std.sys.IoError { .. } => std.sys.Stdio.eprintln("warning: cannot create the IPC request directory") }
-                    }
-                    let req = std.json.encode(IpcRequest.Stop)
-                    legacy_delivered = try { std.sys.write_text(rp, req)?; true } catch { std.sys.IoError { .. } => false }
+            if socket_response is .Error { let _ = write_legacy_request(IpcRequest.Stop) }
+            if wait_daemon_exit(dp.pid, dp.started_ns, 2_000_000_000u64, true) {
+                if cleanup_orphans() {
+                    return IpcResponse.Ok { detail: "daemon stopped gracefully (pid ${dp.pid})" }
+                }
+                return IpcResponse.Error { detail: "daemon exited but its IPC orphans could not be cleaned" }
+            }
+            // The stop control file has already been written when delivery
+            // succeeded. Escalate if the resident loop is stuck or unresponsive.
+            let _ = signal_daemon(dp.pid, dp.started_ns, std.os.SIGTERM)
+            if wait_daemon_exit(dp.pid, dp.started_ns, 1_000_000_000u64, true) {
+                if cleanup_orphans() {
+                    return IpcResponse.Ok { detail: "daemon stopped after SIGTERM (pid ${dp.pid})" }
                 }
             }
-            if wait_daemon_exit(dp.pid) {
-                let _ = cleanup_orphans()
-                return IpcResponse.Ok { detail: "daemon stopped gracefully (pid ${dp.pid})" }
+            // Blood 0.0.26 exposes SIGTERM but not the SIGKILL constant.
+            let _ = signal_daemon(dp.pid, dp.started_ns, 9)
+            if wait_daemon_exit(dp.pid, dp.started_ns, 1_000_000_000u64, false) && cleanup_orphans() {
+                return IpcResponse.Ok { detail: "daemon stopped after SIGKILL (pid ${dp.pid})" }
             }
-            if !socket_delivered && !legacy_delivered {
-                return IpcResponse.Error { detail: "cannot deliver stop through socket IPC or the legacy slot" }
-            }
-            IpcResponse.Error { detail: "daemon did not exit within the graceful-stop timeout (pid ${dp.pid})" }
+            IpcResponse.Error { detail: "daemon did not exit and release its IPC files (pid ${dp.pid})" }
         },
     }
 }
@@ -789,6 +1085,54 @@ pub fn daemon_logs(lines: u64) -> Vec<str> needs { std.sys.Fs, std.sys.Env } {
 }
 
 // --- Tests ---
+
+/// Minimal desktop fake that makes the daemon's held-input cleanup observable.
+priv layer DaemonReleaseFake: blooddrive.desktop.Backend needs { std.sys.Fs } {
+    fn name() -> str { "daemon-release-fake" }
+    fn capabilities() -> blooddrive.desktop.Capabilities {
+        blooddrive.desktop.Capabilities { capture: true, input_injection: true, physical_input_monitoring: false, keyboard_confirmation: false }
+    }
+    fn monitors() -> Vec<blooddrive.desktop.MonitorInfo> fails { blooddrive.desktop.DesktopError } {
+        [blooddrive.desktop.MonitorInfo { id: "primary", bounds: blooddrive.desktop.default_headless_rect(), scale_factor: 1.0, primary: true }]
+    }
+    fn capture(bounds: blooddrive.desktop.Rect) -> blooddrive.desktop.Frame fails { blooddrive.desktop.DesktopError } {
+        blooddrive.desktop.Frame { bounds, pixels: Vec.filled<u8>(bounds.width.to_u64() * 4 * bounds.height.to_u64(), 0) }
+    }
+    fn move_to(x: i32, y: i32) fails { blooddrive.desktop.DesktopError } { let _ = (x, y) }
+    fn button(button: blooddrive.desktop.MouseButton, pressed: bool) fails { blooddrive.desktop.DesktopError } { let _ = (button, pressed) }
+    fn key(key: str, pressed: bool) fails { blooddrive.desktop.DesktopError } { let _ = (key.clone(), pressed) }
+    fn type_text(text: str) fails { blooddrive.desktop.DesktopError } { let _ = text }
+    fn wheel(delta: i32) fails { blooddrive.desktop.DesktopError } { let _ = delta }
+    fn release_all_inputs() fails { blooddrive.desktop.DesktopError } {
+        std.sys.write_text("/daemon-release", "yes") catch {
+            _ => fail blooddrive.desktop.DesktopError.Backend { detail: "cannot record input release" }
+        }
+    }
+    fn pointer() -> Option<blooddrive.desktop.PointerState> fails { blooddrive.desktop.DesktopError } { .None }
+    fn foreground_window() -> Option<blooddrive.desktop.WindowInfo> fails { blooddrive.desktop.DesktopError } { .None }
+}
+
+priv fn make_test_executable(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd: std.os.Fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .ReadWriteCreateNoFollow, 0o700)?
+    defer std.sys.Fs.close_quiet(move fd)
+    if std.sys.Fs.native_fd(fd) is .Some(_) { std.sys.set_file_mode(fd, 0o700)? }
+    ()
+}
+
+priv fn process_is_gone(pid: u64) -> bool needs { std.sys.Process } {
+    try { std.sys.Process.kill(pid, 0)?; false } catch {
+        std.os.Errno { code } => code == std.os.ESRCH,
+    }
+}
+
+priv fn assert_lock_preserves_orphans(run: str) needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+    let .Some(lock) = acquire_runtime_lock() else { assert false; return }
+    defer lock.release()
+    assert !cleanup_orphans()
+    assert std.sys.Fs.exists("$run/ipc/daemon.sock")?
+    assert std.sys.Fs.exists("$run/ipc/auth.token")?
+    assert std.sys.Fs.exists("$run/daemon.json")?
+}
 
 test "ipc requests and responses round-trip through json" {
     let req = IpcRequest.MemoryAppend { profile: .None, entry: "likes dark mode" }
@@ -902,7 +1246,147 @@ test "orphan cleanup removes stale socket auth and legacy slots" {
         assert !std.sys.Fs.exists("$run/ipc/auth.token")?
         assert !std.sys.Fs.exists("$run/ipc/requests/request.json")?
         assert !std.sys.Fs.exists("$run/ipc/responses/response.json")?
-        assert std.sys.Fs.read_text("$run/daemon.json")? == ""
+        assert !std.sys.Fs.exists("$run/daemon.json")?
+    }
+}
+
+test "runtime lock preserves orphans until release and can be reacquired" {
+    let env: std.sys.EnvMap = std.sys.EnvMap.from([("HOME", "/home/daemon lock")])?
+    provide { std.sys.Env.Fixed(move env), std.sys.MemFs } {
+        let run = "/home/daemon lock/.local/share/blooddrive/run"
+        std.sys.Fs.make_dir_all("$run/ipc/requests")?
+        std.sys.Fs.make_dir_all("$run/ipc/responses")?
+        std.sys.write_text("$run/daemon.json", std.json.encode(DaemonProcess { pid: 999999999, started_ns: 1, state: "running" }))?
+        std.sys.write_text("$run/ipc/daemon.sock", "stale")?
+        std.sys.write_text("$run/ipc/auth.token", "stale-token")?
+        assert_lock_preserves_orphans(run.clone())?
+        assert cleanup_orphans()
+        assert !std.sys.Fs.exists("$run/ipc/daemon.sock")?
+        assert !std.sys.Fs.exists("$run/ipc/auth.token")?
+        assert !std.sys.Fs.exists("$run/daemon.json")?
+        // The persistent sentinel survives cleanup and remains usable after a
+        // simulated forced process failure.
+        let .Some(reacquired) = acquire_runtime_lock() else { assert false; return }
+        reacquired.release()
+    }
+}
+
+test "legacy stop fallback writes the request slot" {
+    let env: std.sys.EnvMap = std.sys.EnvMap.from([("HOME", "/home/legacy stop")])?
+    provide { std.sys.Env.Fixed(move env), std.sys.MemFs, std.sys.Stdio.Null } {
+        assert write_legacy_request(IpcRequest.Stop)
+        let run = "/home/legacy stop/.local/share/blooddrive/run"
+        assert std.sys.Fs.read_text("$run/ipc/requests/request.json")? == std.json.encode(IpcRequest.Stop)
+        assert !std.sys.Fs.exists("$run/ipc/responses/response.json")?
+    }
+}
+
+test "daemon shutdown writes stop and releases every held input" {
+    let env: std.sys.EnvMap = std.sys.EnvMap.from([("HOME", "/home/shutdown")])?
+    provide { std.sys.Env.Fixed(move env), std.sys.MemFs, std.sys.Stdio.Null, DaemonReleaseFake } {
+        shutdown_session()
+        assert std.sys.Fs.read_text("/home/shutdown/.local/share/blooddrive/run/control")? == "stop"
+        assert std.sys.Fs.read_text("/daemon-release")? == "yes"
+    }
+}
+
+test "shutdown signal watcher delivers SIGTERM" {
+    provide { std.sys.Signals.Test } {
+        let watched: Vec<std.sys.Signal> = [std.sys.Signal.Term]
+        let watcher = std.sys.Signals.open(watched)?
+        defer { std.sys.Signals.close(move watcher) ?? () }
+        assert !daemon_signal_requested(watcher)
+        std.sys.Signals.Test.inject(std.sys.Signal.Term)
+        assert daemon_signal_requested(watcher)
+    }
+}
+
+@target(os: "linux")
+test "SIGKILL recovery removes socket auth marker and releases the runtime lock" {
+    let root = "/tmp/opencode/dd daemon kill ${std.os.current_pid().to_u64()}"
+    let env: std.sys.EnvMap = std.sys.EnvMap.from([("HOME", root.clone())])?
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Env.Fixed(move env), std.sys.Clock.Live } {
+        let _ = std.sys.Fs.remove_tree(root.clone()) catch { _ => () }
+        defer { let _ = std.sys.Fs.remove_tree(root.clone()) catch { _ => () } }
+        let run = "$root/.local/share/blooddrive/run"
+        std.sys.Fs.make_dir_all("$run/ipc/requests")?
+        std.sys.Fs.make_dir_all("$run/ipc/responses")?
+        let sleeper = std.sys.command("/bin/sh")
+        std.sys.arg(mut sleeper, "-c")
+        std.sys.arg(mut sleeper, "sleep 30")
+        let options = std.sys.SpawnOptions {
+            stdin: std.sys.StdinMode.Null,
+            stdout: std.sys.Stream.Null,
+            stderr: std.sys.Stream.Null,
+            own_group: true,
+            reset_sigpipe: true,
+            detached: false,
+        }
+        let child = std.sys.spawn_io(sleeper, options)?
+        defer std.sys.IoChild.abort(move child)
+        let pid = std.sys.IoChild.pid(child).to_u64()
+        assert pid > 0
+        std.sys.write_text("$run/daemon.json", std.json.encode(DaemonProcess { pid: pid, started_ns: 1, state: "running" }))?
+        std.sys.write_text("$run/ipc/daemon.sock", "stale")?
+        std.sys.write_text("$run/ipc/auth.token", "stale-token")?
+        std.sys.write_text("$run/ipc/requests/request.json", std.json.encode(IpcRequest.Stop))?
+        std.sys.write_text("$run/ipc/responses/response.json", "stale")?
+        std.sys.Process.kill(pid, 9)?
+        let dead = false
+        for _ in 0..200 {
+            if !pid_alive(pid) { dead = true; break }
+            std.time.sleep(std.time.millis(10))
+        }
+        assert dead
+        assert cleanup_orphans()
+        assert !std.sys.Fs.exists("$run/ipc/daemon.sock")?
+        assert !std.sys.Fs.exists("$run/ipc/auth.token")?
+        assert !std.sys.Fs.exists("$run/ipc/requests/request.json")?
+        assert !std.sys.Fs.exists("$run/ipc/responses/response.json")?
+        assert !std.sys.Fs.exists("$run/daemon.json")?
+        let .Some(lock) = acquire_runtime_lock() else { assert false; return }
+        lock.release()
+    }
+}
+
+@target(os: "linux")
+test "failed start reaps the process group and supports spaced paths" {
+    let root = "/tmp/opencode/dd daemon recovery ${std.os.current_pid().to_u64()}"
+    let env: std.sys.EnvMap = std.sys.EnvMap.from([("HOME", root.clone())])?
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemStdio, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Env.Fixed(move env), std.sys.Clock.Live } {
+        let _ = std.sys.Fs.remove_tree(root.clone()) catch { _ => () }
+        defer { let _ = std.sys.Fs.remove_tree(root.clone()) catch { _ => () } }
+        std.sys.Fs.make_dir_all(root.clone())?
+        let script = "$root/fake daemon.sh"
+        let descendants = "$root/descendant.pid"
+        let leaders = "$root/leader.pid"
+        let body = "#!/bin/sh\nsleep 30 &\necho $! > '$descendants'\necho $$$$ > '$leaders'\nexit 1\n"
+        std.sys.write_text(script.clone(), body)?
+        make_test_executable(script.clone())?
+        let started = daemon_start(script)
+        assert started is .Error
+        let descendant = std.num.parse_u64(std.sys.Fs.read_text(descendants.clone())?.trim())?
+        let leader = std.num.parse_u64(std.sys.Fs.read_text(leaders.clone())?.trim())?
+        defer { std.sys.Process.kill(descendant, 9) catch { _ => () } }
+        defer { std.sys.Process.kill(leader, 9) catch { _ => () } }
+        let descendant_gone = false
+        let leader_gone = false
+        for _ in 0..200 {
+            if process_is_gone(descendant) { descendant_gone = true }
+            if process_is_gone(leader) { leader_gone = true }
+            if descendant_gone && leader_gone { break }
+            std.time.sleep(std.time.millis(10))
+        }
+        assert descendant_gone
+        assert leader_gone
+        let run = "$root/.local/share/blooddrive/run"
+        assert !std.sys.Fs.exists("$run/ipc/daemon.sock")?
+        assert !std.sys.Fs.exists("$run/ipc/auth.token")?
+        assert !std.sys.Fs.exists("$run/daemon.json")?
+        let .Some(runtime) = acquire_runtime_lock() else { assert false; return }
+        runtime.release()
+        let .Some(startup) = acquire_start_lock() else { assert false; return }
+        startup.release()
     }
 }
 
