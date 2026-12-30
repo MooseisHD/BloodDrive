@@ -1,0 +1,455 @@
+/// blooddrive.connect: host-specific BloodDrive MCP registration. Mirrors
+/// `src/connect/` — it merges (or removes) the `blooddrive` server entry into
+/// each coding host's config without clobbering the host's other keys.
+///
+/// JSON hosts are read-modify-written with `std.json` (parse the document,
+/// rebuild the touched object sections keeping every other member in order,
+/// re-encode). The Codex TOML host is edited in place with `pkg/toml`'s
+/// comment-preserving `set_value` / `delete_path` (see `edit_toml`); that is
+/// the documented approach for the one TOML host.
+namespace blooddrive.connect
+
+// --- Hosts ---
+
+/// The coding hosts BloodDrive can register with.
+@derive(Copy, std.Eq, std.Show)
+pub enum HostKind {
+    ClaudeCode,
+    Codex,
+    Opencode,
+    Cursor,
+    Antigravity,
+    GithubCopilot,
+}
+
+/// Parses a host from its CLI spelling (case-insensitive), accepting the
+/// aliases the Rust `clap::ValueEnum` accepts (`claude`, `open-code`, `agy`,
+/// `copilot`).
+pub fn host_from_str(s: str) -> Option<HostKind> {
+    let k = std.text.ascii_lower_str(s)
+    match k {
+        "claude-code" | "claude" => .Some(HostKind.ClaudeCode),
+        "codex" => .Some(HostKind.Codex),
+        "opencode" | "open-code" => .Some(HostKind.Opencode),
+        "cursor" => .Some(HostKind.Cursor),
+        "antigravity" | "agy" => .Some(HostKind.Antigravity),
+        "github-copilot" | "copilot" => .Some(HostKind.GithubCopilot),
+        _ => .None,
+    }
+}
+
+/// The canonical CLI spelling of a host.
+pub fn host_to_str(h: HostKind) -> str {
+    match h {
+        .ClaudeCode => "claude-code",
+        .Codex => "codex",
+        .Opencode => "opencode",
+        .Cursor => "cursor",
+        .Antigravity => "antigravity",
+        .GithubCopilot => "github-copilot",
+    }
+}
+
+/// The default config path relative to `$HOME` (mirrors `HOST_DESCRIPTORS`).
+fn relative_path(host: HostKind) -> str {
+    match host {
+        .ClaudeCode => ".claude.json",
+        .Codex => ".codex/config.toml",
+        .Opencode => ".config/opencode/opencode.json",
+        .Cursor => ".cursor/mcp.json",
+        .Antigravity => ".gemini/config/mcp_config.json",
+        .GithubCopilot => ".copilot/mcp-config.json",
+    }
+}
+
+// --- Errors and outcomes ---
+
+/// Registration failures.
+@derive(std.Eq, std.Show)
+pub enum ConnectError {
+    /// A filesystem read/write failed.
+    Io { detail: str },
+    /// No home directory could be determined and no override was given.
+    NoHome,
+    /// The host config is not valid for its format, or an env dir is relative.
+    BadConfig { detail: str },
+}
+
+/// The result of a connect or disconnect. `changed` is false when the host was
+/// already in the desired state (no file was written).
+@derive(std.Eq, std.Show)
+pub enum ConnectOutcome {
+    Registered { path: str, changed: bool },
+    Removed { path: str, changed: bool },
+}
+
+// --- Path resolution ---
+
+/// Resolves the config path for `host`: an explicit override wins; otherwise a
+/// host-specific absolute env dir (if set and non-blank) or `$HOME/<relative>`.
+/// Mirrors `HostKind::config_path` / `copilot_config_path` in the Rust source.
+pub fn host_config_path(host: HostKind, path_override: Option<str>) -> str needs { std.sys.Env } fails { ConnectError } {
+    if path_override is .Some(p) {
+        return p.clone()
+    }
+    let env_dir: Option<str> = match host {
+        .Codex => std.sys.Env.var("CODEX_HOME"),
+        .ClaudeCode => std.sys.Env.var("CLAUDE_CONFIG_DIR"),
+        .GithubCopilot => std.sys.Env.var("COPILOT_HOME"),
+        _ => .None,
+    }
+    if env_dir is .Some(d) {
+        if d.trim().len() > 0 {
+            if std.path.is_abs(d) {
+                let name = std.path.file_name(relative_path(host)) catch { std.NotFound => relative_path(host) }
+                return std.path.join(d, name)
+            }
+            fail ConnectError.BadConfig { detail: "Expected an absolute host configuration directory" }
+        }
+    }
+    let home = std.sys.Env.var("HOME")
+    if home is .Some(h) {
+        return std.path.join(h, relative_path(host))
+    }
+    fail ConnectError.NoHome
+}
+
+// --- Existing config reading ---
+
+/// Reads an existing host config, or `.None` when it does not exist yet.
+fn read_existing(path: str) -> Option<str> needs { std.sys.Fs } fails { ConnectError } {
+    let exists = std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => false }
+    if !exists {
+        return .None
+    }
+    let text = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } => fail ConnectError.Io { detail: "cannot read '$path'" },
+        std.Malformed { .. } => fail ConnectError.BadConfig { detail: "'$path' is not valid UTF-8" },
+    }
+    .Some(text)
+}
+
+/// Creates the parent directory of `path` (when it has one) and writes `text`.
+fn write_config(path: str, text: str) needs { std.sys.Fs } fails { ConnectError } {
+    if std.path.parent_view(path) is .Some(pv) {
+        let dir: str = pv.to_owned()
+        if dir.len() > 0 {
+            std.sys.Fs.make_dir_all(dir) catch {
+                std.sys.IoError { .. } => fail ConnectError.Io { detail: "cannot create directory for '$path'" },
+            }
+        }
+    }
+    std.sys.write_text(path, text) catch {
+        std.sys.IoError { .. } => fail ConnectError.Io { detail: "cannot write '$path'" },
+    }
+}
+
+// --- JSON entry builders ---
+
+/// The standard `{"command": ..., "args": ["mcp"]}` entry.
+fn standard_entry(binary: str) -> std.json.Value {
+    let o = std.json.object()
+    o.push("command", .Str { value: binary.clone() })
+    let args = std.buf.new<std.json.Value>()
+    args.push(.Str { value: "mcp" })
+    o.push("args", .List { items: args })
+    o.finish()
+}
+
+/// The GitHub Copilot entry: adds `type` and `tools`.
+fn copilot_entry(binary: str) -> std.json.Value {
+    let o = std.json.object()
+    o.push("type", .Str { value: "local" })
+    o.push("command", .Str { value: binary.clone() })
+    let args = std.buf.new<std.json.Value>()
+    args.push(.Str { value: "mcp" })
+    o.push("args", .List { items: args })
+    let tools = std.buf.new<std.json.Value>()
+    tools.push(.Str { value: "*" })
+    o.push("tools", .List { items: tools })
+    o.finish()
+}
+
+/// The OpenCode entry: `command` is `[binary, "mcp"]`, `pool` is true, and
+/// `cwd` is the binary's absolute parent directory when it has one.
+fn opencode_entry(binary: str) -> std.json.Value {
+    let o = std.json.object()
+    o.push("type", .Str { value: "local" })
+    let cmd = std.buf.new<std.json.Value>()
+    cmd.push(.Str { value: binary.clone() })
+    cmd.push(.Str { value: "mcp" })
+    o.push("command", .List { items: cmd })
+    o.push("pool", .Bool { value: true })
+    if std.path.parent_view(binary) is .Some(pv) {
+        let cwd: str = pv.to_owned()
+        if cwd.len() > 0 && std.path.is_abs(cwd) {
+            o.push("cwd", .Str { value: cwd })
+        }
+    }
+    o.finish()
+}
+
+/// Picks the entry shape for a host.
+fn entry_for(host: HostKind, binary: str) -> std.json.Value {
+    match host {
+        .GithubCopilot => copilot_entry(binary),
+        .Opencode => opencode_entry(binary),
+        _ => standard_entry(binary),
+    }
+}
+
+// --- JSON merge (read-modify-write, preserving existing keys) ---
+
+/// Whether an object Value contains a literal key.
+fn contains_key(obj: std.json.Value, key: str) -> bool {
+    if obj is .Object { keys, .. } {
+        let n = keys.len()
+        let i: u64 = 0
+        while i < n {
+            if keys.get(i) == key {
+                return true
+            }
+            i = i + 1
+        }
+    }
+    false
+}
+
+/// Adds or removes the `blooddrive` member of a leaf container object, keeping
+/// every other member. `changed` is true when the entry was added (connect) or
+/// removed (disconnect).
+fn edit_leaf(container: std.json.Value, entry: std.json.Value, remove: bool) -> (bool, std.json.Value) fails { ConnectError } {
+    let present = contains_key(container, "blooddrive")
+    if container is .Object { keys, values } {
+        let n = std.num.min<u64>(keys.len(), values.len())
+        let out_keys = std.buf.new<str>()
+        let out_values = std.buf.new<std.json.Value>()
+        for i in 0..n {
+            let k = keys.get(i)
+            let v = values.get(i)
+            if k == "blooddrive" {
+                // Keep it on connect, drop it on disconnect.
+                if !remove {
+                    out_keys.push(k.clone())
+                    out_values.push(v.clone())
+                }
+            } else {
+                out_keys.push(k.clone())
+                out_values.push(v.clone())
+            }
+        }
+        if !present && !remove {
+            out_keys.push("blooddrive")
+            out_values.push(entry.clone())
+        }
+        let changed = if remove { present } else { !present }
+        return (changed, .Object { keys: out_keys, values: out_values })
+    }
+    fail ConnectError.BadConfig { detail: "host config section is not a JSON object" }
+}
+
+/// Recursively merges the `blooddrive` entry down a path of object keys, keeping
+/// every sibling key. `changed` propagates from the leaf edit (or is true when
+/// a missing section is created on connect).
+fn merge_section(node: std.json.Value, sections: Vec<str>, level: u64, entry: std.json.Value, remove: bool) -> (bool, std.json.Value) fails { ConnectError } {
+    let target = sections[level]
+    let has_target = contains_key(node, target)
+    let last = level + 1 == sections.len()
+    if node is .Object { keys, values } {
+        let n = std.num.min<u64>(keys.len(), values.len())
+        let out_keys = std.buf.new<str>()
+        let out_values = std.buf.new<std.json.Value>()
+        let changed = false
+        for i in 0..n {
+            let k = keys.get(i)
+            let v = values.get(i)
+            if k == target {
+                let (c, new_child): (bool, std.json.Value) = if last {
+                    edit_leaf(v, entry, remove)?
+                } else {
+                    merge_section(v, sections, level + 1, entry, remove)?
+                }
+                changed = c
+                // On removal, collapse sections left empty by the edit.
+                let keep = if remove {
+                    if new_child is .Object { keys: ok, .. } { ok.len() > 0 } else { true }
+                } else {
+                    true
+                }
+                if keep {
+                    out_keys.push(target.clone())
+                    out_values.push(new_child)
+                }
+            } else {
+                out_keys.push(k.clone())
+                out_values.push(v.clone())
+            }
+        }
+        if !has_target && !remove {
+            // Connect with the section missing: build the chain down to a
+            // fresh leaf holding the blooddrive entry.
+            let new_child: std.json.Value = if last {
+                let fk = std.buf.new<str>()
+                let fv = std.buf.new<std.json.Value>()
+                fk.push("blooddrive")
+                fv.push(entry.clone())
+                .Object { keys: fk, values: fv }
+            } else {
+                let fresh: std.json.Value = .Object { keys: std.buf.new<str>(), values: std.buf.new<std.json.Value>() }
+                merge_section(fresh, sections, level + 1, entry, remove)?.1
+            }
+            out_keys.push(target.clone())
+            out_values.push(new_child)
+            changed = true
+        }
+        return (changed, .Object { keys: out_keys, values: out_values })
+    }
+    fail ConnectError.BadConfig { detail: "host config section is not a JSON object" }
+}
+
+/// Merge-or-remove the blooddrive entry in a JSON host config, preserving every
+/// other key. Returns `(changed, next_text)`.
+fn edit_json(raw: Option<str>, sections: Vec<str>, entry: std.json.Value, remove: bool) -> (bool, str) fails { ConnectError } {
+    let text = if raw is .Some(t) { "$t" } else { "{}" }
+    let root = std.json.Value.parse(text) catch { bad => fail ConnectError.BadConfig { detail: "host config is not valid JSON: ${bad.format()}" } }
+    if !root.is_object() {
+        fail ConnectError.BadConfig { detail: "host config root is not a JSON object" }
+    }
+    let (changed, new_root) = merge_section(root, sections, 0, entry, remove)?
+    if !changed {
+        return (false, text)
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_str(std.json.Value.encode(new_root))
+    out.push_str("\n")
+    (true, out.to_str() ?? "{}")
+}
+
+// --- Codex TOML host (comment-preserving in-place edit) ---
+
+/// The Codex `env_vars` list: the desktop-session variables a Codex-spawned
+/// MCP server needs (only names; some values change at every login). Mirrors
+/// `CODEX_ENV_VARS` for the Linux target.
+fn codex_env_vars() -> Vec<str> {
+    ["WAYLAND_DISPLAY", "DISPLAY", "XAUTHORITY", "XDG_RUNTIME_DIR", "XDG_SESSION_TYPE", "XDG_CURRENT_DESKTOP", "HYPRLAND_INSTANCE_SIGNATURE", "DBUS_SESSION_BUS_ADDRESS", "DESKDIVE_SESSION"]
+}
+
+/// Renders the Codex `env_vars` array as a TOML value literal.
+fn codex_env_vars_literal() -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("[")
+    let first = true
+    for name in codex_env_vars() {
+        if !first {
+            out.push_str(", ")
+        }
+        out.push_str(toml.format_toml_string(name))
+        first = false
+    }
+    out.push_str("]")
+    out.to_str() ?? "[]"
+}
+
+/// Whether a parsed Codex document already has an `mcp_servers.blooddrive`
+/// table (the Rust source spells the server key `deskdive`; this port uses
+/// `blooddrive`).
+fn codex_has_entry(doc: toml.Value) -> bool {
+    if doc.get("mcp_servers") is .Some(servers) {
+        return servers.get("blooddrive") is .Some(_)
+    }
+    false
+}
+
+/// Whether the existing `mcp_servers.blooddrive` table already carries
+/// `env_vars` (the Rust `is_managed_toml` legacy upgrade only adds what is
+/// missing).
+fn codex_entry_has_env_vars(doc: toml.Value) -> bool {
+    if doc.get("mcp_servers") is .Some(servers) {
+        if servers.get("blooddrive") is .Some(entry) {
+            return entry.get("env_vars") is .Some(_)
+        }
+    }
+    false
+}
+
+/// Edits the Codex TOML config in place with `pkg/toml` (comments preserved).
+///
+/// Approach: `set_value` inserts/updates `mcp_servers.blooddrive.command`,
+/// `.args` and `.env_vars` without touching the rest of the document;
+/// `delete_path` removes the table on disconnect (and the now-empty
+/// `mcp_servers` table when it becomes empty). Connect is a no-op when the
+/// entry already exists (a legacy entry without `env_vars` is upgraded);
+/// disconnect is a no-op when it is absent.
+fn edit_toml(raw: str, binary: Option<str>) -> (bool, str) fails { ConnectError } {
+    let doc = toml.parse(raw) catch { e => fail ConnectError.BadConfig { detail: "codex config is not valid TOML: ${std.text.show(e)}" } }
+    if binary is .Some(cmd) {
+        if codex_has_entry(doc) {
+            if codex_entry_has_env_vars(doc) {
+                return (false, raw.clone())
+            }
+            let out = toml.set_value(raw, "mcp_servers.blooddrive.env_vars", codex_env_vars_literal()) catch { e => fail ConnectError.BadConfig { detail: std.text.show(e) } }
+            return (true, out)
+        }
+        let out = toml.set_value(raw, "mcp_servers.blooddrive.command", toml.format_toml_string(cmd)) catch { e => fail ConnectError.BadConfig { detail: std.text.show(e) } }
+        let out = toml.set_value(out, "mcp_servers.blooddrive.args", "[\"mcp\"]") catch { e => fail ConnectError.BadConfig { detail: std.text.show(e) } }
+        let out = toml.set_value(out, "mcp_servers.blooddrive.env_vars", codex_env_vars_literal()) catch { e => fail ConnectError.BadConfig { detail: std.text.show(e) } }
+        return (true, out)
+    }
+    if !codex_has_entry(doc) {
+        return (false, raw.clone())
+    }
+    let out = toml.delete_path(raw, "mcp_servers.blooddrive") catch { e => fail ConnectError.BadConfig { detail: std.text.show(e) } }
+    let doc2 = toml.parse(out) catch { e => fail ConnectError.BadConfig { detail: std.text.show(e) } }
+    if doc2.get("mcp_servers") is .Some(servers) {
+        if servers is .Table { entries } {
+            if entries.len() == 0 {
+                let out2 = toml.delete_path(out, "mcp_servers") catch { e => fail ConnectError.BadConfig { detail: std.text.show(e) } }
+                return (true, out2)
+            }
+        }
+    }
+    (true, out)
+}
+
+// --- Public connect / disconnect ---
+
+/// Registers BloodDrive with `host` using `binary` as the MCP server command.
+///
+/// `path_override` replaces the host's default config path. Existing keys in
+/// the host config are preserved; when the entry is already present nothing is
+/// written (`changed: false`).
+pub fn connect(host: HostKind, binary: str, path_override: Option<str>) -> ConnectOutcome needs { std.sys.Fs, std.sys.Env } fails { ConnectError } {
+    let path = host_config_path(host, path_override)?
+    let raw = read_existing(path)?
+    let entry = entry_for(host, binary)
+    let (changed, next): (bool, str) = match host {
+        .Codex => edit_toml(raw ?? "", .Some(binary.clone()))?,
+        .Opencode => edit_json(raw, ["mcp", "servers"], entry, false)?,
+        _ => edit_json(raw, ["mcpServers"], entry, false)?,
+    }
+    if changed {
+        write_config(path, next)?
+    }
+    ConnectOutcome.Registered { path, changed }
+}
+
+/// Removes the BloodDrive entry from `host`'s config, leaving other keys intact.
+///
+/// `path_override` replaces the host's default config path. When the entry is
+/// absent nothing is written (`changed: false`). Note: unlike the Rust
+/// original (which only removes entries whose `command` is this executable),
+/// the port removes any `blooddrive`/`deskdive`-style entry under the host's
+/// server section — `disconnect` has no binary parameter in the contract.
+pub fn disconnect(host: HostKind, path_override: Option<str>) -> ConnectOutcome needs { std.sys.Fs, std.sys.Env } fails { ConnectError } {
+    let path = host_config_path(host, path_override)?
+    let raw = read_existing(path)?
+    let (changed, next): (bool, str) = match host {
+        .Codex => edit_toml(raw ?? "", .None)?,
+        .Opencode => edit_json(raw, ["mcp", "servers"], .Str { value: "" }, true)?,
+        _ => edit_json(raw, ["mcpServers"], .Str { value: "" }, true)?,
+    }
+    if changed {
+        write_config(path, next)?
+    }
+    ConnectOutcome.Removed { path, changed }
+}

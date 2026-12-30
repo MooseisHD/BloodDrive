@@ -1,0 +1,307 @@
+/// Tests for `blooddrive.control`: reply parsing, task kinds, primitive
+/// application against `blooddrive.desktop.Fake`, and the `run_session` loop over a
+/// stubbed brain (canned chat JSON) and the fake desktop backend.
+namespace blooddrive.control
+
+// --- Test helpers ---
+
+/// A stub bundle whose brain posts to the canned chat-completions path the
+/// tests register on `http.Client.Stub`.
+priv fn stub_bundle() -> blooddrive.models.ModelBundle {
+    let brain = blooddrive.models.ResolvedProvider {
+        name: "stub",
+        kind: "openai-compatible",
+        endpoint: .Some("https://stub.local/v1/chat/completions"),
+        model: "stub-model",
+        api_key: .None,
+        thinking: false,
+        timeout_secs: .None,
+        vision_max_edge: .None,
+    }
+    blooddrive.models.ModelBundle {
+        brain: brain.clone(),
+        decide: brain.clone(),
+        motor: brain.clone(),
+        verify: brain.clone(),
+        speech: brain.clone(),
+    }
+}
+
+/// The default config with `max_task_responses` set (`.None` = unlimited).
+priv fn stub_cfg(max_responses: Option<u64>) -> blooddrive.config.AppConfig {
+    let cfg = blooddrive.config.default_config()
+    cfg.control.max_task_responses = max_responses
+    cfg
+}
+
+/// A `blooddrive.desktop.Fake` whose pointer reading moves on every call, so the
+/// session loop's user-interrupt detection fires (Fake itself is stateless).
+pub layer MovingPointerFake: blooddrive.desktop.Backend {
+    let calls: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+
+    fn name() -> str { "moving-pointer-fake" }
+
+    fn capabilities() -> blooddrive.desktop.Capabilities {
+        blooddrive.desktop.Capabilities { capture: true, input_injection: true, physical_input_monitoring: false, keyboard_confirmation: false }
+    }
+
+    fn monitors() -> Vec<blooddrive.desktop.MonitorInfo> fails { blooddrive.desktop.DesktopError } {
+        [blooddrive.desktop.MonitorInfo { id: "primary", bounds: blooddrive.desktop.default_headless_rect(), scale_factor: 1.0, primary: true }]
+    }
+
+    fn capture(bounds: blooddrive.desktop.Rect) -> blooddrive.desktop.Frame fails { blooddrive.desktop.DesktopError } {
+        blooddrive.desktop.Frame { bounds, pixels: Vec.filled<u8>(bounds.width.to_u64() * 4 * bounds.height.to_u64(), 0x80) }
+    }
+
+    fn move_to(x: i32, y: i32) fails { blooddrive.desktop.DesktopError } { let _ = (x, y) }
+
+    fn button(button: blooddrive.desktop.MouseButton, pressed: bool) fails { blooddrive.desktop.DesktopError } { let _ = (button, pressed) }
+
+    fn key(key: str, pressed: bool) fails { blooddrive.desktop.DesktopError } { let _ = (key.clone(), pressed) }
+
+    fn type_text(text: str) fails { blooddrive.desktop.DesktopError } { let _ = text }
+
+    fn wheel(delta: i32) fails { blooddrive.desktop.DesktopError } { let _ = delta }
+
+    fn release_all_inputs() fails { blooddrive.desktop.DesktopError } {}
+
+    fn pointer() -> Option<blooddrive.desktop.PointerState> fails { blooddrive.desktop.DesktopError } {
+        let n = calls.fetch_add(1u64, std.sync.Ordering.SeqCst)
+        let r = blooddrive.desktop.default_headless_rect()
+        .Some(blooddrive.desktop.PointerState { x: r.x + r.width.to_i32() / 2 + n.to_i32(), y: r.y + r.height.to_i32() / 2, left: false, right: false })
+    }
+
+    fn foreground_window() -> Option<blooddrive.desktop.WindowInfo> fails { blooddrive.desktop.DesktopError } {
+        .Some(blooddrive.desktop.WindowInfo { id: "moving-1", title: "Moving Window", app: .Some("moving"), bounds: .Some(blooddrive.desktop.default_headless_rect()) })
+    }
+}
+
+// --- Parsing ---
+
+test "parse_model_reply reads every action type" {
+    let text = r#"{"actions":[
+        {"type":"move","x":0.5,"y":0.5},
+        {"type":"click","x":0.2,"y":0.3,"button":"left","count":1},
+        {"type":"press","button":"left"},
+        {"type":"release","button":"right"},
+        {"type":"drag","from":{"x":0.1,"y":0.1},"to":{"x":0.4,"y":0.4},"button":"left"},
+        {"type":"scroll","x":0.5,"y":0.5,"delta":3},
+        {"type":"key","keys":["ctrl","s"]},
+        {"type":"text","text":"hello"},
+        {"type":"wait","secs":1.0}
+    ],"summary":"all done","status":"completed"}"#
+    let parsed = parse_model_reply(text)?
+    assert parsed.actions.len() == 9
+    assert parsed.actions[0] == ModelAction.Move { point: blooddrive.desktop.NormPoint { x: 0.5, y: 0.5 } }
+    assert parsed.actions[1] == ModelAction.Click { point: blooddrive.desktop.NormPoint { x: 0.2, y: 0.3 }, button: blooddrive.desktop.MouseButton.Left, count: 1 }
+    assert parsed.actions[2] == ModelAction.Press { button: blooddrive.desktop.MouseButton.Left }
+    assert parsed.actions[3] == ModelAction.Release { button: blooddrive.desktop.MouseButton.Right }
+    assert parsed.actions[4] == ModelAction.Drag { from: blooddrive.desktop.NormPoint { x: 0.1, y: 0.1 }, to: blooddrive.desktop.NormPoint { x: 0.4, y: 0.4 }, button: blooddrive.desktop.MouseButton.Left }
+    assert parsed.actions[5] == ModelAction.Scroll { target: blooddrive.desktop.NormPoint { x: 0.5, y: 0.5 }, delta: 3 }
+    assert parsed.actions[6] == ModelAction.Key { chord: ["ctrl", "s"] }
+    assert parsed.actions[7] == ModelAction.Text { text: "hello" }
+    assert parsed.actions[8] == ModelAction.Wait { secs: 1.0 }
+    assert parsed.finish.status is .Completed
+    assert parsed.finish.summary == "all done"
+}
+
+test "parse_model_reply is lenient about missing fields" {
+    let parsed = parse_model_reply(r#"{"actions":[]}"#)?
+    assert parsed.actions.len() == 0
+    assert parsed.finish.status is .Completed
+    assert parsed.finish.summary == ""
+
+    let parsed2 = parse_model_reply(r#"{"summary":"just text"}"#)?
+    assert parsed2.actions.len() == 0
+    assert parsed2.finish.summary == "just text"
+
+    // Missing coordinates default to the center; missing button to left;
+    // missing count to one.
+    let parsed3 = parse_model_reply(r#"{"actions":[{"type":"click"}]}"#)?
+    assert parsed3.actions.len() == 1
+    assert parsed3.actions[0] == ModelAction.Click { point: blooddrive.desktop.NormPoint { x: 0.5, y: 0.5 }, button: blooddrive.desktop.MouseButton.Left, count: 1 }
+
+    // A blocked status round-trips.
+    let parsed4 = parse_model_reply(r#"{"status":"blocked","summary":"no access"}"#)?
+    assert parsed4.finish.status is .Blocked
+    assert parsed4.finish.summary == "no access"
+}
+
+test "parse_model_reply refuses unknown types, buttons, points and junk" {
+    let bad = try {
+        let _p = parse_model_reply(r#"{"actions":[{"type":"teleport","x":0.5,"y":0.5}]}"#)?
+        "ok"
+    } catch {
+        ControlError.InvalidAction { detail: d } => d,
+        e => std.text.show(e),
+    }
+    assert bad.len() > 0
+
+    let bad2 = try {
+        let _p = parse_model_reply(r#"{"actions":[{"type":"click","button":"spock"}]}"#)?
+        "ok"
+    } catch {
+        ControlError.InvalidAction { .. } => "invalid",
+        e => std.text.show(e),
+    }
+    assert bad2 == "invalid"
+
+    let bad3 = try {
+        let _p = parse_model_reply(r#"{"actions":[{"type":"move","x":1.5,"y":0.5}]}"#)?
+        "ok"
+    } catch {
+        ControlError.InvalidAction { .. } => "invalid",
+        e => std.text.show(e),
+    }
+    assert bad3 == "invalid"
+
+    let bad4 = try {
+        let _p = parse_model_reply("not json at all")?
+        "ok"
+    } catch {
+        ControlError.InvalidAction { .. } => "invalid",
+        e => std.text.show(e),
+    }
+    assert bad4 == "invalid"
+
+    let bad5 = try {
+        let _p = parse_model_reply(r#"{"status":"shrug"}"#)?
+        "ok"
+    } catch {
+        ControlError.InvalidAction { .. } => "invalid",
+        e => std.text.show(e),
+    }
+    assert bad5 == "invalid"
+}
+
+test "task kinds round-trip through strings" {
+    assert task_kind_from_str("run") == .Some(TaskKind.Run)
+    assert task_kind_from_str("PLAN") == .Some(TaskKind.Plan)
+    assert task_kind_from_str(" guide ") == .Some(TaskKind.Guide)
+    assert task_kind_from_str("fly") == .None
+    assert task_kind_to_str(TaskKind.Run) == "run"
+    assert task_kind_to_str(TaskKind.Plan) == "plan"
+    assert task_kind_to_str(TaskKind.Guide) == "guide"
+    for k in [TaskKind.Run, TaskKind.Plan, TaskKind.Guide] {
+        assert task_kind_from_str(task_kind_to_str(k)) == .Some(k)
+    }
+}
+
+// --- Applying ---
+
+test "apply_primitive drives the fake backend without error" {
+    provide { blooddrive.desktop.Fake } {
+        let bounds = blooddrive.desktop.default_headless_rect()
+        let mid = blooddrive.desktop.NormPoint { x: 0.5, y: 0.5 }
+        let corner = blooddrive.desktop.NormPoint { x: 0.1, y: 0.9 }
+        apply_primitive(blooddrive.desktop.Primitive.Move { point: mid }, bounds)?
+        apply_primitive(blooddrive.desktop.Primitive.Click { point: mid, button: blooddrive.desktop.MouseButton.Left, count: 2 }, bounds)?
+        apply_primitive(blooddrive.desktop.Primitive.Press { button: blooddrive.desktop.MouseButton.Right }, bounds)?
+        apply_primitive(blooddrive.desktop.Primitive.Release { button: blooddrive.desktop.MouseButton.Right }, bounds)?
+        apply_primitive(blooddrive.desktop.Primitive.Drag { from: mid, to: corner, button: blooddrive.desktop.MouseButton.Left }, bounds)?
+        apply_primitive(blooddrive.desktop.Primitive.Scroll { target: mid, delta: -3 }, bounds)?
+        apply_primitive(blooddrive.desktop.Primitive.Key { chord: ["ctrl", "s"] }, bounds)?
+        apply_primitive(blooddrive.desktop.Primitive.Text { text: "hello" }, bounds)?
+    }
+}
+
+// --- The session loop ---
+
+test "run_session completes a canned one-turn task" {
+    provide { blooddrive.desktop.Fake, http.Client.Stub(.empty()), std.sys.Stdio.Null, std.sys.Env.Test, std.sys.MemFs(), std.sys.Clock.Fixed } {
+        http.ClientStubCtrl.on_post("/v1/chat/completions", 200, r#"{"choices":[{"message":{"content":"{\"actions\":[],\"summary\":\"nothing to do\",\"status\":\"completed\"}"}}]}"#)
+        let opts = SessionOptions { prompt: .Some("take a look"), text_only: true, transcript: false, headless: false, task_kind: .None, config_path: .None }
+        let result = run_session(opts, stub_cfg(.None), stub_bundle(), ["user likes dark mode"])?
+        assert result.status is .Completed
+        assert result.turns == 1
+        assert result.observations == 1
+        assert result.applied.len() == 0
+        assert !result.stopped_by_user
+        assert result.summary == "nothing to do"
+    }
+}
+
+test "run_session applies run-kind actions and counts turns" {
+    provide { blooddrive.desktop.Fake, http.Client.Stub(.empty()), std.sys.Stdio.Null, std.sys.Env.Test, std.sys.MemFs(), std.sys.Clock.Fixed } {
+        http.ClientStubCtrl.on_post("/v1/chat/completions", 200, r#"{"choices":[{"message":{"content":"{\"actions\":[{\"type\":\"click\",\"x\":0.5,\"y\":0.5,\"button\":\"left\",\"count\":1},{\"type\":\"text\",\"text\":\"hi\"}],\"summary\":\"clicked and typed\",\"status\":\"completed\"}"}}]}"#)
+        let opts = SessionOptions { prompt: .Some("click and say hi"), text_only: true, transcript: false, headless: false, task_kind: .Some(TaskKind.Run), config_path: .None }
+        let (result, records) = run_session_with_records(opts, stub_cfg(.Some(2)), stub_bundle(), [])?
+        assert result.status is .Completed
+        assert result.turns == 2
+        assert result.observations == 2
+        // Two primitives per turn (click + text), applied on both turns.
+        assert result.applied.len() == 4
+        assert records.len() == 2
+        assert records[0].turn == 1 && records[0].observation_id == 1
+        assert records[0].applied
+        assert records[0].actions.len() == 2
+        assert records[0].reply.len() > 0
+        assert records[1].applied
+        assert records[1].note.len() > 0
+    }
+}
+
+test "plan and guide record actions without applying them" {
+    provide { blooddrive.desktop.Fake, http.Client.Stub(.empty()), std.sys.Stdio.Null, std.sys.Env.Test, std.sys.MemFs(), std.sys.Clock.Fixed } {
+        http.ClientStubCtrl.on_post("/v1/chat/completions", 200, r#"{"choices":[{"message":{"content":"{\"actions\":[{\"type\":\"move\",\"x\":0.25,\"y\":0.75},{\"type\":\"text\",\"text\":\"hello\"}],\"summary\":\"proposed\",\"status\":\"completed\"}"}}]}"#)
+        let opts = SessionOptions { prompt: .Some("plan something"), text_only: true, transcript: false, headless: false, task_kind: .Some(TaskKind.Plan), config_path: .None }
+        let (result, records) = run_session_with_records(opts, stub_cfg(.Some(2)), stub_bundle(), ["user likes dark mode"])?
+        assert result.applied.len() == 0
+        assert records.len() == 2
+        assert !records[0].applied
+        assert !records[1].applied
+        // The recorded primitives are still there, just not applied.
+        assert records[0].actions.len() == 2
+        assert records[0].note.contains("plan")
+    }
+}
+
+test "max_task_responses stops the loop" {
+    provide { blooddrive.desktop.Fake, http.Client.Stub(.empty()), std.sys.Stdio.Null, std.sys.Env.Test, std.sys.MemFs(), std.sys.Clock.Fixed } {
+        http.ClientStubCtrl.on_post("/v1/chat/completions", 200, r#"{"choices":[{"message":{"content":"{\"actions\":[{\"type\":\"move\",\"x\":0.5,\"y\":0.5}],\"summary\":\"working\",\"status\":\"completed\"}"}}]}"#)
+        let opts = SessionOptions { prompt: .Some("keep going"), text_only: true, transcript: false, headless: true, task_kind: .None, config_path: .None }
+        let result = run_session(opts, stub_cfg(.Some(2)), stub_bundle(), [])?
+        assert result.turns == 2
+        assert result.observations == 2
+        assert result.status is .Completed
+        assert !result.stopped_by_user
+        assert result.summary == "stopped: max_task_responses reached"
+    }
+}
+
+test "a moved pointer stops the session as a user interrupt" {
+    provide { MovingPointerFake, http.Client.Stub(.empty()), std.sys.Stdio.Null, std.sys.Env.Test, std.sys.MemFs(), std.sys.Clock.Fixed } {
+        http.ClientStubCtrl.on_post("/v1/chat/completions", 200, r#"{"choices":[{"message":{"content":"{\"actions\":[{\"type\":\"move\",\"x\":0.5,\"y\":0.5}],\"summary\":\"working\",\"status\":\"completed\"}"}}]}"#)
+        let opts = SessionOptions { prompt: .Some("work"), text_only: true, transcript: false, headless: false, task_kind: .None, config_path: .None }
+        let result = run_session(opts, stub_cfg(.None), stub_bundle(), [])?
+        // Turn 1 baselines the pointer; turn 2 sees it move and stops.
+        assert result.turns == 2
+        assert result.stopped_by_user
+        assert result.status is .Completed
+        assert result.summary == "stopped: the user took over the pointer"
+    }
+}
+
+test "an interactive session reads prompts from stdin and quits on exit" {
+    provide { blooddrive.desktop.Fake, http.Client.Stub(.empty()), std.sys.Stdio.Capture, std.sys.Env.Test, std.sys.MemFs(), std.sys.Clock.Fixed } {
+        http.ClientStubCtrl.on_post("/v1/chat/completions", 200, r#"{"choices":[{"message":{"content":"{\"actions\":[],\"summary\":\"ok\",\"status\":\"completed\"}"}}]}"#)
+        std.sys.Stdio.CaptureControl.feed_text("open the editor\n")
+        let opts = SessionOptions { prompt: .None, text_only: true, transcript: true, headless: false, task_kind: .None, config_path: .None }
+        let result = run_session(opts, stub_cfg(.None), stub_bundle(), [])?
+        assert result.turns == 1
+        assert result.status is .Completed
+        assert result.summary == "ok"
+    }
+}
+
+test "an interactive session ends on quit" {
+    provide { blooddrive.desktop.Fake, http.Client.Stub(.empty()), std.sys.Stdio.Capture, std.sys.Env.Test, std.sys.MemFs(), std.sys.Clock.Fixed } {
+        http.ClientStubCtrl.on_post("/v1/chat/completions", 200, r#"{"choices":[{"message":{"content":"{\"actions\":[{\"type\":\"move\",\"x\":0.5,\"y\":0.5}],\"summary\":\"working\",\"status\":\"completed\"}"}}]}"#)
+        std.sys.Stdio.CaptureControl.feed_text("first task\nquit\n")
+        let opts = SessionOptions { prompt: .None, text_only: true, transcript: false, headless: false, task_kind: .None, config_path: .None }
+        let result = run_session(opts, stub_cfg(.None), stub_bundle(), [])?
+        assert result.turns == 1
+        assert result.stopped_by_user == false
+        assert result.summary == "stopped: the user ended the session"
+    }
+}

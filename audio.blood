@@ -1,0 +1,515 @@
+/// blooddrive.audio: audio I/O and wake gating for DeskDive. Ported from the Rust
+/// `src/audio/` capture/playback core (the ALSA `arecord`/`aplay` strategy of
+/// `linux.rs`, the deterministic `mock.rs` behaviour, and the wake-word/energy
+/// heuristics of `models/speech/keyword.rs`). The Live layer shells out to
+/// `arecord`/`aplay` through `std.sys.Process` and uses pkg/audio's Blackman-sinc
+/// `MonoResampler` plus `clamp_f64` to map frames onto the requested format;
+/// the Silent layer is a deterministic no-op for tests and headless runs.
+/// Full ASR/TTS speech providers are phase 2 (owned by `models`); this module
+/// keeps audio focused on I/O + wake gating.
+namespace blooddrive.audio
+
+// --- Errors ---
+
+/// Audio failures, mirroring the Rust `AudioError` (Unavailable/Capture/Playback)
+/// split into the four contract variants.
+@derive(std.Eq, std.Show)
+pub enum AudioError {
+    /// The audio stack or an external tool could not run (missing program, denied spawn, stall).
+    Unavailable { detail: str },
+    /// A device-level problem (bad device, non-zero exit from arecord/aplay).
+    Device { detail: str },
+    /// The requested format is not supported (rate, channels or bit depth).
+    Format { detail: str },
+    /// The device is busy (reserved for stream contention; the one-shot Live layer never fails this).
+    Busy { detail: str },
+}
+
+// --- Core types ---
+
+/// A capture/playback PCM format. Field defaults are the Rust DeskDive defaults
+/// (16 kHz mono 16-bit, matching `arecord`/`aplay`'s S16_LE commands).
+@derive(Copy, std.Eq, std.Show)
+pub struct AudioFormat {
+    sample_rate: u64 = 16000,
+    channels: u16 = 1,
+    bits_per_sample: u16 = 16,
+}
+
+/// The default audio format: 16000 Hz, 1 channel, 16 bits per sample.
+pub fn default_audio_format() -> AudioFormat {
+    AudioFormat { sample_rate: 16000, channels: 1, bits_per_sample: 16 }
+}
+
+/// One audio device (mirrors the Rust `Microphone { id, name }`).
+@derive(std.Eq, std.Show)
+pub struct DeviceInfo {
+    id: str,
+    name: str,
+}
+
+/// A captured or to-be-played audio frame: mono f64 samples in [-1, 1] at `sample_rate` Hz.
+@derive(std.Eq, std.Show)
+pub struct AudioFrame {
+    samples: Vec<f64>,
+    sample_rate: u64,
+}
+
+// --- Wake settings ---
+
+/// Wake-word gating settings. Defaults mirror the Rust `ControlSettings`
+/// (`wake_enabled: false`, `wake_words: []`, `early_asr_ms: 250`,
+/// `min_silence_ms: 600`, `min_speech_ms: 100`).
+@derive(std.Eq, std.Show)
+pub struct WakeSettings {
+    enabled: bool = false,
+    words: Vec<str> = [],
+    early_asr_ms: u64 = 250,
+    min_silence_ms: u64 = 600,
+    min_speech_ms: u64 = 100,
+}
+
+/// The default wake settings: disabled, no words, Rust's timing defaults.
+pub fn default_wake_settings() -> WakeSettings {
+    WakeSettings { enabled: false, words: [], early_asr_ms: 250, min_silence_ms: 600, min_speech_ms: 100 }
+}
+
+/// Builds `WakeSettings` from explicit values. The phase-1 `config.ControlSettings`
+/// in config.blood carries no wake fields yet, so callers pass them explicitly
+/// (the Rust `ControlSettings` defaults are false / [] / 250 / 600 / 100).
+pub fn wake_settings_from(
+    enabled: bool,
+    words: Vec<str>,
+    early_asr_ms: u64,
+    min_silence_ms: u64,
+    min_speech_ms: u64,
+) -> WakeSettings {
+    WakeSettings { enabled, words: words.clone(), early_asr_ms, min_silence_ms, min_speech_ms }
+}
+
+/// Case-insensitive wake-word detection (the pure subset of the Rust
+/// `strip_wake_word` keyword rule): returns the first configured word that is a
+/// case-insensitive substring of `transcript`, or `.None` when wake is disabled,
+/// no words are configured, or nothing matches.
+pub fn detect_wake(transcript: str, settings: WakeSettings) -> Option<str> {
+    if !settings.enabled {
+        return .None
+    }
+    let hay: str = std.text.ascii_lower_str(transcript)
+    for w in settings.words {
+        let word: str = w.trim()
+        if word.len() == 0 {
+            continue
+        }
+        let needle: str = std.text.ascii_lower_str(word)
+        if hay.contains(needle) {
+            return .Some(word)
+        }
+    }
+    .None
+}
+
+// --- Energy heuristics ---
+
+/// Root-mean-square energy of a frame's mono samples (0.0 for an empty frame).
+/// The Rust capture path measures peak amplitude per packet; RMS is the
+/// comparable energy metric for speech gating.
+pub fn frame_rms(f: AudioFrame) -> f64 {
+    let n = f.samples.len()
+    if n == 0 {
+        return 0.0
+    }
+    let sum: f64 = 0.0
+    for s in f.samples {
+        sum = sum + s * s
+    }
+    std.f64.sqrt(sum / n.to_f64())
+}
+
+/// The duration of one captured frame in whole milliseconds (a zero sample rate
+/// falls back to the Rust 16 kHz tap rate).
+priv fn frame_duration_ms(f: AudioFrame) -> u64 {
+    let rate = if f.sample_rate == 0 { 16000u64 } else { f.sample_rate }
+    f.samples.len() * 1000 / rate
+}
+
+/// The pure port of the Rust `CapturePolicy` energy gate (`minimum: min_speech_ms`,
+/// `silence: min_silence_ms` from `ControlSettings`): consecutive frames at or
+/// above `speech_rms` count as speech; the gate waits for a speech run of at
+/// least `min_speech_ms`, then for a trailing silence run of at least
+/// `min_silence_ms` before declaring a complete utterance. `early_asr_ms` is an
+/// ASR-side hint (phase 2) and unused here.
+pub fn gate_frames(frames: Vec<AudioFrame>, settings: WakeSettings, speech_rms: f64) -> GateVerdict {
+    let longest_speech_ms: u64 = 0
+    let run_speech_ms: u64 = 0
+    let trailing_silence_ms: u64 = 0
+    for f in frames {
+        let ms = frame_duration_ms(f)
+        if frame_rms(f) >= speech_rms {
+            run_speech_ms = run_speech_ms + ms
+            if run_speech_ms > longest_speech_ms {
+                longest_speech_ms = run_speech_ms
+            }
+            trailing_silence_ms = 0
+        } else {
+            run_speech_ms = 0
+            trailing_silence_ms = trailing_silence_ms + ms
+        }
+    }
+    if longest_speech_ms < settings.min_speech_ms {
+        return GateVerdict.WaitingForSpeech { speech_ms: longest_speech_ms }
+    }
+    if trailing_silence_ms < settings.min_silence_ms {
+        return GateVerdict.WaitingForSilence { speech_ms: longest_speech_ms, silence_ms: trailing_silence_ms }
+    }
+    GateVerdict.Utterance { speech_ms: longest_speech_ms, silence_ms: trailing_silence_ms }
+}
+
+/// The verdict of the frame energy gate (see [[gate_frames]]).
+@derive(Copy, std.Eq, std.Show)
+pub enum GateVerdict {
+    /// Not enough speech yet: `speech_ms` is the longest speech run so far.
+    WaitingForSpeech { speech_ms: u64 },
+    /// Enough speech, but the trailing silence has not reached `min_silence_ms` yet.
+    WaitingForSilence { speech_ms: u64, silence_ms: u64 },
+    /// A speech run of at least `min_speech_ms` ended with at least `min_silence_ms` of silence.
+    Utterance { speech_ms: u64, silence_ms: u64 },
+}
+
+// --- Pure PCM / listing helpers (shared by the Live layer, unit-testable) ---
+
+/// Parses an ALSA `-L` device listing into `DeviceInfo` pairs: an unindented
+/// non-empty line is a device id, a following indented line is its description
+/// (mirrors the Rust `list_microphones` parse of `arecord -L`).
+pub fn parse_device_listing(text: str) -> Vec<DeviceInfo> {
+    let devices = Vec.new<DeviceInfo>()
+    let last_id: str = ""
+    let last_name: str = ""
+    let has_last = false
+    for line in text.lines() {
+        let trimmed: str = line.trim()
+        if trimmed.len() == 0 {
+            continue
+        }
+        let indented = line.starts_with(" ") || line.starts_with("\t")
+        if indented && has_last {
+            last_name = trimmed.clone()
+        } else {
+            if has_last {
+                devices.push(DeviceInfo { id: last_id, name: last_name })
+            }
+            last_id = trimmed.clone()
+            last_name = trimmed.clone()
+            has_last = true
+        }
+    }
+    if has_last {
+        devices.push(DeviceInfo { id: last_id, name: last_name })
+    }
+    devices
+}
+
+/// One little-endian PCM byte as a signed-range i64, zero past the buffer end
+/// (so a short delivery decodes as silence instead of failing).
+priv fn pcm_byte(data: [u8], off: u64) -> i64 {
+    if off < data.len() {
+        data[off].to_i64()
+    } else {
+        0
+    }
+}
+
+/// Decodes interleaved little-endian PCM bytes (8/16/24/32-bit) to mono f64 in
+/// [-1, 1] by averaging channels, padding with silence up to `expected_samples`
+/// when the device delivered less (the Rust capture path tolerates partial
+/// packets; a zero-length read stays a valid silent frame).
+pub fn pcm_to_mono(data: [u8], channels: u16, bits: u16, expected_samples: u64) -> Vec<f64> {
+    let ch = if channels == 0 { 1u64 } else { channels.to_u64() }
+    let bytes_per_sample = if bits == 0 { 2u64 } else { bits.to_u64() / 8 }
+    let bytes_per_frame = ch * bytes_per_sample
+    if bytes_per_frame == 0 {
+        return Vec.filled<f64>(expected_samples, 0.0)
+    }
+    let out = Vec.filled<f64>(expected_samples, 0.0)
+    let frames = data.len() / bytes_per_frame
+    let n = std.num.min(frames, expected_samples)
+    for i in 0..n {
+        let base = i * bytes_per_frame
+        let sum: f64 = 0.0
+        for c in 0..ch {
+            let off = base + c * bytes_per_sample
+            let v: f64 = if bits == 8 {
+                (pcm_byte(data, off) - 128).to_f64() / 128.0
+            } else if bits == 16 {
+                let raw = pcm_byte(data, off) | (pcm_byte(data, off + 1) << 8)
+                let signed = if raw >= 32768 { raw - 65536 } else { raw }
+                signed.to_f64() / 32768.0
+            } else if bits == 24 {
+                let raw = pcm_byte(data, off) | (pcm_byte(data, off + 1) << 8) | (pcm_byte(data, off + 2) << 16)
+                let signed = if raw >= 8388608 { raw - 16777216 } else { raw }
+                signed.to_f64() / 8388608.0
+            } else {
+                let raw = pcm_byte(data, off) | (pcm_byte(data, off + 1) << 8) | (pcm_byte(data, off + 2) << 16) | (pcm_byte(data, off + 3) << 24)
+                raw.to_f64() / 2147483648.0
+            }
+            sum = sum + v
+        }
+        out[i] = audio.clamp_f64(sum / ch.to_f64(), -1.0, 1.0)
+    }
+    out
+}
+
+/// Encodes mono f64 samples to interleaved little-endian PCM bytes for `channels`
+/// channels and `bits` bits per sample (the Rust playback path writes S16_LE to
+/// `aplay`'s stdin; this generalises the width). Samples are clamped to [-1, 1].
+pub fn mono_to_pcm(samples: Vec<f64>, channels: u16, bits: u16) -> std.bytes.Bytes {
+    let ch = if channels == 0 { 1u64 } else { channels.to_u64() }
+    let out = std.bytes.Bytes.new()
+    for s in samples {
+        let v = audio.clamp_f64(s, -1.0, 1.0)
+        for _c in 0..ch {
+            if bits == 8 {
+                out.push_byte(std.f64.to_u8((v + 1.0) * 127.5))
+            } else if bits == 16 {
+                out.push_u16_le(std.i16.to_u16(std.f64.to_i16(v * 32767.0)))
+            } else if bits == 24 {
+                let v24 = std.f64.to_i32(v * 8388607.0).to_i64()
+                out.push_byte(v24.to_u8())
+                out.push_byte((v24 >> 8).to_u8())
+                out.push_byte((v24 >> 16).to_u8())
+            } else {
+                let v32 = std.f64.to_i32(v * 2147483647.0).to_i64()
+                out.push_byte(v32.to_u8())
+                out.push_byte((v32 >> 8).to_u8())
+                out.push_byte((v32 >> 16).to_u8())
+                out.push_byte((v32 >> 24).to_u8())
+            }
+        }
+    }
+    out
+}
+
+/// Validates a capture/playback format: positive sample rate, at least one
+/// channel, and 8/16/24/32 bits per sample (the PCM widths the Live layer encodes).
+pub fn validate_format(fmt: AudioFormat) -> AudioFormat fails { AudioError } {
+    if fmt.sample_rate == 0 {
+        fail AudioError.Format { detail: "sample rate must be positive" }
+    }
+    if fmt.channels == 0 {
+        fail AudioError.Format { detail: "channels must be at least 1" }
+    }
+    if fmt.bits_per_sample != 8 && fmt.bits_per_sample != 16 && fmt.bits_per_sample != 24 && fmt.bits_per_sample != 32 {
+        fail AudioError.Format { detail: "bits per sample must be 8, 16, 24 or 32" }
+    }
+    fmt
+}
+
+/// Maps bits-per-sample to the ALSA PCM format name passed to arecord/aplay
+/// (mirrors the Rust hard-coded "S16_LE").
+pub fn pcm_format_name(bits: u16) -> str fails { AudioError } {
+    match bits {
+        8 => "U8",
+        16 => "S16_LE",
+        24 => "S24_LE",
+        32 => "S32_LE",
+        _ => fail AudioError.Format { detail: "bits per sample must be 8, 16, 24 or 32" },
+    }
+}
+
+/// Converts mono f64 samples to clamped f32, resampling through pkg/audio's
+/// streaming Blackman-sinc `MonoResampler` when the rates differ (the Live
+/// layer's frame-to-device mapping).
+priv fn frame_mono_f32(samples: Vec<f64>, from: u64, to: u64) -> Vec<f32> {
+    let clamped = Vec.filled<f32>(samples.len(), 0.0)
+    for i in 0..samples.len() {
+        clamped[i] = audio.clamp_f64(samples[i], -1.0, 1.0).to_f32()
+    }
+    if from == to || clamped.len() == 0 {
+        return clamped
+    }
+    let expected = audio.resampled_frames(clamped.len(), from.to_u32(), to.to_u32())
+    if expected == 0 {
+        return Vec.new<f32>()
+    }
+    let r = audio.MonoResampler.new(from.to_u32(), to.to_u32())
+    let out = Vec.filled<f32>(expected, 0.0)
+    let counts = audio.MonoResampler.process(mut r, clamped.view_of(), mut out)
+    if counts.written == expected {
+        return out
+    }
+    out.slice(0, counts.written)
+}
+
+/// Runs `<program> -L` and returns its stdout text (mirrors the Rust ALSA
+/// device listing).
+priv fn run_device_listing(program: str) -> str needs { std.sys.Process } fails { AudioError } {
+    let cmd = std.sys.command(program)
+    std.sys.arg(mut cmd, "-L")
+    let out = std.sys.Process.run(cmd) catch {
+        std.sys.IoError { .. } => fail AudioError.Unavailable { detail: "$program -L could not run" },
+        std.sys.Nonzero { .. } => fail AudioError.Device { detail: "$program -L exited non-zero" },
+    }
+    out.stdout
+}
+
+// --- Service ---
+
+/// Audio I/O: device enumeration, one-shot capture and playback.
+pub service Audio {
+    fn list_input_devices() -> Vec<DeviceInfo> fails { AudioError };
+    fn list_output_devices() -> Vec<DeviceInfo> fails { AudioError };
+    fn capture_ms(fmt: AudioFormat, ms: u64) -> AudioFrame fails { AudioError };
+    fn play(fmt: AudioFormat, frame: AudioFrame) fails { AudioError };
+    fn default_input() -> Option<str> fails { AudioError };
+}
+
+// --- Layers ---
+
+/// Real audio over the ALSA command-line tools (mirrors the Rust `LinuxAudio`:
+/// `arecord` for capture, `aplay` for playback, both `-t raw` PCM). Frames are
+/// converted to/from pkg/audio's f32 domain and resampled with its
+/// `MonoResampler` when the frame rate differs from the device rate.
+pub layer Live: Audio needs { std.sys.Process } {
+    /// Enumerates ALSA capture devices via `arecord -L`.
+    fn list_input_devices() -> Vec<DeviceInfo> fails { AudioError } {
+        let text = run_device_listing("arecord")?
+        parse_device_listing(text)
+    }
+
+    /// Enumerates ALSA playback devices via `aplay -L`.
+    fn list_output_devices() -> Vec<DeviceInfo> fails { AudioError } {
+        let text = run_device_listing("aplay")?
+        parse_device_listing(text)
+    }
+
+    /// One-shot capture: runs `arecord -f <pcm> -r <rate> -c <ch> -t raw` for
+    /// `ms` milliseconds, decodes to mono f64 and pads with silence when the
+    /// device delivers less (the Rust path keeps a 2 s packet timeout; this
+    /// adds it on top of the requested duration).
+    fn capture_ms(fmt: AudioFormat, ms: u64) -> AudioFrame fails { AudioError } {
+        let spec = validate_format(fmt)?
+        let wanted = ms * spec.sample_rate / 1000
+        let bytes = wanted * spec.channels.to_u64() * spec.bits_per_sample.to_u64() / 8
+        let pcm = pcm_format_name(spec.bits_per_sample)?
+        let cmd = std.sys.command("arecord")
+        std.sys.arg(mut cmd, "-f")
+        std.sys.arg(mut cmd, pcm)
+        std.sys.arg(mut cmd, "-r")
+        std.sys.arg(mut cmd, "${spec.sample_rate}")
+        std.sys.arg(mut cmd, "-c")
+        std.sys.arg(mut cmd, "${spec.channels}")
+        std.sys.arg(mut cmd, "-t")
+        std.sys.arg(mut cmd, "raw")
+        cmd.timeout_ns = ms * 1000000 + 2000000000
+        let out = std.sys.run_bytes(cmd, std.num.max(bytes, 1)) catch {
+            e => fail AudioError.Unavailable { detail: "arecord: ${std.text.show(e)}" }
+        }
+        if out.spawn is .Some(e) {
+            fail AudioError.Unavailable { detail: "arecord: ${std.text.show(e)}" }
+        }
+        if out.timed_out {
+            fail AudioError.Unavailable { detail: "microphone stalled" }
+        }
+        AudioFrame {
+            samples: pcm_to_mono(out.stdout.view_of(), spec.channels, spec.bits_per_sample, wanted),
+            sample_rate: spec.sample_rate,
+        }
+    }
+
+    /// Playback: resamples the frame to the device rate, encodes to PCM and
+    /// pipes it into `aplay -f <pcm> -r <rate> -c <ch> -t raw` (mirrors the
+    /// Rust `play_24k`; an empty frame is a successful no-op).
+    fn play(fmt: AudioFormat, frame: AudioFrame) fails { AudioError } {
+        let spec = validate_format(fmt)?
+        if frame.samples.len() > 0 {
+            let from = if frame.sample_rate == 0 { spec.sample_rate } else { frame.sample_rate }
+            let mono = frame_mono_f32(frame.samples, from, spec.sample_rate)
+            let back = Vec.filled<f64>(mono.len(), 0.0)
+            for i in 0..mono.len() {
+                back[i] = mono[i].to_f64()
+            }
+            let pcm = pcm_format_name(spec.bits_per_sample)?
+            let cmd = std.sys.command("aplay")
+            std.sys.arg(mut cmd, "-f")
+            std.sys.arg(mut cmd, pcm)
+            std.sys.arg(mut cmd, "-r")
+            std.sys.arg(mut cmd, "${spec.sample_rate}")
+            std.sys.arg(mut cmd, "-c")
+            std.sys.arg(mut cmd, "${spec.channels}")
+            std.sys.arg(mut cmd, "-t")
+            std.sys.arg(mut cmd, "raw")
+            let bytes = mono_to_pcm(back, spec.channels, spec.bits_per_sample)
+            let child = std.sys.spawn_stdin(cmd) catch {
+                e => fail AudioError.Unavailable { detail: "aplay: ${std.text.show(e)}" }
+            }
+            // The pipe child is linear: consume it on every path, so a write
+            // failure is reported after the close instead of leaking the handle.
+            let write_note: str = try {
+                child.write_all(bytes.view_of())?
+                ""
+            } catch {
+                std.sys.IoError { .. } => "playback write failed"
+            }
+            let out = std.sys.PipeChild.close(move child) catch {
+                e => fail AudioError.Unavailable { detail: "aplay: ${std.text.show(e)}" }
+            }
+            if write_note.len() > 0 {
+                fail AudioError.Unavailable { detail: "aplay: $write_note" }
+            }
+            if out.status is .Code { code: c } {
+                if c != 0 {
+                    fail AudioError.Device { detail: "aplay exited ${std.text.show(out.status)}" }
+                }
+            }
+        }
+        ()
+    }
+
+    /// The system default input: ALSA's `default` PCM when enumerated, else the
+    /// first listed device, else `.None` (mirrors the Rust lazy "System default"
+    /// microphone).
+    fn default_input() -> Option<str> fails { AudioError } {
+        let devices = parse_device_listing(run_device_listing("arecord")?)
+        if devices.len() == 0 {
+            return .None
+        }
+        for d in devices {
+            if d.id == "default" {
+                return .Some("default")
+            }
+        }
+        .Some(devices[0].id.clone())
+    }
+}
+
+/// Deterministic, device-free audio for tests and headless runs (the Rust
+/// `MockAudio` spirit): no devices, capture returns zeros of the requested
+/// length, playback always succeeds, and there is no default input.
+pub layer Silent: Audio {
+    /// No input devices.
+    fn list_input_devices() -> Vec<DeviceInfo> fails { AudioError } {
+        []
+    }
+
+    /// No output devices.
+    fn list_output_devices() -> Vec<DeviceInfo> fails { AudioError } {
+        []
+    }
+
+    /// `ms` milliseconds of silence at the format's rate (a zero rate falls
+    /// back to the 16 kHz default).
+    fn capture_ms(fmt: AudioFormat, ms: u64) -> AudioFrame fails { AudioError } {
+        let rate = if fmt.sample_rate == 0 { 16000u64 } else { fmt.sample_rate }
+        AudioFrame { samples: Vec.filled<f64>(ms * rate / 1000, 0.0), sample_rate: rate }
+    }
+
+    /// Playback always succeeds (the frame is discarded).
+    fn play(fmt: AudioFormat, frame: AudioFrame) fails { AudioError } {
+        let _ = (fmt, frame.clone())
+    }
+
+    /// No default input device.
+    fn default_input() -> Option<str> fails { AudioError } {
+        .None
+    }
+}

@@ -1,0 +1,143 @@
+/// Tests for `blooddrive.mcp_server`: the config snippet, the pure helpers,
+/// the tool handlers against `blooddrive.desktop.Fake`, and a full stdio
+/// server round trip through `std.sys.Stdio.Capture`.
+namespace blooddrive.mcp_server
+
+test "print_server_config emits the mcpServers snippet" {
+    let text = print_server_config("/usr/local/bin/blooddrive")
+    let doc = std.json.Value.parse(text)?
+    assert doc.is_object()
+    let servers = json_member(doc, "mcpServers")
+    assert servers is .Some(_)
+    if servers is .Some(s) {
+        let dd = json_member(s, "blooddrive")
+        assert dd is .Some(_)
+        if dd is .Some(d) {
+            let cmd = json_member(d, "command")
+            assert cmd is .Some(_)
+            if cmd is .Some(c) {
+                if c is .Str { value: v } {
+                    assert v == "/usr/local/bin/blooddrive"
+                }
+            }
+            let args = json_member(d, "args")
+            assert args is .Some(_)
+            if args is .Some(a) {
+                assert std.json.Value.encode(a) == "[\"mcp\"]"
+            }
+        }
+    }
+    // The binary is JSON-escaped, so odd paths stay valid.
+    let escaped = print_server_config("a\"b\\c")
+    let doc2 = std.json.Value.parse(escaped)?
+    assert doc2.is_object()
+}
+
+test "parse_mouse_button maps the wire names" {
+    assert parse_mouse_button("left") == .Some(blooddrive.desktop.MouseButton.Left)
+    assert parse_mouse_button("right") == .Some(blooddrive.desktop.MouseButton.Right)
+    assert parse_mouse_button("middle") == .Some(blooddrive.desktop.MouseButton.Middle)
+    assert parse_mouse_button("up") == .None
+    assert parse_mouse_button("") == .None
+}
+
+test "screen_capture returns base64 png image content" {
+    provide { blooddrive.desktop.Fake } {
+        let cfg = blooddrive.config.default_config()
+        let result = capture_screen(true, cfg)?
+        assert result.content.len() == 1
+        assert !mcp.Tool.Result.is_error(result)
+        if result.content[0] is .Image { data_base64: b64, mime_type: mt } {
+            assert mt == "image/png"
+            assert b64.len() > 0
+            // The payload decodes as base64.
+            let _decoded = std.enc.base64_decode_vec(b64, std.enc.Base64.Standard)?
+        } else {
+            assert false
+        }
+    }
+}
+
+test "click validates button, count and normalized point" {
+    provide { blooddrive.desktop.Fake } {
+        let cfg = blooddrive.config.default_config()
+        let bad_button = click_point(ClickArgs { x: 0.5, y: 0.5, button: "up", count: 1 }, cfg)?
+        assert mcp.Tool.Result.is_error(bad_button)
+        let bad_count = click_point(ClickArgs { x: 0.5, y: 0.5, button: "left", count: 9 }, cfg)?
+        assert mcp.Tool.Result.is_error(bad_count)
+        let bad_point = click_point(ClickArgs { x: 1.5, y: 0.5, button: "left", count: 1 }, cfg)?
+        assert mcp.Tool.Result.is_error(bad_point)
+        let ok = click_point(ClickArgs { x: 0.2, y: 0.3, button: "right", count: 2 }, cfg)?
+        assert !mcp.Tool.Result.is_error(ok)
+    }
+}
+
+test "move_cursor and type_text dispatch to the backend" {
+    provide { blooddrive.desktop.Fake } {
+        let cfg = blooddrive.config.default_config()
+        let moved = move_cursor(PointArgs { x: 0.0, y: 1.0 }, cfg)?
+        assert !mcp.Tool.Result.is_error(moved)
+        let typed = type_text("hello")?
+        assert !mcp.Tool.Result.is_error(typed)
+        let empty = type_text("")?
+        assert mcp.Tool.Result.is_error(empty)
+    }
+}
+
+test "press_chord accepts keys or chord and rejects empty" {
+    provide { blooddrive.desktop.Fake } {
+        let with_keys = press_chord(PressKeyArgs { keys: .Some(["ctrl", "s"]), chord: .None })?
+        assert !mcp.Tool.Result.is_error(with_keys)
+        let with_chord = press_chord(PressKeyArgs { keys: .None, chord: .Some(["Enter"]) })?
+        assert !mcp.Tool.Result.is_error(with_chord)
+        let missing = press_chord(PressKeyArgs { keys: .None, chord: .None })?
+        assert mcp.Tool.Result.is_error(missing)
+        let empty = press_chord(PressKeyArgs { keys: .Some(Vec.new<str>()), chord: .None })?
+        assert mcp.Tool.Result.is_error(empty)
+    }
+}
+
+test "scroll rejects a zero delta" {
+    provide { blooddrive.desktop.Fake } {
+        let cfg = blooddrive.config.default_config()
+        let zero = scroll_point(ScrollArgs { x: 0.5, y: 0.5, delta: 0 }, cfg)?
+        assert mcp.Tool.Result.is_error(zero)
+        let ok = scroll_point(ScrollArgs { x: 0.5, y: 0.5, delta: -3 }, cfg)?
+        assert !mcp.Tool.Result.is_error(ok)
+    }
+}
+
+test "active_window serializes the focused window as json" {
+    provide { blooddrive.desktop.Fake } {
+        let result = active_window()?
+        assert !mcp.Tool.Result.is_error(result)
+        if result.content[0] is .Text { text: t } {
+            assert t.contains("Fake Window")
+            let doc = std.json.Value.parse(t)?
+            let title = json_member(doc, "title")
+            assert title is .Some(_)
+            let bounds = json_member(doc, "bounds")
+            assert bounds is .Some(_)
+        } else {
+            assert false
+        }
+    }
+}
+
+test "open_url rejects an empty url" {
+    provide { std.sys.Process.Test } {
+        let bad = open_url("")
+        assert mcp.Tool.Result.is_error(bad)
+    }
+}
+
+test "run_mcp_server answers a tools/call over stdio" {
+    let env: std.sys.EnvMap = std.sys.EnvMap.from([("HOME", "/home/mcp")])?
+    provide { blooddrive.desktop.Fake, std.sys.Stdio.Capture, std.sys.Env.Fixed(move env), std.sys.MemFs, std.sys.Process.Test } {
+        std.sys.Stdio.Capture.feed_text("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-11-25\",\"capabilities\":{},\"clientInfo\":{\"name\":\"test\",\"version\":\"0\"}}}\n{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"get_active_window\",\"arguments\":{}}}\n")
+        run_mcp_server(false, .None)?
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        // The focused-window tool ran and its result went out on stdout.
+        assert out.contains("Fake Window")
+    }
+}

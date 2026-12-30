@@ -1,0 +1,380 @@
+/// Tests for blooddrive.models (same namespace, so the `priv` helpers and wire
+/// types of models.blood are visible here).
+namespace blooddrive.models
+
+// --- Test helpers ---
+
+/// A route set for kind-resolution tests: one named brain provider plus the
+/// four built-in roles.
+priv fn test_routes(brain: str) -> blooddrive.config.RoleRoutes {
+    blooddrive.config.RoleRoutes {
+        prompt_target: "local_brain",
+        speech: blooddrive.config.RoleRoute { provider: "passthrough", model: .None },
+        brain: blooddrive.config.RoleRoute { provider: brain.clone(), model: .None },
+        decide: blooddrive.config.RoleRoute { provider: "local", model: .None },
+        motor: blooddrive.config.RoleRoute { provider: "direct", model: .None },
+        verify: blooddrive.config.RoleRoute { provider: "os", model: .None },
+    }
+}
+
+/// A minimal `AppConfig` around one provider list and one route set.
+priv fn test_cfg(providers: Vec<(str, blooddrive.config.ProviderConfig)>, routes: blooddrive.config.RoleRoutes) -> blooddrive.config.AppConfig {
+    blooddrive.config.AppConfig {
+        version: .Some(2),
+        providers: providers.clone(),
+        routing: routes.clone(),
+        control: blooddrive.config.ControlSettings {
+            task_kind: "run",
+            model_timeout_secs: .None,
+            max_task_responses: .None,
+            max_task_secs: .None,
+            monitor_id: .None,
+            default_capture_source: "foreground_display",
+            visible_reply_bytes: .None,
+            wake_enabled: false,
+            wake_words: [],
+            early_asr_ms: 250,
+            min_silence_ms: 600,
+            min_speech_ms: 100,
+        },
+        ui: blooddrive.config.UiSettings {
+            locale: .None,
+            hud_anchor: .None,
+            hud_style: .None,
+            skin: .None,
+            hud_scale: .None,
+            share_annotations: .None,
+            hud_monitor: .None,
+        },
+        blocked_apps: [],
+        private_apps: [],
+        blocked_regions: [],
+    }
+}
+
+// --- Kind -> endpoint/model resolution ---
+
+test "deepseek-chat and ollama resolve default endpoints and models" {
+    provide { std.sys.Env.Test, std.sys.MemFs } {
+        std.sys.Env.Test.set("DSK_TEST_KEY", "sk-test-123")
+        let cfg = test_cfg(
+            [("ds", blooddrive.config.ProviderConfig { kind: "deepseek-chat", endpoint: .None, model: .None, api_key_env: .Some("DSK_TEST_KEY"), credential_name: .None, thinking: .None, timeout_secs: .None, vision_max_edge: .None })],
+            test_routes("ds"),
+        )
+        let ds = resolve_role("brain", cfg.routing.brain, cfg, .None)?
+        assert ds.kind == "deepseek-chat"
+        assert ds.endpoint == .Some("https://api.deepseek.com/v1/chat/completions")
+        assert ds.model == "deepseek-chat"
+        assert ds.api_key == .Some("sk-test-123")
+        assert ds.thinking == false
+
+        let cfg2 = test_cfg(
+            [("work", blooddrive.config.ProviderConfig { kind: "ollama", endpoint: .None, model: .Some("llama3.2"), api_key_env: .None, credential_name: .None, thinking: .Some(true), timeout_secs: .Some(90), vision_max_edge: .None })],
+            test_routes("work"),
+        )
+        let ol = resolve_role("brain", cfg2.routing.brain, cfg2, .None)?
+        assert ol.endpoint == .Some("http://localhost:11434/v1/chat/completions")
+        assert ol.model == "llama3.2"
+        assert ol.api_key == .None
+        assert ol.thinking == true
+        assert ol.timeout_secs == .Some(90)
+    }
+}
+
+test "openai-compatible needs an endpoint and keeps endpoints that end with a path" {
+    provide { std.sys.Env.Test, std.sys.MemFs } {
+        std.sys.Env.Test.set("DSK_TEST_KEY", "sk-test-123")
+        let no_endpoint = test_cfg(
+            [("main", blooddrive.config.ProviderConfig { kind: "openai-compatible", endpoint: .None, model: .Some("gpt-test"), api_key_env: .Some("DSK_TEST_KEY"), credential_name: .None, thinking: .None, timeout_secs: .None, vision_max_edge: .None })],
+            test_routes("main"),
+        )
+        let err = try {
+            let _p = resolve_role("brain", no_endpoint.routing.brain, no_endpoint, .None)?
+            "ok"
+        } catch {
+            ModelError.Unsupported { kind: k } => k,
+            e => std.text.show(e),
+        }
+        assert err == "openai-compatible"
+
+        let with_path = test_cfg(
+            [("main", blooddrive.config.ProviderConfig { kind: "openai-compatible", endpoint: .Some("https://api.example.com/gateway/v1/chat/completions"), model: .Some("gpt-test"), api_key_env: .Some("DSK_TEST_KEY"), credential_name: .None, thinking: .None, timeout_secs: .None, vision_max_edge: .None })],
+            test_routes("main"),
+        )
+        let p = resolve_role("brain", with_path.routing.brain, with_path, .None)?
+        assert p.endpoint == .Some("https://api.example.com/gateway/v1/chat/completions")
+
+        // A cloud provider without any key fails MissingCredential.
+        let no_key = test_cfg(
+            [("main", blooddrive.config.ProviderConfig { kind: "openai-compatible", endpoint: .Some("https://api.example.com"), model: .Some("gpt-test"), api_key_env: .None, credential_name: .None, thinking: .None, timeout_secs: .None, vision_max_edge: .None })],
+            test_routes("main"),
+        )
+        let err2 = try {
+            let _p = resolve_role("brain", no_key.routing.brain, no_key, .None)?
+            "ok"
+        } catch {
+            ModelError.MissingCredential { provider: n } => n,
+            e => std.text.show(e),
+        }
+        assert err2 == "main"
+    }
+}
+
+test "gemini and unknown kinds are Unsupported without an endpoint" {
+    provide { std.sys.Env.Test, std.sys.MemFs } {
+        let cfg = test_cfg(
+            [("g", blooddrive.config.ProviderConfig { kind: "gemini", endpoint: .None, model: .Some("gemini-test"), api_key_env: .None, credential_name: .None, thinking: .None, timeout_secs: .None, vision_max_edge: .None })],
+            test_routes("g"),
+        )
+        let err = try {
+            let _p = resolve_role("brain", cfg.routing.brain, cfg, .None)?
+            "ok"
+        } catch {
+            ModelError.Unsupported { kind: k } => k,
+            e => std.text.show(e),
+        }
+        assert err == "gemini"
+
+        let cfg2 = test_cfg(
+            [("q", blooddrive.config.ProviderConfig { kind: "quantum-llm", endpoint: .None, model: .Some("m"), api_key_env: .None, credential_name: .None, thinking: .None, timeout_secs: .None, vision_max_edge: .None })],
+            test_routes("q"),
+        )
+        let err2 = try {
+            let _p = resolve_role("brain", cfg2.routing.brain, cfg2, .None)?
+            "ok"
+        } catch {
+            ModelError.Unsupported { kind: k } => k,
+            e => std.text.show(e),
+        }
+        assert err2 == "quantum-llm"
+    }
+}
+
+// --- build_models ---
+
+test "build_models resolves a sample config with a disabled role and a per-role model" {
+    provide { std.sys.Env.Test, std.sys.MemFs } {
+        std.sys.Env.Test.set("DSK_TEST_KEY", "sk-test-123")
+        let cfg = blooddrive.config.AppConfig {
+            version: .Some(2),
+            providers: [
+                ("shared", blooddrive.config.ProviderConfig { kind: "openai-compatible", endpoint: .Some("https://api.deepseek.com"), model: .Some("deepseek-chat"), api_key_env: .Some("DSK_TEST_KEY"), credential_name: .None, thinking: .None, timeout_secs: .Some(60), vision_max_edge: .Some(1024) }),
+                ("work", blooddrive.config.ProviderConfig { kind: "ollama", endpoint: .None, model: .Some("llama3.2"), api_key_env: .None, credential_name: .None, thinking: .None, timeout_secs: .None, vision_max_edge: .None }),
+            ],
+            routing: blooddrive.config.RoleRoutes {
+                prompt_target: "local_brain",
+                speech: blooddrive.config.RoleRoute { provider: "disabled", model: .None },
+                brain: blooddrive.config.RoleRoute { provider: "shared", model: .Some("deepseek-chat") },
+                decide: blooddrive.config.RoleRoute { provider: "work", model: .None },
+                motor: blooddrive.config.RoleRoute { provider: "direct", model: .None },
+                verify: blooddrive.config.RoleRoute { provider: "os", model: .None },
+            },
+            control: blooddrive.config.ControlSettings {
+                task_kind: "run",
+                model_timeout_secs: .None,
+                max_task_responses: .None,
+                max_task_secs: .None,
+                monitor_id: .None,
+                default_capture_source: "foreground_display",
+                visible_reply_bytes: .None,
+                wake_enabled: false,
+                wake_words: [],
+                early_asr_ms: 250,
+                min_silence_ms: 600,
+                min_speech_ms: 100,
+            },
+            ui: blooddrive.config.UiSettings {
+                locale: .None,
+                hud_anchor: .None,
+                hud_style: .None,
+                skin: .None,
+                hud_scale: .None,
+                share_annotations: .None,
+                hud_monitor: .None,
+            },
+            blocked_apps: [],
+            private_apps: [],
+            blocked_regions: [],
+        }
+        // speech is disabled: the build resolves it to a synthetic provider.
+        let bundle_off = build_models(cfg, .None)?
+        assert bundle_off.speech.kind == "disabled"
+        assert bundle_off.speech.endpoint == .None
+
+        // Route speech to passthrough and all five roles resolve.
+        cfg.routing.speech = blooddrive.config.RoleRoute { provider: "passthrough", model: .None }
+        let bundle = build_models(cfg, .None)?
+        assert bundle.brain.model == "deepseek-chat"
+        assert bundle.brain.endpoint == .Some("https://api.deepseek.com/v1/chat/completions")
+        assert bundle.brain.timeout_secs == .Some(60)
+        assert bundle.brain.vision_max_edge == .Some(1024)
+        assert bundle.brain.api_key == .Some("sk-test-123")
+        assert bundle.decide.kind == "ollama"
+        assert bundle.decide.model == "llama3.2"
+        assert bundle.decide.endpoint == .Some("http://localhost:11434/v1/chat/completions")
+        assert bundle.decide.api_key == .None
+        assert bundle.motor.kind == "direct"
+        assert bundle.motor.endpoint == .None
+        assert bundle.verify.kind == "os"
+        assert bundle.speech.kind == "passthrough"
+    }
+}
+
+test "a disabled role resolves to a synthetic provider" {
+    provide { std.sys.Env.Test, std.sys.MemFs } {
+        let cfg = test_cfg([], test_routes("disabled"))
+        let bundle = build_models(cfg, .None)?
+        assert bundle.brain.kind == "disabled"
+        assert bundle.brain.endpoint == .None
+        assert bundle.brain.api_key == .None
+        // An unknown provider name still fails NoProvider.
+        cfg.routing.brain = blooddrive.config.RoleRoute { provider: "ghost", model: .None }
+        let err = try {
+            let _b2 = build_models(cfg, .None)?
+            "ok"
+        } catch {
+            ModelError.NoProvider { role: r } => r,
+            e => std.text.show(e),
+        }
+        assert err == "brain"
+    }
+}
+
+// --- brain_chat against the http stub ---
+
+test "brain_chat parses a canned OpenAI-style reply" {
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_post("/v1/chat/completions", 200, "{\"choices\":[{\"message\":{\"content\":\"hello from the stub\"}}],\"usage\":{\"prompt_tokens\":11,\"completion_tokens\":7},\"model\":\"deepseek-chat\"}")
+        let p = ResolvedProvider {
+            name: "main",
+            kind: "openai-compatible",
+            endpoint: .Some("https://api.example.com/v1/chat/completions"),
+            model: "gpt-test",
+            api_key: .Some("sk-test-123"),
+            thinking: false,
+            timeout_secs: .Some(30),
+            vision_max_edge: .None,
+        }
+        let msgs: Vec<BrainMessage> = [
+            BrainMessage { role: "system", content: [BrainContent.Text { text: "you are an agent" }] },
+            BrainMessage { role: "user", content: [BrainContent.Text { text: "hi" }] },
+        ]
+        let reply = brain_chat(p, msgs)?
+        assert reply.text == "hello from the stub"
+        assert reply.model == "deepseek-chat"
+        assert reply.prompt_tokens == 11
+        assert reply.completion_tokens == 7
+    }
+}
+
+test "brain_chat tolerates a missing usage block and falls back to the provider model" {
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_post("/v1/chat/completions", 200, "{\"choices\":[{\"message\":{\"content\":\"ok\"}}]}")
+        let p = ResolvedProvider {
+            name: "local-ollama",
+            kind: "ollama",
+            endpoint: .Some("http://localhost:11434/v1/chat/completions"),
+            model: "llama3.2",
+            api_key: .None,
+            thinking: false,
+            timeout_secs: .None,
+            vision_max_edge: .None,
+        }
+        let reply = brain_chat(p, [BrainMessage { role: "user", content: [BrainContent.Text { text: "hi" }] }])?
+        assert reply.text == "ok"
+        assert reply.prompt_tokens == 0
+        assert reply.completion_tokens == 0
+        assert reply.model == "llama3.2"
+    }
+}
+
+test "a transport timeout maps to ModelError.Timeout" {
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_error(http.Method.Post, http.StubMatch.Any, http.RequestError.Timeout { phase: http.TimeoutPhase.Total })
+        let p = ResolvedProvider {
+            name: "main",
+            kind: "openai-compatible",
+            endpoint: .Some("https://api.example.com/v1/chat/completions"),
+            model: "gpt-test",
+            api_key: .None,
+            thinking: false,
+            timeout_secs: .None,
+            vision_max_edge: .None,
+        }
+        let msgs: Vec<BrainMessage> = [BrainMessage { role: "user", content: [BrainContent.Text { text: "hi" }] }]
+        let err = try {
+            let _r = brain_chat(p, msgs)?
+            "ok"
+        } catch {
+            ModelError.Timeout { role: r } => r,
+            e => std.text.show(e),
+        }
+        assert err == "main"
+    }
+}
+
+test "chat_request sets bearer auth, the url, the timeout and the image data URL" {
+    let p = ResolvedProvider {
+        name: "main",
+        kind: "openai-compatible",
+        endpoint: .Some("https://api.example.com/v1/chat/completions"),
+        model: "gpt-test",
+        api_key: .Some("sk-test-123"),
+        thinking: false,
+        timeout_secs: .Some(45),
+        vision_max_edge: .None,
+    }
+    let msgs: Vec<BrainMessage> = [
+        BrainMessage { role: "user", content: [BrainContent.Text { text: "look" }, BrainContent.ImagePng { bytes: [0x89u8, 0x50, 0x4e, 0x47] }] },
+    ]
+    let req = chat_request(p, msgs)?
+    assert req.url == "https://api.example.com/v1/chat/completions"
+    assert req.headers.get("Authorization") == .Some("Bearer sk-test-123")
+    assert req.timeout.total_ms == 45000
+    let body_text = match req.body {
+        http.ClientBody.Json { data: d } => d,
+        _ => "",
+    }
+    let wire = std.json.decode<WireRequest>(body_text)?
+    assert wire.model == "gpt-test"
+    assert wire.messages.len() == 1
+    assert wire.messages[0].role == "user"
+    assert wire.messages[0].content.len() == 2
+    let first = wire.messages[0].content[0]
+    assert first.type == "text"
+    assert first.text == .Some("look")
+    let second = wire.messages[0].content[1]
+    assert second.type == "image_url"
+    assert second.image_url == .Some(WireImageUrl { url: "data:image/png;base64,iVBORw==" })
+}
+
+// --- frame_to_png_bytes ---
+
+test "frame_to_png_bytes encodes a small frame to PNG" {
+    let f = blooddrive.desktop.Frame {
+        bounds: blooddrive.desktop.Rect { x: 0, y: 0, width: 2, height: 2 },
+        pixels: [0xffu8, 0x00, 0x00, 0xff, 0x00, 0xff, 0x00, 0xff, 0x00, 0x00, 0xff, 0xff, 0xff, 0xff, 0x00, 0xff],
+    }
+    let png = frame_to_png_bytes(f)?
+    assert png.len() > 8
+    assert png[0] == 0x89 && png[1] == 0x50 && png[2] == 0x4e && png[3] == 0x47
+    let back = image.decode(png, image.Caps.default())?
+    assert back.w == 2 && back.h == 2
+    // Pixel (0, 0) is opaque red.
+    assert back.pixels[0] == 0xff && back.pixels[1] == 0x00 && back.pixels[2] == 0x00 && back.pixels[3] == 0xff
+}
+
+test "a frame whose pixels do not match its bounds fails BadResponse" {
+    let f = blooddrive.desktop.Frame {
+        bounds: blooddrive.desktop.Rect { x: 0, y: 0, width: 2, height: 2 },
+        pixels: [0u8, 0, 0, 0],
+    }
+    let err = try {
+        let _png = frame_to_png_bytes(f)?
+        "ok"
+    } catch {
+        ModelError.BadResponse { detail: d } => d,
+        e => std.text.show(e),
+    }
+    assert err == "frame pixel count does not match its bounds"
+}

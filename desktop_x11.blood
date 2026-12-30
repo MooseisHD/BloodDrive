@@ -1,0 +1,281 @@
+/// blooddrive.desktop: the X11 backend over libX11 and the XTEST extension.
+///
+/// Ported from DeskDive's `src/desktop/x11.rs`: capture reads the root
+/// window (the C shim converts XImage pixels to RGBA8, mirroring the Rust
+/// fast path), input goes through XTEST fake events, and the foreground
+/// window comes from the core focus request plus EWMH `_NET_WM_NAME`.
+/// Phase 1 opens one connection per call; the Rust backend's persistent
+/// capture/input connections land with the daemon phase.
+namespace blooddrive.desktop
+
+// --- X11 ABI declarations ---
+
+/// The Xlib and shim symbols the backend uses. `Display *` travels as
+/// `MutPtr<u8>` (opaque), `Window`/`KeySym`/`Atom` as u64, `KeyCode` as u8.
+extern service X11Sys {
+    fn XOpenDisplay(name: Option<std.ffi.CStr>) -> Option<std.ffi.MutPtr<u8>> = "XOpenDisplay";
+    fn XCloseDisplay(dpy: std.ffi.MutPtr<u8>) -> i32 = "XCloseDisplay";
+    fn XDefaultRootWindow(dpy: std.ffi.MutPtr<u8>) -> u64 = "XDefaultRootWindow";
+    fn XSync(dpy: std.ffi.MutPtr<u8>, discard: i32) -> i32 = "XSync";
+    fn XTestFakeMotionEvent(dpy: std.ffi.MutPtr<u8>, screen: i32, x: i32, y: i32, delay: u64) -> i32 = "XTestFakeMotionEvent";
+    fn XTestFakeButtonEvent(dpy: std.ffi.MutPtr<u8>, button: u32, is_press: i32, delay: u64) -> i32 = "XTestFakeButtonEvent";
+    fn XTestFakeKeyEvent(dpy: std.ffi.MutPtr<u8>, keycode: u32, is_press: i32, delay: u64) -> i32 = "XTestFakeKeyEvent";
+    fn XQueryPointer(dpy: std.ffi.MutPtr<u8>, w: u64, mut root: u64, mut parent: u64, mut root_x: i32, mut root_y: i32, mut win_x: i32, mut win_y: i32, mut mask: u32) -> i32 = "XQueryPointer";
+    fn XGetInputFocus(dpy: std.ffi.MutPtr<u8>, mut focus: u64, mut revert_to: i32) -> i32 = "XGetInputFocus";
+    fn XKeysymToKeycode(dpy: std.ffi.MutPtr<u8>, keysym: u64) -> u8 = "XKeysymToKeycode";
+    fn XDisplayWidth(dpy: std.ffi.MutPtr<u8>, screen: i32) -> i32 = "XDisplayWidth";
+    fn XDisplayHeight(dpy: std.ffi.MutPtr<u8>, screen: i32) -> i32 = "XDisplayHeight";
+    fn XScreenCount(dpy: std.ffi.MutPtr<u8>) -> i32 = "XScreenCount";
+    fn XFree(ptr: Option<std.ffi.MutPtr<u8>>) -> i32 = "XFree";
+    /// C shim: captures into a tightly packed RGBA8 buffer (ptr, len).
+    fn blooddrive_capture_rgba(dpy: std.ffi.MutPtr<u8>, d: u64, x: i32, y: i32, w: u32, h: u32, mut dst: [u8]) -> i32 = "blooddrive_capture_rgba";
+    /// C shim: reads one window property as format-8 bytes (ptr, cap).
+    fn blooddrive_read_property_text(dpy: std.ffi.MutPtr<u8>, w: u64, name: std.ffi.CStr, mut dst: [u8]) -> i64 = "blooddrive_read_property_text";
+}
+
+// --- Key vocabulary ---
+
+/// Maps a DeskDive key name to an X11 keysym, using the same vocabulary as
+/// the Rust backend's `x11/keyboard.rs` table. Single characters fall back
+/// to `char_keysym`.
+pub fn key_name_keysym(name: str) -> Option<u64> {
+    let n = std.text.ascii_lower_str(name.trim())
+    match n {
+        "ctrl" | "control" => .Some(0xffe3),
+        "shift" => .Some(0xffe1),
+        "alt" => .Some(0xffe9),
+        "super" | "win" | "meta" | "cmd" => .Some(0xffeb),
+        "esc" | "escape" => .Some(0xff1b),
+        "enter" | "return" => .Some(0xff0d),
+        "backspace" => .Some(0xff08),
+        "delete" | "del" => .Some(0xffff),
+        "tab" => .Some(0xff09),
+        "space" => .Some(0x20),
+        "home" => .Some(0xff50),
+        "left" => .Some(0xff51),
+        "up" => .Some(0xff52),
+        "right" => .Some(0xff53),
+        "down" => .Some(0xff54),
+        "pageup" => .Some(0xff55),
+        "pagedown" => .Some(0xff56),
+        "end" => .Some(0xff57),
+        "insert" => .Some(0xff63),
+        _ => .None,
+    }
+}
+
+/// Parses an F-key name ("f1".."f24") into its keysym (0xffbe + n - 1).
+pub fn fkey_keysym(name: str) -> Option<u64> {
+    let n = std.text.ascii_lower_str(name.trim())
+    if n.len() < 2 || !n.starts_with("f") { return .None }
+    let digits = n[1..n.len()]
+    let v = std.num.parse_u64(digits) ?? 0
+    if v < 1 || v > 24 { return .None }
+    .Some(0xffbd + v)
+}
+
+/// Maps a Unicode code point to a keysym: Latin-1 maps directly, anything
+/// else uses the Unicode plane (the Rust `char_symbol` rule).
+pub fn char_keysym(c: u32) -> u64 {
+    if c < 0x100 { c.to_u64() } else { 0x01000000 + c.to_u64() }
+}
+
+/// Resolves one key name (chord member or `key()` argument) to a keysym.
+pub fn resolve_keysym(name: str) -> Option<u64> {
+    let named = key_name_keysym(name)
+    if named is .Some(k) { return .Some(k) }
+    let f = fkey_keysym(name)
+    if f is .Some(k) { return .Some(k) }
+    if name.trim().len() == 1 { return .Some(char_keysym(name.trim().byte(0).to_u32())) }
+    .None
+}
+
+// --- The layer ---
+
+/// Opens the default display (`$DISPLAY`), failing with the same message
+/// style as the Rust headless error.
+priv fn x11_connect() -> std.ffi.MutPtr<u8> needs { X11Sys } fails { DesktopError } {
+    let o = X11Sys.XOpenDisplay(.None)
+    let .Some(d) = o else {
+        fail DesktopError.Unavailable { detail: "no X11 display found; set DISPLAY or run inside a graphical session" }
+    }
+    d
+}
+
+/// The live X11 backend: root-window capture through the C shim and XTEST
+/// input injection, one connection per call (phase 1).
+pub layer X11: Backend needs { X11Sys } {
+    fn name() -> str { "x11" }
+
+    fn capabilities() -> Capabilities {
+        Capabilities { capture: true, input_injection: true, physical_input_monitoring: false, keyboard_confirmation: false }
+    }
+
+    fn monitors() -> Vec<MonitorInfo> fails { DesktopError } {
+        let dpy = x11_connect()?
+        let count = X11Sys.XScreenCount(dpy)
+        let monitors = Vec.new<MonitorInfo>()
+        for s in 0..count.to_u64() {
+            let w = X11Sys.XDisplayWidth(dpy, s.to_i32())
+            let h = X11Sys.XDisplayHeight(dpy, s.to_i32())
+            monitors.push(MonitorInfo { id: "screen-$s", bounds: Rect { x: 0, y: 0, width: w.to_u32(), height: h.to_u32() }, scale_factor: 1.0, primary: s == 0 })
+        }
+        X11Sys.XCloseDisplay(dpy)
+        monitors
+    }
+
+    fn capture(bounds: Rect) -> Frame fails { DesktopError } {
+        let dpy = x11_connect()?
+        let root = X11Sys.XDefaultRootWindow(dpy)
+        let pixels = Vec.filled<u8>(bounds.width.to_u64() * 4 * bounds.height.to_u64(), 128)
+        let status = X11Sys.blooddrive_capture_rgba(dpy, root, bounds.x, bounds.y, bounds.width, bounds.height, mut pixels)
+        X11Sys.XCloseDisplay(dpy)
+        if status != 0 { fail DesktopError.Backend { detail: "XGetImage capture failed" } }
+        Frame { bounds, pixels }
+    }
+
+    fn move_to(x: i32, y: i32) fails { DesktopError } {
+        let dpy = x11_connect()?
+        X11Sys.XTestFakeMotionEvent(dpy, 0, x, y, 0)
+        X11Sys.XSync(dpy, 0)
+        let _ = X11Sys.XCloseDisplay(dpy)
+    }
+
+    fn button(button: MouseButton, pressed: bool) fails { DesktopError } {
+        let dpy = x11_connect()?
+        let detail: u32 = match button { .Left => 1, .Middle => 2, .Right => 3 }
+        X11Sys.XTestFakeButtonEvent(dpy, detail, if pressed { 1 } else { 0 }, 0)
+        X11Sys.XSync(dpy, 0)
+        let _ = X11Sys.XCloseDisplay(dpy)
+    }
+
+    fn key(key: str, pressed: bool) fails { DesktopError } {
+        let dpy = x11_connect()?
+        let keysym = resolve_keysym(key)
+        let .Some(k) = keysym else {
+            X11Sys.XCloseDisplay(dpy)
+            fail DesktopError.InvalidInput { detail: "unknown key '$key'" }
+        }
+        let keycode = X11Sys.XKeysymToKeycode(dpy, k)
+        if keycode == 0 {
+            X11Sys.XCloseDisplay(dpy)
+            fail DesktopError.InvalidInput { detail: "no keycode mapped for key '$key'" }
+        }
+        X11Sys.XTestFakeKeyEvent(dpy, keycode.to_u32(), if pressed { 1 } else { 0 }, 0)
+        X11Sys.XSync(dpy, 0)
+        let _ = X11Sys.XCloseDisplay(dpy)
+    }
+
+    fn type_text(text: str) fails { DesktopError } {
+        let dpy = x11_connect()?
+        let shift = X11Sys.XKeysymToKeycode(dpy, 0xffe1)
+        for ch in text.chars() {
+            let u: u32 = ch
+            let keycode = X11Sys.XKeysymToKeycode(dpy, char_keysym(u))
+            if keycode == 0 { continue }
+            // ASCII upper case presses Shift around the key (phase 1 rule).
+            let upper = u >= 65 && u <= 90
+            if upper && shift != 0 { X11Sys.XTestFakeKeyEvent(dpy, shift.to_u32(), 1, 0) }
+            X11Sys.XTestFakeKeyEvent(dpy, keycode.to_u32(), 1, 0)
+            X11Sys.XTestFakeKeyEvent(dpy, keycode.to_u32(), 0, 0)
+            if upper && shift != 0 { X11Sys.XTestFakeKeyEvent(dpy, shift.to_u32(), 0, 0) }
+        }
+        X11Sys.XSync(dpy, 0)
+        let _ = X11Sys.XCloseDisplay(dpy)
+    }
+
+    fn wheel(delta: i32) fails { DesktopError } {
+        let dpy = x11_connect()?
+        // Positive delta scrolls up (button 4), negative down (button 5),
+        // matching the Rust wheel(delta) press+release pairs.
+        let detail: u32 = if delta > 0 { 4 } else { 5 }
+        let steps = if delta > 0 { delta.to_u64() } else { (-delta).to_u64() }
+        for _ in 0..steps {
+            X11Sys.XTestFakeButtonEvent(dpy, detail, 1, 0)
+            X11Sys.XTestFakeButtonEvent(dpy, detail, 0, 0)
+        }
+        X11Sys.XSync(dpy, 0)
+        let _ = X11Sys.XCloseDisplay(dpy)
+    }
+
+    fn release_all_inputs() fails { DesktopError } {
+        let dpy = x11_connect()?
+        for b in 1..4 {
+            X11Sys.XTestFakeButtonEvent(dpy, b.to_u32(), 0, 0)
+        }
+        for k in [0xffe1u64, 0xffe3, 0xffe9, 0xffeb] {
+            let kc = X11Sys.XKeysymToKeycode(dpy, k)
+            if kc != 0 { X11Sys.XTestFakeKeyEvent(dpy, kc.to_u32(), 0, 0) }
+        }
+        X11Sys.XSync(dpy, 0)
+        let _ = X11Sys.XCloseDisplay(dpy)
+    }
+
+    fn pointer() -> Option<PointerState> fails { DesktopError } {
+        let dpy = x11_connect()?
+        let root = X11Sys.XDefaultRootWindow(dpy)
+        let root_ret: u64 = 0
+        let parent_ret: u64 = 0
+        let root_x: i32 = 0
+        let root_y: i32 = 0
+        let win_x: i32 = 0
+        let win_y: i32 = 0
+        let mask: u32 = 0
+        let status = X11Sys.XQueryPointer(dpy, root, mut root_ret, mut parent_ret, mut root_x, mut root_y, mut win_x, mut win_y, mut mask)
+        X11Sys.XCloseDisplay(dpy)
+        if status == 0 { return .None }
+        // Button1Mask is 1<<8 (left), Button3Mask is 1<<10 (right).
+        .Some(PointerState { x: root_x, y: root_y, left: mask & 0x100 != 0, right: mask & 0x400 != 0 })
+    }
+
+    fn foreground_window() -> Option<WindowInfo> fails { DesktopError } {
+        let dpy = x11_connect()?
+        let focus: u64 = 0
+        let revert: i32 = 0
+        let status = X11Sys.XGetInputFocus(dpy, mut focus, mut revert)
+        let title = read_window_title(dpy, focus)
+        X11Sys.XCloseDisplay(dpy)
+        if status == 0 || focus == 0 || title is .None { return .None }
+        .Some(WindowInfo { id: "$focus", title: title ?? "", app: .None, bounds: .None })
+    }
+}
+
+/// Reads `_NET_WM_NAME`, falling back to `WM_NAME`, as UTF-8 text.
+priv fn read_window_title(dpy: std.ffi.MutPtr<u8>, w: u64) -> Option<str> needs { X11Sys } {
+    if w == 0 { return .None }
+    let buf = Vec.filled<u8>(512, 0)
+    let n = X11Sys.blooddrive_read_property_text(dpy, w, c"_NET_WM_NAME", mut buf)
+    let bytes = if n > 0 { buf.slice(0, n.to_u64()) } else {
+        let m = X11Sys.blooddrive_read_property_text(dpy, w, c"WM_NAME", mut buf)
+        if m > 0 { buf.slice(0, m.to_u64()) } else { Vec.new<u8>() }
+    }
+    .Some(std.text.from_utf8(bytes) ?? "")
+}
+
+test "key names map to keysyms" {
+    assert key_name_keysym("Ctrl") == .Some(0xffe3)
+    assert key_name_keysym("escape") == .Some(0xff1b)
+    assert key_name_keysym("Enter") == .Some(0xff0d)
+    assert key_name_keysym("PageDown") == .Some(0xff56)
+    assert key_name_keysym("nope") == .None
+}
+
+test "function keys map" {
+    assert fkey_keysym("f1") == .Some(0xffbe)
+    assert fkey_keysym("F24") == .Some(0xffd5)
+    assert fkey_keysym("f25") == .None
+    assert fkey_keysym("x5") == .None
+}
+
+test "char keysyms follow the latin-1 rule" {
+    assert char_keysym(65) == 65
+    assert char_keysym(0xe9) == 0xe9
+    assert char_keysym(0x2500) == 0x01002500
+}
+
+test "resolve keysym vocabulary" {
+    assert resolve_keysym("shift") == .Some(0xffe1)
+    assert resolve_keysym("F5") == .Some(0xffc2)
+    assert resolve_keysym("a") == .Some(97)
+    assert resolve_keysym("42") == .None
+}

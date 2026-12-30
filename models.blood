@@ -1,0 +1,378 @@
+/// blooddrive.models: the phase-1 core of the Rust `src/models/` — provider
+/// resolution (kind -> endpoint/model/credential), an OpenAI-style chat
+/// completions client over `pkg/http`, and frame -> PNG encoding over
+/// `pkg/image`. The Rust original is a large streaming architecture; this
+/// port keeps the single-shot request/response contract the control loop
+/// needs (contract A of ARCHITECTURE.md).
+namespace blooddrive.models
+
+// --- Errors ---
+
+/// Everything that can stop a model call or a provider resolution. The Rust
+/// `ModelError` is wider; phase 1 keeps the six variants the control loop and
+/// the doctor actually report.
+@derive(std.Eq, std.Show)
+pub enum ModelError {
+    /// A role is routed to "disabled" (or to a provider the config never names).
+    NoProvider { role: str },
+    /// A cloud provider resolved no API key (env var, then env file, then credentials file).
+    MissingCredential { provider: str },
+    /// Transport failure or credential-file IO problem; keeps the client's one-line description.
+    Http { detail: str },
+    /// The response did not match the expected chat-completions shape (or a frame could not be encoded).
+    BadResponse { detail: str },
+    /// The provider's `timeout_secs` elapsed. `role` carries the provider name
+    /// when the timeout is raised inside `brain_chat`, which does not know roles.
+    Timeout { role: str },
+    /// The provider kind needs configuration phase 1 does not resolve yet
+    /// (a missing endpoint or model for that kind).
+    Unsupported { kind: str },
+}
+
+// --- Domain types ---
+
+/// One piece of a chat message. `ImagePng` becomes an OpenAI-style
+/// `image_url` content part with a `data:image/png;base64,` URL.
+@derive(std.Eq, std.Show)
+pub enum BrainContent {
+    Text { text: str },
+    ImagePng { bytes: Vec<u8> },
+}
+
+/// One chat message; `role` is "system", "user" or "assistant".
+@derive(std.Eq, std.Show)
+pub struct BrainMessage {
+    role: str,
+    content: Vec<BrainContent>,
+}
+
+/// One chat completion reply plus the usage the provider reported (a missing
+/// usage block counts as 0).
+@derive(std.Eq, std.Show)
+pub struct BrainReply {
+    text: str,
+    model: str,
+    prompt_tokens: u64,
+    completion_tokens: u64,
+}
+
+/// A role resolved against the config. `endpoint` is the full chat-completions
+/// URL (the default path is appended per kind unless the endpoint already
+/// carries one); `api_key` is None for local providers such as ollama and for
+/// the built-in routes.
+@derive(std.Eq, std.Show)
+pub struct ResolvedProvider {
+    name: str,
+    kind: str,
+    endpoint: Option<str>,
+    model: str,
+    api_key: Option<str>,
+    thinking: bool,
+    timeout_secs: Option<u64>,
+    vision_max_edge: Option<u32>,
+}
+
+/// The five resolved roles a session runs with.
+@derive(std.Eq, std.Show)
+pub struct ModelBundle {
+    brain: ResolvedProvider,
+    decide: ResolvedProvider,
+    motor: ResolvedProvider,
+    verify: ResolvedProvider,
+    speech: ResolvedProvider,
+}
+
+// --- Wire types (the OpenAI-style chat-completions shape) ---
+
+@derive(std.Eq, std.Show, std.Json)
+priv struct WireImageUrl {
+    url: str,
+}
+
+@derive(std.Eq, std.Show, std.Json)
+priv struct WireContent {
+    type: str,
+    text: Option<str>,
+    image_url: Option<WireImageUrl>,
+}
+
+@derive(std.Eq, std.Show, std.Json)
+priv struct WireMessage {
+    role: str,
+    content: Vec<WireContent>,
+}
+
+/// The request body. `max_tokens` is left unset in phase 1 (encoded as null,
+/// which the compatible servers accept).
+@derive(std.Eq, std.Show, std.Json)
+priv struct WireRequest {
+    model: str,
+    messages: Vec<WireMessage>,
+    max_tokens: Option<u64>,
+}
+
+@derive(Copy, std.Eq, std.Show, std.Json)
+priv struct WireUsage {
+    prompt_tokens: Option<u64>,
+    completion_tokens: Option<u64>,
+}
+
+@derive(std.Eq, std.Show, std.Json)
+priv struct WireChoiceMessage {
+    content: str,
+}
+
+@derive(std.Eq, std.Show, std.Json)
+priv struct WireChoice {
+    message: WireChoiceMessage,
+}
+
+@derive(std.Eq, std.Show, std.Json)
+priv struct WireResponse {
+    choices: Vec<WireChoice>,
+    usage: Option<WireUsage>,
+    model: Option<str>,
+}
+
+// --- Resolution ---
+
+/// The default model for a kind when neither the route nor the provider sets
+/// one (mirrors the Rust `Catalog::effective_model` defaults phase 1 needs).
+priv fn default_model(kind: str) -> Option<str> {
+    if kind == "deepseek" || kind == "deepseek-chat" {
+        return .Some("deepseek-chat")
+    }
+    .None
+}
+
+/// The default endpoint base for a kind (mirrors the Rust
+/// `Catalog::resolve_endpoint` defaults phase 1 needs). `openai-compatible`
+/// and `gemini` have no default: their endpoint is required.
+priv fn default_endpoint(kind: str) -> Option<str> {
+    if kind == "deepseek" || kind == "deepseek-chat" {
+        return .Some("https://api.deepseek.com")
+    }
+    if kind == "ollama" {
+        return .Some("http://localhost:11434")
+    }
+    .None
+}
+
+/// Appends the default chat-completions path when the endpoint carries no
+/// path yet; an endpoint that already ends with a path is used as the full
+/// chat URL.
+priv fn chat_url(endpoint: str) -> str {
+    let rest = if endpoint.starts_with("https://") {
+        endpoint[8..].clone()
+    } else if endpoint.starts_with("http://") {
+        endpoint[7..].clone()
+    } else {
+        endpoint.clone()
+    }
+    let slash = rest.find("/") catch { std.NotFound { .. } => std.u64.MAX }
+    if slash == std.u64.MAX {
+        "$endpoint/v1/chat/completions"
+    } else {
+        endpoint.clone()
+    }
+}
+
+/// Finds one provider by name in the config's provider list.
+priv fn find_provider(providers: Vec<(str, blooddrive.config.ProviderConfig)>, name: str) -> Option<blooddrive.config.ProviderConfig> {
+    for (pname, pc) in providers {
+        if pname == name {
+            return .Some(pc.clone())
+        }
+    }
+    .None
+}
+
+/// Resolves one role. The "disabled" route fails `NoProvider { role }`; the
+/// built-in routes (`passthrough`, `local`, `direct`, `os`) resolve without
+/// credentials; a named provider resolves kind -> endpoint/model and the API
+/// key via `blooddrive.config.resolve_provider_key` (env var, then env file, then
+/// credentials file). Cloud kinds require a key; ollama (local) does not.
+priv fn resolve_role(
+    role: str,
+    route: blooddrive.config.RoleRoute,
+    cfg: blooddrive.config.AppConfig,
+    dir: Option<str>,
+) -> ResolvedProvider needs { std.sys.Env, std.sys.Fs } fails { ModelError } {
+    let name = route.provider.clone()
+    if name == "disabled" || name == "passthrough" || name == "local" || name == "direct" || name == "os" {
+        return ResolvedProvider {
+            name: name.clone(),
+            kind: name,
+            endpoint: .None,
+            model: "",
+            api_key: .None,
+            thinking: false,
+            timeout_secs: .None,
+            vision_max_edge: .None,
+        }
+    }
+    let found = find_provider(cfg.providers, name)
+    let .Some(provider) = found else {
+        fail ModelError.NoProvider { role: role.clone() }
+    }
+    let kind = provider.kind.trim()
+    if kind != "openai-compatible" && kind != "openai-compat" && kind != "openai"
+        && kind != "deepseek" && kind != "deepseek-chat"
+        && kind != "ollama"
+        && kind != "gemini" && kind != "gemini-live" {
+        fail ModelError.Unsupported { kind: kind }
+    }
+    // Model: the per-role override wins, then the provider's own, then the kind default.
+    let model = match route.model {
+        .Some(m) => m.clone(),
+        .None => match provider.model {
+            .Some(m) => m.clone(),
+            .None => default_model(kind) ?? "",
+        },
+    }
+    if model.len() == 0 {
+        fail ModelError.Unsupported { kind: kind }
+    }
+    // Endpoint: the provider's own, else the kind default; both missing is unsupported.
+    let base = match provider.endpoint {
+        .Some(e) => std.Option.Some(e.clone()),
+        .None => default_endpoint(kind),
+    }
+    let .Some(base) = base else {
+        fail ModelError.Unsupported { kind: kind }
+    }
+    // API key: env var, then the env file, then the credentials file.
+    let key = blooddrive.config.resolve_provider_key("$kind/$model", provider.api_key_env, provider.credential_name, dir) catch {
+        _ => fail ModelError.Http { detail: "credential lookup failed" },
+    }
+    if key is .None && kind != "ollama" {
+        fail ModelError.MissingCredential { provider: name }
+    }
+    ResolvedProvider {
+        name: name,
+        kind: kind,
+        endpoint: .Some(chat_url(base)),
+        model: model,
+        api_key: key,
+        thinking: provider.thinking ?? false,
+        timeout_secs: provider.timeout_secs,
+        vision_max_edge: provider.vision_max_edge,
+    }
+}
+
+/// Resolves all five roles against the config into a `ModelBundle`. The
+/// built-in roles ("disabled", "passthrough", "local", "direct", "os")
+/// resolve to synthetic providers; only unknown provider names fail
+/// `ModelError.NoProvider { role }`.
+pub fn build_models(cfg: blooddrive.config.AppConfig, dir: Option<str>) -> ModelBundle needs { std.sys.Env, std.sys.Fs } fails { ModelError } {
+    ModelBundle {
+        brain: resolve_role("brain", cfg.routing.brain, cfg, dir)?,
+        decide: resolve_role("decide", cfg.routing.decide, cfg, dir)?,
+        motor: resolve_role("motor", cfg.routing.motor, cfg, dir)?,
+        verify: resolve_role("verify", cfg.routing.verify, cfg, dir)?,
+        speech: resolve_role("speech", cfg.routing.speech, cfg, dir)?,
+    }
+}
+
+// --- Chat ---
+
+/// Maps one `BrainContent` to its OpenAI-style wire part: `{"type":"text",
+/// "text":...}` or `{"type":"image_url","image_url":{"url":"data:image/png;
+/// base64,..."}}`.
+priv fn content_to_wire(c: BrainContent) -> WireContent {
+    match c {
+        .Text { text: t } => WireContent { type: "text", text: .Some(t.clone()), image_url: .None },
+        .ImagePng { bytes: b } => {
+            let b64 = std.enc.base64_str(b, .Standard)
+            WireContent {
+                type: "image_url",
+                text: .None,
+                image_url: .Some(WireImageUrl { url: "data:image/png;base64,$b64" }),
+            }
+        }
+    }
+}
+
+/// Builds the chat-completions request for one provider: the full endpoint
+/// URL, bearer auth when a key resolved, the JSON body from the contract, and
+/// the provider's `timeout_secs` as the request's total timeout (the http
+/// package supports per-phase timeouts, so the provider budget maps onto
+/// `ClientTimeout.total_ms`).
+priv fn chat_request(p: ResolvedProvider, messages: Vec<BrainMessage>) -> http.ClientRequest fails { ModelError } {
+    let .Some(url) = p.endpoint else {
+        fail ModelError.Http { detail: "provider '${p.name}' has no chat endpoint (built-in roles do not chat)" }
+    }
+    let wire_messages = Vec.new<WireMessage>()
+    for m in messages {
+        let contents = Vec.new<WireContent>()
+        for c in m.content {
+            contents.push(content_to_wire(c))
+        }
+        wire_messages.push(WireMessage { role: m.role.clone(), content: contents })
+    }
+    let body = WireRequest { model: p.model.clone(), messages: wire_messages, max_tokens: .None }
+    let req = http.ClientRequest.post(url).with_json(body)
+    if p.api_key is .Some(key) {
+        req = req.with_bearer(key) catch {
+            _ => fail ModelError.Http { detail: "cannot set the Authorization header" },
+        }
+    }
+    if p.timeout_secs is .Some(secs) {
+        req = req.with_timeout(http.ClientTimeout { total_ms: secs * 1000 })
+    }
+    req
+}
+
+/// One OpenAI-style chat completion against a resolved provider: `POST
+/// <endpoint>` with bearer auth when a key resolved, body
+/// `{"model":...,"messages":[{"role":...,"content":[...]}],"max_tokens":...}`.
+/// The reply takes `choices[0].message.content` and the usage block (missing
+/// usage counts as 0); the reply model is the response's `model` when present,
+/// else the provider's.
+pub fn brain_chat(p: ResolvedProvider, messages: Vec<BrainMessage>) -> BrainReply needs { http.Client } fails { ModelError } {
+    let provider_name = p.name.clone()
+    let req = chat_request(p, messages)?
+    let resp = http.Client.execute(req) catch {
+        http.ClientError.Request { kind: http.RequestError.Timeout { .. } } => fail ModelError.Timeout { role: provider_name },
+        e => fail ModelError.Http { detail: e.describe() },
+    }
+    let resp = resp.filter_status_ok() catch {
+        e => fail ModelError.Http { detail: e.describe() },
+    }
+    let wire = resp.json<WireResponse>() catch {
+        e => fail ModelError.BadResponse { detail: e.describe() },
+    }
+    let text = match wire.choices.get_cloned(0) {
+        .Some(choice) => choice.message.content.clone(),
+        .None => fail ModelError.BadResponse { detail: "response has no choices" },
+    }
+    let model = match wire.model {
+        .Some(m) => m.clone(),
+        .None => p.model.clone(),
+    }
+    let usage = wire.usage
+    let (prompt_tokens, completion_tokens) = match usage {
+        .Some(u) => (u.prompt_tokens ?? 0, u.completion_tokens ?? 0),
+        .None => (0u64, 0u64),
+    }
+    BrainReply {
+        text: text,
+        model: model,
+        prompt_tokens: prompt_tokens,
+        completion_tokens: completion_tokens,
+    }
+}
+
+// --- Frames ---
+
+/// Encodes one captured frame as a PNG (`pkg/image` writes RGB8 when the
+/// frame is opaque, RGBA8 otherwise). A pixel count that does not match the
+/// bounds is a `BadResponse` detail.
+pub fn frame_to_png_bytes(f: blooddrive.desktop.Frame) -> Vec<u8> fails { ModelError } {
+    let expected = f.bounds.width.to_u64() * 4 * f.bounds.height.to_u64()
+    if f.pixels.len() != expected {
+        fail ModelError.BadResponse { detail: "frame pixel count does not match its bounds" }
+    }
+    let img = image.Image { w: f.bounds.width, h: f.bounds.height, pixels: f.pixels.clone() }
+    image.png_encode(img) catch { e => fail ModelError.BadResponse { detail: std.text.show(e) } }
+}

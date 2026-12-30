@@ -1,0 +1,396 @@
+/// blooddrive.cli: the terminal command contracts (ported from `src/cli/mod.rs`).
+/// `@derive(cli.Command)` builds the parser: structs are commands, enums are
+/// subcommand sets, bool fields are flags, `Option<T>` fields are options.
+namespace blooddrive.cli
+
+/// Flags shared by the interactive task commands (`run`, `plan`, `guide`).
+@derive(cli.Command)
+pub struct TaskOptions {
+    @cli.Command(help: "Start with this command")
+    prompt: Option<str>,
+    @cli.Command(help: "Disable microphone input and audio playback")
+    text_only: bool,
+    @cli.Command(help: "Show draft, final and ignored speech on stderr in a standalone session")
+    transcript: bool,
+    @cli.Command(help: "Hide the HUD; conversation still works with no display")
+    headless: bool,
+}
+
+/// Provider fields shared by `provider add` and `provider edit`.
+@derive(cli.Command)
+pub struct ProviderFields {
+    @cli.Command(help: "Provider kind, e.g. openai-compatible or deepseek-chat")
+    kind: Option<str>,
+    @cli.Command(help: "Wire protocol")
+    protocol: Option<str>,
+    @cli.Command(help: "Provider endpoint URL")
+    endpoint: Option<str>,
+    @cli.Command(help: "Model name")
+    model: Option<str>,
+    @cli.Command(help: "Environment variable holding the API key")
+    api_key_env: Option<str>,
+    @cli.Command(help: "Credential name in the private credentials file")
+    credential_name: Option<str>,
+    @cli.Command(help: "Enable thinking/reasoning output")
+    thinking: Option<bool>,
+}
+
+@derive(cli.Command)
+pub enum ConfigCommand {
+    /// Print the settings file.
+    Show {
+        @cli.Command(help: "Include all effective boundaries, observation settings and background apps")
+        effective: bool,
+    },
+    /// Block an exact application ID.
+    BlockApp {
+        @cli.Command(positional: true, help: "Application ID")
+        app: str,
+    },
+    /// Remove an application from the block list.
+    UnblockApp {
+        @cli.Command(positional: true, help: "Application ID")
+        app: str,
+    },
+    /// Mark an application private.
+    PrivateApp {
+        @cli.Command(positional: true, help: "Application ID")
+        app: str,
+    },
+    /// Block a display-local rectangle in physical pixels.
+    BlockRegion {
+        @cli.Command(positional: true, help: "Display name")
+        display: str,
+        @cli.Command(positional: true, help: "X origin")
+        x: u64,
+        @cli.Command(positional: true, help: "Y origin")
+        y: u64,
+        @cli.Command(positional: true, help: "Width")
+        width: u64,
+        @cli.Command(positional: true, help: "Height")
+        height: u64,
+    },
+    /// Remove an exact blocked rectangle.
+    UnblockRegion {
+        @cli.Command(positional: true, help: "Display name")
+        display: str,
+        @cli.Command(positional: true, help: "X origin")
+        x: u64,
+        @cli.Command(positional: true, help: "Y origin")
+        y: u64,
+        @cli.Command(positional: true, help: "Width")
+        width: u64,
+        @cli.Command(positional: true, help: "Height")
+        height: u64,
+    },
+    /// Preview the unified diff or apply it after saving a private backup.
+    Migrate {
+        @cli.Command(help: "Print the migration diff without saving")
+        preview: bool,
+        @cli.Command(help: "Apply the migration and save")
+        apply: bool,
+    },
+}
+
+@derive(cli.Command)
+pub enum ProviderCommand {
+    /// List configured providers.
+    List,
+    /// Add a named provider.
+    Add {
+        @cli.Command(positional: true, help: "Provider name")
+        name: str,
+        fields: ProviderFields,
+    },
+    /// Edit a provider.
+    Edit {
+        @cli.Command(positional: true, help: "Provider name")
+        name: str,
+        @cli.Command(help: "Rename the provider")
+        rename: Option<str>,
+        fields: ProviderFields,
+    },
+    /// Remove a provider.
+    Remove {
+        @cli.Command(positional: true, help: "Provider name")
+        name: str,
+    },
+    /// Assign a role to a provider.
+    Route {
+        @cli.Command(positional: true, help: "Role: speech, brain, decide, motor or verify")
+        role: str,
+        @cli.Command(positional: true, help: "Provider name (or disabled/local/direct/os)")
+        provider: str,
+        @cli.Command(help: "Per-role model override")
+        model: Option<str>,
+    },
+    /// Check connectivity without sending credentials.
+    Test {
+        @cli.Command(positional: true, help: "Provider name")
+        name: str,
+        @cli.Command(help: "Role to test against")
+        role: Option<str>,
+    },
+}
+
+@derive(cli.Command)
+pub enum CredentialCommand {
+    /// List credential names (never the secrets).
+    List,
+    /// Read a single secret from standard input, never from process arguments.
+    Set {
+        @cli.Command(positional: true, help: "Credential name")
+        name: str,
+        @cli.Command(help: "Read the secret from stdin (the default)")
+        stdin: bool,
+    },
+    /// Remove one credential.
+    Remove {
+        @cli.Command(positional: true, help: "Credential name")
+        name: str,
+    },
+}
+
+@derive(cli.Command, Copy)
+pub enum DaemonCommand {
+    /// Run the daemon in the foreground.
+    Run,
+    /// Start the resident daemon.
+    Start,
+    /// Stop the resident daemon.
+    Stop,
+    /// Show daemon status.
+    Status,
+    /// Show daemon logs.
+    Logs,
+}
+
+@derive(cli.Command)
+pub enum MemoryCommand {
+    /// List memory entries.
+    List,
+    /// Append one memory entry.
+    Add {
+        @cli.Command(positional: true, help: "Memory entry text")
+        entry: str,
+    },
+    /// Forget one memory entry by index.
+    Forget {
+        @cli.Command(positional: true, help: "Entry index (from memory list)")
+        index: u64,
+    },
+    /// Edit the memory file in an editor.
+    Edit {
+        @cli.Command(help: "Editor command (default $$EDITOR)")
+        editor: Option<str>,
+    },
+    /// Reload the memory from disk.
+    Reload,
+}
+
+@derive(cli.Command, Copy)
+pub enum SessionCommand {
+    /// Show the active session.
+    Status,
+    /// Reset the session conversation.
+    Reset,
+    /// Pause automation.
+    Pause,
+    /// Resume automation.
+    Resume,
+    /// Stop the active session immediately.
+    Stop,
+}
+
+@derive(cli.Command, Copy)
+pub enum RecordCommand {
+    /// Start recording the session.
+    Start,
+    /// Stop recording.
+    Stop,
+    /// Show recording status.
+    Status,
+}
+
+@derive(cli.Command)
+pub enum Command {
+    /// Stream session events.
+    Events {
+        @cli.Command(help: "Emit JSONL")
+        jsonl: bool,
+        @cli.Command(help: "Only events after this ID")
+        after: u64,
+    },
+    /// Inspect or explicitly migrate the settings file.
+    Config(ConfigCommand),
+    /// Manage named inference providers and role assignments.
+    Provider(ProviderCommand),
+    /// Manage the private credentials file.
+    Credential(CredentialCommand),
+    /// Open the terminal console.
+    Ui,
+    /// Manage the resident daemon.
+    Daemon(DaemonCommand),
+    /// Manage persistent profile memory.
+    Memory(MemoryCommand),
+    /// Inspect or control the active session.
+    Session(SessionCommand),
+    /// Stop the active session immediately.
+    Stop,
+    /// Record the session.
+    Record(RecordCommand),
+    /// Register DeskDive with a host.
+    Connect {
+        @cli.Command(positional: true, help: "Host: claude-code, codex, opencode, cursor, antigravity or github-copilot")
+        host: str,
+        @cli.Command(help: "Override the host config path")
+        host_config: Option<str>,
+    },
+    /// Remove the DeskDive registration.
+    Disconnect {
+        @cli.Command(positional: true, help: "Host name")
+        host: str,
+        @cli.Command(help: "Override the host config path")
+        host_config: Option<str>,
+    },
+    /// Summarize token usage and cost.
+    Usage {
+        @cli.Command(default: "1", help: "Days to summarize")
+        days: u64,
+    },
+    /// List recorded sessions.
+    History {
+        @cli.Command(default: "1", help: "Days to list")
+        days: u64,
+    },
+    /// Check capture, HUD and input monitoring locally.
+    SelfCheck,
+    /// Start an interactive session. Use `blooddrive stop` to interrupt it.
+    Run {
+        @cli.Command(help: "Override the configured task kind: run, plan or guide")
+        task_kind: Option<str>,
+        @cli.Command(help: "Trace redacted model events to stderr in a standalone session")
+        dev: bool,
+        options: TaskOptions,
+    },
+    /// Plan a task without performing actions.
+    Plan(TaskOptions),
+    /// Guide the operator without performing actions.
+    Guide(TaskOptions),
+    /// Check the desktop, audio tools, local workers and model configuration.
+    Doctor {
+        @cli.Command(help: "Check active HTTP and realtime routes with their configured credentials")
+        auth: bool,
+        @cli.Command(help: "List local microphone IDs without starting capture")
+        list_microphones: bool,
+        @cli.Command(help: "Test a local microphone without saving or uploading audio")
+        test_microphone: Option<str>,
+        @cli.Command(help: "Check inactive providers, audio tools and local GPU workers in addition to active routes")
+        all_routes: bool,
+    },
+    /// Measure capture and selected models. Writes JSONL, JSON and CSV reports.
+    Bench {
+        @cli.Command(help: "Directory for the benchmark reports")
+        output: str,
+        @cli.Command(help: "Include OS-GUI-20. This moves the pointer and draws on the desktop")
+        gui: bool,
+    },
+    /// Serve desktop tools over line-delimited JSON-RPC on standard I/O.
+    Mcp {
+        @cli.Command(help: "Print an OpenCode stdio server configuration and exit")
+        print_config: bool,
+        @cli.Command(help: "Hide the HUD while keeping desktop tools available on a connected display")
+        headless: bool,
+    },
+    /// Register this executable's KDE desktop entry for KWin Wayland permissions.
+    Register {
+        @cli.Command(help: "Update an existing blooddrive.desktop entry instead of refusing")
+        overwrite: bool,
+    },
+}
+
+/// The root command: global flags plus one subcommand. A bare launch prints
+/// usage (the Rust original opens the terminal console when both streams are
+/// TTYs; that lands with the TUI phase).
+@derive(cli.Command)
+@cli.Command(
+    name: "blooddrive",
+    about: "Control your desktop with text or voice.",
+    version: "0.1.0",
+    after_help: "EXAMPLES\n  blooddrive doctor\n  blooddrive run --text-only\n  blooddrive mcp --print-config\n\nDocumentation  https://blooddrive.dev/",
+)
+pub struct Cli {
+    @cli.Command(help: "Emit one machine-readable JSON result")
+    json: bool,
+    @cli.Command(help: "Set the logging level and optional domain overrides (e.g. warn,control=debug)")
+    log: Option<str>,
+    @cli.Command(help: "Select the operational log format")
+    log_format: Option<str>,
+    @cli.Command(help: "Write logs here, or read this file with daemon logs")
+    log_file: Option<str>,
+    @cli.Command(help: "Locale tag, e.g. en, de, ja, ko")
+    locale: Option<str>,
+    @cli.Command(help: "HUD anchor")
+    hud_anchor: Option<str>,
+    @cli.Command(help: "HUD style")
+    hud_style: Option<str>,
+    @cli.Command(help: "HUD mode (auto)")
+    hud: Option<str>,
+    @cli.Command(help: "HUD monitor name")
+    hud_monitor: Option<str>,
+    @cli.Command(help: "Skin id")
+    skin: Option<str>,
+    @cli.Command(help: "Load model routes and profiles from a TOML file")
+    config: Option<str>,
+    @cli.Command(default: "18", help: "Distance in pixels from the top of the display to the HUD pill")
+    hud_top_offset: u64,
+    @cli.Command(help: "Override automatic HUD scaling (0.5 to 3.0)")
+    hud_scale: Option<f64>,
+    @cli.Command(help: "Display server to use: wayland or x11")
+    session: Option<str>,
+    @cli.Command(help: "Forget a display server choice saved at the prompt, then continue")
+    forget_session: bool,
+    command: Command,
+}
+
+test "task options parse" {
+    let t = cli.parse<TaskOptions>(["--prompt", "open firefox", "--text-only"])?
+    assert t.prompt == .Some("open firefox")
+    assert t.text_only && !t.transcript && !t.headless
+}
+
+test "provider add flattens fields" {
+    let c = cli.parse<ProviderCommand>(["add", "work", "--kind", "openai-compatible", "--endpoint", "https://api.example.com"])?
+    if c is .Add { name: n, fields: f } {
+        assert n == "work"
+        assert f.kind == .Some("openai-compatible")
+        assert f.endpoint == .Some("https://api.example.com")
+    } else {
+        assert false
+    }
+}
+
+test "global flags and a subcommand parse together" {
+    let full = cli.parse<Cli>(["--json", "--config", "blooddrive.toml", "doctor", "--auth"])?
+    assert full.json
+    assert full.config == .Some("blooddrive.toml")
+    assert full.hud_top_offset == 18
+    if full.command is .Doctor { auth, all_routes, list_microphones, test_microphone } {
+        assert auth && !all_routes && !list_microphones && test_microphone is .None
+    } else {
+        assert false
+    }
+}
+
+test "nested subcommand groups parse" {
+    let c = cli.parse<Cli>(["config", "block-region", "DP-1", "10", "20", "100", "50"])?
+    if c.command is .Config(sub) {
+        if sub is .BlockRegion { display: d, x, y, width, height } {
+            assert d == "DP-1" && x == 10 && y == 20 && width == 100 && height == 50
+        } else {
+            assert false
+        }
+    } else {
+        assert false
+    }
+}

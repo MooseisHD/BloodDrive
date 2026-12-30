@@ -1,0 +1,212 @@
+/// Tests for blooddrive.audio: the Silent layer through the Audio service, the
+/// wake heuristics, the pure PCM/listing helpers and format validation, plus a
+/// deterministic Live smoke test over `std.sys.Process.Test`.
+namespace blooddrive.audio
+
+/// A 20 ms test frame at 16 kHz filled with `level`.
+priv fn test_frame(level: f64) -> AudioFrame {
+    AudioFrame { samples: Vec.filled<f64>(320, level), sample_rate: 16000 }
+}
+
+test "silent layer lists no devices and reports no default input" {
+    provide { Silent } {
+        let inputs = Audio.list_input_devices()?
+        let outputs = Audio.list_output_devices()?
+        let default = Audio.default_input()?
+        assert inputs.len() == 0
+        assert outputs.len() == 0
+        assert default == .None
+    }
+}
+
+test "silent capture returns zero frames of the requested length" {
+    provide { Silent } {
+        let frame = Audio.capture_ms(AudioFormat { sample_rate: 16000, channels: 1, bits_per_sample: 16 }, 250)?
+        assert frame.sample_rate == 16000
+        assert frame.samples.len() == 4000
+        for s in frame.samples {
+            assert s == 0.0
+        }
+        // A custom rate scales the frame length.
+        let other = Audio.capture_ms(AudioFormat { sample_rate: 48000, channels: 1, bits_per_sample: 16 }, 100)?
+        assert other.samples.len() == 4800
+        // Field defaults give the Rust 16 kHz/mono/16-bit format.
+        let dflt = AudioFormat { sample_rate: 44100 }
+        assert dflt.channels == 1
+        assert dflt.bits_per_sample == 16
+        let d = default_audio_format()
+        assert d.sample_rate == 16000 && d.channels == 1 && d.bits_per_sample == 16
+    }
+}
+
+test "silent play always succeeds" {
+    provide { Silent } {
+        let frame = AudioFrame { samples: Vec.filled<f64>(160, 0.25), sample_rate: 16000 }
+        Audio.play(AudioFormat { sample_rate: 16000, channels: 1, bits_per_sample: 16 }, frame)?
+        // An empty frame is also fine.
+        Audio.play(default_audio_format(), AudioFrame { samples: [], sample_rate: 16000 })?
+    }
+}
+
+test "wake settings defaults mirror the rust control settings" {
+    let w = default_wake_settings()
+    assert !w.enabled
+    assert w.words.len() == 0
+    assert w.early_asr_ms == 250
+    assert w.min_silence_ms == 600
+    assert w.min_speech_ms == 100
+    let x = wake_settings_from(true, ["hey dive"], 300, 700, 120)
+    assert x.enabled
+    assert x.words == ["hey dive"]
+    assert x.early_asr_ms == 300 && x.min_silence_ms == 700 && x.min_speech_ms == 120
+}
+
+test "detect_wake is case-insensitive and honors the enabled flag" {
+    let on = WakeSettings { enabled: true, words: ["Hey Dive", "desk dive"], early_asr_ms: 250, min_silence_ms: 600, min_speech_ms: 100 }
+    assert detect_wake("hey dive, click save", on) == .Some("Hey Dive")
+    assert detect_wake("SAY DESK DIVE NOW", on) == .Some("desk dive")
+    assert detect_wake("nothing to hear here", on) == .None
+    let off = WakeSettings { enabled: false, words: ["hey dive"], early_asr_ms: 250, min_silence_ms: 600, min_speech_ms: 100 }
+    assert detect_wake("hey dive click save", off) == .None
+    let no_words = WakeSettings { enabled: true, words: [], early_asr_ms: 250, min_silence_ms: 600, min_speech_ms: 100 }
+    assert detect_wake("hey dive", no_words) == .None
+    // Blank configured words never match.
+    let blank = WakeSettings { enabled: true, words: ["   "], early_asr_ms: 250, min_silence_ms: 600, min_speech_ms: 100 }
+    assert detect_wake("anything", blank) == .None
+}
+
+test "frame_rms measures speech energy" {
+    assert frame_rms(AudioFrame { samples: [], sample_rate: 16000 }) == 0.0
+    let full = AudioFrame { samples: [1.0, -1.0, 1.0, -1.0], sample_rate: 16000 }
+    assert frame_rms(full) == 1.0
+    let half = AudioFrame { samples: [0.5, 0.5], sample_rate: 16000 }
+    assert frame_rms(half) == 0.5
+    let quiet = AudioFrame { samples: Vec.filled<f64>(320, 0.0), sample_rate: 16000 }
+    assert frame_rms(quiet) == 0.0
+    let mixed = AudioFrame { samples: [1.0, 0.0], sample_rate: 16000 }
+    let r = frame_rms(mixed)
+    assert std.f64.abs(r - 0.7071067811865476) < 0.0000000001
+}
+
+test "gate_frames applies the min speech and silence heuristics" {
+    let s = WakeSettings { enabled: true, words: [], early_asr_ms: 250, min_silence_ms: 600, min_speech_ms: 100 }
+    // 3 x 20 ms of speech = 60 ms < min_speech_ms 100.
+    let short = Vec.filled<AudioFrame>(3, test_frame(0.5))
+    assert gate_frames(short, s, 0.1) == GateVerdict.WaitingForSpeech { speech_ms: 60 }
+    // 5 x 20 ms = 100 ms of speech, then 25 x 20 ms = 500 ms of silence < 600.
+    let nearly = Vec.filled<AudioFrame>(5, test_frame(0.5))
+    for _i in 0..25 {
+        nearly.push(test_frame(0.0))
+    }
+    assert gate_frames(nearly, s, 0.1) == GateVerdict.WaitingForSilence { speech_ms: 100, silence_ms: 500 }
+    // 30 x 20 ms = 600 ms of trailing silence reaches min_silence_ms.
+    let complete = Vec.filled<AudioFrame>(5, test_frame(0.5))
+    for _i in 0..30 {
+        complete.push(test_frame(0.0))
+    }
+    assert gate_frames(complete, s, 0.1) == GateVerdict.Utterance { speech_ms: 100, silence_ms: 600 }
+    // Broken-up speech does not accumulate into one run.
+    let broken = Vec.new<AudioFrame>()
+    for _i in 0..5 {
+        broken.push(test_frame(0.5))
+        broken.push(test_frame(0.0))
+    }
+    assert gate_frames(broken, s, 0.1) == GateVerdict.WaitingForSpeech { speech_ms: 20 }
+    // No frames at all.
+    assert gate_frames(Vec.new<AudioFrame>(), s, 0.1) == GateVerdict.WaitingForSpeech { speech_ms: 0 }
+}
+
+test "parse_device_listing mirrors the alsA -L format" {
+    let listing = """
+default
+    Default ALSA PCM device
+plughw:CARD=Sound,DEV=0
+    HDA Intel, Realtek ALC269 - Headphones
+sysdefault:CARD=Sound
+"""
+    let devices = parse_device_listing(listing)
+    assert devices.len() == 3
+    assert devices[0].id == "default"
+    assert devices[0].name == "Default ALSA PCM device"
+    assert devices[1].id == "plughw:CARD=Sound,DEV=0"
+    assert devices[1].name == "HDA Intel, Realtek ALC269 - Headphones"
+    // A device without a description keeps its id as the name.
+    assert devices[2].id == "sysdefault:CARD=Sound"
+    assert devices[2].name == "sysdefault:CARD=Sound"
+    assert parse_device_listing("").len() == 0
+}
+
+test "pcm helpers round-trip and fold channels" {
+    // 16-bit mono round trip: 0, 0.5, -0.5, 1, -1.
+    let samples: Vec<f64> = [0.0, 0.5, -0.5, 1.0, -1.0]
+    let bytes = mono_to_pcm(samples, 1, 16)
+    assert bytes.len() == 10
+    let back = pcm_to_mono(bytes.view_of(), 1, 16, 5)
+    assert back.len() == 5
+    for i in 0..5 {
+        assert std.f64.abs(back[i] - samples[i]) < 0.001
+    }
+    // A short delivery is padded with silence.
+    let padded = pcm_to_mono([0x00, 0x40], 1, 16, 3)
+    assert padded.len() == 3
+    assert std.f64.abs(padded[0] - 0.5) < 0.001
+    assert padded[1] == 0.0 && padded[2] == 0.0
+    // Stereo frames fold down by averaging: +0.5 and -0.5 average to 0.
+    let stereo = pcm_to_mono([0x00, 0x40, 0x00, 0xC0], 2, 16, 1)
+    assert stereo.len() == 1
+    assert std.f64.abs(stereo[0]) < 0.001
+    // 8-bit unsigned: 128 is silence.
+    let eight = pcm_to_mono([128, 255], 1, 8, 2)
+    assert std.f64.abs(eight[0]) < 0.001
+    assert std.f64.abs(eight[1] - 1.0) < 0.02
+}
+
+test "format validation accepts pcm widths and refuses the rest" {
+    let ok = validate_format(AudioFormat { sample_rate: 44100, channels: 2, bits_per_sample: 24 })?
+    assert ok.sample_rate == 44100
+    assert pcm_format_name(16)? == "S16_LE"
+    assert pcm_format_name(8)? == "U8"
+    let zero_rate = try {
+        let _ = validate_format(AudioFormat { sample_rate: 0, channels: 1, bits_per_sample: 16 })?
+        "ok"
+    } catch {
+        AudioError.Format { .. } => "format",
+        e => std.text.show(e),
+    }
+    assert zero_rate == "format"
+    let odd_bits = try {
+        let _ = validate_format(AudioFormat { sample_rate: 16000, channels: 1, bits_per_sample: 12 })?
+        "ok"
+    } catch {
+        AudioError.Format { .. } => "format",
+        e => std.text.show(e),
+    }
+    assert odd_bits == "format"
+}
+
+test "live layer degrades gracefully over the test process layer" {
+    provide { Live, std.sys.Process.Test } {
+        // Process.Test returns empty stdout: no devices, no default input.
+        assert Audio.list_input_devices()?.len() == 0
+        assert Audio.list_output_devices()?.len() == 0
+        assert Audio.default_input()? == .None
+        // run_bytes/spawn_stdin need native spawning, which Test denies: the
+        // Live layer reports Unavailable instead of crashing.
+        let capture = try {
+            let _ = Audio.capture_ms(default_audio_format(), 100)?
+            "ok"
+        } catch {
+            AudioError.Unavailable { .. } => "unavailable",
+            e => std.text.show(e),
+        }
+        assert capture == "unavailable"
+        let play = try {
+            Audio.play(default_audio_format(), AudioFrame { samples: [0.1], sample_rate: 16000 })?
+            "ok"
+        } catch {
+            AudioError.Unavailable { .. } => "unavailable",
+            e => std.text.show(e),
+        }
+        assert play == "unavailable"
+    }
+}

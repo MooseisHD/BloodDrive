@@ -1,0 +1,282 @@
+/// blooddrive.desktop: the desktop backend service and its domain types.
+///
+/// Ported from DeskDive's `src/desktop` layer (`DesktopBackend` trait plus the
+/// `Driver` operations the X11 backend implements): capture, input injection,
+/// pointer state and foreground-window reporting. The Blood service replaces
+/// the Rust trait; `X11` and `Fake` are the two layers shipped in phase 1.
+namespace blooddrive.desktop
+
+// --- Geometry ---
+
+/// A rectangle in virtual-desktop physical pixels. The origin may be
+/// negative on multi-monitor setups (mirrors `desktop::Rect`).
+@derive(Copy, std.Eq, std.Show)
+pub struct Rect {
+    x: i32,
+    y: i32,
+    width: u32,
+    height: u32,
+}
+
+/// Whether the physical point falls inside the rectangle.
+pub fn rect_contains(r: Rect, x: i32, y: i32) -> bool {
+    x >= r.x && y >= r.y && x < r.x + r.width.to_i32() && y < r.y + r.height.to_i32()
+}
+
+/// The rectangle covering both inputs (may be empty when one has no area).
+pub fn rect_union(a: Rect, b: Rect) -> Rect {
+    let x = if a.x < b.x { a.x } else { b.x }
+    let y = if a.y < b.y { a.y } else { b.y }
+    let a_right = a.x + a.width.to_i32()
+    let b_right = b.x + b.width.to_i32()
+    let a_bottom = a.y + a.height.to_i32()
+    let b_bottom = b.y + b.height.to_i32()
+    let right = if a_right > b_right { a_right } else { b_right }
+    let bottom = if a_bottom > b_bottom { a_bottom } else { b_bottom }
+    Rect { x: x, y: y, width: (right - x).to_u32(), height: (bottom - y).to_u32() }
+}
+
+/// A point normalized to [0, 1] on each axis across one observation,
+/// endpoints inclusive (mirrors `desktop::NormPoint`).
+@derive(Copy, std.Eq, std.Show)
+pub struct NormPoint {
+    x: f64,
+    y: f64,
+}
+
+/// Rejects out-of-range normalized coordinates before they reach the backend.
+pub fn norm_point_valid(p: NormPoint) -> bool {
+    p.x >= 0.0 && p.x <= 1.0 && p.y >= 0.0 && p.y <= 1.0
+}
+
+/// Maps a normalized point to an integer pixel center inside `bounds`.
+pub fn norm_to_pixel(p: NormPoint, bounds: Rect) -> (i32, i32) {
+    let x = bounds.x + (p.x * bounds.width.to_f64()).to_i32()
+    let y = bounds.y + (p.y * bounds.height.to_f64()).to_i32()
+    (x, y)
+}
+
+/// Maps a physical pixel back to normalized observation coordinates.
+pub fn norm_from_pixel(x: i32, y: i32, bounds: Rect) -> NormPoint {
+    NormPoint {
+        x: (x - bounds.x).to_f64() / bounds.width.to_f64(),
+        y: (y - bounds.y).to_f64() / bounds.height.to_f64(),
+    }
+}
+
+/// One display output (mirrors `desktop::MonitorInfo` minus the work area).
+@derive(std.Eq, std.Show)
+pub struct MonitorInfo {
+    id: str,
+    bounds: Rect,
+    scale_factor: f64,
+    primary: bool,
+}
+
+/// Driver-level pointer state in physical pixels (mirrors `Driver::pointer`).
+@derive(Copy, std.Eq, std.Show)
+pub struct PointerState {
+    x: i32,
+    y: i32,
+    left: bool,
+    right: bool,
+}
+
+/// A desktop window the agent can read or focus (phase 1: id, title, app,
+/// bounds; the Rust `WindowIdentity` lifetime fields arrive with AT-SPI).
+@derive(std.Eq, std.Show)
+pub struct WindowInfo {
+    id: str,
+    title: str,
+    app: Option<str>,
+    bounds: Option<Rect>,
+}
+
+// --- Input primitives ---
+
+@derive(Copy, std.Eq, std.Show)
+pub enum MouseButton {
+    Left,
+    Right,
+    Middle,
+}
+
+/// One resolved input action, mirroring `desktop::Primitive`. The control
+/// layer resolves `NormPoint` fields against the observation bounds before
+/// calling the driver-level backend methods.
+@derive(std.Eq, std.Show)
+pub enum Primitive {
+    Move { point: NormPoint },
+    Click { point: NormPoint, button: MouseButton, count: u8 },
+    Press { button: MouseButton },
+    Release { button: MouseButton },
+    Drag { from: NormPoint, to: NormPoint, button: MouseButton },
+    Scroll { target: NormPoint, delta: i32 },
+    Key { chord: Vec<str> },
+    Text { text: str },
+}
+
+/// Where an input event came from (mirrors `desktop::InputSource`); the
+/// XInput2 event stream that produces these lands in phase 2.
+@derive(Copy, std.Eq, std.Show)
+pub enum InputSource {
+    Physical,
+    Synthetic,
+    ExternalInjected,
+}
+
+@derive(std.Eq, std.Show)
+pub enum InputKind {
+    Motion { dx: f64, dy: f64 },
+    Button { button: MouseButton, pressed: bool, on_overlay: bool },
+    Scroll { delta: i32 },
+    Key { key: str, pressed: bool },
+}
+
+@derive(std.Eq, std.Show)
+pub struct InputEvent {
+    source: InputSource,
+    kind: InputKind,
+}
+
+// --- Capture ---
+
+/// One captured frame: tightly packed straight RGBA8, left to right and top
+/// to bottom, like `pkg/image` decode output.
+@derive(std.Show)
+pub struct Frame {
+    bounds: Rect,
+    pixels: Vec<u8>,
+}
+
+/// What the caller wants to capture (mirrors `desktop::CaptureRequest`).
+@derive(std.Eq, std.Show)
+pub struct CaptureRequest {
+    monitor_id: Option<str>,
+    max_size: Option<(u32, u32)>,
+    full_desktop: bool,
+}
+
+/// Picks the capture rectangle for a request against the monitor list:
+/// `full_desktop` unions every monitor, `monitor_id` selects one (falling
+/// back to the primary or the first), and an empty list means a headless
+/// 1280x720 default so tests and `--headless` runs still get a frame.
+pub fn capture_bounds(req: CaptureRequest, monitors: Vec<MonitorInfo>) -> Rect {
+    if req.full_desktop {
+        if monitors.len() == 0 { return default_headless_rect() }
+        let union = monitors[0].bounds
+        for i in 1..monitors.len() { union = rect_union(union, monitors[i].bounds) }
+        return union
+    }
+    if req.monitor_id is .Some(want) {
+        for i in 0..monitors.len() {
+            if monitors[i].id == want { return monitors[i].bounds }
+        }
+    }
+    for i in 0..monitors.len() {
+        if monitors[i].primary { return monitors[i].bounds }
+    }
+    if monitors.len() > 0 { return monitors[0].bounds }
+    default_headless_rect()
+}
+
+/// The rectangle used when no display is connected.
+pub fn default_headless_rect() -> Rect {
+    Rect { x: 0, y: 0, width: 1280, height: 720 }
+}
+
+// --- Receipts and errors ---
+
+/// Returned after an input action is dispatched (phase 1 keeps the
+/// observation link; Rust adds started/completed instants).
+@derive(Copy, std.Eq, std.Show)
+pub struct Receipt {
+    observation_id: u64,
+}
+
+/// Backend failures (mirrors `desktop::DesktopError`; the Preflight refusal
+/// codes arrive with the preflight phase).
+@derive(std.Eq, std.Show)
+pub enum DesktopError {
+    Unavailable { detail: str },
+    StaleObservation { observation_id: u64 },
+    InvalidInput { detail: str },
+    Cancelled,
+    Backend { detail: str },
+}
+
+/// What a backend can do (mirrors `desktop::Capabilities` phase 1 fields).
+@derive(Copy, std.Eq, std.Show)
+pub struct Capabilities {
+    capture: bool,
+    input_injection: bool,
+    physical_input_monitoring: bool,
+    keyboard_confirmation: bool,
+}
+
+// --- The service ---
+
+/// The desktop backend: capture and input for one session. Consumers declare
+/// `needs { blooddrive.desktop.Backend }`; `main` provides the `X11` layer (or
+/// tests provide `Fake`). Driver-level methods take physical pixels, exactly
+/// like the Rust `Driver` trait the X11 backend implements.
+pub service Backend {
+    /// Backend name for reports (`x11`, `fake`, ...).
+    fn name() -> str;
+    /// Static capability report.
+    fn capabilities() -> Capabilities;
+    /// Connected displays, in no particular order.
+    fn monitors() -> Vec<MonitorInfo> fails { DesktopError };
+    /// Captures `bounds` as RGBA8.
+    fn capture(bounds: Rect) -> Frame fails { DesktopError };
+    /// Warps the pointer to a physical pixel.
+    fn move_to(x: i32, y: i32) fails { DesktopError };
+    /// Presses or releases one mouse button.
+    fn button(button: MouseButton, pressed: bool) fails { DesktopError };
+    /// Presses or releases one named key (chord member names, see
+    /// `desktop_x11.blood` for the accepted vocabulary).
+    fn key(key: str, pressed: bool) fails { DesktopError };
+    /// Types a string of text.
+    fn type_text(text: str) fails { DesktopError };
+    /// Scrolls one wheel notch; positive delta scrolls up (like the Rust
+    /// `wheel(delta)` mapping to X11 button details 4/5).
+    fn wheel(delta: i32) fails { DesktopError };
+    /// Releases every held button and key (the interrupt path).
+    fn release_all_inputs() fails { DesktopError };
+    /// Current pointer state, or `None` when it cannot be read.
+    fn pointer() -> Option<PointerState> fails { DesktopError };
+    /// The focused top-level window, if any.
+    fn foreground_window() -> Option<WindowInfo> fails { DesktopError };
+}
+
+test "norm point round-trips through pixels" {
+    let r = Rect { x: 0, y: 0, width: 1280, height: 720 }
+    let p = NormPoint { x: 0.5, y: 0.25 }
+    let (x, y) = norm_to_pixel(p, r)
+    assert x == 640 && y == 180
+    let back = norm_from_pixel(x, y, r)
+    assert back.x == 0.5 && back.y == 0.25
+}
+
+test "negative origins map correctly" {
+    let r = Rect { x: -1920, y: 0, width: 1920, height: 1080 }
+    let (x, y) = norm_to_pixel(NormPoint { x: 0.0, y: 1.0 }, r)
+    assert x == -1920 && y == 1080
+}
+
+test "capture bounds picks the requested monitor" {
+    let m1 = MonitorInfo { id: "DP-1", bounds: Rect { x: 0, y: 0, width: 1920, height: 1080 }, scale_factor: 1.0, primary: true }
+    let m2 = MonitorInfo { id: "HDMI-1", bounds: Rect { x: 1920, y: 0, width: 1280, height: 720 }, scale_factor: 1.0, primary: false }
+    let mons: Vec<MonitorInfo> = [m1, m2]
+    assert capture_bounds(CaptureRequest { monitor_id: .None, max_size: .None, full_desktop: false }, mons) == Rect { x: 0, y: 0, width: 1920, height: 1080 }
+    assert capture_bounds(CaptureRequest { monitor_id: .Some("HDMI-1"), max_size: .None, full_desktop: false }, mons) == Rect { x: 1920, y: 0, width: 1280, height: 720 }
+    let full = capture_bounds(CaptureRequest { monitor_id: .None, max_size: .None, full_desktop: true }, mons)
+    assert full == Rect { x: 0, y: 0, width: 3200, height: 1080 }
+}
+
+test "capture bounds falls back headless" {
+    let r = capture_bounds(CaptureRequest { monitor_id: .None, max_size: .None, full_desktop: false }, [])
+    assert r == default_headless_rect()
+    let r2 = capture_bounds(CaptureRequest { monitor_id: .Some("nope"), max_size: .None, full_desktop: false }, [])
+    assert r2 == default_headless_rect()
+}

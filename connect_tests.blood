@@ -1,0 +1,320 @@
+/// Tests for `blooddrive.connect`: host parsing, JSON merge/remove round
+/// trips on a MemFs + fixed-env HOME, and the Codex TOML host edit.
+namespace blooddrive.connect
+
+/// Looks up one member of a JSON object by key (test-local helper).
+fn member(doc: std.json.Value, key: str) -> Option<std.json.Value> {
+    if doc is .Object { keys, values } {
+        let n = std.num.min<u64>(keys.len(), values.len())
+        let i: u64 = 0
+        while i < n {
+            if keys.get(i) == key {
+                return .Some(values.get(i).clone())
+            }
+            i = i + 1
+        }
+    }
+    .None
+}
+
+/// The string inside a `.Str` Value, or "" when it is not a string.
+fn as_text(v: std.json.Value) -> str {
+    if v is .Str { value: s } {
+        return s.clone()
+    }
+    ""
+}
+
+test "host_from_str accepts cli spellings and aliases" {
+    let cases: Vec<(str, HostKind)> = [
+        ("claude-code", HostKind.ClaudeCode),
+        ("claude", HostKind.ClaudeCode),
+        ("codex", HostKind.Codex),
+        ("opencode", HostKind.Opencode),
+        ("open-code", HostKind.Opencode),
+        ("cursor", HostKind.Cursor),
+        ("antigravity", HostKind.Antigravity),
+        ("agy", HostKind.Antigravity),
+        ("github-copilot", HostKind.GithubCopilot),
+        ("copilot", HostKind.GithubCopilot),
+    ]
+    for (name, want) in cases {
+        assert host_from_str(name) == .Some(want)
+    }
+    assert host_from_str("nope") == .None
+    // Case-insensitive.
+    assert host_from_str("Claude-Code") == .Some(HostKind.ClaudeCode)
+}
+
+test "host_to_str round-trips the canonical spellings" {
+    let hosts: Vec<HostKind> = [HostKind.ClaudeCode, HostKind.Codex, HostKind.Opencode, HostKind.Cursor, HostKind.Antigravity, HostKind.GithubCopilot]
+    for h in hosts {
+        let s = host_to_str(h)
+        assert host_from_str(s) == .Some(h)
+    }
+    assert host_to_str(HostKind.GithubCopilot) == "github-copilot"
+}
+
+test "connect merges a standard json host without clobbering keys" {
+    let env: std.sys.EnvMap = std.sys.EnvMap.from([("HOME", "/home/dev")])?
+    provide { std.sys.Env.Fixed(move env), std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/home/dev/.cursor")?
+        std.sys.write_text("/home/dev/.cursor/mcp.json", "{\"theme\":\"dark\",\"mcpServers\":{\"other\":{\"command\":\"x\"}}}")?
+        let out = connect(HostKind.Cursor, "/usr/local/bin/blooddrive", .None)?
+        match out {
+            .Registered { path: p, changed: c } => {
+                assert p == "/home/dev/.cursor/mcp.json"
+                assert c
+            }
+            .Removed { .. } => assert false,
+        }
+        let text = std.sys.Fs.read_text("/home/dev/.cursor/mcp.json")?
+        // The written document parses and keeps the existing keys.
+        let doc = std.json.Value.parse(text)?
+        let theme = member(doc, "theme")
+        assert theme is .Some(_)
+        if theme is .Some(t) {
+            assert as_text(t) == "dark"
+        }
+        let servers = member(doc, "mcpServers")
+        assert servers is .Some(_)
+        if servers is .Some(s) {
+            let other = member(s, "other")
+            assert other is .Some(_)
+            let dd = member(s, "blooddrive")
+            assert dd is .Some(_)
+            if dd is .Some(d) {
+                let cmd = member(d, "command")
+                assert cmd is .Some(_)
+                if cmd is .Some(c) {
+                    assert as_text(c) == "/usr/local/bin/blooddrive"
+                }
+                let args = member(d, "args")
+                assert args is .Some(_)
+                if args is .Some(a) {
+                    assert std.json.Value.encode(a) == "[\"mcp\"]"
+                }
+            }
+        }
+        // Connecting again changes nothing.
+        let again = connect(HostKind.Cursor, "/usr/local/bin/blooddrive", .None)?
+        match again {
+            .Registered { changed: c, .. } => assert !c,
+            .Removed { .. } => assert false,
+        }
+    }
+}
+
+test "connect creates a missing file and its directory" {
+    let env: std.sys.EnvMap = std.sys.EnvMap.from([("HOME", "/home/fresh")])?
+    provide { std.sys.Env.Fixed(move env), std.sys.MemFs } {
+        // No make_dir_all: connect must create ~/.claude.json's parents.
+        let out = connect(HostKind.ClaudeCode, "/opt/bin/blooddrive", .None)?
+        match out {
+            .Registered { path: p, changed: c } => {
+                assert p == "/home/fresh/.claude.json"
+                assert c
+            }
+            .Removed { .. } => assert false,
+        }
+        let doc = std.json.Value.parse(std.sys.Fs.read_text("/home/fresh/.claude.json")?)?
+        let servers = member(doc, "mcpServers")
+        assert servers is .Some(_)
+        if servers is .Some(s) {
+            assert member(s, "blooddrive") is .Some(_)
+        }
+    }
+}
+
+test "disconnect removes only the blooddrive entry" {
+    let env: std.sys.EnvMap = std.sys.EnvMap.from([("HOME", "/home/dev2")])?
+    provide { std.sys.Env.Fixed(move env), std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/home/dev2/.gemini/config")?
+        let original = "{\"mcpServers\":{\"blooddrive\":{\"command\":\"/x/blooddrive\",\"args\":[\"mcp\"]},\"keep\":{\"command\":\"k\"}},\"version\":1}"
+        std.sys.write_text("/home/dev2/.gemini/config/mcp_config.json", original)?
+        let out = disconnect(HostKind.Antigravity, .None)?
+        match out {
+            .Registered { .. } => assert false,
+            .Removed { path: p, changed: c } => {
+                assert p == "/home/dev2/.gemini/config/mcp_config.json"
+                assert c
+            }
+        }
+        let doc = std.json.Value.parse(std.sys.Fs.read_text("/home/dev2/.gemini/config/mcp_config.json")?)?
+        let servers = member(doc, "mcpServers")
+        assert servers is .Some(_)
+        if servers is .Some(s) {
+            assert member(s, "blooddrive") == .None
+            let keep = member(s, "keep")
+            assert keep is .Some(_)
+        }
+        // Disconnecting again changes nothing.
+        let again = disconnect(HostKind.Antigravity, .None)?
+        match again {
+            .Removed { changed: c, .. } => assert !c,
+            .Registered { .. } => assert false,
+        }
+    }
+}
+
+test "opencode host uses the nested mcp.servers sections" {
+    let env: std.sys.EnvMap = std.sys.EnvMap.from([("HOME", "/home/oc")])?
+    provide { std.sys.Env.Fixed(move env), std.sys.MemFs } {
+        let out = connect(HostKind.Opencode, "/opt/dd/blooddrive", .None)?
+        match out {
+            .Registered { path: p, changed: c } => {
+                assert p == "/home/oc/.config/opencode/opencode.json"
+                assert c
+            }
+            .Removed { .. } => assert false,
+        }
+        let doc = std.json.Value.parse(std.sys.Fs.read_text("/home/oc/.config/opencode/opencode.json")?)?
+        let mcp = member(doc, "mcp")
+        assert mcp is .Some(_)
+        if mcp is .Some(m) {
+            let servers = member(m, "servers")
+            assert servers is .Some(_)
+            if servers is .Some(s) {
+                let dd = member(s, "blooddrive")
+                assert dd is .Some(_)
+                if dd is .Some(d) {
+                    let typ = member(d, "type")
+                    if typ is .Some(t) {
+                        assert as_text(t) == "local"
+                    }
+                    let cmd = member(d, "command")
+                    if cmd is .Some(c) {
+                        assert std.json.Value.encode(c) == "[\"/opt/dd/blooddrive\",\"mcp\"]"
+                    }
+                    let cwd = member(d, "cwd")
+                    if cwd is .Some(w) {
+                        assert as_text(w) == "/opt/dd"
+                    }
+                }
+            }
+        }
+        // Disconnect collapses the sections we created.
+        let out2 = disconnect(HostKind.Opencode, .None)?
+        match out2 {
+            .Removed { changed: c, .. } => assert c,
+            .Registered { .. } => assert false,
+        }
+        let doc2 = std.json.Value.parse(std.sys.Fs.read_text("/home/oc/.config/opencode/opencode.json")?)?
+        assert member(doc2, "mcp") == .None
+    }
+}
+
+test "github-copilot entry carries type and tools" {
+    let env: std.sys.EnvMap = std.sys.EnvMap.from([("HOME", "/home/cp")])?
+    provide { std.sys.Env.Fixed(move env), std.sys.MemFs } {
+        let out = connect(HostKind.GithubCopilot, "blooddrive", .None)?
+        match out {
+            .Registered { path: p, .. } => assert p == "/home/cp/.copilot/mcp-config.json",
+            .Removed { .. } => assert false,
+        }
+        let doc = std.json.Value.parse(std.sys.Fs.read_text("/home/cp/.copilot/mcp-config.json")?)?
+        let servers = member(doc, "mcpServers")
+        assert servers is .Some(_)
+        if servers is .Some(s) {
+            let dd = member(s, "blooddrive")
+            assert dd is .Some(_)
+            if dd is .Some(d) {
+                let typ = member(d, "type")
+                if typ is .Some(t) {
+                    assert as_text(t) == "local"
+                }
+                let tools = member(d, "tools")
+                if tools is .Some(to) {
+                    assert std.json.Value.encode(to) == "[\"*\"]"
+                }
+            }
+        }
+    }
+}
+
+test "codex host edits toml in place preserving other keys" {
+    let env: std.sys.EnvMap = std.sys.EnvMap.from([("HOME", "/home/cx")])?
+    provide { std.sys.Env.Fixed(move env), std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/home/cx/.codex")?
+        std.sys.write_text("/home/cx/.codex/config.toml", "# keep me\n[model]\nname = \"gpt-test\"\n")?
+        let out = connect(HostKind.Codex, "/usr/bin/blooddrive", .None)?
+        match out {
+            .Registered { path: p, changed: c } => {
+                assert p == "/home/cx/.codex/config.toml"
+                assert c
+            }
+            .Removed { .. } => assert false,
+        }
+        let text = std.sys.Fs.read_text("/home/cx/.codex/config.toml")?
+        assert text.contains("keep me")
+        let doc = toml.parse(text)?
+        let servers = doc.get("mcp_servers")
+        assert servers is .Some(_)
+        if servers is .Some(s) {
+            let dd = s.get("blooddrive")
+            assert dd is .Some(_)
+            if dd is .Some(d) {
+                let cmd = d.get_str("command")
+                assert cmd == .Some("/usr/bin/blooddrive")
+                let env_vars = d.get("env_vars")
+                assert env_vars is .Some(_)
+                if env_vars is .Some(ev) {
+                    if ev is .Array { items } {
+                        assert items.len() == 9
+                    }
+                }
+            }
+            let model = s.get("model")
+            assert model is .None
+        }
+        let model_doc = toml.parse(text)?
+        let model_table = model_doc.get("model")
+        assert model_table is .Some(_)
+        // Connecting again changes nothing.
+        let again = connect(HostKind.Codex, "/usr/bin/blooddrive", .None)?
+        match again {
+            .Registered { changed: c, .. } => assert !c,
+            .Removed { .. } => assert false,
+        }
+        // Disconnect removes the entry, keeps the rest.
+        let out2 = disconnect(HostKind.Codex, .None)?
+        match out2 {
+            .Removed { changed: c, .. } => assert c,
+            .Registered { .. } => assert false,
+        }
+        let text2 = std.sys.Fs.read_text("/home/cx/.codex/config.toml")?
+        assert text2.contains("keep me")
+        assert !text2.contains("blooddrive")
+        let doc2 = toml.parse(text2)?
+        assert doc2.get("mcp_servers") is .None
+    }
+}
+
+test "path override wins and missing HOME fails with NoHome" {
+    provide { std.sys.Env.Empty, std.sys.MemFs } {
+        // An explicit override needs no HOME.
+        let out = connect(HostKind.Cursor, "blooddrive", .Some("/tmp/opencode/cursor-mcp.json"))?
+        match out {
+            .Registered { path: p, .. } => assert p == "/tmp/opencode/cursor-mcp.json",
+            .Removed { .. } => assert false,
+        }
+        // Without HOME and without an override there is no path.
+        let err_kind = try {
+            let _ = connect(HostKind.Cursor, "blooddrive", .None)?
+            "registered"
+        } catch {
+            ConnectError.NoHome => "nohome",
+            ConnectError.Io { .. } => "io",
+            ConnectError.BadConfig { .. } => "bad",
+        }
+        assert err_kind == "nohome"
+    }
+}
+
+test "env dir override resolves under the absolute directory" {
+    let env: std.sys.EnvMap = std.sys.EnvMap.from([("CODEX_HOME", "/srv/codex")])?
+    provide { std.sys.Env.Fixed(move env), std.sys.MemFs } {
+        let p = host_config_path(HostKind.Codex, .None)?
+        assert p == "/srv/codex/config.toml"
+    }
+}

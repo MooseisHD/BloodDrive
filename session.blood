@@ -1,0 +1,374 @@
+/// blooddrive.session: which display server this process runs under —
+/// Wayland, X11, or headless — ported from DeskDive's `src/session.rs`.
+///
+/// Environment variables alone are not enough: a Wayland desktop also
+/// exports `DISPLAY` for XWayland, and a stale `DISPLAY` can outlive its
+/// X server. So each candidate is probed (socket / lock-file liveness) and
+/// `XDG_SESSION_TYPE` breaks ties. Phase 1 substitutes file-existence
+/// probes for the Rust `UnixStream::connect` calls; the precedence and the
+/// fail-soft behavior are kept.
+namespace blooddrive.session
+
+// --- The session ---
+
+/// The display server a DeskDive process can drive.
+@derive(Copy, std.Eq, std.Show)
+pub enum Session {
+    X11,
+    Wayland,
+    Headless,
+}
+
+/// Parses the `--session` vocabulary: `"x11"` | `"x"` | `"xorg"` -> X11,
+/// `"wayland"` | `"wl"` -> Wayland. Case-insensitive, surrounding space
+/// ignored (the Rust `Session::from_str`).
+pub fn session_from_str(s: str) -> Option<Session> {
+    let t = std.text.ascii_lower_str(s.trim())
+    if t == "x11" || t == "x" || t == "xorg" { return .Some(.X11) }
+    if t == "wayland" || t == "wl" { return .Some(.Wayland) }
+    .None
+}
+
+/// The spelling stored in the remembered-answer file and accepted back.
+pub fn session_to_str(s: Session) -> str {
+    match s {
+        .X11 => "x11",
+        .Wayland => "wayland",
+        .Headless => "headless",
+    }
+}
+
+// --- Detection ---
+
+/// What the machine can tell us about its display server.
+@derive(std.Eq, std.Show)
+pub enum ProbeOutcome {
+    Ready { session: Session },
+    Unreachable { detail: str },
+    Headless,
+}
+
+/// A set, non-empty environment variable (trimmed).
+priv fn env_set(name: str) -> Option<str> needs { std.sys.Env } {
+    let v = std.sys.Env.var(name)
+    if v is .Some(s) {
+        let t = s.trim()
+        if t.len() > 0 { return .Some(t) }
+    }
+    .None
+}
+
+/// Parses a local display name (`:97`, `:97.0`, `unix/:3`) to its server
+/// number; `.None` when it is not a local display (the Rust
+/// `RuntimeScope::from_display`, phase-1 subset: no screen number kept).
+pub fn x11_display_number(display: str) -> Option<u64> {
+    let local: str = display
+    if display.starts_with("unix/:") {
+        local = display["unix/:".len()..display.len()]
+    } else if display.starts_with(":") {
+        local = display[1..display.len()]
+    } else {
+        return .None
+    }
+    let dot = local.find(".") catch { std.NotFound { .. } => std.u64.MAX }
+    let num_part: str = local
+    if dot != std.u64.MAX { num_part = local[0..dot] }
+    if num_part.len() == 0 { return .None }
+    let n = std.num.parse_u64(num_part) catch { std.Malformed { .. } => std.u64.MAX, std.Overflow { .. } => std.u64.MAX }
+    if n == std.u64.MAX || n > 65535 { return .None }
+    .Some(n)
+}
+
+/// True when the Wayland compositor socket exists: an absolute
+/// `WAYLAND_DISPLAY` path is checked as-is, a bare name under
+/// `$XDG_RUNTIME_DIR` (the Rust `wayland_reachable` probe, minus the
+/// `UnixStream::connect`).
+priv fn wayland_socket_exists(name: str) -> bool needs { std.sys.Env, std.sys.Fs } {
+    let path: str = name
+    if !name.starts_with("/") {
+        let .Some(runtime) = env_set("XDG_RUNTIME_DIR") else { return false }
+        path = "$runtime/$name"
+    }
+    std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => false }
+}
+
+/// True when the pid in an X lock file names a running process (the Rust
+/// `x11_lock_is_live`: `/tmp/.X<N>-lock` holds the server's pid).
+priv fn x11_lock_is_live(lock: str) -> bool needs { std.sys.Fs } {
+    try {
+        let text = std.sys.Fs.read_text(lock)?
+        let pid = std.num.parse_u32(text.trim()) catch { std.Malformed { .. } => 0, std.Overflow { .. } => 0 }
+        if pid == 0 { return false }
+        std.sys.Fs.exists("/proc/$pid") catch { std.sys.IoError { .. } => false }
+    } catch {
+        std.sys.IoError { .. } => false,
+        std.Malformed { .. } => false,
+    }
+}
+
+/// True when an X server answers on `display`: the lock file names a live
+/// pid, or the socket file `/tmp/.X11-unix/X<n>` exists (the Rust
+/// `x11_answers`, minus the `UnixStream::connect` fallback).
+pub fn x11_server_answers(display: str) -> bool needs { std.sys.Fs } {
+    let .Some(n) = x11_display_number(display) else { return false }
+    if x11_lock_is_live("/tmp/.X$n-lock") { return true }
+    std.sys.Fs.exists("/tmp/.X11-unix/X$n") catch { std.sys.IoError { .. } => false }
+}
+
+/// Detects the session: `XDG_SESSION_TYPE` breaks ties between the probes.
+/// Both servers answering means Wayland (a Wayland desktop exports
+/// `DISPLAY` for XWayland) unless `XDG_SESSION_TYPE` says x11. Variables
+/// set but nothing answering is `Unreachable`; no variables at all is
+/// `Headless`.
+pub fn detect_session() -> ProbeOutcome needs { std.sys.Env, std.sys.Fs } {
+    let declared: Option<Session> = .None
+    if env_set("XDG_SESSION_TYPE") is .Some(v) { declared = session_from_str(v) }
+    let wayland = env_set("WAYLAND_DISPLAY")
+    let x11 = env_set("DISPLAY")
+    let wayland_ok: bool = false
+    if wayland is .Some(w) { wayland_ok = wayland_socket_exists(w) }
+    let x11_ok: bool = false
+    if x11 is .Some(d) { x11_ok = x11_server_answers(d) }
+    if wayland_ok && x11_ok {
+        if declared is .Some(s) {
+            if s is .X11 { return .Ready { session: .X11 } }
+        }
+        return .Ready { session: .Wayland }
+    }
+    if wayland_ok { return .Ready { session: .Wayland } }
+    if x11_ok { return .Ready { session: .X11 } }
+    if wayland is .Some(_) || x11 is .Some(_) {
+        return .Unreachable { detail: "display variables are set, but no display server answers" }
+    }
+    .Headless
+}
+
+// --- Persistence ---
+
+/// The remembered-answer file path: `<runtime dir>/session`.
+pub fn session_file_path() -> Option<str> needs { std.sys.Env } {
+    let .Some(dir) = blooddrive.telemetry.runtime_dir() else { return .None }
+    .Some("$dir/session")
+}
+
+/// Writes the remembered answer to `<runtime dir>/session` (best-effort:
+/// a failed write is dropped; the next run simply detects again — the Rust
+/// `remember` returns an io::Result, phase 1 keeps the contract's infallible
+/// signature).
+pub fn remember_session(session: Session) needs { std.sys.Env, std.sys.Fs } {
+    let .Some(dir) = blooddrive.telemetry.runtime_dir() else { return }
+    let dir_ready = try { std.sys.Fs.make_dir_all(dir)?; true } catch { std.sys.IoError { .. } => false }
+    if dir_ready {
+        let id = session_to_str(session)
+        let _ = try { std.sys.write_text("$dir/session", "$id\n")?; true } catch { std.sys.IoError { .. } => false }
+    }
+}
+
+/// Removes the remembered answer; returns whether there was anything to
+/// forget (the Rust `forget`).
+pub fn forget_session() -> bool needs { std.sys.Env, std.sys.Fs } {
+    let .Some(path) = session_file_path() else { return false }
+    let exists = std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => false }
+    if !exists { return false }
+    let removed = try { std.sys.Fs.remove(path)?; true } catch { std.sys.IoError { .. } => false }
+    removed
+}
+
+/// The session every part of DeskDive shares: the `--session` choice wins,
+/// then the remembered answer at `<runtime dir>/session`, then detection
+/// (`Unreachable` fails soft to `Headless`). `forget` deletes the
+/// remembered answer first (the Rust `resolve`).
+pub fn resolve_session(choice: Option<Session>, forget: bool) -> Session needs { std.sys.Env, std.sys.Fs } {
+    if forget { forget_session() }
+    if choice is .Some(s) { return s }
+    if session_file_path() is .Some(path) {
+        let saved_text: Option<str> = try { .Some(std.sys.Fs.read_text(path)?) } catch {
+            std.sys.IoError { .. } => .None,
+            std.Malformed { .. } => .None,
+        }
+        if saved_text is .Some(text) {
+            let saved = session_from_str(text)
+            if saved is .Some(s) { return s }
+        }
+    }
+    match detect_session() {
+        .Ready { session: s } => s,
+        .Unreachable { .. } => .Headless,
+        .Headless => .Headless,
+    }
+}
+
+/// A one-line note for reports: what the resolved session means. Used for
+/// the fail-soft `Unreachable -> Headless` path so the user learns why.
+pub fn describe_session(s: Session) -> str {
+    match s {
+        .X11 => "X11 display server",
+        .Wayland => "Wayland compositor (XWayland windows stay drivable)",
+        .Headless => "headless fallback: no display server detected",
+    }
+}
+
+/// A one-line note for reports about a detection outcome.
+pub fn describe_outcome(o: ProbeOutcome) -> str {
+    match o {
+        .Ready { session: s } => describe_session(s),
+        .Unreachable { detail: d } => "headless fallback: $d",
+        .Headless => describe_session(.Headless),
+    }
+}
+
+/// Normalizes `$DISPLAY` to a local X11 address: `":97"` -> `":97.0"`,
+/// `"unix/:003.1"` -> `":3.1"` (leading zeros stripped, screen defaults
+/// to 0 — loosely mirrors the Rust `RuntimeScope::from_display` +
+/// `x11_display`). Choice: phase 1 drops the `"unix/"` transport pin,
+/// since the X11 backend hands `$DISPLAY` to `XOpenDisplay` itself.
+/// `.None` only when `DISPLAY` is unset or empty; a set but unparseable
+/// value is returned as-is (the Rust `DisplayTarget.name` fallback).
+pub fn x11_display_name() -> Option<str> needs { std.sys.Env } {
+    let .Some(raw) = env_set("DISPLAY") else { return .None }
+    let local: str = raw
+    if raw.starts_with("unix/:") {
+        local = raw["unix/:".len()..raw.len()]
+    } else if raw.starts_with(":") {
+        local = raw[1..raw.len()]
+    } else {
+        return .Some(raw)
+    }
+    let dot = local.find(".") catch { std.NotFound { .. } => std.u64.MAX }
+    let num_part: str = local
+    let screen_part: str = "0"
+    if dot != std.u64.MAX {
+        num_part = local[0..dot]
+        screen_part = local[(dot + 1)..local.len()]
+    }
+    if num_part.len() == 0 || screen_part.len() == 0 { return .Some(raw) }
+    let n = std.num.parse_u64(num_part) catch { std.Malformed { .. } => std.u64.MAX, std.Overflow { .. } => std.u64.MAX }
+    let m = std.num.parse_u64(screen_part) catch { std.Malformed { .. } => std.u64.MAX, std.Overflow { .. } => std.u64.MAX }
+    if n == std.u64.MAX || m == std.u64.MAX || n > 65535 || m > 65535 { return .Some(raw) }
+    .Some(":$n.$m")
+}
+
+// --- Tests ---
+
+test "session names parse loosely" {
+    assert session_from_str("x11") == .Some(.X11)
+    assert session_from_str("X") == .Some(.X11)
+    assert session_from_str(" xOrg ") == .Some(.X11)
+    assert session_from_str("wayland") == .Some(.Wayland)
+    assert session_from_str("WL") == .Some(.Wayland)
+    assert session_from_str("mir") == .None
+    assert session_from_str("") == .None
+    assert session_to_str(.X11) == "x11"
+    assert session_to_str(.Wayland) == "wayland"
+}
+
+test "display numbers parse from local names" {
+    assert x11_display_number(":1") == .Some(1)
+    assert x11_display_number(":12.0") == .Some(12)
+    assert x11_display_number("unix/:3") == .Some(3)
+    assert x11_display_number("unix/:003.1") == .Some(3)
+    assert x11_display_number("unix:3") == .None
+    assert x11_display_number("localhost:10.0") == .None
+    assert x11_display_number("host:1") == .None
+    assert x11_display_number(":") == .None
+    assert x11_display_number(":a") == .None
+    assert x11_display_number("") == .None
+}
+
+test "detect_session is headless when nothing is set" {
+    let env: std.sys.EnvMap = std.sys.EnvMap.from([])?
+    provide { std.sys.Env.Fixed(move env), std.sys.MemFs } {
+        assert detect_session() == .Headless
+        assert describe_outcome(.Headless).contains("headless")
+    }
+}
+
+test "detect_session finds wayland via the runtime socket" {
+    let env: std.sys.EnvMap = std.sys.EnvMap.from([
+        ("WAYLAND_DISPLAY", "wayland-0"),
+        ("XDG_RUNTIME_DIR", "/run/user/1000"),
+    ])?
+    provide { std.sys.Env.Fixed(move env), std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/run/user/1000")?
+        std.sys.write_text("/run/user/1000/wayland-0", "")?
+        assert detect_session() == .Ready { session: .Wayland }
+    }
+}
+
+test "detect_session finds x11 via the socket and a lock" {
+    let env: std.sys.EnvMap = std.sys.EnvMap.from([("DISPLAY", ":0")])?
+    provide { std.sys.Env.Fixed(move env), std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/tmp/.X11-unix")?
+        std.sys.write_text("/tmp/.X11-unix/X0", "")?
+        std.sys.write_text("/tmp/.X0-lock", "1234\n")?
+        assert detect_session() == .Ready { session: .X11 }
+    }
+}
+
+test "both servers answering is wayland unless xdg says x11" {
+    let wayland_env: std.sys.EnvMap = std.sys.EnvMap.from([
+        ("WAYLAND_DISPLAY", "wayland-0"),
+        ("DISPLAY", ":0"),
+        ("XDG_RUNTIME_DIR", "/run/user/1000"),
+    ])?
+    provide { std.sys.Env.Fixed(move wayland_env), std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/run/user/1000")?
+        std.sys.write_text("/run/user/1000/wayland-0", "")?
+        std.sys.Fs.make_dir_all("/tmp/.X11-unix")?
+        std.sys.write_text("/tmp/.X11-unix/X0", "")?
+        assert detect_session() == .Ready { session: .Wayland }
+    }
+    let xdg_env: std.sys.EnvMap = std.sys.EnvMap.from([
+        ("WAYLAND_DISPLAY", "wayland-0"),
+        ("DISPLAY", ":0"),
+        ("XDG_RUNTIME_DIR", "/run/user/1000"),
+        ("XDG_SESSION_TYPE", "x11"),
+    ])?
+    provide { std.sys.Env.Fixed(move xdg_env), std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/run/user/1000")?
+        std.sys.write_text("/run/user/1000/wayland-0", "")?
+        std.sys.Fs.make_dir_all("/tmp/.X11-unix")?
+        std.sys.write_text("/tmp/.X11-unix/X0", "")?
+        assert detect_session() == .Ready { session: .X11 }
+    }
+}
+
+test "set but dead variables are unreachable, not headless" {
+    let env: std.sys.EnvMap = std.sys.EnvMap.from([("DISPLAY", ":9")])?
+    provide { std.sys.Env.Fixed(move env), std.sys.MemFs } {
+        assert detect_session() is .Unreachable
+        assert describe_outcome(detect_session()).contains("no display server answers")
+    }
+}
+
+test "resolve session: choice wins, remembered file is read and forgotten" {
+    let env: std.sys.EnvMap = std.sys.EnvMap.from([("HOME", "/home/sess")])?
+    provide { std.sys.Env.Fixed(move env), std.sys.MemFs } {
+        assert resolve_session(.Some(.X11), false) == .X11
+        remember_session(.Wayland)
+        assert resolve_session(.None, false) == .Wayland
+        assert forget_session()
+        assert !forget_session()
+        // Nothing remembered, nothing set: detection fails soft to headless.
+        assert resolve_session(.None, false) == .Headless
+    }
+}
+
+test "x11 display normalizes" {
+    let d97: std.sys.EnvMap = std.sys.EnvMap.from([("DISPLAY", ":97")])?
+    provide { std.sys.Env.Fixed(move d97) } {
+        assert x11_display_name() == .Some(":97.0")
+    }
+    let unix_d: std.sys.EnvMap = std.sys.EnvMap.from([("DISPLAY", "unix/:003.1")])?
+    provide { std.sys.Env.Fixed(move unix_d) } {
+        assert x11_display_name() == .Some(":3.1")
+    }
+    let odd: std.sys.EnvMap = std.sys.EnvMap.from([("DISPLAY", "localhost:10.0")])?
+    provide { std.sys.Env.Fixed(move odd) } {
+        assert x11_display_name() == .Some("localhost:10.0")
+    }
+    let none: std.sys.EnvMap = std.sys.EnvMap.from([])?
+    provide { std.sys.Env.Fixed(move none) } {
+        assert x11_display_name() == .None
+    }
+}

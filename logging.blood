@@ -1,0 +1,363 @@
+/// blooddrive.logging: best-effort operational diagnostics, ported from
+/// DeskDive's `src/logging/`. Phase 1 keeps the Rust module's shape — a
+/// level filter with per-domain overrides, a text or jsonl line renderer,
+/// and a stderr-or-rotating-file sink — without the tracing subscriber
+/// machinery: callers call `emit` directly.
+namespace blooddrive.logging
+
+// --- Levels ---
+
+/// The operator vocabulary, quietest first. Ordered by declaration so
+/// `Ord` gives severity: `Error >= Warn >= Info >= Debug >= Trace`. The
+/// Rust enum also has `Off`; phase 1 spells "silence everything" with
+/// `Trace` plus a high domain threshold instead (documented deviation).
+@derive(Copy, std.Eq, std.Ord, std.Show)
+pub enum LogLevel {
+    Trace,
+    Debug,
+    Info,
+    Warn,
+    Error,
+}
+
+/// Parses a level name, case-insensitively with surrounding space ignored.
+pub fn log_level_from_str(s: str) -> Option<LogLevel> {
+    let t = std.text.ascii_lower_str(s.trim())
+    if t == "trace" { return .Some(.Trace) }
+    if t == "debug" { return .Some(.Debug) }
+    if t == "info" { return .Some(.Info) }
+    if t == "warn" { return .Some(.Warn) }
+    if t == "error" { return .Some(.Error) }
+    .None
+}
+
+/// The uppercase level label used in rendered lines (`WARN`, `ERROR`, ...).
+pub fn log_level_label(l: LogLevel) -> str {
+    match l {
+        .Trace => "TRACE",
+        .Debug => "DEBUG",
+        .Info => "INFO",
+        .Warn => "WARN",
+        .Error => "ERROR",
+    }
+}
+
+// --- Overrides and settings ---
+
+/// The CLI/env log overrides: an optional global level plus per-domain
+/// levels (`parse_log_spec` produces them).
+@derive(std.Eq, std.Show)
+pub struct LogOverrides {
+    level: Option<LogLevel>,
+    domains: Vec<(str, LogLevel)>,
+}
+
+/// The default overrides: nothing overridden.
+pub fn default_log_overrides() -> LogOverrides {
+    LogOverrides { level: .None, domains: [] }
+}
+
+/// Parses a log spec: `"warn"`, `"warn,control=debug,models=trace"`. The
+/// first bare directive sets the global level; `domain=level` pairs set
+/// per-domain levels (any non-empty domain name is accepted; the Rust
+/// `DOMAINS` vocabulary expands to module lists, phase 1 keeps it flat).
+/// An invalid spec — empty directive, a second bare level, an unknown
+/// level name — keeps the defaults (global `.None`, no domains), so the
+/// caller falls back to the configured settings.
+pub fn parse_log_spec(spec: str) -> LogOverrides {
+    let level: Option<LogLevel> = .None
+    let domains = Vec.new<(str, LogLevel)>()
+    for directive in spec.split(",") {
+        let d = directive.trim()
+        if d.len() == 0 { return default_log_overrides() }
+        let eq = d.find("=") catch { std.NotFound { .. } => std.u64.MAX }
+        if eq == std.u64.MAX {
+            // A bare level: only the first one is allowed.
+            if level is .Some(_) { return default_log_overrides() }
+            let parsed = log_level_from_str(d)
+            if parsed is .None { return default_log_overrides() }
+            level = parsed
+            continue
+        }
+        let domain = d[0..eq].trim()
+        let level_text = d[(eq + 1)..d.len()].trim()
+        if domain.len() == 0 { return default_log_overrides() }
+        let parsed = log_level_from_str(level_text)
+        let .Some(lv) = parsed else { return default_log_overrides() }
+        domains.push((domain, lv))
+    }
+    LogOverrides { level: level, domains: domains }
+}
+
+/// The `[logging]` settings (the Rust `LoggingSettings`, phase-1 fields):
+/// a level spec string, a format (`"text"` or `"jsonl"`), a rotation size
+/// and an optional file. Defaults mirror Rust: warn, text, 2 MiB, stderr.
+@derive(std.Eq, std.Show)
+pub struct LoggingSettings {
+    level: str,
+    format: str,
+    max_file_bytes: u64,
+    file: Option<str>,
+}
+
+/// The default logging settings: `warn` / `text` / 2 MiB / stderr.
+pub fn default_logging_settings() -> LoggingSettings {
+    LoggingSettings { level: "warn", format: "text", max_file_bytes: 2097152, file: .None }
+}
+
+// --- The logger ---
+
+/// A configured logger: settings, overrides and the resolved sink.
+/// `file` is the resolved log-file path (`None` means stderr only); the
+/// sink rotates at `settings.max_file_bytes` (rename to `.1`, truncate).
+@derive(std.Eq, std.Show)
+pub struct Logger {
+    settings: LoggingSettings,
+    overrides: LogOverrides,
+    file: Option<str>,
+}
+
+/// Builds a logger. A bare `settings.file` filename follows the shared
+/// runtime directory (`blooddrive.telemetry.runtime_dir()`); a path containing a
+/// separator is used as-is (relative to the working directory). The
+/// `"daemon"` role with no file logs to `<runtime dir>/daemon.log`
+/// (mirrors the Rust `resolve_target_path`). `max_file_bytes == 0` means
+/// stderr only, the diskless mode.
+pub fn logger_from(settings: LoggingSettings, overrides: LogOverrides, role: str) -> Logger needs { std.sys.Env } {
+    let file: Option<str> = .None
+    if settings.max_file_bytes > 0 {
+        if settings.file is .Some(f) {
+            let t = f.trim()
+            if t.len() > 0 {
+                if t.contains("/") {
+                    file = .Some(t)
+                } else if blooddrive.telemetry.runtime_dir() is .Some(dir) {
+                    file = .Some("$dir/$t")
+                } else {
+                    // No runtime directory: the bare name stays relative.
+                    file = .Some(t)
+                }
+            }
+        } else if role == "daemon" {
+            if blooddrive.telemetry.runtime_dir() is .Some(dir) {
+                file = .Some("$dir/daemon.log")
+            }
+        }
+    }
+    Logger { settings: settings.clone(), overrides: overrides.clone(), file: file }
+}
+
+/// The threshold for one domain. Precedence, weakest first: the default
+/// `Warn`, the configured `settings.level` spec (global then domains),
+/// the override global level, the override domains. A domain override
+/// always beats the global level.
+pub fn effective_level(logger: Logger, domain: str) -> LogLevel {
+    let base = parse_log_spec(logger.settings.level)
+    let threshold: LogLevel = .Warn
+    if base.level is .Some(l) { threshold = l }
+    for (name, l) in base.domains {
+        if name == domain { threshold = l }
+    }
+    if logger.overrides.level is .Some(l) { threshold = l }
+    for (name, l) in logger.overrides.domains {
+        if name == domain { threshold = l }
+    }
+    threshold
+}
+
+// --- Rendering and sinks ---
+
+/// One rendered log line, the jsonl format's wire shape.
+@derive(std.Json, std.Eq, std.Show)
+pub struct LogLine {
+    ts: str,
+    level: str,
+    domain: str,
+    msg: str,
+}
+
+/// Renders one event as a line body (no trailing newline): text format
+/// `2026-12-29T12:00:00Z WARN control: msg`, jsonl format
+/// `{"ts":...,"level":"WARN","domain":...,"msg":...}`.
+pub fn render_line(format: str, level: LogLevel, domain: str, msg: str) -> str needs { std.sys.Clock } {
+    let ts = std.time.format_rfc3339(std.sys.Clock.wall())
+    let label = log_level_label(level)
+    if format == "jsonl" {
+        let line = LogLine { ts: ts, level: label, domain: domain.clone(), msg: msg.clone() }
+        return std.json.encode(line)
+    }
+    "$ts $label $domain: $msg"
+}
+
+/// The current size of `path` in bytes; `0` when it cannot be stat'ed.
+priv fn file_size(path: str) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let st = std.sys.Fs.stat(path)?
+    st.len
+}
+
+/// Appends one line (no trailing newline) to the log file, rotating it to
+/// `<path>.1` first when the line would overflow `max_bytes`. Best-effort:
+/// a failed write is dropped, like the Rust log worker.
+priv fn write_log_file(path: str, line: str, max_bytes: u64) needs { std.sys.Fs } {
+    // The in-memory FS layers do not create parent directories, so make
+    // sure the sink's directory exists before the first write.
+    let parent = std.path.parent(path) catch { std.NotFound { .. } => "." }
+    let dir_ready = try { std.sys.Fs.make_dir_all(parent)?; true } catch { std.sys.IoError { .. } => false }
+    let entry = "$line\n"
+    let size = file_size(path) catch { std.sys.IoError { .. } => 0 }
+    let existing: str = ""
+    if dir_ready && size > 0 && size + entry.len() > max_bytes {
+        // Rotate: the overflowing file becomes `.1`, a fresh generation starts.
+        let _ = try { std.sys.Fs.rename(path, "$path.1")?; true } catch { std.sys.IoError { .. } => false }
+    } else if dir_ready && size > 0 {
+        let existing_read: Option<str> = try { .Some(std.sys.Fs.read_text(path)?) } catch {
+            std.sys.IoError { .. } => .None,
+            std.Malformed { .. } => .None,
+        }
+        if existing_read is .Some(t) { existing = t }
+    }
+    let next = if existing.len() == 0 {
+        entry
+    } else if existing.ends_with("\n") {
+        "$existing$entry"
+    } else {
+        "$existing\n$entry"
+    }
+    let _ = try { std.sys.write_text(path, next)?; true } catch { std.sys.IoError { .. } => false }
+}
+
+/// Emits one log line when `level` passes the effective threshold (a
+/// domain override beats the global level). Writes to the logger's sink:
+/// the rotating file when one resolved, otherwise stderr. Best-effort —
+/// the Rust logging is independent of the caller's success, so a failed
+/// sink write is dropped rather than failed (documented deviation: the
+/// Rust `Guard.warning()` startup notice has no phase-1 equivalent).
+pub fn emit(logger: Logger, level: LogLevel, domain: str, msg: str) needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock } {
+    let threshold = effective_level(logger, domain)
+    if level < threshold { return }
+    let format = logger.settings.format
+    let line = render_line(format, level, domain, msg)
+    if logger.file is .Some(path) {
+        write_log_file(path, line, logger.settings.max_file_bytes)
+    } else {
+        std.sys.Stdio.eprintln(line)
+    }
+}
+
+// --- Tests ---
+
+test "log specs parse" {
+    let plain = parse_log_spec("warn")
+    assert plain.level == .Some(.Warn)
+    assert plain.domains.len() == 0
+    let spec = parse_log_spec("warn,control=debug")
+    assert spec.level == .Some(.Warn)
+    assert spec.domains == [("control", .Debug)]
+    let spaced = parse_log_spec(" INFO , CONTROL = DEBUG ")
+    assert spaced.level == .Some(.Info)
+    assert spaced.domains == [("CONTROL", .Debug)]
+    let many = parse_log_spec("trace,app=info,daemon=debug")
+    assert many.level == .Some(.Trace)
+    assert many.domains.len() == 2
+    // Invalid specs keep the defaults.
+    assert parse_log_spec("") == default_log_overrides()
+    assert parse_log_spec("warn,info") == default_log_overrides()
+    assert parse_log_spec("bogus") == default_log_overrides()
+    assert parse_log_spec("control=canary") == default_log_overrides()
+    assert parse_log_spec("off") == default_log_overrides()
+    assert parse_log_spec("off,error=trace") == default_log_overrides()
+    assert parse_log_spec("=debug") == default_log_overrides()
+}
+
+test "defaults match the rust settings" {
+    let s = default_logging_settings()
+    assert s.level == "warn"
+    assert s.format == "text"
+    assert s.max_file_bytes == 2097152
+    assert s.file == .None
+}
+
+test "emit writes text lines to stderr and filters by level" {
+    provide { std.sys.Stdio.Capture, std.sys.Env.Test, std.sys.MemFs, std.sys.Clock.Fixed } {
+        let logger = logger_from(default_logging_settings(), default_log_overrides(), "foreground")
+        emit(logger, .Warn, "control", "starting")
+        emit(logger, .Info, "control", "chatter")
+        emit(logger, .Error, "models", "boom")
+        let out = std.sys.Stdio.Capture.stderr_text()?
+        assert out.contains("WARN control: starting")
+        assert out.contains("ERROR models: boom")
+        assert !out.contains("chatter")
+    }
+}
+
+test "domain overrides win over the global level" {
+    provide { std.sys.Stdio.Capture, std.sys.Env.Test, std.sys.MemFs, std.sys.Clock.Fixed } {
+        let logger = logger_from(default_logging_settings(), parse_log_spec("warn,control=debug"), "foreground")
+        emit(logger, .Debug, "control", "motion")
+        emit(logger, .Debug, "models", "quiet")
+        let out = std.sys.Stdio.Capture.stderr_text()?
+        assert out.contains("DEBUG control: motion")
+        assert !out.contains("quiet")
+    }
+}
+
+test "emit writes jsonl rows to the runtime-dir file" {
+    let home_env: std.sys.EnvMap = std.sys.EnvMap.from([("HOME", "/home/logger")])?
+    provide { std.sys.Env.Fixed(move home_env), std.sys.MemFs, std.sys.Stdio.Null, std.sys.Clock.Fixed } {
+        let settings = LoggingSettings { level: "info", format: "jsonl", max_file_bytes: 65536, file: .Some("app.log") }
+        let logger = logger_from(settings, default_log_overrides(), "foreground")
+        assert logger.file == .Some("/home/logger/.local/share/blooddrive/app.log")
+        emit(logger, .Info, "cli", "hello")
+        let text = std.sys.Fs.read_text("/home/logger/.local/share/blooddrive/app.log")?
+        let rows = text.lines()
+        assert rows.len() == 1
+        let row: LogLine = std.json.decode(rows[0])?
+        assert row.level == "INFO"
+        assert row.domain == "cli"
+        assert row.msg == "hello"
+        assert row.ts.len() > 0
+    }
+}
+
+test "file sink rotates at max_file_bytes" {
+    let home_env: std.sys.EnvMap = std.sys.EnvMap.from([("HOME", "/home/rot")])?
+    provide { std.sys.Env.Fixed(move home_env), std.sys.MemFs, std.sys.Stdio.Null, std.sys.Clock.Fixed } {
+        let settings = LoggingSettings { level: "trace", format: "text", max_file_bytes: 120, file: .Some("rot.log") }
+        let logger = logger_from(settings, default_log_overrides(), "foreground")
+        for i in 0..5 {
+            emit(logger, .Info, "control", "line-$i")
+        }
+        let dir = "/home/rot/.local/share/blooddrive"
+        let cur = std.sys.Fs.read_text("$dir/rot.log")?
+        let prev = std.sys.Fs.read_text("$dir/rot.log.1")?
+        // Two rotations happened (fixed clock: 42-byte lines, 120-byte cap):
+        // `.1` holds the previous generation, the active file the newest.
+        assert cur.len() > 0 && prev.len() > 0
+        assert cur.len() <= 120
+        assert prev.contains("line-2") && prev.contains("line-3")
+        assert cur.contains("line-4")
+        assert !prev.contains("line-0")
+    }
+}
+
+test "daemon role with no file logs to daemon.log under the runtime dir" {
+    let home_env: std.sys.EnvMap = std.sys.EnvMap.from([("HOME", "/home/daemon")])?
+    provide { std.sys.Env.Fixed(move home_env), std.sys.MemFs, std.sys.Stdio.Null, std.sys.Clock.Fixed } {
+        let logger = logger_from(default_logging_settings(), default_log_overrides(), "daemon")
+        assert logger.file == .Some("/home/daemon/.local/share/blooddrive/daemon.log")
+        emit(logger, .Warn, "daemon", "started")
+        let text = std.sys.Fs.read_text("/home/daemon/.local/share/blooddrive/daemon.log")?
+        assert text.contains("WARN daemon: started")
+    }
+}
+
+test "max_file_bytes zero means stderr only" {
+    provide { std.sys.Stdio.Capture, std.sys.Env.Test, std.sys.MemFs, std.sys.Clock.Fixed } {
+        let settings = LoggingSettings { level: "warn", format: "text", max_file_bytes: 0, file: .Some("ignored.log") }
+        let logger = logger_from(settings, default_log_overrides(), "foreground")
+        assert logger.file == .None
+        emit(logger, .Warn, "control", "diskless")
+        let out = std.sys.Stdio.Capture.stderr_text()?
+        assert out.contains("diskless")
+    }
+}

@@ -1,0 +1,331 @@
+/// blooddrive.telemetry: the shared runtime-directory contract and the local
+/// JSONL ledgers (usage and history), ported from DeskDive's `src/telemetry/`.
+///
+/// Phase 1 keeps one file per ledger kind (`usage.jsonl`, `history.jsonl`)
+/// instead of the Rust per-UTC-day files; the rows on the wire stay JSON
+/// lines, one event per line.
+namespace blooddrive.telemetry
+
+// --- Runtime directory ---
+
+/// THE shared runtime directory every DeskDive process hangs its transient
+/// files off: `$XDG_DATA_HOME/blooddrive`, falling back to
+/// `$HOME/.local/share/blooddrive`. `None` only when neither variable names a
+/// non-empty directory. Logging, session and CLI all use this one contract
+/// (the Rust `RuntimePaths` root under the account home).
+pub fn runtime_dir() -> Option<str> needs { std.sys.Env } {
+    let xdg = std.sys.Env.var("XDG_DATA_HOME")
+    if xdg is .Some(d) {
+        let t = d.trim()
+        if t.len() > 0 { return .Some("$t/blooddrive") }
+    }
+    let home = std.sys.Env.var("HOME")
+    if home is .Some(h) {
+        let t = h.trim()
+        if t.len() > 0 { return .Some("$t/.local/share/blooddrive") }
+    }
+    .None
+}
+
+// --- Errors ---
+
+/// Ledger failures: IO problems and malformed rows.
+@derive(std.Eq, std.Show)
+pub enum TelemetryError {
+    Io { detail: str },
+    Bad { detail: str },
+}
+
+// --- Clock ---
+
+/// The current UTC instant formatted RFC3339 (`2026-12-29T12:00:00Z`), the
+/// `ts` spelling every ledger row carries.
+pub fn now_rfc3339() -> str needs { std.sys.Clock } {
+    std.time.format_rfc3339(std.sys.Clock.wall())
+}
+
+// --- Usage ---
+
+/// One model call's token accounting, as written to `usage.jsonl`
+/// (the Rust `UsageRecord`, phase-1 subset).
+@derive(std.Json, std.Eq, std.Show)
+pub struct UsageEvent {
+    ts: str,
+    role: str,
+    provider: str,
+    model: str,
+    prompt_tokens: u64,
+    completion_tokens: u64,
+    cost_usd: f64,
+}
+
+/// Totals over a window of days (the Rust `UsageSummary`, phase-1 subset).
+/// Each `by_model` row is a `ModelUsage`, ordered by first appearance.
+/// (`std.Json` has no tuple impl, so rows are structs.)
+@derive(std.Json, std.Eq, std.Show)
+pub struct ModelUsage {
+    model: str,
+    prompt_tokens: u64,
+    completion_tokens: u64,
+    cost_usd: f64,
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct UsageSummary {
+    days: u64,
+    events: u64,
+    total_prompt_tokens: u64,
+    total_completion_tokens: u64,
+    total_cost_usd: f64,
+    by_model: Vec<ModelUsage>,
+}
+
+// --- History ---
+
+/// One finished task's metadata row, as written to `history.jsonl`
+/// (the Rust `HistoryRecord`, phase-1 metadata-only subset).
+@derive(std.Json, std.Eq, std.Show)
+pub struct HistoryRecord {
+    ts: str,
+    task: str,
+    status: str,
+    turns: u64,
+}
+
+// --- The ledger ---
+
+/// The two JSONL ledgers under one directory: `usage.jsonl` and
+/// `history.jsonl`.
+@derive(std.Eq, std.Show)
+pub struct JsonlLedger {
+    base_dir: str,
+}
+
+/// The ledger under the shared runtime directory; `None` when no runtime
+/// directory can be resolved.
+pub fn ledger() -> Option<JsonlLedger> needs { std.sys.Env } {
+    let .Some(dir) = runtime_dir() else { return .None }
+    .Some(JsonlLedger { base_dir: dir })
+}
+
+/// The usage ledger file path.
+pub fn usage_path(ledger: JsonlLedger) -> str {
+    let d = ledger.base_dir
+    "$d/usage.jsonl"
+}
+
+/// The history ledger file path.
+pub fn history_path(ledger: JsonlLedger) -> str {
+    let d = ledger.base_dir
+    "$d/history.jsonl"
+}
+
+/// Appends one JSON row to the file at `path`, creating it when missing.
+/// A file whose last row was left unterminated gets a newline first, so a
+/// crashed writer's partial row never concatenates with the new one (the
+/// Rust ledger's partial-line isolation).
+priv fn append_row(path: str, row: str) needs { std.sys.Fs } fails { TelemetryError } {
+    let present = std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => false }
+    let existing: str = ""
+    if present {
+        existing = std.sys.Fs.read_text(path) catch {
+            std.sys.IoError { .. } => fail TelemetryError.Io { detail: "cannot read '$path'" },
+            std.Malformed { .. } => fail TelemetryError.Io { detail: "'$path' is not valid UTF-8" },
+        }
+    }
+    let entry = if existing.len() == 0 {
+        "$row\n"
+    } else if existing.ends_with("\n") {
+        "$existing$row\n"
+    } else {
+        "$existing\n$row\n"
+    }
+    std.sys.write_text(path, entry) catch {
+        std.sys.IoError { .. } => fail TelemetryError.Io { detail: "cannot write '$path'" },
+    }
+}
+
+/// Reads the non-blank rows of the JSONL file at `path`; a missing file
+/// reads as no rows.
+priv fn read_rows(path: str) -> Vec<str> needs { std.sys.Fs } fails { TelemetryError } {
+    let present = std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => false }
+    if !present { return [] }
+    let text = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } => fail TelemetryError.Io { detail: "cannot read '$path'" },
+        std.Malformed { .. } => fail TelemetryError.Io { detail: "'$path' is not valid UTF-8" },
+    }
+    let rows = Vec.new<str>()
+    for line in text.lines() {
+        let t = line.trim()
+        if t.len() > 0 { rows.push(t) }
+    }
+    rows
+}
+
+/// The oldest instant still inside a `days`-day window ending now. An
+/// absurdly large `days` overflows the subtraction and keeps the whole
+/// window at "now" rather than failing.
+priv fn cutoff_for(days: u64) -> std.time.Timestamp needs { std.sys.Clock } {
+    let now = std.sys.Clock.wall()
+    std.time.add(now, std.time.seconds(-(days.to_i64()) * 86400)) catch { std.Overflow { .. } => now }
+}
+
+/// Appends one usage event as a JSON line to `usage.jsonl`, creating the
+/// runtime directory when missing.
+pub fn record_usage(ledger: JsonlLedger, event: UsageEvent) needs { std.sys.Fs } fails { TelemetryError } {
+    std.sys.Fs.make_dir_all(ledger.base_dir) catch {
+        _ => fail TelemetryError.Io { detail: "cannot create '${ledger.base_dir}'" },
+    }
+    let line = std.json.encode(event)
+    append_row(usage_path(ledger), line)?
+}
+
+/// Totals over the last `days` UTC days (the Rust semantics: `days == 0`
+/// is the empty window). Rows are grouped by model into `by_model`. A row
+/// that is not valid JSON, or whose `ts` is not RFC3339, fails `Bad`.
+pub fn usage_summary(ledger: JsonlLedger, days: u64) -> UsageSummary needs { std.sys.Fs, std.sys.Clock } fails { TelemetryError } {
+    if days == 0 {
+        return UsageSummary { days: 0, events: 0, total_prompt_tokens: 0, total_completion_tokens: 0, total_cost_usd: 0.0, by_model: [] }
+    }
+    let cutoff = cutoff_for(days)
+    let events: u64 = 0
+    let total_prompt: u64 = 0
+    let total_completion: u64 = 0
+    let total_cost: f64 = 0.0
+    let by_model = Vec.new<ModelUsage>()
+    for line in read_rows(usage_path(ledger))? {
+        let event: UsageEvent = std.json.decode(line) catch {
+            std.json.Bad { .. } => fail TelemetryError.Bad { detail: "usage row is not valid JSON" },
+        }
+        let ts = std.time.parse_rfc3339(event.ts) catch {
+            std.Malformed { .. } => fail TelemetryError.Bad { detail: "usage ts is not RFC3339: '${event.ts}'" },
+        }
+        if ts < cutoff { continue }
+        events += 1
+        total_prompt += event.prompt_tokens
+        total_completion += event.completion_tokens
+        total_cost += event.cost_usd
+        let hit = for i in 0..by_model.len() {
+            let .Some(row) = by_model.get_cloned(i) else { continue }
+            if row.model == event.model {
+                by_model[i] = ModelUsage { model: row.model.clone(), prompt_tokens: row.prompt_tokens + event.prompt_tokens, completion_tokens: row.completion_tokens + event.completion_tokens, cost_usd: row.cost_usd + event.cost_usd }
+                break true
+            }
+        } else { false }
+        if !hit {
+            by_model.push(ModelUsage { model: event.model.clone(), prompt_tokens: event.prompt_tokens, completion_tokens: event.completion_tokens, cost_usd: event.cost_usd })
+        }
+    }
+    UsageSummary { days: days, events: events, total_prompt_tokens: total_prompt, total_completion_tokens: total_completion, total_cost_usd: total_cost, by_model: by_model }
+}
+
+/// Appends one history record as a JSON line to `history.jsonl`, creating
+/// the runtime directory when missing.
+pub fn record_history(ledger: JsonlLedger, record: HistoryRecord) needs { std.sys.Fs } fails { TelemetryError } {
+    std.sys.Fs.make_dir_all(ledger.base_dir) catch {
+        _ => fail TelemetryError.Io { detail: "cannot create '${ledger.base_dir}'" },
+    }
+    let line = std.json.encode(record)
+    append_row(history_path(ledger), line)?
+}
+
+/// Reads `history.jsonl` rows from the last `days` UTC days (same JSONL
+/// pattern as usage; `days == 0` is empty). Malformed rows fail `Bad`.
+pub fn history_records(ledger: JsonlLedger, days: u64) -> Vec<HistoryRecord> needs { std.sys.Fs, std.sys.Clock } fails { TelemetryError } {
+    if days == 0 { return [] }
+    let cutoff = cutoff_for(days)
+    let rows = Vec.new<HistoryRecord>()
+    for line in read_rows(history_path(ledger))? {
+        let record: HistoryRecord = std.json.decode(line) catch {
+            std.json.Bad { .. } => fail TelemetryError.Bad { detail: "history row is not valid JSON" },
+        }
+        let ts = std.time.parse_rfc3339(record.ts) catch {
+            std.Malformed { .. } => fail TelemetryError.Bad { detail: "history ts is not RFC3339: '${record.ts}'" },
+        }
+        if ts >= cutoff { rows.push(record) }
+    }
+    rows
+}
+
+// --- Tests ---
+
+test "runtime dir follows XDG then HOME" {
+    let xdg_env: std.sys.EnvMap = std.sys.EnvMap.from([("XDG_DATA_HOME", "/xdg")])?
+    provide { std.sys.Env.Fixed(move xdg_env) } {
+        assert runtime_dir() == .Some("/xdg/blooddrive")
+    }
+    let home_env: std.sys.EnvMap = std.sys.EnvMap.from([("HOME", "/home/u")])?
+    provide { std.sys.Env.Fixed(move home_env) } {
+        assert runtime_dir() == .Some("/home/u/.local/share/blooddrive")
+    }
+    let blank_env: std.sys.EnvMap = std.sys.EnvMap.from([("XDG_DATA_HOME", "  "), ("HOME", "/home/u")])?
+    provide { std.sys.Env.Fixed(move blank_env) } {
+        assert runtime_dir() == .Some("/home/u/.local/share/blooddrive")
+    }
+    let empty_env: std.sys.EnvMap = std.sys.EnvMap.from([])?
+    provide { std.sys.Env.Fixed(move empty_env) } {
+        assert runtime_dir() == .None
+    }
+}
+
+test "ledger resolves under the runtime dir" {
+    let home_env: std.sys.EnvMap = std.sys.EnvMap.from([("HOME", "/home/led")])?
+    provide { std.sys.Env.Fixed(move home_env) } {
+        let led = JsonlLedger { base_dir: "/home/led/.local/share/blooddrive" }
+        assert usage_path(led) == "/home/led/.local/share/blooddrive/usage.jsonl"
+        assert history_path(led) == "/home/led/.local/share/blooddrive/history.jsonl"
+        assert ledger() == .Some(JsonlLedger { base_dir: "/home/led/.local/share/blooddrive" })
+    }
+}
+
+test "usage events round-trip through the jsonl ledger" {
+    let home_env: std.sys.EnvMap = std.sys.EnvMap.from([("HOME", "/home/led")])?
+    provide { std.sys.Env.Fixed(move home_env), std.sys.MemFs, std.sys.Clock.Fixed } {
+        let led = ledger() ?? JsonlLedger { base_dir: "/home/led/.local/share/blooddrive" }
+        let ts = now_rfc3339()
+        record_usage(led, UsageEvent { ts: ts.clone(), role: "brain", provider: "openai-compatible", model: "gpt-test", prompt_tokens: 10, completion_tokens: 4, cost_usd: 0.25 })?
+        record_usage(led, UsageEvent { ts: ts.clone(), role: "brain", provider: "openai-compatible", model: "gpt-test", prompt_tokens: 20, completion_tokens: 8, cost_usd: 0.125 })?
+        record_usage(led, UsageEvent { ts: ts.clone(), role: "decide", provider: "deepseek-chat", model: "deepseek-chat", prompt_tokens: 100, completion_tokens: 50, cost_usd: 0.5 })?
+        let text = std.sys.Fs.read_text(usage_path(led))?
+        assert text.lines().len() == 3
+        let summary = usage_summary(led, 1)?
+        assert summary.events == 3
+        assert summary.total_prompt_tokens == 130
+        assert summary.total_completion_tokens == 62
+        assert summary.total_cost_usd == 0.875
+        assert summary.by_model.len() == 2
+        assert summary.by_model[0] == ModelUsage { model: "gpt-test", prompt_tokens: 30, completion_tokens: 12, cost_usd: 0.375 }
+        assert summary.by_model[1] == ModelUsage { model: "deepseek-chat", prompt_tokens: 100, completion_tokens: 50, cost_usd: 0.5 }
+        // The window of zero days is empty, like the Rust ledger.
+        assert usage_summary(led, 0)?.events == 0
+    }
+}
+
+test "history records round-trip and filter by days" {
+    let home_env: std.sys.EnvMap = std.sys.EnvMap.from([("HOME", "/home/hist")])?
+    provide { std.sys.Env.Fixed(move home_env), std.sys.MemFs, std.sys.Clock.Fixed } {
+        let led = JsonlLedger { base_dir: "/home/hist/.local/share/blooddrive" }
+        let ts = now_rfc3339()
+        record_history(led, HistoryRecord { ts: ts.clone(), task: "tidy the desktop", status: "completed", turns: 3 })?
+        record_history(led, HistoryRecord { ts: ts.clone(), task: "draft a reply", status: "blocked", turns: 1 })?
+        let rows = history_records(led, 7)?
+        assert rows.len() == 2
+        assert rows[0].task == "tidy the desktop"
+        assert rows[1].status == "blocked" && rows[1].turns == 1
+        assert history_records(led, 0)? == []
+    }
+}
+
+test "malformed ledger rows fail Bad" {
+    let home_env: std.sys.EnvMap = std.sys.EnvMap.from([("HOME", "/home/bad")])?
+    provide { std.sys.Env.Fixed(move home_env), std.sys.MemFs, std.sys.Clock.Fixed } {
+        let led = JsonlLedger { base_dir: "/home/bad/.local/share/blooddrive" }
+        std.sys.Fs.make_dir_all(led.base_dir)?
+        std.sys.write_text(usage_path(led), "not json at all\n")?
+        let outcome: str = try { let _ = usage_summary(led, 1)?; "ok" } catch {
+            TelemetryError.Bad { .. } => "bad",
+            TelemetryError.Io { .. } => "io",
+        }
+        assert outcome == "bad"
+    }
+}

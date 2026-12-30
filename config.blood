@@ -1,0 +1,618 @@
+/// blooddrive.config: the settings file (TOML, schema v2), its defaults, and
+/// loading and saving. Ported from DeskDive's `src/config`: providers,
+/// role routing, control and UI sections, plus the phase-1 privacy subset
+/// (blocked apps, private apps, blocked regions).
+namespace blooddrive.config
+
+// --- Errors ---
+
+@derive(std.Eq, std.Show, std.Json)
+pub enum ConfigError {
+    Missing { key: str },
+    InvalidValue { key: str, detail: str },
+    Parse { detail: str },
+    Io { detail: str },
+}
+
+// --- Schema ---
+
+/// One named inference provider (`[providers.<name>]`). Phase 1 keeps the
+/// fields the control loop and doctor actually read; the Rust
+/// `ProviderConfig` carries many more speech/cache knobs.
+@derive(std.Eq, std.Show, std.Json)
+pub struct ProviderConfig {
+    kind: str,
+    endpoint: Option<str>,
+    model: Option<str>,
+    api_key_env: Option<str>,
+    credential_name: Option<str>,
+    thinking: Option<bool>,
+    timeout_secs: Option<u64>,
+    vision_max_edge: Option<u32>,
+}
+
+/// A role assignment: a bare provider name, or a provider plus a
+/// per-role model override (the Rust untagged `RoleRoute`).
+@derive(std.Eq, std.Show, std.Json)
+pub struct RoleRoute {
+    provider: str,
+    model: Option<str>,
+}
+
+/// Which provider serves each role (`[routing]`).
+@derive(std.Eq, std.Show, std.Json)
+pub struct RoleRoutes {
+    prompt_target: str,
+    speech: RoleRoute,
+    brain: RoleRoute,
+    decide: RoleRoute,
+    motor: RoleRoute,
+    verify: RoleRoute,
+}
+
+/// Desktop control defaults (`[control]`), phase-1 subset.
+@derive(std.Eq, std.Show, std.Json)
+pub struct ControlSettings {
+    task_kind: str,
+    model_timeout_secs: Option<u64>,
+    max_task_responses: Option<u64>,
+    max_task_secs: Option<u64>,
+    monitor_id: Option<str>,
+    default_capture_source: str,
+    visible_reply_bytes: Option<u64>,
+    wake_enabled: bool,
+    wake_words: Vec<str>,
+    early_asr_ms: u64,
+    min_silence_ms: u64,
+    min_speech_ms: u64,
+}
+
+/// HUD and presentation defaults (`[ui]`), phase-1 subset. The overlay
+/// itself lands in phase 2.
+@derive(std.Eq, std.Show, std.Json)
+pub struct UiSettings {
+    locale: Option<str>,
+    hud_anchor: Option<str>,
+    hud_style: Option<str>,
+    skin: Option<str>,
+    hud_scale: Option<f64>,
+    share_annotations: Option<bool>,
+    hud_monitor: Option<str>,
+}
+
+/// A display-local blocked rectangle in physical pixels.
+@derive(std.Eq, std.Show, std.Json)
+pub struct BlockedRegion {
+    display: str,
+    x: i32,
+    y: i32,
+    width: u32,
+    height: u32,
+}
+
+/// The whole settings document. (`std.Json` is derived on the nested types;
+/// the tuple-shaped `providers` map is encoded by the CLI's ConfigOutput.)
+@derive(std.Eq, std.Show)
+pub struct AppConfig {
+    version: Option<u64>,
+    providers: Vec<(str, ProviderConfig)>,
+    routing: RoleRoutes,
+    control: ControlSettings,
+    ui: UiSettings,
+    blocked_apps: Vec<str>,
+    private_apps: Vec<str>,
+    blocked_regions: Vec<BlockedRegion>,
+}
+
+/// The defaults every missing key falls back to (mirrors the Rust
+/// `Default` impls: routing starts fully disabled/local).
+pub fn default_config() -> AppConfig {
+    AppConfig {
+        version: .Some(2),
+        providers: [],
+        routing: RoleRoutes {
+            prompt_target: "local_brain",
+            speech: RoleRoute { provider: "disabled", model: .None },
+            brain: RoleRoute { provider: "disabled", model: .None },
+            decide: RoleRoute { provider: "local", model: .None },
+            motor: RoleRoute { provider: "direct", model: .None },
+            verify: RoleRoute { provider: "os", model: .None },
+        },
+        control: ControlSettings {
+            task_kind: "run",
+            model_timeout_secs: .None,
+            max_task_responses: .None,
+            max_task_secs: .None,
+            monitor_id: .None,
+            default_capture_source: "foreground_display",
+            visible_reply_bytes: .Some(32768),
+            wake_enabled: false,
+            wake_words: [],
+            early_asr_ms: 250,
+            min_silence_ms: 600,
+            min_speech_ms: 100,
+        },
+        ui: UiSettings {
+            locale: .None,
+            hud_anchor: .None,
+            hud_style: .None,
+            skin: .None,
+            hud_scale: .None,
+            share_annotations: .None,
+            hud_monitor: .None,
+        },
+        blocked_apps: [],
+        private_apps: [],
+        blocked_regions: [],
+    }
+}
+
+// --- Decoding helpers ---
+
+priv fn expect_str(v: toml.Value, key: str, prefix: str) -> str fails { ConfigError } {
+    let found = v.get(key)
+    let .Some(val) = found else { fail ConfigError.Missing { key: "${prefix}.${key}" } }
+    if val is .Str { v: s } { return s.clone() }
+    fail ConfigError.InvalidValue { key: "${prefix}.${key}", detail: "expected a string" }
+}
+
+priv fn opt_str(v: toml.Value, key: str, prefix: str) -> Option<str> fails { ConfigError } {
+    if v.get(key) is .None { return .None }
+    .Some(expect_str(v, key, prefix)?)
+}
+
+priv fn expect_bool(v: toml.Value, key: str, prefix: str) -> bool fails { ConfigError } {
+    let found = v.get(key)
+    let .Some(val) = found else { fail ConfigError.Missing { key: "${prefix}.${key}" } }
+    if val is .Bool { v: b } { return b }
+    fail ConfigError.InvalidValue { key: "${prefix}.${key}", detail: "expected a boolean" }
+}
+
+priv fn opt_bool(v: toml.Value, key: str, prefix: str) -> Option<bool> fails { ConfigError } {
+    if v.get(key) is .None { return .None }
+    .Some(expect_bool(v, key, prefix)?)
+}
+
+priv fn opt_u64(v: toml.Value, key: str, prefix: str) -> Option<u64> fails { ConfigError } {
+    if v.get(key) is .None { return .None }
+    let found = v.get(key)
+    let .Some(val) = found else { return .None }
+    if val is .Int { v: n } {
+        if n < 0 { fail ConfigError.InvalidValue { key: "${prefix}.${key}", detail: "expected a non-negative integer" } }
+        return .Some(n.to_u64())
+    }
+    fail ConfigError.InvalidValue { key: "${prefix}.${key}", detail: "expected an integer" }
+}
+
+priv fn opt_f64(v: toml.Value, key: str, prefix: str) -> Option<f64> fails { ConfigError } {
+    if v.get(key) is .None { return .None }
+    let found = v.get(key)
+    let .Some(val) = found else { return .None }
+    if val is .Float { v: n } { return .Some(n) }
+    if val is .Int { v: n } { return .Some(n.to_f64()) }
+    fail ConfigError.InvalidValue { key: "${prefix}.${key}", detail: "expected a number" }
+}
+
+priv fn opt_str_list(v: toml.Value, key: str, prefix: str) -> Option<Vec<str>> fails { ConfigError } {
+    if v.get(key) is .None { return .None }
+    let found = v.get(key)
+    let .Some(val) = found else { return .None }
+    if val is .Array { items } {
+        let out = Vec.new<str>()
+        for item in items {
+            if item is .Str { v: s } { out.push(s.clone()) } else {
+                fail ConfigError.InvalidValue { key: "${prefix}.${key}", detail: "expected an array of strings" }
+            }
+        }
+        return .Some(out)
+    }
+    fail ConfigError.InvalidValue { key: "${prefix}.${key}", detail: "expected an array of strings" }
+}
+
+/// Decodes one `[providers.<name>]` table; `prefix` is the error key root.
+pub fn decode_provider(v: toml.Value, prefix: str) -> ProviderConfig fails { ConfigError } {
+    ProviderConfig {
+        kind: expect_str(v, "kind", prefix)?,
+        endpoint: opt_str(v, "endpoint", prefix)?,
+        model: opt_str(v, "model", prefix)?,
+        api_key_env: opt_str(v, "api_key_env", prefix)?,
+        credential_name: opt_str(v, "credential_name", prefix)?,
+        thinking: opt_bool(v, "thinking", prefix)?,
+        timeout_secs: opt_u64(v, "timeout_secs", prefix)?,
+        vision_max_edge: match opt_u64(v, "vision_max_edge", prefix)? {
+            .Some(n) => .Some(n.to_u32()),
+            .None => .None,
+        },
+    }
+}
+
+/// Decodes one role route: a bare string or `{ provider, model }`.
+priv fn decode_role_route(v: toml.Value, key: str, prefix: str, fallback: RoleRoute) -> RoleRoute fails { ConfigError } {
+    let found = v.get(key)
+    let .Some(val) = found else { return fallback.clone() }
+    if val is .Str { v: s } { return RoleRoute { provider: s.clone(), model: .None } }
+    if val is .Table { .. } {
+        let p = "${prefix}.${key}"
+        return RoleRoute { provider: expect_str(val, "provider", p)?, model: opt_str(val, "model", p)? }
+    }
+    fail ConfigError.InvalidValue { key: "${prefix}.${key}", detail: "expected a string or a table with provider" }
+}
+
+/// Decodes a whole parsed document into an `AppConfig`, applying defaults
+/// for every absent key and rejecting wrong-typed values.
+pub fn decode_config(doc: toml.Value) -> AppConfig fails { ConfigError } {
+    let cfg = default_config()
+    let version = opt_u64(doc, "version", "root")?
+    if version is .Some(v) { cfg.version = .Some(v) }
+    if cfg.version is .Some(0) { cfg.version = .Some(2) }
+
+    // [providers]
+    let p_table = doc.get_table("providers")
+    if p_table is .Some(t) {
+        let providers = Vec.new<(str, ProviderConfig)>()
+        let .Table(entries) = t else {
+            fail ConfigError.InvalidValue { key: "providers", detail: "expected a table" }
+        }
+        for e in entries {
+            let pc = decode_provider(e.value, "providers.${e.key}")?
+            providers.push((e.key.clone(), pc))
+        }
+        cfg.providers = providers
+    }
+
+    // [routing]
+    let r = doc.get_table("routing")
+    if r is .Some(t) {
+        let d = cfg.routing
+        cfg.routing = RoleRoutes {
+            prompt_target: opt_str(t, "prompt_target", "routing")? ?? d.prompt_target,
+            speech: decode_role_route(t, "speech", "routing", d.speech)?,
+            brain: decode_role_route(t, "brain", "routing", d.brain)?,
+            decide: decode_role_route(t, "decide", "routing", d.decide)?,
+            motor: decode_role_route(t, "motor", "routing", d.motor)?,
+            verify: decode_role_route(t, "verify", "routing", d.verify)?,
+        }
+        if cfg.routing.prompt_target != "local_brain" && cfg.routing.prompt_target != "agent_shell" {
+            fail ConfigError.InvalidValue { key: "routing.prompt_target", detail: "expected local_brain or agent_shell" }
+        }
+    }
+
+    // [control]
+    let c = doc.get_table("control")
+    if c is .Some(t) {
+        let d = cfg.control
+        let task_kind = opt_str(t, "task_kind", "control")?
+        let capture_source = opt_str(t, "default_capture_source", "control")?
+        let model_timeout = opt_u64(t, "model_timeout_secs", "control")?
+        let max_responses = opt_u64(t, "max_task_responses", "control")?
+        let max_secs = opt_u64(t, "max_task_secs", "control")?
+        let monitor = opt_str(t, "monitor_id", "control")?
+        let reply_bytes = opt_u64(t, "visible_reply_bytes", "control")?
+        let wake_enabled = opt_bool(t, "wake_enabled", "control")?
+        let wake_words = opt_str_list(t, "wake_words", "control")?
+        let early_asr = opt_u64(t, "early_asr_ms", "control")?
+        let min_silence = opt_u64(t, "min_silence_ms", "control")?
+        let min_speech = opt_u64(t, "min_speech_ms", "control")?
+        cfg.control = ControlSettings {
+            task_kind: task_kind ?? d.task_kind,
+            model_timeout_secs: if model_timeout is .Some(v) { .Some(v) } else { d.model_timeout_secs },
+            max_task_responses: if max_responses is .Some(v) { .Some(v) } else { d.max_task_responses },
+            max_task_secs: if max_secs is .Some(v) { .Some(v) } else { d.max_task_secs },
+            monitor_id: if monitor is .Some(v) { .Some(v) } else { d.monitor_id },
+            default_capture_source: capture_source ?? d.default_capture_source,
+            visible_reply_bytes: if reply_bytes is .Some(v) { .Some(v) } else { d.visible_reply_bytes },
+            wake_enabled: if wake_enabled is .Some(v) { v } else { d.wake_enabled },
+            wake_words: if wake_words is .Some(ws) { ws } else { Vec.new<str>() },
+            early_asr_ms: if early_asr is .Some(v) { v } else { d.early_asr_ms },
+            min_silence_ms: if min_silence is .Some(v) { v } else { d.min_silence_ms },
+            min_speech_ms: if min_speech is .Some(v) { v } else { d.min_speech_ms },
+        }
+        if cfg.control.task_kind != "run" && cfg.control.task_kind != "plan" && cfg.control.task_kind != "guide" {
+            fail ConfigError.InvalidValue { key: "control.task_kind", detail: "expected run, plan or guide" }
+        }
+        if cfg.control.default_capture_source != "foreground_display" && cfg.control.default_capture_source != "full_desktop" {
+            fail ConfigError.InvalidValue { key: "control.default_capture_source", detail: "expected foreground_display or full_desktop" }
+        }
+    }
+
+    // [ui]
+    let u = doc.get_table("ui")
+    if u is .Some(t) {
+        let d = cfg.ui
+        let locale = opt_str(t, "locale", "ui")?
+        let anchor = opt_str(t, "hud_anchor", "ui")?
+        let style = opt_str(t, "hud_style", "ui")?
+        let skin = opt_str(t, "skin", "ui")?
+        let scale = opt_f64(t, "hud_scale", "ui")?
+        let share = opt_bool(t, "share_annotations", "ui")?
+        let hud_monitor = opt_str(t, "hud_monitor", "ui")?
+        cfg.ui = UiSettings {
+            locale: if locale is .Some(v) { .Some(v) } else { d.locale },
+            hud_anchor: if anchor is .Some(v) { .Some(v) } else { d.hud_anchor },
+            hud_style: if style is .Some(v) { .Some(v) } else { d.hud_style },
+            skin: if skin is .Some(v) { .Some(v) } else { d.skin },
+            hud_scale: if scale is .Some(v) { .Some(v) } else { d.hud_scale },
+            share_annotations: if share is .Some(v) { .Some(v) } else { d.share_annotations },
+            hud_monitor: if hud_monitor is .Some(v) { .Some(v) } else { d.hud_monitor },
+        }
+        if cfg.ui.hud_scale is .Some(s) && (s < 0.5 || s > 3.0) {
+            fail ConfigError.InvalidValue { key: "ui.hud_scale", detail: "expected a scale from 0.5 to 3.0" }
+        }
+    }
+
+    // Privacy subset (phase 1): top-level arrays.
+    let ba = doc.get_array("blocked_apps")
+    if ba is .Some(items) {
+        let apps = Vec.new<str>()
+        for item in items {
+            if item is .Str { v: s } { apps.push(s.clone()) } else {
+                fail ConfigError.InvalidValue { key: "blocked_apps", detail: "expected an array of strings" }
+            }
+        }
+        cfg.blocked_apps = apps
+    }
+    let pa = doc.get_array("private_apps")
+    if pa is .Some(items) {
+        let apps = Vec.new<str>()
+        for item in items {
+            if item is .Str { v: s } { apps.push(s.clone()) } else {
+                fail ConfigError.InvalidValue { key: "private_apps", detail: "expected an array of strings" }
+            }
+        }
+        cfg.private_apps = apps
+    }
+    let br = doc.get_array("blocked_regions")
+    if br is .Some(items) {
+        let regions = Vec.new<BlockedRegion>()
+        for item in items {
+            if item is .Table { .. } {
+                regions.push(BlockedRegion {
+                    display: expect_str(item, "display", "blocked_regions")?,
+                    x: match opt_u64(item, "x", "blocked_regions")? { .Some(n) => n.to_i32(), .None => 0 },
+                    y: match opt_u64(item, "y", "blocked_regions")? { .Some(n) => n.to_i32(), .None => 0 },
+                    width: match opt_u64(item, "width", "blocked_regions")? { .Some(n) => n.to_u32(), .None => 0 },
+                    height: match opt_u64(item, "height", "blocked_regions")? { .Some(n) => n.to_u32(), .None => 0 },
+                })
+            } else {
+                fail ConfigError.InvalidValue { key: "blocked_regions", detail: "expected an array of tables" }
+            }
+        }
+        cfg.blocked_regions = regions
+    }
+    cfg
+}
+
+// --- Loading and saving ---
+
+/// Reads and parses a TOML settings file.
+pub fn load_config_file(path: str) -> AppConfig needs { std.sys.Fs } fails { ConfigError } {
+    let text = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } => fail ConfigError.Io { detail: "cannot read '$path'" },
+        std.Malformed { .. } => fail ConfigError.Io { detail: "'$path' is not valid UTF-8" },
+    }
+    let doc = toml.parse(text) catch { e => fail ConfigError.Parse { detail: std.text.show(e) } }
+    decode_config(doc)?
+}
+
+/// The config directory: `$XDG_CONFIG_HOME` or `$HOME/.config`.
+pub fn config_dir() -> Option<str> needs { std.sys.Env } {
+    let xdg = std.sys.Env.var("XDG_CONFIG_HOME")
+    if xdg is .Some(d) { return .Some(d) }
+    let home = std.sys.Env.var("HOME")
+    if home is .Some(h) { .Some("$h/.config") } else { .None }
+}
+
+/// The default settings path (`~/.config/blooddrive/blooddrive.toml`).
+pub fn default_config_path() -> Option<str> needs { std.sys.Env } {
+    let dir = config_dir()
+    if dir is .Some(d) { .Some("$d/blooddrive/blooddrive.toml") } else { .None }
+}
+
+/// Loads the settings: an explicit path must exist; with no path the
+/// default file is optional and missing files fall back to defaults.
+pub fn load_config(path: Option<str>) -> AppConfig needs { std.sys.Env, std.sys.Fs } fails { ConfigError } {
+    if path is .Some(p) { return load_config_file(p)? }
+    let default_path = default_config_path()
+    if default_path is .Some(p) {
+        let exists = std.sys.Fs.exists(p) catch { std.sys.IoError { .. } => false }
+        if exists { return load_config_file(p)? }
+    }
+    default_config()
+}
+
+/// Encodes an `AppConfig` back to TOML. Phase 1 regenerates the document
+/// (comments are not preserved; the Rust original edits in place with
+/// `toml_edit`). Only set values are written.
+pub fn encode_config(cfg: AppConfig) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("version = 2\n")
+    if cfg.blocked_apps.len() > 0 {
+        out.push_str("\nblocked_apps = [")
+        for idx in 0..cfg.blocked_apps.len() {
+            if idx > 0 { out.push_str(", ") }
+            out.push_str(toml.format_toml_string(cfg.blocked_apps[idx]))
+        }
+        out.push_str("]\n")
+    }
+    if cfg.private_apps.len() > 0 {
+        out.push_str("\nprivate_apps = [")
+        for idx in 0..cfg.private_apps.len() {
+            if idx > 0 { out.push_str(", ") }
+            out.push_str(toml.format_toml_string(cfg.private_apps[idx]))
+        }
+        out.push_str("]\n")
+    }
+    if cfg.blocked_regions.len() > 0 {
+        for r in cfg.blocked_regions {
+            out.push_str("\n[[blocked_regions]]\n")
+            out.push_str("display = ${toml.format_toml_string(r.display)}\n")
+            out.push_str("x = ${r.x}\ny = ${r.y}\nwidth = ${r.width}\nheight = ${r.height}\n")
+        }
+    }
+    if cfg.providers.len() > 0 {
+        out.push_str("\n[providers]\n")
+        for (name, p) in cfg.providers {
+            out.push_str("\n[providers.\"$name\"]\n")
+            out.push_str("kind = ${toml.format_toml_string(p.kind)}\n")
+            if p.endpoint is .Some(e) { out.push_str("endpoint = ${toml.format_toml_string(e)}\n") }
+            if p.model is .Some(m) { out.push_str("model = ${toml.format_toml_string(m)}\n") }
+            if p.api_key_env is .Some(e) { out.push_str("api_key_env = ${toml.format_toml_string(e)}\n") }
+            if p.credential_name is .Some(c) { out.push_str("credential_name = ${toml.format_toml_string(c)}\n") }
+            if p.thinking is .Some(t) { out.push_str("thinking = $t\n") }
+            if p.timeout_secs is .Some(t) { out.push_str("timeout_secs = $t\n") }
+            if p.vision_max_edge is .Some(e) { out.push_str("vision_max_edge = $e\n") }
+        }
+    }
+    out.push_str("\n[routing]\n")
+    out.push_str("prompt_target = ${toml.format_toml_string(cfg.routing.prompt_target)}\n")
+    for role in ["speech", "brain", "decide", "motor", "verify"] {
+        let r = match role {
+            "speech" => cfg.routing.speech,
+            "brain" => cfg.routing.brain,
+            "decide" => cfg.routing.decide,
+            "motor" => cfg.routing.motor,
+            _ => cfg.routing.verify,
+        }
+        if r.model is .Some(m) {
+            out.push_str("$role = { provider = ${toml.format_toml_string(r.provider)}, model = ${toml.format_toml_string(m)} }\n")
+        } else {
+            out.push_str("$role = ${toml.format_toml_string(r.provider)}\n")
+        }
+    }
+    out.push_str("\n[control]\n")
+    out.push_str("task_kind = ${toml.format_toml_string(cfg.control.task_kind)}\n")
+    if cfg.control.model_timeout_secs is .Some(t) { out.push_str("model_timeout_secs = $t\n") }
+    if cfg.control.max_task_responses is .Some(t) { out.push_str("max_task_responses = $t\n") }
+    if cfg.control.max_task_secs is .Some(t) { out.push_str("max_task_secs = $t\n") }
+    if cfg.control.monitor_id is .Some(m) { out.push_str("monitor_id = ${toml.format_toml_string(m)}\n") }
+    out.push_str("default_capture_source = ${toml.format_toml_string(cfg.control.default_capture_source)}\n")
+    if cfg.control.visible_reply_bytes is .Some(b) { out.push_str("visible_reply_bytes = $b\n") }
+    out.push_str("wake_enabled = ${cfg.control.wake_enabled}\n")
+    if cfg.control.wake_words.len() > 0 {
+        out.push_str("wake_words = [")
+        for idx in 0..cfg.control.wake_words.len() {
+            if idx > 0 { out.push_str(", ") }
+            out.push_str(toml.format_toml_string(cfg.control.wake_words[idx]))
+        }
+        out.push_str("]\n")
+    }
+    out.push_str("early_asr_ms = ${cfg.control.early_asr_ms}\n")
+    out.push_str("min_silence_ms = ${cfg.control.min_silence_ms}\n")
+    out.push_str("min_speech_ms = ${cfg.control.min_speech_ms}\n")
+    out.push_str("\n[ui]\n")
+    if cfg.ui.locale is .Some(l) { out.push_str("locale = ${toml.format_toml_string(l)}\n") }
+    if cfg.ui.hud_anchor is .Some(a) { out.push_str("hud_anchor = ${toml.format_toml_string(a)}\n") }
+    if cfg.ui.hud_style is .Some(s) { out.push_str("hud_style = ${toml.format_toml_string(s)}\n") }
+    if cfg.ui.skin is .Some(s) { out.push_str("skin = ${toml.format_toml_string(s)}\n") }
+    if cfg.ui.hud_scale is .Some(s) { out.push_str("hud_scale = $s\n") }
+    if cfg.ui.share_annotations is .Some(s) { out.push_str("share_annotations = $s\n") }
+    if cfg.ui.hud_monitor is .Some(m) { out.push_str("hud_monitor = ${toml.format_toml_string(m)}\n") }
+    out.to_str() ?? ""
+}
+
+/// Saves the config to `path`, creating parent directories.
+pub fn save_config(path: str, cfg: AppConfig) needs { std.sys.Fs } fails { ConfigError } {
+    let text = encode_config(cfg)
+    let dir = std.path.parent(path) catch { std.NotFound { .. } => "." }
+    if dir.len() > 0 {
+        std.sys.Fs.make_dir_all(dir) catch { std.sys.IoError { .. } => fail ConfigError.Io { detail: "cannot create '$dir'" } }
+    }
+    std.sys.write_text(path, text) catch {
+        std.sys.IoError { .. } => fail ConfigError.Io { detail: "cannot write '$path'" }
+    }
+}
+
+test "defaults parse from an empty document" {
+    let doc = toml.parse("")?
+    let cfg = decode_config(doc)?
+    assert cfg.version == .Some(2)
+    assert cfg.routing.brain.provider == "disabled"
+    assert cfg.control.task_kind == "run"
+    assert cfg.control.visible_reply_bytes == .Some(32768)
+}
+
+test "a full document round-trips" {
+    let text = """
+version = 2
+
+blocked_apps = ["code", "firefox"]
+private_apps = ["1password"]
+
+[[blocked_regions]]
+display = "DP-1"
+x = 10
+y = 20
+width = 100
+height = 50
+
+[providers.shared]
+kind = "openai-compatible"
+endpoint = "https://api.deepseek.com"
+api_key_env = "DEEPSEEK_API_KEY"
+thinking = false
+
+[providers.work]
+kind = "ollama"
+model = "llama3.2"
+
+[routing]
+prompt_target = "local_brain"
+speech = "disabled"
+brain = { provider = "shared", model = "deepseek-chat" }
+decide = "local"
+motor = "direct"
+verify = { provider = "shared" }
+
+[control]
+task_kind = "plan"
+model_timeout_secs = 60
+max_task_responses = 1024
+default_capture_source = "full_desktop"
+wake_enabled = true
+wake_words = ["hey blooddrive"]
+early_asr_ms = 300
+
+[ui]
+locale = "en"
+hud_scale = 1.5
+share_annotations = true
+"""
+    let doc = toml.parse(text)?
+    let cfg = decode_config(doc)?
+    assert cfg.providers.len() == 2
+    assert cfg.routing.brain.provider == "shared"
+    assert cfg.routing.brain.model == .Some("deepseek-chat")
+    assert cfg.routing.verify.model == .None
+    assert cfg.control.task_kind == "plan"
+    assert cfg.control.max_task_responses == .Some(1024)
+    assert cfg.control.wake_enabled
+    assert cfg.control.wake_words == ["hey blooddrive"]
+    assert cfg.control.early_asr_ms == 300
+    assert cfg.control.min_silence_ms == 600
+    assert cfg.ui.hud_scale == .Some(1.5)
+    assert cfg.blocked_apps == ["code", "firefox"]
+    assert cfg.blocked_regions.len() == 1
+    assert cfg.blocked_regions[0].width == 100
+    // Re-encoding and decoding again yields the same config.
+    let again = decode_config(toml.parse(encode_config(cfg))?)?
+    assert again == cfg
+}
+
+test "wrong types are refused with a key" {
+    let doc = toml.parse("[control]\ntask_kind = 3\n")?
+    let detail = try {
+        let _cfg = decode_config(doc)?
+        "ok"
+    } catch {
+        ConfigError.InvalidValue { key: k } => k,
+        e => std.text.show(e),
+    }
+    assert detail == "control.task_kind"
+}
+
+test "a bare role route and a table route both decode" {
+    let doc = toml.parse("[routing]\nbrain = \"work\"\nverify = { provider = \"w\", model = \"m\" }\n")?
+    let cfg = decode_config(doc)?
+    assert cfg.routing.brain == RoleRoute { provider: "work", model: .None }
+    assert cfg.routing.verify == RoleRoute { provider: "w", model: .Some("m") }
+}

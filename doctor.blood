@@ -1,0 +1,313 @@
+/// blooddrive.doctor: local diagnostics — `self-check` and `doctor` (ported
+/// from `src/diagnostics.rs` and `src/doctor.rs`, phase-1 scope: desktop
+/// backend checks, config summary, provider endpoint probes and audio
+/// devices).
+namespace blooddrive.doctor
+
+@derive(std.Eq, std.Show, std.Json)
+pub enum DoctorError {
+    Backend { detail: str },
+    Config { detail: str },
+    Provider { detail: str },
+    Audio { detail: str },
+}
+
+// --- Self-check ---
+
+/// What `blooddrive self-check` reports: capture, input injection and the
+/// current pointer/foreground window, with notes for every soft failure.
+@derive(std.Eq, std.Show, std.Json)
+pub struct SelfCheckResult {
+    backend: str,
+    capture_ok: bool,
+    capture_size: Option<str>,
+    input_injection: bool,
+    physical_input_monitoring: bool,
+    pointer: Option<str>,
+    foreground_window: Option<str>,
+    notes: Vec<str>,
+}
+
+/// Runs the capture/input self-check against the provided backend. Every
+/// check is soft: failures land in `notes` instead of aborting, mirroring
+/// the Rust `hud_self_check` report shape.
+pub fn self_check() -> SelfCheckResult needs { blooddrive.desktop.Backend } {
+    let caps = blooddrive.desktop.Backend.capabilities()
+    let notes = Vec.new<str>()
+    let mons = blooddrive.desktop.Backend.monitors() catch { blooddrive.desktop.DesktopError.Unavailable { .. } | blooddrive.desktop.DesktopError.StaleObservation { .. } | blooddrive.desktop.DesktopError.InvalidInput { .. } | blooddrive.desktop.DesktopError.Cancelled | blooddrive.desktop.DesktopError.Backend { .. } => [] }
+    if mons.len() == 0 { notes.push("no displays detected; capture falls back to the headless default") }
+    let bounds = blooddrive.desktop.capture_bounds(blooddrive.desktop.CaptureRequest { monitor_id: .None, max_size: .None, full_desktop: false }, mons)
+    let capture_size: Option<str> = try {
+        let f = blooddrive.desktop.Backend.capture(bounds)?
+        .Some("${f.bounds.width}x${f.bounds.height}")
+    } catch {
+        blooddrive.desktop.DesktopError.Unavailable { .. } | blooddrive.desktop.DesktopError.StaleObservation { .. } | blooddrive.desktop.DesktopError.InvalidInput { .. } | blooddrive.desktop.DesktopError.Cancelled | blooddrive.desktop.DesktopError.Backend { .. } => .None,
+    }
+    if capture_size is .None { notes.push("capture failed; check the display server") }
+    let ptr = blooddrive.desktop.Backend.pointer() catch { blooddrive.desktop.DesktopError.Unavailable { .. } | blooddrive.desktop.DesktopError.StaleObservation { .. } | blooddrive.desktop.DesktopError.InvalidInput { .. } | blooddrive.desktop.DesktopError.Cancelled | blooddrive.desktop.DesktopError.Backend { .. } => .None }
+    let pointer_text: Option<str> = match ptr {
+        .Some(p) => {
+            let np = blooddrive.desktop.norm_from_pixel(p.x, p.y, bounds)
+            .Some("(${p.x}, ${p.y}) norm=(${np.x}, ${np.y}) left=${p.left} right=${p.right}")
+        }
+        .None => .None,
+    }
+    if pointer_text is .None { notes.push("pointer state unreadable") }
+    let win = blooddrive.desktop.Backend.foreground_window() catch { blooddrive.desktop.DesktopError.Unavailable { .. } | blooddrive.desktop.DesktopError.StaleObservation { .. } | blooddrive.desktop.DesktopError.InvalidInput { .. } | blooddrive.desktop.DesktopError.Cancelled | blooddrive.desktop.DesktopError.Backend { .. } => .None }
+    let win_text: Option<str> = match win {
+        .Some(w) => .Some("${w.id}: ${w.title}"),
+        .None => .None,
+    }
+    if win_text is .None { notes.push("no focused window reported") }
+    SelfCheckResult {
+        backend: blooddrive.desktop.Backend.name(),
+        capture_ok: capture_size is .Some,
+        capture_size: capture_size,
+        input_injection: caps.input_injection,
+        physical_input_monitoring: caps.physical_input_monitoring,
+        pointer: pointer_text,
+        foreground_window: win_text,
+        notes: notes,
+    }
+}
+
+// --- Doctor ---
+
+/// One provider's doctor row. `probe` holds the HTTP status text when the
+/// endpoint was probed, `.None` when it was not. Secrets never appear.
+@derive(std.Eq, std.Show, std.Json)
+pub struct ProviderReport {
+    name: str,
+    roles: Vec<str>,
+    kind: str,
+    endpoint: Option<str>,
+    credential_present: bool,
+    probe: Option<str>,
+    detail: str,
+}
+
+/// Audio device summary from the `blooddrive.audio.Audio` service.
+@derive(std.Eq, std.Show, std.Json)
+pub struct AudioReport {
+    input_devices: u64,
+    output_devices: u64,
+    default_input: Option<str>,
+    mic_test: Option<str>,
+}
+
+/// The whole `blooddrive doctor` report.
+@derive(std.Eq, std.Show, std.Json)
+pub struct DoctorReport {
+    config_ok: bool,
+    config_detail: str,
+    session: str,
+    providers: Vec<ProviderReport>,
+    audio: Option<AudioReport>,
+    notes: Vec<str>,
+}
+
+/// The default OpenAI-compatible probe path.
+pub const DEFAULT_PROBE_PATH: str = "/v1/models"
+
+/// Picks the probe URL: appends `/v1/models` when the endpoint has no path
+/// (a lone trailing slash does not count as one).
+pub fn probe_url_for(url: str) -> str {
+    let t = url.trim()
+    let bare = if t.ends_with("/") { t[0..t.len() - 1].clone() } else { t }
+    let scheme = bare.find("://") catch { std.NotFound { .. } => 0 }
+    let rest = bare[(scheme + 3)..bare.len()]
+    if rest.contains("/") { bare } else { "$bare$DEFAULT_PROBE_PATH" }
+}
+
+/// GETs `url` (with an optional Bearer token) and returns a status string.
+/// Probe-transport errors stay soft (`"unreachable"`); only header-shape
+/// failures propagate.
+pub fn probe_endpoint(url: str, bearer: Option<str>) -> str needs { http.Client } fails { http.InvalidHeader } {
+    let req = http.ClientRequest.get(probe_url_for(url))
+    let req_auth = match bearer {
+        .Some(token) => http.ClientRequest.with_bearer(req, token)?,
+        .None => req,
+    }
+    try {
+        let resp = http.Client.execute(req_auth)?
+        "${resp.status}"
+    } catch {
+        e => "unreachable: ${std.text.show(e)}",
+    }
+}
+
+/// Finds one provider by name.
+pub fn find_provider(cfg: blooddrive.config.AppConfig, name: str) -> Option<blooddrive.config.ProviderConfig> {
+    for (pname, p) in cfg.providers {
+        if pname == name { return .Some(p.clone()) }
+    }
+    .None
+}
+
+/// The role names a provider serves, in routing order.
+pub fn roles_of(cfg: blooddrive.config.AppConfig, name: str) -> Vec<str> {
+    let roles = Vec.new<str>()
+    let pairs: Vec<(str, blooddrive.config.RoleRoute)> = [
+        ("speech", cfg.routing.speech.clone()),
+        ("brain", cfg.routing.brain.clone()),
+        ("decide", cfg.routing.decide.clone()),
+        ("motor", cfg.routing.motor.clone()),
+        ("verify", cfg.routing.verify.clone()),
+    ]
+    for (role_name, route) in pairs {
+        if route.provider == name { roles.push(role_name.clone()) }
+    }
+    roles
+}
+
+/// Probe scope for `run_doctor`: `auth` sends the configured credentials
+/// with the endpoint probe; `all_routes` checks inactive providers too.
+@derive(Copy, std.Eq, std.Show)
+pub struct DoctorProbe {
+    auth: bool,
+    all_routes: bool,
+}
+
+/// Built-in role targets that need no [providers] entry (the Rust
+/// `EnginePresetId` built-ins plus `passthrough`).
+priv fn is_builtin_role(name: str) -> bool {
+    name == "local" || name == "direct" || name == "os" || name == "passthrough"
+}
+
+/// Runs the full doctor report: config shape, desktop capture, provider
+/// endpoint probes (with credentials when `auth`) and audio devices.
+/// `session_note` describes the detected display server. Everything is
+/// soft-failed into notes/reports, like the Rust doctor.
+pub fn run_doctor(cfg: blooddrive.config.AppConfig, session_note: str, dir: Option<str>, probe: DoctorProbe, test_mic: Option<str>) -> DoctorReport needs { blooddrive.audio.Audio, http.Client, std.sys.Env, std.sys.Fs, blooddrive.desktop.Backend } {
+    let notes = Vec.new<str>()
+
+    // Config shape.
+    let config_detail = "${cfg.providers.len()} provider(s); brain=${cfg.routing.brain.provider}, speech=${cfg.routing.speech.provider}, decide=${cfg.routing.decide.provider}, motor=${cfg.routing.motor.provider}, verify=${cfg.routing.verify.provider}"
+    if cfg.providers.len() == 0 {
+        notes.push("no providers configured; run/plan/guide need at least the brain role (blooddrive provider add)")
+    }
+    for (role_name, route) in [("speech", cfg.routing.speech.clone()), ("brain", cfg.routing.brain.clone()), ("decide", cfg.routing.decide.clone()), ("motor", cfg.routing.motor.clone()), ("verify", cfg.routing.verify.clone())] {
+        if route.provider == "disabled" && role_name == "brain" {
+            notes.push("the brain role is disabled; interactive sessions will fail with NoProvider")
+        }
+    }
+
+    // Desktop capture check.
+    let mons = blooddrive.desktop.Backend.monitors() catch { blooddrive.desktop.DesktopError.Unavailable { .. } | blooddrive.desktop.DesktopError.StaleObservation { .. } | blooddrive.desktop.DesktopError.InvalidInput { .. } | blooddrive.desktop.DesktopError.Cancelled | blooddrive.desktop.DesktopError.Backend { .. } => [] }
+    let bounds = blooddrive.desktop.capture_bounds(blooddrive.desktop.CaptureRequest { monitor_id: .None, max_size: .None, full_desktop: false }, mons)
+    let cap_note = try {
+        let f = blooddrive.desktop.Backend.capture(bounds)?
+        "desktop capture ok at ${f.bounds.width}x${f.bounds.height} via ${blooddrive.desktop.Backend.name()}"
+    } catch {
+        blooddrive.desktop.DesktopError.Unavailable { .. } | blooddrive.desktop.DesktopError.StaleObservation { .. } | blooddrive.desktop.DesktopError.InvalidInput { .. } | blooddrive.desktop.DesktopError.Cancelled | blooddrive.desktop.DesktopError.Backend { .. } => "desktop capture failed via ${blooddrive.desktop.Backend.name()}",
+    }
+    notes.push(cap_note)
+
+    // Provider rows.
+    let reports = Vec.new<ProviderReport>()
+    let names = Vec.new<str>()
+    if probe.all_routes {
+        for (pname, _) in cfg.providers { names.push(pname.clone()) }
+    } else {
+        for (role_name, route) in [("speech", cfg.routing.speech.clone()), ("brain", cfg.routing.brain.clone()), ("decide", cfg.routing.decide.clone()), ("motor", cfg.routing.motor.clone()), ("verify", cfg.routing.verify.clone())] {
+            if route.provider == "disabled" { continue }
+            let seen = false
+            for existing in names {
+                if existing == route.provider { seen = true }
+            }
+            if !seen { names.push(route.provider.clone()) }
+        }
+    }
+    for name in names {
+        let pc = find_provider(cfg, name)
+        let roles = roles_of(cfg, name)
+        let kind = match pc {
+            .Some(p) => p.kind.clone(),
+            .None => if is_builtin_role(name) { name.clone() } else { "missing" },
+        }
+        let endpoint: Option<str> = match pc { .Some(p) => p.endpoint.clone(), .None => .None }
+        let api_key: Option<str> = match pc {
+            .Some(p) => blooddrive.config.resolve_provider_key(p.kind, p.api_key_env, p.credential_name, dir) catch { blooddrive.config.ConfigError.Missing { .. } | blooddrive.config.ConfigError.InvalidValue { .. } | blooddrive.config.ConfigError.Parse { .. } | blooddrive.config.ConfigError.Io { .. } => .None },
+            .None => .None,
+        }
+        let probe_result: Option<str> = match endpoint {
+            .Some(url) => {
+                let r = probe_endpoint(url, if probe.auth { api_key.clone() } else { .None }) catch { http.InvalidHeader.EmptyName | http.InvalidHeader.BadNameByte { .. } | http.InvalidHeader.BadValueByte { .. } | http.InvalidHeader.EmptyBearerToken => "unreachable" }
+                .Some(r)
+            }
+            .None => .None,
+        }
+        let detail = if endpoint is .None { "no endpoint configured" } else { "probed" }
+        reports.push(ProviderReport {
+            name: name.clone(),
+            roles: roles,
+            kind: kind,
+            endpoint: endpoint,
+            credential_present: api_key is .Some,
+            probe: probe_result,
+            detail: detail,
+        })
+        if pc is .None && !is_builtin_role(name) { notes.push("role references missing provider '$name'") }
+    }
+
+    // Audio devices.
+    let audio_report: Option<AudioReport> = try {
+        let ins = blooddrive.audio.Audio.list_input_devices()?
+        let outs = blooddrive.audio.Audio.list_output_devices()?
+        let def = blooddrive.audio.Audio.default_input()?
+        let mic_test: Option<str> = match test_mic {
+            .Some(device) => {
+                let fmt = blooddrive.audio.default_audio_format()
+                let captured = blooddrive.audio.Audio.capture_ms(fmt, 1000)?
+                let rms = blooddrive.audio.frame_rms(captured)
+                let verdict = blooddrive.audio.gate_frames([captured], blooddrive.audio.default_wake_settings(), rms)
+                .Some("captured 1000 ms, rms ${rms}, gating ${verdict}")
+            }
+            .None => .None,
+        }
+        .Some(AudioReport { input_devices: ins.len(), output_devices: outs.len(), default_input: def, mic_test: mic_test })
+    } catch {
+        blooddrive.audio.AudioError.Unavailable { .. } | blooddrive.audio.AudioError.Device { .. } | blooddrive.audio.AudioError.Format { .. } | blooddrive.audio.AudioError.Busy { .. } => .None,
+    }
+    if audio_report is .None { notes.push("audio devices unavailable in this environment") }
+
+    DoctorReport {
+        config_ok: true,
+        config_detail: config_detail,
+        session: session_note.clone(),
+        providers: reports,
+        audio: audio_report,
+        notes: notes,
+    }
+}
+
+test "probe url picks the models path only without one" {
+    assert probe_url_for("https://api.deepseek.com") == "https://api.deepseek.com/v1/models"
+    assert probe_url_for("https://api.deepseek.com/v1/chat/completions") == "https://api.deepseek.com/v1/chat/completions"
+    assert probe_url_for("http://localhost:11434/") == "http://localhost:11434/v1/models"
+}
+
+test "self check reports on the fake backend" {
+    provide { blooddrive.desktop.Fake } {
+        let r = self_check()
+        assert r.backend == "fake"
+        assert r.capture_ok
+        assert r.capture_size == .Some("1280x720")
+        assert r.input_injection
+        assert r.pointer is .Some
+        assert r.foreground_window is .Some
+    }
+}
+
+test "roles_of lists the routing roles" {
+    let cfg = blooddrive.config.default_config()
+    let cfg2 = blooddrive.config.decode_config(toml.parse("[providers.work]\nkind = \"openai-compatible\"\n[routing]\nbrain = \"work\"\nverify = { provider = \"work\", model = \"m\" }\n")?)?
+    let _ = cfg
+    let roles = roles_of(cfg2, "work")
+    assert roles.len() == 2 && roles[0] == "brain" && roles[1] == "verify"
+}
+
+test "find_provider locates by name" {
+    let cfg = blooddrive.config.default_config()
+    assert find_provider(cfg, "nope") is .None
+}

@@ -1,0 +1,618 @@
+/// blooddrive.control: the phase-1 task loop that turns model replies into
+/// desktop input. Ported from DeskDive's `src/control` owner/work core: each
+/// turn captures the desktop, asks the brain, parses the JSON reply, and
+/// applies (or records) the actions until the model finishes or a limit from
+/// `[control]` stops the session. `Plan` and `Guide` record actions without
+/// side effects; `Run` applies them through the `blooddrive.desktop.Backend` service.
+namespace blooddrive.control
+
+// --- Task kind ---
+
+/// How a task treats the model's actions (mirrors `control::TaskKind`).
+@derive(Copy, std.Eq, std.Show)
+pub enum TaskKind {
+    /// Actions are applied to the desktop immediately.
+    Run,
+    /// Actions are recorded as a proposal; nothing touches the desktop.
+    Plan,
+    /// Actions are recorded as suggestions for the user; nothing is applied.
+    Guide,
+}
+
+/// Parses "run", "plan" or "guide" (case-insensitive, trimmed); `.None`
+/// for anything else.
+pub fn task_kind_from_str(s: str) -> Option<TaskKind> {
+    let low = std.text.ascii_lower_str(s.trim())
+    if low == "run" { .Some(TaskKind.Run) }
+    else if low == "plan" { .Some(TaskKind.Plan) }
+    else if low == "guide" { .Some(TaskKind.Guide) }
+    else { .None }
+}
+
+/// The wire name of a task kind (the inverse of `task_kind_from_str`).
+pub fn task_kind_to_str(k: TaskKind) -> str {
+    match k {
+        .Run => "run",
+        .Plan => "plan",
+        .Guide => "guide",
+    }
+}
+
+// --- Finish ---
+
+/// How a task ended (mirrors `control::FinishDisposition`).
+@derive(Copy, std.Eq, std.Show)
+pub enum FinishDisposition {
+    /// The model reports the task done.
+    Completed,
+    /// The model reports it cannot continue.
+    Blocked,
+}
+
+/// The model's verdict for one reply (mirrors `control::TaskFinish`).
+@derive(std.Eq, std.Show)
+pub struct TaskFinish {
+    status: FinishDisposition,
+    summary: str,
+}
+
+// --- Parsed model reply ---
+
+/// One action from the model's JSON reply, with normalized coordinates
+/// (mirrors the Rust `Action` variants phase 1 ports).
+@derive(std.Eq, std.Show)
+pub enum ModelAction {
+    Move { point: blooddrive.desktop.NormPoint },
+    Click { point: blooddrive.desktop.NormPoint, button: blooddrive.desktop.MouseButton, count: u8 },
+    Press { button: blooddrive.desktop.MouseButton },
+    Release { button: blooddrive.desktop.MouseButton },
+    Drag { from: blooddrive.desktop.NormPoint, to: blooddrive.desktop.NormPoint, button: blooddrive.desktop.MouseButton },
+    Scroll { target: blooddrive.desktop.NormPoint, delta: i32 },
+    Key { chord: Vec<str> },
+    Text { text: str },
+    Wait { secs: f64 },
+}
+
+/// A fully parsed model reply: the action list plus the finish verdict.
+@derive(std.Eq, std.Show)
+pub struct ParsedReply {
+    actions: Vec<ModelAction>,
+    finish: TaskFinish,
+}
+
+// --- Errors ---
+
+/// Control-layer failures. `InvalidAction` is raised by `parse_model_reply`;
+/// `Model`, `Backend` and `Interrupted` are reserved for later phases (the
+/// phase-1 loop propagates `blooddrive.models.ModelError` and `blooddrive.desktop.DesktopError`
+/// directly).
+@derive(std.Eq, std.Show)
+pub enum ControlError {
+    Model { detail: str },
+    Backend { detail: str },
+    InvalidAction { detail: str },
+    Interrupted,
+}
+
+// --- Raw JSON shapes (private) ---
+
+/// One normalized point in the wire format: optional x/y default to 0.5.
+@derive(Copy, std.Json)
+priv struct RawPoint {
+    x: Option<f64>,
+    y: Option<f64>,
+}
+
+/// One action in the wire format. The `type` key discriminates the variant;
+/// variant names are lowercased ("move", "click", ...). Unknown type values
+/// fail the decode, which `parse_model_reply` reports as `InvalidAction`.
+@derive(std.Json)
+@std.Json(tag: "type", rename_all: "lowercase")
+priv enum RawAction {
+    Move { x: Option<f64>, y: Option<f64> },
+    Click { x: Option<f64>, y: Option<f64>, button: Option<str>, count: Option<u8> },
+    Press { button: Option<str> },
+    Release { button: Option<str> },
+    Drag { from: Option<RawPoint>, to: Option<RawPoint>, button: Option<str> },
+    Scroll { x: Option<f64>, y: Option<f64>, delta: Option<i32> },
+    Key { keys: Option<Vec<str>> },
+    Text { text: Option<str> },
+    Wait { secs: Option<f64> },
+}
+
+/// The whole reply in the wire format. Every field is optional so a terse
+/// reply still parses (missing status means completed, missing actions means
+/// no actions, missing summary means empty).
+@derive(std.Json)
+priv struct RawReply {
+    actions: Option<Vec<RawAction>>,
+    summary: Option<str>,
+    status: Option<str>,
+}
+
+// --- Parsing ---
+
+/// A normalized point from optional wire coordinates (default 0.5, 0.5),
+/// range-checked against [0, 1].
+priv fn raw_point(x: Option<f64>, y: Option<f64>) -> blooddrive.desktop.NormPoint fails { ControlError } {
+    let px = x ?? 0.5
+    let py = y ?? 0.5
+    let p = blooddrive.desktop.NormPoint { x: px, y: py }
+    if !blooddrive.desktop.norm_point_valid(p) {
+        fail ControlError.InvalidAction { detail: "point ($px, $py) is outside the normalized range [0, 1]" }
+    }
+    p
+}
+
+/// An optional drag endpoint: missing means the screenshot center.
+priv fn raw_point_opt(p: Option<RawPoint>) -> blooddrive.desktop.NormPoint fails { ControlError } {
+    match p {
+        .None => raw_point(.None, .None)?,
+        .Some(rp) => raw_point(rp.x, rp.y)?,
+    }
+}
+
+/// A mouse button from its wire name; missing means left, unknown fails.
+priv fn parse_button(name: Option<str>) -> blooddrive.desktop.MouseButton fails { ControlError } {
+    match name {
+        .None => blooddrive.desktop.MouseButton.Left,
+        .Some(n) => {
+            let low = std.text.ascii_lower_str(n.trim())
+            if low == "left" { blooddrive.desktop.MouseButton.Left }
+            else if low == "right" { blooddrive.desktop.MouseButton.Right }
+            else if low == "middle" { blooddrive.desktop.MouseButton.Middle }
+            else { fail ControlError.InvalidAction { detail: "unknown mouse button '$low' (expected left, right or middle)" } }
+        }
+    }
+}
+
+/// A click count: missing means one, clamped into 1..3.
+priv fn clamp_count(n: Option<u8>) -> u8 {
+    let c = n ?? 1
+    if c == 0 { 1 } else if c > 3 { 3 } else { c }
+}
+
+/// Maps one raw wire action to a `ModelAction`.
+priv fn map_raw_action(ra: RawAction) -> ModelAction fails { ControlError } {
+    match ra {
+        .Move { x, y } => ModelAction.Move { point: raw_point(x, y)? },
+        .Click { x, y, button, count } => ModelAction.Click {
+            point: raw_point(x, y)?,
+            button: parse_button(button)?,
+            count: clamp_count(count),
+        },
+        .Press { button } => ModelAction.Press { button: parse_button(button)? },
+        .Release { button } => ModelAction.Release { button: parse_button(button)? },
+        .Drag { from, to, button } => ModelAction.Drag {
+            from: raw_point_opt(from)?,
+            to: raw_point_opt(to)?,
+            button: parse_button(button)?,
+        },
+        .Scroll { x, y, delta } => ModelAction.Scroll { target: raw_point(x, y)?, delta: delta ?? 3 },
+        .Key { keys } => {
+            let .Some(chord) = keys else {
+                fail ControlError.InvalidAction { detail: "key action needs a 'keys' array" }
+            }
+            if chord.len() == 0 {
+                fail ControlError.InvalidAction { detail: "key action needs a non-empty 'keys' array" }
+            }
+            ModelAction.Key { chord: chord.clone() }
+        }
+        .Text { text } => {
+            match text {
+                .Some(s) => ModelAction.Text { text: s.clone() },
+                .None => ModelAction.Text { text: "" },
+            }
+        }
+        .Wait { secs } => ModelAction.Wait { secs: secs ?? 1.0 },
+    }
+}
+
+/// Parses the model's JSON reply into actions and a finish verdict.
+///
+/// Lenient by contract: a missing `status` means `Completed`, a missing
+/// `actions` list means no actions, and a missing `summary` means empty.
+/// Unknown action types, unknown buttons, out-of-range points and malformed
+/// JSON fail `ControlError.InvalidAction` with a detail the model can act on.
+pub fn parse_model_reply(text: str) -> ParsedReply fails { ControlError } {
+    let raw = std.json.decode<RawReply>(text) catch {
+        e => fail ControlError.InvalidAction { detail: "cannot parse model reply: ${std.json.Bad.format(e)}" }
+    }
+    let status = match raw.status {
+        .None => FinishDisposition.Completed,
+        .Some(s) => {
+            let low = std.text.ascii_lower_str(s.trim())
+            if low == "blocked" { FinishDisposition.Blocked }
+            else if low == "completed" || low == "done" || low == "" { FinishDisposition.Completed }
+            else { fail ControlError.InvalidAction { detail: "unknown finish status '$low' (expected completed or blocked)" } }
+        }
+    }
+    let summary = match raw.summary {
+        .None => "",
+        .Some(s) => s.trim(),
+    }
+    let actions = Vec.new<ModelAction>()
+    if raw.actions is .Some(list) {
+        for ra in list {
+            actions.push(map_raw_action(ra)?)
+        }
+    }
+    ParsedReply { actions: actions, finish: TaskFinish { status: status, summary: summary } }
+}
+
+// --- Applying primitives ---
+
+/// Resolves one `blooddrive.desktop.Primitive` against the observation `bounds` and
+/// drives the backend (mirrors the Rust `Work::apply` mapping):
+/// Move -> `move_to`; Click -> `move_to` plus `count` press/release pairs;
+/// Press/Release -> one button edge; Drag -> move, press, move, release;
+/// Scroll -> `move_to(target)` plus `wheel(delta)`; Key -> presses the chord
+/// then releases it in reverse; Text -> `type_text`.
+pub fn apply_primitive(p: blooddrive.desktop.Primitive, bounds: blooddrive.desktop.Rect) needs { blooddrive.desktop.Backend } fails { blooddrive.desktop.DesktopError } {
+    match p {
+        .Move { point } => {
+            let (x, y) = blooddrive.desktop.norm_to_pixel(point, bounds)
+            blooddrive.desktop.Backend.move_to(x, y)?
+        }
+        .Click { point, button, count } => {
+            let (x, y) = blooddrive.desktop.norm_to_pixel(point, bounds)
+            blooddrive.desktop.Backend.move_to(x, y)?
+            let n = if count == 0 { 1 } else { count.to_u64() }
+            for _ in 0..n {
+                blooddrive.desktop.Backend.button(button, true)?
+                blooddrive.desktop.Backend.button(button, false)?
+            }
+        }
+        .Press { button } => blooddrive.desktop.Backend.button(button, true)?,
+        .Release { button } => blooddrive.desktop.Backend.button(button, false)?,
+        .Drag { from, to, button } => {
+            let (fx, fy) = blooddrive.desktop.norm_to_pixel(from, bounds)
+            blooddrive.desktop.Backend.move_to(fx, fy)?
+            blooddrive.desktop.Backend.button(button, true)?
+            let (tx, ty) = blooddrive.desktop.norm_to_pixel(to, bounds)
+            blooddrive.desktop.Backend.move_to(tx, ty)?
+            blooddrive.desktop.Backend.button(button, false)?
+        }
+        .Scroll { target, delta } => {
+            let (x, y) = blooddrive.desktop.norm_to_pixel(target, bounds)
+            blooddrive.desktop.Backend.move_to(x, y)?
+            blooddrive.desktop.Backend.wheel(delta)?
+        }
+        .Key { chord } => {
+            let n = chord.len()
+            for i in 0..n {
+                blooddrive.desktop.Backend.key(chord[i].clone(), true)?
+            }
+            for i in 0..n {
+                blooddrive.desktop.Backend.key(chord[n - 1 - i].clone(), false)?
+            }
+        }
+        .Text { text } => blooddrive.desktop.Backend.type_text(text)?,
+    }
+}
+
+/// Applies one turn's primitive when the task kind acts (`Run`), and records
+/// it either way so Plan/Guide turns still list what they would have done.
+priv fn dispatch_prim(prim: blooddrive.desktop.Primitive, bounds: blooddrive.desktop.Rect, run: bool, mut recorded: Vec<blooddrive.desktop.Primitive>) needs { blooddrive.desktop.Backend } fails { blooddrive.desktop.DesktopError } {
+    if run {
+        apply_primitive(prim, bounds)?
+    }
+    recorded.push(prim.clone())
+}
+
+// --- Records and options ---
+
+/// What one session turn did (the owner's per-turn record, mirroring the
+/// Rust owner's progress notes).
+@derive(std.Eq, std.Show)
+pub struct TurnRecord {
+    turn: u64,
+    observation_id: u64,
+    actions: Vec<blooddrive.desktop.Primitive>,
+    reply: str,
+    applied: bool,
+    note: str,
+}
+
+/// The outcome of a whole session.
+@derive(std.Eq, std.Show)
+pub struct SessionResult {
+    status: FinishDisposition,
+    summary: str,
+    turns: u64,
+    observations: u64,
+    applied: Vec<blooddrive.desktop.Primitive>,
+    stopped_by_user: bool,
+    prompt_tokens: u64 = 0,
+    completion_tokens: u64 = 0,
+}
+
+/// How the caller drives a session. `prompt` `.None` means an interactive
+/// stdin loop; `headless` and `config_path` are carried for the CLI wiring
+/// (phase 1 has no HUD, and `run_session` uses the `cfg` it is given).
+@derive(std.Eq, std.Show)
+pub struct SessionOptions {
+    prompt: Option<str>,
+    text_only: bool,
+    transcript: bool,
+    headless: bool,
+    task_kind: Option<TaskKind>,
+    config_path: Option<str>,
+    wake: blooddrive.audio.WakeSettings = blooddrive.audio.default_wake_settings(),
+}
+
+// --- The session loop ---
+
+/// Builds the system prompt: task-kind rules, the capture description, the
+/// JSON action contract and the memory entries.
+priv fn build_system_prompt(kind: TaskKind, memory: Vec<str>, cfg: blooddrive.config.AppConfig) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("You are DeskDive, a desktop automation agent. Each turn you see the user's screen and reply with ONE JSON object and nothing else.\n\n")
+    out.push_str("Task mode: ")
+    out.push_str(task_kind_to_str(kind))
+    out.push_str("\n- run: your actions are applied to the desktop immediately.\n- plan: your actions are recorded as a proposal; nothing touches the desktop.\n- guide: your actions are recorded as suggestions for the user; nothing touches the desktop.\n\n")
+    let source = if cfg.control.default_capture_source == "full_desktop" { "the full desktop (all monitors)" } else { "the foreground display" }
+    out.push_str("Each turn you receive a PNG screenshot of ")
+    out.push_str(source)
+    out.push_str(". ")
+    if cfg.control.monitor_id is .Some(m) {
+        out.push_str("It is monitor ")
+        out.push_str(m)
+        out.push_str(". ")
+    }
+    out.push_str("Coordinates are normalized: (0,0) is the top-left of the screenshot, (1,1) the bottom-right.\n\n")
+    out.push_str("Reply with a single JSON object using this action contract:\n")
+    out.push_str(r#"{"actions":[{"type":"move","x":0.5,"y":0.5},{"type":"click","x":0.2,"y":0.3,"button":"left","count":1},{"type":"press","button":"left"},{"type":"release","button":"left"},{"type":"drag","from":{"x":0.1,"y":0.1},"to":{"x":0.4,"y":0.4},"button":"left"},{"type":"scroll","x":0.5,"y":0.5,"delta":3},{"type":"key","keys":["ctrl","s"]},{"type":"text","text":"hello"},{"type":"wait","secs":1.0}],"summary":"...","status":"completed"|"blocked"}"#)
+    out.push_str("\n\nAction fields:\n")
+    out.push_str("- move: x, y (normalized 0..1)\n")
+    out.push_str("- click: x, y, button (left|right|middle, default left), count (1..3, default 1)\n")
+    out.push_str("- press / release: button\n")
+    out.push_str("- drag: from, to (normalized points), button\n")
+    out.push_str("- scroll: x, y, delta (wheel notches; positive scrolls up)\n")
+    out.push_str("- key: keys (a chord, e.g. [\"ctrl\",\"s\"])\n")
+    out.push_str("- text: text (types the string)\n")
+    out.push_str("- wait: secs (seconds to pause)\n")
+    out.push_str("- summary: one short sentence about this turn.\n")
+    out.push_str("- status: \"completed\" when the task is done, \"blocked\" when you cannot continue; omit it for completed.\n")
+    if memory.len() > 0 {
+        out.push_str("\nMemory (durable notes about the user):\n")
+        for m in memory {
+            out.push_str("- ")
+            out.push_str(m)
+            out.push_str("\n")
+        }
+    }
+    out.to_str() ?? ""
+}
+
+/// Reads the next prompt line from stdin, buffering extra lines from a
+/// multi-line chunk (pipes and feeds deliver whole chunks at once). `.None`
+/// only at true end of input; an empty line ends an interactive session.
+priv fn read_prompt_lines(mut leftover: Vec<str>) -> Option<str> needs { std.sys.Stdio } {
+    if leftover.len() > 0 {
+        return .Some(leftover[0].trim())
+    }
+    let buf = std.bytes.Bytes.new()
+    let n = std.sys.Stdio.read_in(mut buf) catch { std.sys.IoError { .. } => 0 }
+    if n == 0 { return .None }
+    let s = buf.to_str() ?? ""
+    let lines = s.split("\n")
+    if lines.len() > 0 {
+        let first = lines[0].trim()
+        if lines.len() > 1 {
+            leftover = lines.slice(1, lines.len())
+        } else {
+            leftover = Vec.new<str>()
+        }
+        return .Some(first)
+    }
+    .None
+}
+
+/// Runs the whole phase-1 task loop and returns the result plus one
+/// `TurnRecord` per turn.
+///
+/// The loop (mirroring the Rust owner/work pair) is: capture the desktop ->
+/// ask the brain -> parse the reply -> apply or record the actions, repeating
+/// until one of:
+/// - the model answers `blocked` (the result status is `Blocked`);
+/// - the model answers `completed` with no actions left (a `completed` reply
+///   that still carries actions means "keep working", so the loop continues);
+/// - `max_task_responses` turns have run;
+/// - `max_task_secs` elapsed;
+/// - the pointer moved since the previous turn (the user took over;
+///   `stopped_by_user` is set);
+/// - an interactive session (no `opts.prompt`) gets an empty line, "quit",
+///   "exit" or end of stdin.
+pub fn run_session_with_records(opts: SessionOptions, cfg: blooddrive.config.AppConfig, bundle: blooddrive.models.ModelBundle, memory: Vec<str>) -> (SessionResult, Vec<TurnRecord>) needs { blooddrive.desktop.Backend, http.Client, std.sys.Stdio, std.sys.Clock } fails { ControlError, blooddrive.models.ModelError, blooddrive.desktop.DesktopError } {
+    let kind = match opts.task_kind {
+        .Some(k) => k,
+        .None => task_kind_from_str(cfg.control.task_kind) ?? TaskKind.Run,
+    }
+    let is_run = match kind { .Run => true, .Plan => false, .Guide => false }
+    let system_prompt = build_system_prompt(kind, memory, cfg)
+    let started_ns = std.perf.now_ns()
+    let turn: u64 = 0
+    let observations: u64 = 0
+    let history: Vec<blooddrive.models.BrainMessage> = Vec.new<blooddrive.models.BrainMessage>()
+    let applied_all: Vec<blooddrive.desktop.Primitive> = Vec.new<blooddrive.desktop.Primitive>()
+    let records: Vec<TurnRecord> = Vec.new<TurnRecord>()
+    let last_pointer: Option<blooddrive.desktop.PointerState> = .None
+    let stopped_by_user = false
+    let finished_by_model = false
+    let stdin_lines: Vec<str> = Vec.new<str>()
+    let status = FinishDisposition.Completed
+    let summary = ""
+    let ended_note = "the model finished"
+    let usage_prompt: u64 = 0
+    let usage_completion: u64 = 0
+
+    loop {
+        if cfg.control.max_task_responses is .Some(limit) && turn >= limit {
+            ended_note = "stopped: max_task_responses reached"
+            break
+        }
+        if cfg.control.max_task_secs is .Some(secs) && std.perf.now_ns() - started_ns >= secs * 1_000_000_000 {
+            ended_note = "stopped: max_task_secs reached"
+            break
+        }
+
+        // The prompt: fixed for one-shot runs, read from stdin when interactive.
+        let prompt = match opts.prompt {
+            .Some(p) => p.clone(),
+            .None => match read_prompt_lines(mut stdin_lines) {
+                .Some(line) => {
+                    if line.len() == 0 || line == "quit" || line == "exit" {
+                        ended_note = "stopped: the user ended the session"
+                        break
+                    }
+                    if opts.wake.enabled {
+                        if blooddrive.audio.detect_wake(line, opts.wake) is .Some(word) {
+                            dbg("wake word '$word' heard")
+                        }
+                    }
+                    line
+                }
+                .None => {
+                    ended_note = "stopped: stdin closed"
+                    break
+                }
+            },
+        }
+
+        turn = turn + 1
+
+        // Observe: one capture per turn, ids from 1.
+        let monitors = blooddrive.desktop.Backend.monitors()?
+        let req = blooddrive.desktop.CaptureRequest {
+            monitor_id: cfg.control.monitor_id.clone(),
+            max_size: .None,
+            full_desktop: cfg.control.default_capture_source == "full_desktop",
+        }
+        let bounds = blooddrive.desktop.capture_bounds(req, monitors)
+        let frame = blooddrive.desktop.Backend.capture(bounds)?
+        observations = observations + 1
+
+        // Ask the brain: system prompt, kept history, then this turn's user
+        // message (the prompt text plus the screenshot unless text_only).
+        let content = Vec.new<blooddrive.models.BrainContent>()
+        content.push(blooddrive.models.BrainContent.Text { text: prompt.clone() })
+        if !opts.text_only {
+            let png = blooddrive.models.frame_to_png_bytes(frame)?
+            content.push(blooddrive.models.BrainContent.ImagePng { bytes: png })
+        }
+        let messages = Vec.new<blooddrive.models.BrainMessage>()
+        messages.push(blooddrive.models.BrainMessage { role: "system", content: [blooddrive.models.BrainContent.Text { text: system_prompt.clone() }] })
+        for i in 0..history.len() {
+            messages.push(history[i].clone())
+        }
+        messages.push(blooddrive.models.BrainMessage { role: "user", content: content })
+        let reply = blooddrive.models.brain_chat(bundle.brain, messages)?
+        usage_prompt += reply.prompt_tokens
+        usage_completion += reply.completion_tokens
+        let parsed = parse_model_reply(reply.text)?
+
+        // Act or record: Run applies each action; Plan and Guide only record.
+        let turn_prims = Vec.new<blooddrive.desktop.Primitive>()
+        let waits: u64 = 0
+        for a in parsed.actions {
+            match a {
+                .Move { point } => dispatch_prim(blooddrive.desktop.Primitive.Move { point: point }, bounds, is_run, mut turn_prims)?,
+                .Click { point, button, count } => dispatch_prim(blooddrive.desktop.Primitive.Click { point: point, button: button, count: count }, bounds, is_run, mut turn_prims)?,
+                .Press { button } => dispatch_prim(blooddrive.desktop.Primitive.Press { button: button }, bounds, is_run, mut turn_prims)?,
+                .Release { button } => dispatch_prim(blooddrive.desktop.Primitive.Release { button: button }, bounds, is_run, mut turn_prims)?,
+                .Drag { from, to, button } => dispatch_prim(blooddrive.desktop.Primitive.Drag { from: from, to: to, button: button }, bounds, is_run, mut turn_prims)?,
+                .Scroll { target, delta } => dispatch_prim(blooddrive.desktop.Primitive.Scroll { target: target, delta: delta }, bounds, is_run, mut turn_prims)?,
+                .Key { chord } => dispatch_prim(blooddrive.desktop.Primitive.Key { chord: chord.clone() }, bounds, is_run, mut turn_prims)?,
+                .Text { text } => dispatch_prim(blooddrive.desktop.Primitive.Text { text: text.clone() }, bounds, is_run, mut turn_prims)?,
+                .Wait { secs } => {
+                    if is_run && secs > 0.0 {
+                        std.time.sleep(std.time.millis((secs * 1000.0).to_i64()))
+                    }
+                    waits = waits + 1
+                }
+            }
+        }
+
+        let note = if is_run {
+            "applied ${turn_prims.len()} desktop primitive(s), waited ${waits}x"
+        } else if kind is .Plan {
+            "recorded ${turn_prims.len()} action(s) without side effects (plan mode)"
+        } else {
+            "recorded ${turn_prims.len()} action(s) without side effects (guide mode)"
+        }
+        if opts.transcript {
+            std.sys.Stdio.eprintln("[turn $turn] observation $observations: $note")
+        }
+        records.push(TurnRecord {
+            turn: turn,
+            observation_id: observations,
+            actions: turn_prims.clone(),
+            reply: reply.text.clone(),
+            applied: is_run,
+            note: note,
+        })
+        if is_run {
+            for p in turn_prims {
+                applied_all.push(p.clone())
+            }
+        }
+
+        // Keep the last ~8 turns of history (user prompt + assistant reply).
+        history.push(blooddrive.models.BrainMessage { role: "user", content: [blooddrive.models.BrainContent.Text { text: prompt }] })
+        history.push(blooddrive.models.BrainMessage { role: "assistant", content: [blooddrive.models.BrainContent.Text { text: reply.text.clone() }] })
+        if history.len() > 16 {
+            history = history.slice(history.len() - 16, history.len())
+        }
+
+        // User interrupt: the pointer moving since the last turn means the
+        // user took over; stop without waiting for the model to finish.
+        let ptr = blooddrive.desktop.Backend.pointer()?
+        if ptr is .Some(p) {
+            let moved = match last_pointer {
+                .None => false,
+                .Some(q) => q.x != p.x || q.y != p.y,
+            }
+            last_pointer = .Some(p)
+            if moved {
+                stopped_by_user = true
+                ended_note = "stopped: the user took over the pointer"
+            }
+        }
+        if stopped_by_user {
+            break
+        }
+
+        // Finish: blocked ends now; completed ends when no work is left.
+        if parsed.finish.summary.len() > 0 {
+            summary = parsed.finish.summary.clone()
+        }
+        if parsed.finish.status is .Blocked {
+            status = FinishDisposition.Blocked
+            finished_by_model = true
+            break
+        }
+        if parsed.finish.status is .Completed && parsed.actions.len() == 0 {
+            finished_by_model = true
+            break
+        }
+    }
+
+    (SessionResult {
+        status: status,
+        summary: if finished_by_model && summary.len() > 0 { summary } else { ended_note },
+        turns: turn,
+        observations: observations,
+        applied: applied_all,
+        stopped_by_user: stopped_by_user,
+        prompt_tokens: usage_prompt,
+        completion_tokens: usage_completion,
+    }, records)
+}
+
+/// Runs one session and reports its `SessionResult`; see
+/// `run_session_with_records` for the loop and its stop conditions.
+pub fn run_session(opts: SessionOptions, cfg: blooddrive.config.AppConfig, bundle: blooddrive.models.ModelBundle, memory: Vec<str>) -> SessionResult needs { blooddrive.desktop.Backend, http.Client, std.sys.Stdio, std.sys.Clock } fails { ControlError, blooddrive.models.ModelError, blooddrive.desktop.DesktopError } {
+    let outcome = run_session_with_records(opts, cfg, bundle, memory)?
+    outcome.0
+}

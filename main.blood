@@ -1,0 +1,1132 @@
+/// blooddrive: the program entry — CLI dispatch, host wiring and exit codes
+/// (ported from `src/main.rs` plus the `src/cli` dispatch helpers). The
+/// resident daemon, recording and the event stream are wired as honest
+/// phase-3 stubs; everything else runs for real.
+namespace blooddrive
+
+// Exit codes mirror Rust's `cli::ExitStatusCode`.
+pub const EXIT_OK: u8 = 0
+pub const EXIT_RUNTIME: u8 = 1
+pub const EXIT_USAGE: u8 = 2
+pub const EXIT_CONFIG: u8 = 3
+pub const EXIT_UNAVAILABLE: u8 = 4
+pub const EXIT_BLOCKED: u8 = 5
+
+// --- Output payloads ---
+
+/// The session state file (`run/session.json`), read by `session status`.
+@derive(std.Json)
+pub struct RunState {
+    status: str,
+    started_ns: u64,
+    turns: u64,
+    summary: str,
+}
+
+/// `--json` output for a finished task session.
+@derive(std.Json)
+pub struct TaskOutput {
+    status: str,
+    summary: str,
+    turns: u64,
+    observations: u64,
+    applied: u64,
+    stopped_by_user: bool,
+}
+
+/// `bench` summary report (`capture.json`).
+@derive(std.Json)
+pub struct BenchSummary {
+    backend: str,
+    samples: u64,
+    gui: bool,
+    min_ms: f64,
+    median_ms: f64,
+    max_ms: f64,
+    mean_ms: f64,
+}
+
+/// `config show --json`: AppConfig holds its providers as a tuple map, which
+/// `std.Json` does not derive for, so the CLI encodes this flattened view.
+@derive(std.Json)
+pub struct ProviderOutput {
+    name: str,
+    kind: str,
+    endpoint: Option<str>,
+    model: Option<str>,
+    api_key_env: Option<str>,
+    credential_name: Option<str>,
+    thinking: Option<bool>,
+    timeout_secs: Option<u64>,
+    vision_max_edge: Option<u32>,
+    roles: Vec<str>,
+}
+
+@derive(std.Json)
+pub struct ConfigOutput {
+    version: Option<u64>,
+    providers: Vec<ProviderOutput>,
+    routing: config.RoleRoutes,
+    control: config.ControlSettings,
+    ui: config.UiSettings,
+    blocked_apps: Vec<str>,
+    private_apps: Vec<str>,
+    blocked_regions: Vec<config.BlockedRegion>,
+}
+
+pub fn config_output(cfg: config.AppConfig) -> ConfigOutput {
+    let providers = Vec.new<ProviderOutput>()
+    for (name, p) in cfg.providers {
+        providers.push(ProviderOutput {
+            name: name.clone(),
+            kind: p.kind.clone(),
+            endpoint: p.endpoint.clone(),
+            model: p.model.clone(),
+            api_key_env: p.api_key_env.clone(),
+            credential_name: p.credential_name.clone(),
+            thinking: p.thinking,
+            timeout_secs: p.timeout_secs,
+            vision_max_edge: p.vision_max_edge,
+            roles: doctor.roles_of(cfg, name),
+        })
+    }
+    ConfigOutput {
+        version: cfg.version,
+        providers: providers,
+        routing: cfg.routing.clone(),
+        control: cfg.control.clone(),
+        ui: cfg.ui.clone(),
+        blocked_apps: cfg.blocked_apps.clone(),
+        private_apps: cfg.private_apps.clone(),
+        blocked_regions: cfg.blocked_regions.clone(),
+    }
+}
+
+// --- Entry ---
+
+pub fn main() -> u8 needs { std.sys.Host } {
+    let args = std.os.args()
+    let c = cli.parse<cli.Cli>(args) catch { u => return cli.report(u) }
+    // Session choice: --session wins, --forget-session clears the saved pick.
+    let session_choice: Option<session.Session> = match c.session {
+        .Some(s) => {
+            let parsed = session.session_from_str(s)
+            if parsed is .None {
+                std.sys.Stdio.eprintln("error: unsupported session '$s'; use x11 or wayland")
+                return EXIT_USAGE
+            }
+            parsed
+        }
+        .None => .None,
+    }
+    let detected = session.resolve_session(session_choice, c.forget_session)
+    if session_choice is .Some(_) { session.remember_session(detected) }
+    // The machine bundle, the HTTP client and the desktop/audio layers are
+    // wired once at the root; commands below only consume the services.
+    provide { http.Client.Host } {
+        if use_fake(detected) {
+            provide { audio.Silent, desktop.Fake } {
+                run_cli_mapped(c, detected)
+            }
+        } else {
+            provide { audio.Live, desktop.X11 } {
+                run_cli_mapped(c, detected)
+            }
+        }
+    }
+}
+
+pub fn run_cli(c: cli.Cli, detected: session.Session) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process, http.Client, audio.Audio, desktop.Backend } fails { config.ConfigError, desktop.DesktopError, models.ModelError, control.ControlError, connect.ConnectError, mcp_server.McpError, telemetry.TelemetryError, std.sys.IoError, std.sys.Nonzero, std.json.Bad, std.Malformed } {
+    // Logging: the --log spec and --log-format/--log-file flags override the
+    // defaults (the config [logging] section lands with the config phase).
+    let log_overrides = match c.log {
+        .Some(spec) => logging.parse_log_spec(spec),
+        .None => logging.LogOverrides { level: .None, domains: [] },
+    }
+    let log_base = logging.default_logging_settings()
+    let log_settings = logging.LoggingSettings { level: log_base.level, format: c.log_format.clone() ?? log_base.format, max_file_bytes: log_base.max_file_bytes, file: if c.log_file is .Some(_) { c.log_file.clone() } else { log_base.file } }
+    let logger = logging.logger_from(log_settings, log_overrides, "cli")
+    logging.emit(logger, logging.LogLevel.Info, "cli", "blooddrive starting")
+
+    let cfg = config.load_config(c.config)?
+    let config_dir = config.config_dir() ?? "."
+    let dir = telemetry.runtime_dir()
+    let outcome = session.detect_session()
+    logging.emit(logger, logging.LogLevel.Info, "session", session.describe_outcome(outcome))
+    let x11_disp = session.x11_display_name()
+    if x11_disp is .Some(d) { logging.emit(logger, logging.LogLevel.Info, "session", "x11 display $d") }
+
+    match c.command {
+        .Run { task_kind, dev, options } => task_command(c.json, cfg, detected, dir, config_dir, task_kind, options, dev)?,
+        .Plan(options) => task_command(c.json, cfg, detected, dir, config_dir, .None, options, false)?,
+        .Guide(options) => task_command(c.json, cfg, detected, dir, config_dir, .None, options, false)?,
+        .Ui => task_command(c.json, cfg, detected, dir, config_dir, .None, cli.TaskOptions { prompt: .None, text_only: false, transcript: false, headless: false }, false)?,
+        .SelfCheck => selfcheck_command(detected, c.json)?,
+        .Doctor { auth, all_routes, list_microphones: _, test_microphone } => doctor_command(c.json, cfg, detected, dir, auth, all_routes, test_microphone)?,
+        .Mcp { print_config, headless } => mcp_command(detected, print_config, headless, c.config)?,
+        .Bench { output, gui } => bench_command(detected, output, gui, c.json)?,
+        .Config(sub) => config_command(c.json, c.config, cfg, sub)?,
+        .Provider(sub) => provider_command(c.json, c.config, cfg, sub)?,
+        .Credential(sub) => credential_command(config_dir, sub)?,
+        .Memory(sub) => memory_command(config_dir, sub)?,
+        .Session(sub) => session_command(dir, sub)?,
+        .Stop => stop_command(dir)?,
+        .Connect { host, host_config } => connect_command(host, host_config, true)?,
+        .Disconnect { host, host_config } => connect_command(host, host_config, false)?,
+        .Usage { days } => usage_command(days, c.json)?,
+        .History { days } => history_command(days, c.json)?,
+        .Daemon(sub) => daemon_command(sub, dir)?,
+        .Record(sub) => record_command(sub, dir)?,
+        .Events { jsonl, after } => events_command(jsonl, after)?,
+        .Register { overwrite } => register_command(overwrite)?,
+    }
+}
+
+
+/// Runs one CLI command and maps every failure to a friendly stderr message
+/// plus the Rust `ExitStatusCode` contract.
+priv fn run_cli_mapped(c: cli.Cli, detected: session.Session) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process, http.Client, audio.Audio, desktop.Backend } {
+    try {
+        run_cli(c, detected)?
+    } catch {
+        blooddrive.config.ConfigError.Missing { key } => {
+            std.sys.Stdio.eprintln("error: missing config key '$key'")
+            EXIT_CONFIG
+        },
+        blooddrive.config.ConfigError.InvalidValue { key, detail } => {
+            std.sys.Stdio.eprintln("error: invalid config value at '$key': $detail")
+            EXIT_CONFIG
+        },
+        blooddrive.config.ConfigError.Parse { detail } => {
+            std.sys.Stdio.eprintln("error: config parse failure: $detail")
+            EXIT_CONFIG
+        },
+        blooddrive.config.ConfigError.Io { detail } => {
+            std.sys.Stdio.eprintln("error: config I/O failure: $detail")
+            EXIT_CONFIG
+        },
+        blooddrive.desktop.DesktopError.Unavailable { detail } => {
+            std.sys.Stdio.eprintln("error: desktop unavailable: $detail")
+            EXIT_UNAVAILABLE
+        },
+        blooddrive.desktop.DesktopError.StaleObservation { observation_id } => {
+            std.sys.Stdio.eprintln("error: stale observation $observation_id")
+            EXIT_RUNTIME
+        },
+        blooddrive.desktop.DesktopError.InvalidInput { detail } => {
+            std.sys.Stdio.eprintln("error: invalid input: $detail")
+            EXIT_RUNTIME
+        },
+        blooddrive.desktop.DesktopError.Cancelled => {
+            std.sys.Stdio.eprintln("error: desktop action cancelled")
+            EXIT_RUNTIME
+        },
+        blooddrive.desktop.DesktopError.Backend { detail } => {
+            std.sys.Stdio.eprintln("error: desktop backend: $detail")
+            EXIT_RUNTIME
+        },
+        blooddrive.models.ModelError.NoProvider { role } => {
+            std.sys.Stdio.eprintln("error: no provider for role '$role'; run 'blooddrive provider route $role <provider>'")
+            EXIT_RUNTIME
+        },
+        blooddrive.models.ModelError.MissingCredential { provider } => {
+            std.sys.Stdio.eprintln("error: missing credential for provider '$provider'; set its API key environment variable or run 'blooddrive credential set'")
+            EXIT_RUNTIME
+        },
+        blooddrive.models.ModelError.Http { detail } => {
+            std.sys.Stdio.eprintln("error: model request failed: $detail")
+            EXIT_RUNTIME
+        },
+        blooddrive.models.ModelError.BadResponse { detail } => {
+            std.sys.Stdio.eprintln("error: bad model response: $detail")
+            EXIT_RUNTIME
+        },
+        blooddrive.models.ModelError.Timeout { role } => {
+            std.sys.Stdio.eprintln("error: the $role role timed out")
+            EXIT_RUNTIME
+        },
+        blooddrive.models.ModelError.Unsupported { kind } => {
+            std.sys.Stdio.eprintln("error: unsupported provider kind '$kind'")
+            EXIT_RUNTIME
+        },
+        blooddrive.control.ControlError.Model { detail } => {
+            std.sys.Stdio.eprintln("error: control model failure: $detail")
+            EXIT_RUNTIME
+        },
+        blooddrive.control.ControlError.Backend { detail } => {
+            std.sys.Stdio.eprintln("error: control backend failure: $detail")
+            EXIT_RUNTIME
+        },
+        blooddrive.control.ControlError.InvalidAction { detail } => {
+            std.sys.Stdio.eprintln("error: invalid action: $detail")
+            EXIT_RUNTIME
+        },
+        blooddrive.control.ControlError.Interrupted => {
+            std.sys.Stdio.eprintln("error: session interrupted")
+            EXIT_RUNTIME
+        },
+        blooddrive.connect.ConnectError.Io { detail } => {
+            std.sys.Stdio.eprintln("error: connect I/O: $detail")
+            EXIT_RUNTIME
+        },
+        blooddrive.connect.ConnectError.NoHome => {
+            std.sys.Stdio.eprintln("error: no home directory and no --host-config override")
+            EXIT_RUNTIME
+        },
+        blooddrive.connect.ConnectError.BadConfig { detail } => {
+            std.sys.Stdio.eprintln("error: host config: $detail")
+            EXIT_RUNTIME
+        },
+        blooddrive.mcp_server.McpError.Config { detail } => {
+            std.sys.Stdio.eprintln("error: mcp config: $detail")
+            EXIT_RUNTIME
+        },
+        blooddrive.mcp_server.McpError.Backend { detail } => {
+            std.sys.Stdio.eprintln("error: mcp backend: $detail")
+            EXIT_RUNTIME
+        },
+        blooddrive.mcp_server.McpError.Transport { detail } => {
+            std.sys.Stdio.eprintln("error: mcp transport: $detail")
+            EXIT_RUNTIME
+        },
+        blooddrive.mcp_server.McpError.BadArguments { detail } => {
+            std.sys.Stdio.eprintln("error: mcp arguments: $detail")
+            EXIT_RUNTIME
+        },
+        blooddrive.telemetry.TelemetryError.Io { detail } => {
+            std.sys.Stdio.eprintln("error: telemetry I/O: $detail")
+            EXIT_RUNTIME
+        },
+        blooddrive.telemetry.TelemetryError.Bad { detail } => {
+            std.sys.Stdio.eprintln("error: telemetry data: $detail")
+            EXIT_RUNTIME
+        },
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("error: I/O failure")
+            EXIT_RUNTIME
+        },
+        std.sys.Nonzero { .. } => {
+            std.sys.Stdio.eprintln("error: subprocess exited nonzero")
+            EXIT_RUNTIME
+        },
+        std.json.Bad { .. } => {
+            std.sys.Stdio.eprintln("error: malformed JSON")
+            EXIT_RUNTIME
+        },
+        std.Malformed { .. } => {
+            std.sys.Stdio.eprintln("error: malformed data")
+            EXIT_RUNTIME
+        },
+    }
+}
+
+// --- Shared helpers ---
+
+priv fn use_fake(detected: session.Session) -> bool {
+    match detected {
+        blooddrive.session.Session.Headless => true,
+        _ => false,
+    }
+}
+
+pub fn session_note_for(detected: session.Session) -> str {
+    match detected {
+        blooddrive.session.Session.X11 => "x11",
+        blooddrive.session.Session.Wayland => "wayland (X11 backend in phase 1)",
+        blooddrive.session.Session.Headless => "headless (fake backend)",
+    }
+}
+
+priv fn print_line(s: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("$s\n")?
+}
+
+priv fn print_kv(k: str, v: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    print_line("$k: $v")?
+}
+
+priv fn now_ts() -> str needs { std.sys.Clock } {
+    telemetry.now_rfc3339()
+}
+
+priv fn state_file_path(dir: Option<str>) -> Option<str> {
+    if dir is .Some(d) { .Some("$d/run/session.json") } else { .None }
+}
+
+priv fn control_file_path(dir: Option<str>) -> Option<str> {
+    if dir is .Some(d) { .Some("$d/run/control") } else { .None }
+}
+
+priv fn write_run_state(path: Option<str>, status: str, turns: u64, summary: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if path is .Some(p) {
+        let parent = std.path.parent(p) catch { std.NotFound { .. } => "." }
+        if parent.len() > 0 { std.sys.Fs.make_dir_all(parent)? }
+        let text = std.json.encode(RunState { status: status.clone(), started_ns: std.perf.now_ns(), turns: turns, summary: summary.clone() })
+        std.sys.write_text(p, text)?
+    }
+}
+
+priv fn read_run_state(path: Option<str>) -> Option<RunState> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    if path is .Some(p) {
+        let exists = std.sys.Fs.exists(p) catch { std.sys.IoError { .. } => false }
+        if !exists { return .None }
+        let text = std.sys.Fs.read_text(p)?
+        if text.len() == 0 { return .None }
+        .Some(std.json.decode<RunState>(text)?)
+    } else {
+        .None
+    }
+}
+
+priv fn write_control_file(path: Option<str>, command: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if path is .Some(p) {
+        let parent = std.path.parent(p) catch { std.NotFound { .. } => "." }
+        if parent.len() > 0 { std.sys.Fs.make_dir_all(parent)? }
+        std.sys.write_text(p, command)?
+    }
+}
+
+priv fn save_path_for(config_path: Option<str>) -> Option<str> needs { std.sys.Env } {
+    if config_path is .Some(p) { .Some(p.clone()) } else { config.default_config_path() }
+}
+
+priv fn push_unique(list: Vec<str>, item: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    let found = false
+    for x in list {
+        if x == item { found = true }
+        out.push(x.clone())
+    }
+    if !found { out.push(item.clone()) }
+    out
+}
+
+// --- Task sessions (run / plan / guide / ui) ---
+
+priv fn task_command(json: bool, cfg: config.AppConfig, detected: session.Session, dir: Option<str>, config_dir: str, kind_override: Option<str>, opts: cli.TaskOptions, dev: bool) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, http.Client, desktop.Backend } fails { config.ConfigError, models.ModelError, control.ControlError, desktop.DesktopError, telemetry.TelemetryError, std.sys.IoError } {
+    let kind = match kind_override {
+        .Some(s) => {
+            let parsed = control.task_kind_from_str(s)
+            let .Some(k) = parsed else {
+                std.sys.Stdio.eprintln("error: task kind '$s' must be run, plan or guide")
+                return EXIT_USAGE
+            }
+            k
+        }
+        .None => control.task_kind_from_str(cfg.control.task_kind) ?? control.TaskKind.Run,
+    }
+    let bundle = models.build_models(cfg, dir)?
+    let memory = config.load_memory(config_dir)?
+    let state_path = state_file_path(dir)
+    write_run_state(state_path, "running", 0, "")?
+    if dev { dbg("dev tracing: session starting") }
+
+    let wake = audio.wake_settings_from(cfg.control.wake_enabled, cfg.control.wake_words, cfg.control.early_asr_ms, cfg.control.min_silence_ms, cfg.control.min_speech_ms)
+    let options = control.SessionOptions { prompt: opts.prompt.clone(), text_only: opts.text_only, transcript: opts.transcript, headless: opts.headless, task_kind: .Some(kind), config_path: .None, wake: wake }
+    let brain_name = bundle.brain.name.clone()
+    let brain_model = bundle.brain.model.clone()
+    let result = try {
+        control.run_session(options, cfg, bundle, memory)?
+    } catch {
+        e => {
+            write_run_state(state_path, "failed", 0, "")?
+            fail e
+        },
+    }
+    if dev { dbg("dev tracing: session finished") }
+
+    let status_str = match result.status {
+        blooddrive.control.FinishDisposition.Completed => "completed",
+        blooddrive.control.FinishDisposition.Blocked => "blocked",
+    }
+    if json {
+        print_line(std.json.encode(TaskOutput { status: status_str.clone(), summary: result.summary.clone(), turns: result.turns, observations: result.observations, applied: result.applied.len(), stopped_by_user: result.stopped_by_user }))?
+    } else {
+        print_kv("status", status_str)?
+        print_kv("summary", result.summary)?
+        print_kv("turns", "${result.turns}")?
+        print_kv("observations", "${result.observations}")?
+        print_kv("applied", "${result.applied.len()}")?
+        print_kv("stopped_by_user", if result.stopped_by_user { "yes" } else { "no" })?
+    }
+    write_run_state(state_path, status_str, result.turns, result.summary)?
+    let ledger = telemetry.ledger()
+    if ledger is .Some(l) {
+        telemetry.record_history(l, telemetry.HistoryRecord { ts: now_ts(), task: control.task_kind_to_str(kind), status: status_str, turns: result.turns })?
+        telemetry.record_usage(l, telemetry.UsageEvent { ts: now_ts(), role: "brain", provider: brain_name, model: brain_model, prompt_tokens: result.prompt_tokens, completion_tokens: result.completion_tokens, cost_usd: 0.0 })?
+    }
+    match result.status {
+        blooddrive.control.FinishDisposition.Blocked => EXIT_BLOCKED,
+        _ => EXIT_OK,
+    }
+}
+
+// --- Self-check and doctor ---
+
+pub fn selfcheck_command(detected: session.Session, json: bool) -> u8 needs { std.sys.Stdio, desktop.Backend } fails { std.sys.IoError } {
+    let result = doctor.self_check()
+    if json {
+        print_line(std.json.encode(result))?
+    } else {
+        print_kv("backend", result.backend)?
+        let size = result.capture_size ?? "-"
+        print_kv("capture", if result.capture_ok { "ok ($size)" } else { "failed ($size)" })?
+        print_kv("input_injection", if result.input_injection { "yes" } else { "no" })?
+        print_kv("physical_input_monitoring", if result.physical_input_monitoring { "yes" } else { "no" })?
+        print_kv("pointer", result.pointer ?? "unreadable")?
+        print_kv("foreground_window", result.foreground_window ?? "none")?
+        for note in result.notes { print_kv("note", note)? }
+    }
+    EXIT_OK
+}
+
+priv fn doctor_command(json: bool, cfg: config.AppConfig, detected: session.Session, dir: Option<str>, auth: bool, all_routes: bool, test_microphone: Option<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, audio.Audio, http.Client, desktop.Backend } fails { std.sys.IoError } {
+    let probe = doctor.DoctorProbe { auth: auth, all_routes: all_routes }
+    let report = doctor.run_doctor(cfg, session_note_for(detected), dir, probe, test_microphone)
+    if json {
+        print_line(std.json.encode(report))?
+    } else {
+        print_kv("config", report.config_detail)?
+        print_kv("session", report.session)?
+        for pr in report.providers {
+            let probe = pr.probe ?? "not probed"
+            let roles = std.text.join(pr.roles, ",")
+            let cred = if pr.credential_present { "present" } else { "missing" }
+            print_kv("provider ${pr.name}", "kind=${pr.kind} roles=$roles credential=$cred probe=$probe detail=${pr.detail}")?
+        }
+        match report.audio {
+            .Some(a) => {
+                print_kv("audio_input_devices", "${a.input_devices}")?
+                print_kv("audio_output_devices", "${a.output_devices}")?
+                print_kv("default_input", a.default_input ?? "none")?
+                match a.mic_test { .Some(t) => print_kv("mic_test", t)?, .None => () }
+            }
+            .None => print_kv("audio", "unavailable")?,
+        }
+        for note in report.notes { print_kv("note", note)? }
+    }
+    EXIT_OK
+}
+
+// --- MCP server ---
+
+priv fn mcp_command(detected: session.Session, print_config: bool, headless: bool, config_path: Option<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Process, desktop.Backend } fails { mcp_server.McpError, std.sys.IoError } {
+    if print_config {
+        let binary = std.sys.Process.self_path() catch { std.sys.IoError { .. } => "blooddrive" }
+        print_line(mcp_server.print_server_config(binary))?
+        return EXIT_OK
+    }
+    mcp_server.run_mcp_server(headless, config_path)?
+    print_line("mcp server stopped")?
+    EXIT_OK
+}
+
+// --- Bench ---
+
+priv fn bench_command(detected: session.Session, output: str, gui: bool, json: bool) -> u8 needs { std.sys.Fs, std.sys.Stdio, desktop.Backend } fails { desktop.DesktopError, std.sys.IoError } {
+    let _ = detected
+    bench_run(output, gui, json)?
+}
+
+priv fn bench_run(output: str, gui: bool, json: bool) -> u8 needs { std.sys.Fs, std.sys.Stdio, desktop.Backend } fails { desktop.DesktopError, std.sys.IoError } {
+    let mons = desktop.Backend.monitors()?
+    let bounds = desktop.capture_bounds(desktop.CaptureRequest { monitor_id: .None, max_size: .None, full_desktop: false }, mons)
+    let samples = Vec.new<u64>()
+    let count: u64 = 20
+    for _ in 0..count {
+        let t0 = std.perf.now_ns()
+        let _frame = desktop.Backend.capture(bounds)?
+        let t1 = std.perf.now_ns()
+        samples.push(t1 - t0)
+        if gui {
+            desktop.Backend.move_to(bounds.x + bounds.width.to_i32() / 2, bounds.y + bounds.height.to_i32() / 2)?
+            desktop.Backend.button(desktop.MouseButton.Left, true)?
+            desktop.Backend.button(desktop.MouseButton.Left, false)?
+        }
+    }
+    samples.sort()
+    let min_ms = samples[0].to_f64() / 1000000.0
+    let median_ms = samples[samples.len() / 2].to_f64() / 1000000.0
+    let max_ms = samples[samples.len() - 1].to_f64() / 1000000.0
+    let acc = 0
+    for s in samples { acc += s }
+    let mean_ms = (acc / count).to_f64() / 1000000.0
+    let summary = std.json.encode(BenchSummary { backend: desktop.Backend.name(), samples: count, gui: gui, min_ms: min_ms, median_ms: median_ms, max_ms: max_ms, mean_ms: mean_ms })
+    std.sys.Fs.make_dir_all(output)?
+    let jsonl = std.bytes.Bytes.new()
+    for i in 0..samples.len() {
+        jsonl.push_str("{\"sample\": $i, \"ms\": ${samples[i].to_f64() / 1000000.0}}\n")
+    }
+    std.sys.write_text("$output/capture.jsonl", jsonl.to_str() ?? "")?
+    std.sys.write_text("$output/capture.json", summary)?
+    let csv = std.bytes.Bytes.new()
+    csv.push_str("sample,ms\n")
+    for i in 0..samples.len() {
+        csv.push_str("$i,${samples[i].to_f64() / 1000000.0}\n")
+    }
+    std.sys.write_text("$output/capture.csv", csv.to_str() ?? "")?
+    if json {
+        print_line(summary)?
+    } else {
+        print_kv("backend", desktop.Backend.name())?
+        print_kv("samples", "${count}")?
+        print_kv("gui", if gui { "yes" } else { "no" })?
+        print_kv("min_ms", "${min_ms}")?
+        print_kv("median_ms", "${median_ms}")?
+        print_kv("max_ms", "${max_ms}")?
+        print_kv("mean_ms", "${mean_ms}")?
+        print_kv("reports", "$output/capture.jsonl, $output/capture.json, $output/capture.csv")?
+    }
+    EXIT_OK
+}
+
+// --- Config management ---
+
+pub fn config_command(json: bool, config_path: Option<str>, cfg: config.AppConfig, sub: cli.ConfigCommand) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } fails { config.ConfigError, std.sys.IoError } {
+    match sub {
+        .Show { effective: _ } => {
+            if json {
+                print_line(std.json.encode(config_output(cfg)))?
+            } else {
+                let version = cfg.version ?? 2
+                print_kv("version", "${version}")?
+                for (name, p) in cfg.providers {
+                    let ep = p.endpoint ?? "none"
+                    let mdl = p.model ?? "none"
+                    print_kv("provider $name", "kind=${p.kind} endpoint=$ep model=$mdl")?
+                }
+                print_kv("speech", cfg.routing.speech.provider)?
+                print_kv("brain", cfg.routing.brain.provider)?
+                print_kv("decide", cfg.routing.decide.provider)?
+                print_kv("motor", cfg.routing.motor.provider)?
+                print_kv("verify", cfg.routing.verify.provider)?
+                print_kv("task_kind", cfg.control.task_kind)?
+                print_kv("capture_source", cfg.control.default_capture_source)?
+                for app in cfg.blocked_apps { print_kv("blocked_app", app)? }
+                for app in cfg.private_apps { print_kv("private_app", app)? }
+                for r in cfg.blocked_regions {
+                    print_kv("blocked_region", "${r.display} ${r.x},${r.y} ${r.width}x${r.height}")?
+                }
+            }
+            EXIT_OK
+        }
+        .BlockApp { app } => {
+            let apps = push_unique(cfg.blocked_apps, app)
+            let new_cfg = config.AppConfig { blocked_apps: apps, ..cfg.clone() }
+            save_config_or_exit(config_path, new_cfg)?
+            print_kv("blocked_app", app)?
+            EXIT_OK
+        }
+        .UnblockApp { app } => {
+            let apps = cfg.blocked_apps.filter { (x) -> bool => x != app }
+            let new_cfg = config.AppConfig { blocked_apps: apps, ..cfg.clone() }
+            save_config_or_exit(config_path, new_cfg)?
+            print_kv("unblocked_app", app)?
+            EXIT_OK
+        }
+        .PrivateApp { app } => {
+            let apps = push_unique(cfg.private_apps, app)
+            let new_cfg = config.AppConfig { private_apps: apps, ..cfg.clone() }
+            save_config_or_exit(config_path, new_cfg)?
+            print_kv("private_app", app)?
+            EXIT_OK
+        }
+        .BlockRegion { display, x, y, width, height } => {
+            let new_region = config.BlockedRegion { display: display.clone(), x: x.to_i32(), y: y.to_i32(), width: width.to_u32(), height: height.to_u32() }
+            let regions = Vec.new<config.BlockedRegion>()
+            for r in cfg.blocked_regions {
+                regions.push(config.BlockedRegion { display: r.display.clone(), x: r.x, y: r.y, width: r.width, height: r.height })
+            }
+            regions.push(new_region)
+            let new_cfg = config.AppConfig { blocked_regions: regions, ..cfg.clone() }
+            save_config_or_exit(config_path, new_cfg)?
+            print_kv("blocked_region", "$display $x,$y $width x $height")?
+            EXIT_OK
+        }
+        .UnblockRegion { display, x, y, width, height } => {
+            let dx = x.to_i32()
+            let dy = y.to_i32()
+            let dw = width.to_u32()
+            let dh = height.to_u32()
+            let regions = cfg.blocked_regions.filter { (r) -> bool => !(r.display == display && r.x == dx && r.y == dy && r.width == dw && r.height == dh) }
+            let new_cfg = config.AppConfig { blocked_regions: regions, ..cfg.clone() }
+            save_config_or_exit(config_path, new_cfg)?
+            print_kv("unblocked_region", "$display $x,$y $width x $height")?
+            EXIT_OK
+        }
+        .Migrate { preview, apply } => {
+            if !preview && !apply {
+                std.sys.Stdio.eprintln("error: choose --preview or --apply")
+                return EXIT_USAGE
+            }
+            let text = config.encode_config(cfg)
+            if preview {
+                print_line(text)?
+                print_line("# preview only; phase-1 migration regenerates the canonical v2 document")?
+            }
+            if apply {
+                save_config_or_exit(config_path, cfg)?
+                print_kv("migrated", "saved")?
+            }
+            EXIT_OK
+        }
+    }
+}
+
+priv fn save_config_or_exit(config_path: Option<str>, cfg: config.AppConfig) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } fails { config.ConfigError, std.sys.IoError } {
+    let path = save_path_for(config_path)
+    let .Some(p) = path else {
+        std.sys.Stdio.eprintln("error: no config path (HOME unset); pass --config PATH")
+        return EXIT_CONFIG
+    }
+    config.save_config(p, cfg)?
+    print_kv("saved", p)?
+    EXIT_OK
+}
+
+// --- Provider management ---
+
+pub fn provider_command(json: bool, config_path: Option<str>, cfg: config.AppConfig, sub: cli.ProviderCommand) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, http.Client } fails { config.ConfigError, std.sys.IoError } {
+    match sub {
+        .List => {
+            if cfg.providers.len() == 0 {
+                print_line("no providers configured; add one with 'blooddrive provider add <name> --kind <kind>'")?
+            }
+            for (name, p) in cfg.providers {
+                let ep = p.endpoint ?? "none"
+                let mdl = p.model ?? "none"
+                let roles = doctor.roles_of(cfg, name)
+                let role_str = std.text.join(roles, ",")
+                let rl = if role_str.len() > 0 { role_str } else { "none" }
+                print_kv("provider $name", "kind=${p.kind} endpoint=$ep model=$mdl roles=$rl")?
+            }
+            EXIT_OK
+        }
+        .Add { name: pname, fields: pf } => {
+            let kind = match pf.kind {
+                .Some(k) => k.clone(),
+                .None => {
+                    std.sys.Stdio.eprintln("error: provider add needs --kind")
+                    return EXIT_USAGE
+                },
+            }
+            let pc = config.ProviderConfig {
+                kind: kind,
+                endpoint: pf.endpoint.clone(),
+                model: pf.model.clone(),
+                api_key_env: pf.api_key_env.clone(),
+                credential_name: pf.credential_name.clone(),
+                thinking: pf.thinking,
+                timeout_secs: .None,
+                vision_max_edge: .None,
+            }
+            let providers = push_provider(cfg.providers, pname, pc)
+            let new_cfg = config.AppConfig { providers: providers, ..cfg.clone() }
+            save_config_or_exit(config_path, new_cfg)?
+            print_kv("provider", "$pname added")?
+            EXIT_OK
+        }
+        .Edit { name: pname, rename, fields: pf } => {
+            let base = doctor.find_provider(cfg, pname)
+            let .Some(base_p) = base else {
+                std.sys.Stdio.eprintln("error: unknown provider '$pname'")
+                return EXIT_CONFIG
+            }
+            let kind = match pf.kind { .Some(k) => k.clone(), .None => base_p.kind.clone() }
+            let endpoint: Option<str> = match pf.endpoint { .Some(e) => .Some(e.clone()), .None => base_p.endpoint.clone() }
+            let model: Option<str> = match pf.model { .Some(m) => .Some(m.clone()), .None => base_p.model.clone() }
+            let pc = config.ProviderConfig {
+                kind: kind,
+                endpoint: endpoint,
+                model: model,
+                api_key_env: match pf.api_key_env { .Some(e) => .Some(e.clone()), .None => base_p.api_key_env.clone() },
+                credential_name: match pf.credential_name { .Some(c) => .Some(c.clone()), .None => base_p.credential_name.clone() },
+                thinking: match pf.thinking { .Some(t) => .Some(t), .None => base_p.thinking },
+                timeout_secs: base_p.timeout_secs,
+                vision_max_edge: base_p.vision_max_edge,
+            }
+            let new_name = match rename { .Some(r) => r.clone(), .None => pname.clone() }
+            let kept = cfg.providers.filter { (e) -> bool => e.0 != pname }
+            let providers = push_provider(kept, new_name, pc)
+            let new_cfg = config.AppConfig { providers: providers, ..cfg.clone() }
+            save_config_or_exit(config_path, new_cfg)?
+            print_kv("provider", "$new_name edited")?
+            EXIT_OK
+        }
+        .Remove { name: pname } => {
+            let kept = cfg.providers.filter { (e) -> bool => e.0 != pname }
+            if kept.len() == cfg.providers.len() {
+                std.sys.Stdio.eprintln("error: unknown provider '$pname'")
+                return EXIT_CONFIG
+            }
+            let new_cfg = config.AppConfig { providers: kept, ..cfg.clone() }
+            save_config_or_exit(config_path, new_cfg)?
+            print_kv("provider", "$pname removed")?
+            EXIT_OK
+        }
+        .Route { role, provider, model } => {
+            let valid = role == "speech" || role == "brain" || role == "decide" || role == "motor" || role == "verify"
+            if !valid {
+                std.sys.Stdio.eprintln("error: role must be speech, brain, decide, motor or verify")
+                return EXIT_USAGE
+            }
+            let route = config.RoleRoute { provider: provider.clone(), model: model.clone() }
+            let routing = config.RoleRoutes {
+                prompt_target: cfg.routing.prompt_target.clone(),
+                speech: if role == "speech" { route.clone() } else { cfg.routing.speech.clone() },
+                brain: if role == "brain" { route.clone() } else { cfg.routing.brain.clone() },
+                decide: if role == "decide" { route.clone() } else { cfg.routing.decide.clone() },
+                motor: if role == "motor" { route.clone() } else { cfg.routing.motor.clone() },
+                verify: if role == "verify" { route.clone() } else { cfg.routing.verify.clone() },
+            }
+            let new_cfg = config.AppConfig { routing: routing, ..cfg.clone() }
+            save_config_or_exit(config_path, new_cfg)?
+            print_kv("routed", "$role -> $provider")?
+            EXIT_OK
+        }
+        .Test { name: pname, role: _ } => {
+            let pc = doctor.find_provider(cfg, pname)
+            let .Some(p) = pc else {
+                std.sys.Stdio.eprintln("error: unknown provider '$pname'")
+                return EXIT_CONFIG
+            }
+            match p.endpoint {
+                .Some(url) => {
+                    let result = doctor.probe_endpoint(url, .None) catch { http.InvalidHeader.EmptyName | http.InvalidHeader.BadNameByte { .. } | http.InvalidHeader.BadValueByte { .. } | http.InvalidHeader.EmptyBearerToken => "unreachable" }
+                    print_kv("provider $pname", "endpoint=$url result=$result")?
+                }
+                .None => {
+                    print_kv("provider $pname", "no endpoint configured; cannot probe")?
+                }
+            }
+            EXIT_OK
+        }
+    }
+}
+
+priv fn push_provider(list: Vec<(str, config.ProviderConfig)>, name: str, pc: config.ProviderConfig) -> Vec<(str, config.ProviderConfig)> {
+    let out = list.filter { (e) -> bool => e.0 != name }
+    out.push((name.clone(), pc.clone()))
+    out
+}
+
+// --- Credentials ---
+
+pub fn credential_command(config_dir: str, sub: cli.CredentialCommand) -> u8 needs { std.sys.Stdio, std.sys.Fs } fails { config.ConfigError, std.sys.IoError } {
+    match sub {
+        .List => {
+            let creds = config.load_credentials(config_dir)?
+            if creds.len() == 0 {
+                print_line("no credentials stored; add one with 'blooddrive credential set <name>' (reads stdin)")?
+            }
+            for (name, _) in creds { print_kv("credential", name)? }
+            EXIT_OK
+        }
+        .Set { name: cname, stdin: _ } => {
+            let bytes = std.sys.Stdio.read_all_bytes(65536)?
+            let secret = (bytes.to_str() ?? "").trim()
+            if secret.len() == 0 {
+                std.sys.Stdio.eprintln("error: empty secret on stdin; pipe the key in")
+                return EXIT_USAGE
+            }
+            config.set_credential(config_dir, cname, secret)?
+            print_kv("credential", "$cname stored (secret not echoed)")?
+            EXIT_OK
+        }
+        .Remove { name: cname } => {
+            let removed = config.remove_credential(config_dir, cname)?
+            if removed {
+                print_kv("credential", "$cname removed")?
+            } else {
+                print_kv("credential", "no such credential '$cname'")?
+            }
+            EXIT_OK
+        }
+    }
+}
+
+// --- Memory ---
+
+pub fn memory_command(config_dir: str, sub: cli.MemoryCommand) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Process } fails { config.ConfigError, std.sys.IoError, std.sys.Nonzero } {
+    match sub {
+        .List => {
+            let entries = config.load_memory(config_dir)?
+            if entries.len() == 0 {
+                print_line("no memory entries; add one with 'blooddrive memory add <text>'")?
+            }
+            for i in 0..entries.len() {
+                print_kv("${i}", entries[i])?
+            }
+            EXIT_OK
+        }
+        .Add { entry } => {
+            let entries = config.load_memory(config_dir)?
+            let updated = Vec.new<str>()
+            for e in entries { updated.push(e.clone()) }
+            updated.push(entry.clone())
+            config.save_memory(config_dir, updated)?
+            print_kv("memory", "entry added")?
+            EXIT_OK
+        }
+        .Forget { index } => {
+            let entries = config.load_memory(config_dir)?
+            if index >= entries.len() {
+                std.sys.Stdio.eprintln("error: no memory entry at index $index")
+                return EXIT_USAGE
+            }
+            let kept = Vec.new<str>()
+            for i in 0..entries.len() {
+                if i != index { kept.push(entries[i].clone()) }
+            }
+            config.save_memory(config_dir, kept)?
+            print_kv("memory", "entry $index forgotten")?
+            EXIT_OK
+        }
+        .Edit { editor } => {
+            let entries = config.load_memory(config_dir)?
+            config.save_memory(config_dir, entries)?
+            let editor_cmd = match editor {
+                .Some(e) => e.clone(),
+                .None => std.sys.Env.var("EDITOR") ?? "vi",
+            }
+            let mem_path = config.memory_file_path(config_dir)
+            let _out = std.sys.Process.run(std.sys.command("$editor_cmd $mem_path"))?
+            let reloaded = config.load_memory(config_dir)?
+            print_kv("memory", "edited; reloaded ${reloaded.len()} entries")?
+            EXIT_OK
+        }
+        .Reload => {
+            let entries = config.load_memory(config_dir)?
+            print_kv("memory", "reloaded ${entries.len()} entries")?
+            EXIT_OK
+        }
+    }
+}
+
+// --- Session control (file-based control plane; the resident daemon
+// lands in phase 3) ---
+
+pub fn session_command(dir: Option<str>, sub: cli.SessionCommand) -> u8 needs { std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let state_path = state_file_path(dir)
+    let control_path = control_file_path(dir)
+    match sub {
+        .Status => {
+            let st = read_run_state(state_path)?
+            match st {
+                .Some(s) => {
+                    print_kv("session", s.status)?
+                    print_kv("turns", "${s.turns}")?
+                    print_kv("summary", s.summary)?
+                }
+                .None => print_line("no active session state (run 'blooddrive run' first)")?,
+            }
+            EXIT_OK
+        }
+        .Reset => {
+            write_run_state(state_path, "reset", 0, "")?
+            write_control_file(control_path, "reset")?
+            print_line("session reset requested")?
+            EXIT_OK
+        }
+        .Pause => {
+            write_control_file(control_path, "pause")?
+            print_line("pause requested (applies at the next turn boundary)")?
+            EXIT_OK
+        }
+        .Resume => {
+            write_control_file(control_path, "resume")?
+            print_line("resume requested")?
+            EXIT_OK
+        }
+        .Stop => {
+            write_control_file(control_path, "stop")?
+            print_line("stop requested")?
+            EXIT_OK
+        }
+    }
+}
+
+pub fn stop_command(dir: Option<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError } {
+    write_control_file(control_file_path(dir), "stop")?
+    print_line("stop requested for the active session")?
+    EXIT_OK
+}
+
+// --- Host registration ---
+
+pub fn connect_command(host: str, host_config: Option<str>, connecting: bool) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Process } fails { connect.ConnectError, std.sys.IoError } {
+    let kind = connect.host_from_str(host)
+    let .Some(k) = kind else {
+        std.sys.Stdio.eprintln("error: unknown host '$host'; use claude-code, codex, opencode, cursor, antigravity or github-copilot")
+        return EXIT_USAGE
+    }
+    let binary = std.sys.Process.self_path() catch { std.sys.IoError { .. } => "blooddrive" }
+    let outcome = if connecting {
+        connect.connect(k, binary, host_config)?
+    } else {
+        connect.disconnect(k, host_config)?
+    }
+    let host_name = connect.host_to_str(k)
+    match outcome {
+        connect.ConnectOutcome.Registered { path, changed } => {
+            print_kv("registered $host_name", "$path (changed=${changed})")?
+        }
+        connect.ConnectOutcome.Removed { path, changed } => {
+            print_kv("removed $host_name", "$path (changed=${changed})")?
+        }
+    }
+    EXIT_OK
+}
+
+// --- Usage and history ---
+
+pub fn usage_command(days: u64, json: bool) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock } fails { telemetry.TelemetryError, std.sys.IoError } {
+    match telemetry.ledger() {
+        .Some(l) => {
+            let summary = telemetry.usage_summary(l, days)?
+            if json {
+                print_line(std.json.encode(summary))?
+            } else {
+                print_kv("days", "${summary.days}")?
+                print_kv("events", "${summary.events}")?
+                print_kv("prompt_tokens", "${summary.total_prompt_tokens}")?
+                print_kv("completion_tokens", "${summary.total_completion_tokens}")?
+                print_kv("cost_usd", "${summary.total_cost_usd}")?
+                for m in summary.by_model {
+                    print_kv("model ${m.model}", "prompt=${m.prompt_tokens} completion=${m.completion_tokens} cost=${m.cost_usd}")?
+                }
+            }
+        }
+        .None => print_line("no runtime directory (HOME unset)")?,
+    }
+    EXIT_OK
+}
+
+pub fn history_command(days: u64, json: bool) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock } fails { telemetry.TelemetryError, std.sys.IoError } {
+    match telemetry.ledger() {
+        .Some(l) => {
+            let records = telemetry.history_records(l, days)?
+            if json {
+                print_line(std.json.encode(records))?
+            } else {
+                if records.len() == 0 {
+                    print_line("no recorded sessions in the last ${days} day(s)")?
+                }
+                for r in records {
+                    print_kv("${r.ts}", "task=${r.task} status=${r.status} turns=${r.turns}")?
+                }
+            }
+        }
+        .None => print_line("no runtime directory (HOME unset)")?,
+    }
+    EXIT_OK
+}
+
+// --- Phase-3 stubs (honest messages, real state reads where cheap) ---
+
+pub fn daemon_command(sub: cli.DaemonCommand, dir: Option<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    match sub {
+        .Status => {
+            let st = read_run_state(state_file_path(dir))?
+            match st {
+                .Some(s) => {
+                    print_kv("session", s.status)?
+                    print_kv("turns", "${s.turns}")?
+                    print_kv("note", "standalone session; the resident daemon lands in phase 3")?
+                    EXIT_OK
+                }
+                .None => {
+                    print_line("daemon: no active session (the resident daemon lands in phase 3; 'blooddrive run' covers interactive control today)")?
+                    EXIT_UNAVAILABLE
+                }
+            }
+        }
+        .Run => {
+            print_line("daemon run: the resident daemon lands in phase 3; use 'blooddrive run' for a standalone session")?
+            EXIT_UNAVAILABLE
+        }
+        .Start => {
+            print_line("daemon start: the resident daemon lands in phase 3; use 'blooddrive run' for a standalone session")?
+            EXIT_UNAVAILABLE
+        }
+        .Stop => {
+            print_line("daemon stop: use 'blooddrive stop' for standalone sessions; the resident daemon lands in phase 3")?
+            EXIT_UNAVAILABLE
+        }
+        .Logs => {
+            print_line("daemon logs: operational logs go to stderr today (--log SPEC, --log-format, --log-file); the daemon log rotation lands in phase 3")?
+            EXIT_UNAVAILABLE
+        }
+    }
+}
+
+pub fn record_command(sub: cli.RecordCommand, dir: Option<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError } {
+    match sub {
+        .Start => {
+            print_line("record start: session recording lands in a later phase; 'blooddrive run' works without it")?
+            EXIT_UNAVAILABLE
+        }
+        .Stop => {
+            print_line("record stop: session recording lands in a later phase")?
+            EXIT_UNAVAILABLE
+        }
+        .Status => {
+            let path = match dir { .Some(d) => "$d/run/record.json", .None => "" }
+            if path.len() > 0 {
+                let exists = std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => false }
+                if exists {
+                    print_line("recording: active state file at $path")?
+                    return EXIT_OK
+                }
+            }
+            print_line("record status: not recording (recording lands in a later phase)")?
+            EXIT_UNAVAILABLE
+        }
+    }
+}
+
+pub fn events_command(jsonl: bool, after: u64) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let _ = (jsonl, after)
+    print_line("events: the session event stream lands in a later phase; 'blooddrive history' summarizes completed sessions today")?
+    EXIT_UNAVAILABLE
+}
+
+pub fn register_command(overwrite: bool) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Process } fails { std.sys.IoError } {
+    let home = std.sys.Env.var("HOME") ?? "."
+    let dir = "$home/.local/share/applications"
+    std.sys.Fs.make_dir_all(dir)?
+    let path = "$dir/blooddrive.desktop"
+    let exists = std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => false }
+    if exists && !overwrite {
+        std.sys.Stdio.eprintln("error: $path exists; re-run with --overwrite")
+        return EXIT_RUNTIME
+    }
+    let binary = std.sys.Process.self_path() catch { std.sys.IoError { .. } => "blooddrive" }
+    let entry = "[Desktop Entry]\nType=Application\nName=BloodDrive\nComment=Control your desktop with text or voice\nExec=$binary\nTerminal=false\n"
+    std.sys.write_text(path, entry)?
+    print_kv("registered", "$path (KDE desktop entry for KWin Wayland permissions)")?
+    EXIT_OK
+}
+
+test "exit codes match the Rust contract" {
+    assert EXIT_OK == 0
+    assert EXIT_RUNTIME == 1
+    assert EXIT_USAGE == 2
+    assert EXIT_CONFIG == 3
+    assert EXIT_UNAVAILABLE == 4
+    assert EXIT_BLOCKED == 5
+}
+
+test "session note describes every detected session" {
+    assert session_note_for(session.Session.X11) == "x11"
+    assert session_note_for(session.Session.Wayland) == "wayland (X11 backend in phase 1)"
+    assert session_note_for(session.Session.Headless) == "headless (fake backend)"
+}
+
+test "push_unique adds and replaces" {
+    let base: Vec<str> = ["a", "b"]
+    let added = push_unique(base, "c")
+    assert added.len() == 3
+    let again = push_unique(added, "b")
+    assert again.len() == 3
+}
