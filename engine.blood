@@ -1904,34 +1904,91 @@ priv fn engine_core_empty() -> EngineCore {
 /// `blooddrive.config.default_config()` (the layer cannot take parameters);
 /// callers enforcing a custom config use the pure `check_execution_policy`
 /// seam or wrap the engine.
-pub layer Standard: Engine needs { blooddrive.desktop.Backend, ConfirmGate, std.sys.Fs } {
-    let core: std.sync.Mutex<EngineCore> = std.sync.Mutex.new<EngineCore>(engine_core_empty())
+/// Production-only core: the linear guard keeps the cross-process kernel
+/// claim alive until explicit release or process exit.
+priv struct StandardCore {
+    active: Option<Claim>,
+    deadline_ns: u64,
+    next_token: u64,
+    allowed: Vec<ActionClass>,
+    holds: HoldRegistry,
+    claim_fd: i32,
+}
+
+priv fn standard_core_empty() -> StandardCore {
+    StandardCore { active: .None, deadline_ns: 0, next_token: 1, allowed: Vec.new<ActionClass>(), holds: HoldRegistry.new(), claim_fd: -1 }
+}
+
+priv fn engine_claim_path() -> Option<str> needs { std.sys.Env } {
+    match blooddrive.telemetry.runtime_dir() {
+        .Some(d) => .Some("$d/run/engine.claim"),
+        .None => .None,
+    }
+}
+
+/// Acquires the cross-process execution lock. The returned raw descriptor is
+/// owned by the caller; -1 means no runtime directory is available and the
+/// caller must retain its process-local authority instead.
+pub fn acquire_execution_lock() -> Result<i32, Refusal> needs { std.sys.Fs, std.sys.Env } {
+    let .Some(path) = engine_claim_path() else { return .Ok { value: -1 } }
+    let parent = std.path.parent(path) catch { std.NotFound { .. } => "." }
+    std.sys.Fs.make_dir_all(parent) catch { e => return .Err { error: Refusal.Backend { detail: "cannot create execution claim directory: ${std.text.show(e)}" } } }
+    let fd = std.sys.Fs.open(path, .ReadWriteCreateNoFollow) catch { e => return .Err { error: Refusal.Backend { detail: "cannot open execution claim: ${std.text.show(e)}" } } }
+    std.sys.Fs.lock(fd, std.os.FlockMode.ExclusiveNonBlocking) catch {
+        std.sys.IoError { kind, .. } => {
+            std.sys.Fs.close_quiet(move fd)
+            if kind is .WouldBlock { return .Err { error: Refusal.Busy } }
+            return .Err { error: Refusal.Backend { detail: "cannot lock execution claim: ${std.text.show(kind)}" } }
+        },
+    }
+    .Ok { value: std.os.into_raw(fd) }
+}
+
+/// Releases a raw execution-lock descriptor. Negative descriptors are a
+/// no-op, which keeps best-effort cleanup simple on headless test layers.
+pub fn release_execution_lock(fd: i32) needs { std.sys.Fs } {
+    if fd >= 0 { std.sys.Fs.close_quiet(std.os.from_raw(fd)) }
+}
+
+pub layer Standard: Engine needs { blooddrive.desktop.Backend, ConfirmGate, std.sys.Fs, std.sys.Env } {
+    let core: std.sync.Mutex<StandardCore> = std.sync.Mutex.new<StandardCore>(standard_core_empty())
     let knobs: EngineKnobs = default_knobs()
     let policy_cfg: blooddrive.config.AppConfig = blooddrive.config.default_config()
 
     fn claim(holder: str) -> Result<Claim, Refusal> fails { blooddrive.desktop.DesktopError } {
         let now = std.perf.now_ns()
+        let free_now = std.sync.Mutex.with(core, |c| match c.active {
+            .None => true,
+            .Some(_) => now >= c.deadline_ns,
+        })
+        if !free_now { return .Err { error: Refusal.Busy } }
+        let claim_fd = match acquire_execution_lock() {
+            .Ok { value: fd } => fd,
+            .Err { error: refusal } => return .Err { error: refusal },
+        }
         std.sync.Mutex.with(core, |c| {
             let free_now = match c.active {
                 .None => true,
                 .Some(_) => now >= c.deadline_ns,
             }
-            if free_now {
-                let tok = c.next_token
-                c.next_token = tok + 1
-                c.active = .Some(Claim { token: tok, holder: holder.clone() })
-                c.deadline_ns = now + knobs.claim_ttl_ns
-                c.allowed = all_classes()
-                c.holds = HoldRegistry.new()
-                .Ok { value: Claim { token: tok, holder: holder.clone() } }
-            } else {
-                .Err { error: Refusal.Busy }
+            if !free_now {
+                if claim_fd >= 0 { std.sys.Fs.close_quiet(std.os.from_raw(claim_fd)) }
+                return .Err { error: Refusal.Busy }
             }
+            let old_fd = std.mem.replace(mut c.claim_fd, claim_fd)
+            if old_fd >= 0 { std.sys.Fs.close_quiet(std.os.from_raw(old_fd)) }
+            let tok = c.next_token
+            c.next_token = tok + 1
+            c.active = .Some(Claim { token: tok, holder: holder.clone() })
+            c.deadline_ns = now + knobs.claim_ttl_ns
+            c.allowed = all_classes()
+            c.holds = HoldRegistry.new()
+            .Ok { value: Claim { token: tok, holder: holder.clone() } }
         })
     }
 
     fn release(claim: Claim) fails { blooddrive.desktop.DesktopError } {
-        let had_holds = std.sync.Mutex.with(core, |c| {
+        let matches = std.sync.Mutex.with(core, |c| {
             let matches = match c.active {
                 .None => false,
                 .Some(a) => a.token == claim.token,
@@ -1940,16 +1997,19 @@ pub layer Standard: Engine needs { blooddrive.desktop.Backend, ConfirmGate, std.
                 c.active = .None
                 c.deadline_ns = 0
                 c.allowed = Vec.new<ActionClass>()
-                !c.holds.is_empty()
+                c.holds = HoldRegistry.new()
+                true
             } else {
                 false
             }
         })
-        if had_holds {
+        if matches {
+            let claim_fd = std.sync.Mutex.with(core, |c| std.mem.replace(mut c.claim_fd, -1))
+            if claim_fd >= 0 { std.sys.Fs.close_quiet(std.os.from_raw(claim_fd)) }
+            // Workflow hold registries are local to execution. Always release
+            // the backend so a release_on_success=false workflow cannot strand
+            // a pressed key or mouse button.
             blooddrive.desktop.Backend.release_all_inputs()?
-            let _ = std.sync.Mutex.with(core, |c| {
-                c.holds = HoldRegistry.new()
-            })
         }
     }
 

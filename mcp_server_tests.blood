@@ -368,6 +368,24 @@ test "desktop_act command ids replay and refusals are structured" {
     }
 }
 
+test "MCP mutation respects another engine owner" {
+    let env: std.sys.EnvMap = std.sys.EnvMap.from([("HOME", "/home/mcp-authority")])?
+    provide { blooddrive.desktop.Fake, blooddrive.engine.AutoConfirm, std.sys.Env.Fixed(move env), std.sys.MemFs(), std.sys.Clock.Fixed } {
+        provide { blooddrive.engine.Standard } {
+            let claim = match blooddrive.engine.Engine.claim("cli")? {
+                .Ok { value: c } => c,
+                .Err { .. } => blooddrive.engine.Claim { token: 0, holder: "none" },
+            }
+            let cfg = blooddrive.config.default_config()
+            let blocked = click_point(ClickArgs { x: 0.5, y: 0.5, button: "left", count: 1 }, cfg)?
+            assert mcp.Tool.Result.is_error(blocked)
+            blooddrive.engine.Engine.release(claim)?
+            let allowed = click_point(ClickArgs { x: 0.5, y: 0.5, button: "left", count: 1 }, cfg)?
+            assert !mcp.Tool.Result.is_error(allowed)
+        }
+    }
+}
+
 test "session_stop command ids are idempotent" {
     let env: std.sys.EnvMap = std.sys.EnvMap.from([("HOME", "/home/mcp-stop")])?
     provide { blooddrive.desktop.Fake, std.sys.Env.Fixed(move env), std.sys.MemFs } {

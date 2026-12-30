@@ -210,7 +210,7 @@ priv fn claim_of(move r: Result<Claim, Refusal>) -> Claim {
 // --- Ownership ---
 
 test "exclusive ownership: second claim refuses" {
-    provide { blooddrive.desktop.Fake, AutoConfirm, Standard, std.sys.MemFs() } {
+    provide { blooddrive.desktop.Fake, AutoConfirm, Standard, std.sys.Env.Test, std.sys.MemFs() } {
         // No grant yet: nothing is permitted.
         assert Engine.permit(ActionClass.Mouse) is .Err { error: Refusal.NoPermission { class: ActionClass.Mouse } }
         let first = Engine.claim("cli")?
@@ -234,6 +234,24 @@ test "exclusive ownership: second claim refuses" {
             blooddrive.desktop.DesktopError.Backend { .. } => .Err { error: Refusal.Busy },
         }
         assert out is .Err { error: Refusal.NotOwner }
+        let third_claim = claim_of(third)
+        Engine.release(third_claim)?
+    }
+}
+
+test "file claim excludes an independent engine instance" {
+    let env: std.sys.EnvMap = std.sys.EnvMap.from([("HOME", "/home/engine-claim")])?
+    provide { blooddrive.desktop.Fake, AutoConfirm, std.sys.Env.Fixed(move env), std.sys.MemFs() } {
+        provide { Standard } {
+            let first = Engine.claim("cli")?
+            assert first is .Ok { .. }
+            provide { Standard } {
+                let second = Engine.claim("mcp")?
+                assert second is .Err { error: Refusal.Busy }
+            }
+            let claim = claim_of(first)
+            Engine.release(claim)?
+        }
     }
 }
 
@@ -339,7 +357,7 @@ test "hold registry tracks presses and releases" {
 }
 
 test "held inputs released on interruption" {
-    provide { RecordingFake, std.sys.Stdio.Capture, AutoConfirm, Standard, std.sys.MemFs() } {
+    provide { RecordingFake, std.sys.Stdio.Capture, AutoConfirm, Standard, std.sys.Env.Test, std.sys.MemFs() } {
         let claim = claim_of(Engine.claim("cli")?)
         let prims: Vec<blooddrive.desktop.Primitive> = [
             blooddrive.desktop.Primitive.Press { button: blooddrive.desktop.MouseButton.Left },
@@ -356,6 +374,7 @@ test "held inputs released on interruption" {
         }
         let stderr = std.sys.Stdio.Capture.stderr_text() catch { std.Malformed { .. } => "(stderr capture unavailable)" }
         assert stderr.contains("release_all_inputs")
+        Engine.release(claim)?
     }
 }
 

@@ -285,6 +285,11 @@ priv fn apply_mcp_primitive(p: blooddrive.desktop.Primitive, cfg: blooddrive.con
         let refusal = blooddrive.engine.Refusal.NotConfirmed { prompt: "local operator confirmation required for this sensitive action" }
         return .Err { error: blooddrive.engine.refusal_to_str(refusal) }
     }
+    let execution_fd = match blooddrive.engine.acquire_execution_lock() {
+        .Ok { value: fd } => fd,
+        .Err { error: refusal } => return .Err { error: blooddrive.engine.refusal_to_str(refusal) },
+    }
+    defer blooddrive.engine.release_execution_lock(execution_fd)
     let monitors = blooddrive.desktop.Backend.monitors() catch { e => fail McpError.Backend { detail: desktop_detail(e) } }
     let bounds = blooddrive.desktop.capture_bounds(blooddrive.desktop.CaptureRequest { monitor_id: cfg.control.monitor_id.clone(), max_size: .None, full_desktop: false }, monitors)
     let window = blooddrive.desktop.Backend.foreground_window() catch { e => fail McpError.Backend { detail: desktop_detail(e) } }
@@ -432,6 +437,11 @@ pub fn open_url(url: str, cfg: blooddrive.config.AppConfig) -> mcp.Tool.Result n
     if blooddrive.engine.check_shell_permission(rules, "xdg-open", [url.clone()]) is .Some(refusal) {
         return mcp.Tool.Result.error("refused: ${blooddrive.engine.refusal_to_str(refusal)}")
     }
+    let execution_fd = match blooddrive.engine.acquire_execution_lock() {
+        .Ok { value: fd } => fd,
+        .Err { error: refusal } => return mcp.Tool.Result.error(blooddrive.engine.refusal_to_str(refusal)),
+    }
+    defer blooddrive.engine.release_execution_lock(execution_fd)
     let cmd = std.sys.command("xdg-open")
     std.sys.arg(mut cmd, url)
     let outcome = try {
