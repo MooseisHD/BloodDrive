@@ -129,6 +129,21 @@ static void portal_set_error(const char *fmt, ...) {
 // Retire a denied, closed or restarted session. The restore token survives so
 // the next handshake can reuse the user's permission without another dialog.
 static void portal_retire_session(void) {
+    // Close the portal object as well as dropping local state. This is
+    // important after a partial handshake: GNOME inhibits new sessions while
+    // an earlier session remains alive on the same bus connection.
+    if (bd_session[0] != '\0' && bd_conn != NULL) {
+        DBusMessage *msg = dbus_message_new_method_call(BD_PORTAL_SERVICE, bd_session,
+                                                         BD_PORTAL_SESSION, "Close");
+        if (msg != NULL) {
+            DBusError err;
+            dbus_error_init(&err);
+            DBusMessage *reply = dbus_connection_send_with_reply_and_block(bd_conn, msg, 1000, &err);
+            if (reply != NULL) dbus_message_unref(reply);
+            dbus_error_free(&err);
+            dbus_message_unref(msg);
+        }
+    }
     bd_session[0] = '\0';
     bd_stream_count = 0;
     if (bd_pw_fd >= 0) {
@@ -378,7 +393,7 @@ static void portal_variant_pair(DBusMessageIter *variant, int32_t *out_a, int32_
 // The combined handshake: RemoteDesktop CreateSession -> SelectDevices ->
 // ScreenCast SelectSources (same session) -> RemoteDesktop Start ->
 // OpenPipeWireRemote. Caches session + streams + restore token.
-static int portal_ensure_session(DBusConnection *conn) {
+static int portal_ensure_session_inner(DBusConnection *conn) {
     if (bd_session[0] != '\0') return 0; // cached
     // Each portal call gets its OWN handle_token: the portal derives the
     // request object path from it, and one shared token across calls
@@ -431,6 +446,9 @@ static int portal_ensure_session(DBusConnection *conn) {
         portal_set_error("RemoteDesktop CreateSession returned no session handle");
         return -1;
     }
+    // Publish the path immediately so the failure wrapper can Close a
+    // partially-created session on every later error return.
+    snprintf(bd_session, sizeof(bd_session), "%s", session_path);
 
     // 2. RemoteDesktop.SelectDevices (types=3: keyboard | pointer) on the
     //    SAME session. A remote-desktop session's persistence options
@@ -632,6 +650,12 @@ static int portal_ensure_session(DBusConnection *conn) {
     }
     fcntl(bd_pw_fd, F_SETFD, FD_CLOEXEC);
     return 0;
+}
+
+static int portal_ensure_session(DBusConnection *conn) {
+    int rc = portal_ensure_session_inner(conn);
+    if (rc != 0) portal_retire_session();
+    return rc;
 }
 
 // The composed canvas over all shared streams (union of their rectangles).
@@ -1008,18 +1032,8 @@ int64_t blooddrive_portal_remote_close(void) {
     if (bd_session[0] == '\0') return 0;
     DBusConnection *conn = portal_open();
     if (conn == NULL) return -1;
-    DBusMessage *msg = dbus_message_new_method_call(BD_PORTAL_SERVICE, bd_session, BD_PORTAL_SESSION, "Close");
-    if (msg == NULL) {
-        portal_set_error("out of memory");
-        return -1;
-    }
-    DBusError err;
-    dbus_error_init(&err);
-    DBusMessage *reply = dbus_connection_send_with_reply_and_block(conn, msg, 5000, &err);
-    dbus_message_unref(msg);
-    if (reply != NULL) dbus_message_unref(reply);
-    // The restore token is kept for the next session; the session, its
-    // streams and its authorized PipeWire connection are retired.
+    // portal_retire_session sends Close, drops the streams and PipeWire fd,
+    // and deliberately keeps the restore token for the next session.
     portal_retire_session();
     return 0;
 }

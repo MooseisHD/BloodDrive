@@ -949,6 +949,7 @@ pub fn run_session_with_records_cancellable(opts: SessionOptions, cfg: blooddriv
                 applied: false,
                 note: "refused: $refusal",
             })
+            emit_control_event(event_journal.clone(), .TurnClosed { turn: turn, outcome: blooddrive.session.SessionOutcome.Blocked })
             if opts.prompt is .Some(_) {
                 // One-shot: a blocked foreground app ends the session.
                 status = FinishDisposition.Blocked
@@ -1138,7 +1139,8 @@ pub fn run_session_with_records_cancellable(opts: SessionOptions, cfg: blooddriv
             }
             let first_index = action_index - segment.len()
             if !engine_run {
-                for a in segment {
+                for i in 0..segment.len() {
+                    let a = segment[i].clone()
                     let prim: Option<blooddrive.desktop.Primitive> = match a {
                         .Move { point: pt } => .Some(blooddrive.desktop.Primitive.Move { point: pt }),
                         .Click { point: pt, button: btn, count: ct } => .Some(blooddrive.desktop.Primitive.Click { point: pt, button: btn, count: ct }),
@@ -1156,7 +1158,7 @@ pub fn run_session_with_records_cancellable(opts: SessionOptions, cfg: blooddriv
                         match dispatch_refusal {
                             .Some(r) => {
                                 refusals.push(blooddrive.engine.refusal_to_str(r.clone()))
-                                emit_control_event(event_journal.clone(), .ActionProposed { step: first_index + 1, action: session_action(p.clone()), applied: false })
+                                emit_control_event(event_journal.clone(), .ActionProposed { step: first_index + i + 1, action: session_action(p.clone()), applied: false })
                                 match r {
                                     blooddrive.engine.Refusal.ResetRequested | blooddrive.engine.Refusal.Cancelled { .. } | blooddrive.engine.Refusal.Paused => {
                                         action_interrupt = .Some(r)
@@ -1174,7 +1176,7 @@ pub fn run_session_with_records_cancellable(opts: SessionOptions, cfg: blooddriv
                                     .Release { button } => blooddrive.engine.HoldRegistry.release_button(mut holds, button),
                                     _ => { () }
                                 }
-                                emit_control_event(event_journal.clone(), .ActionProposed { step: first_index + 1, action: session_action(p.clone()), applied: false })
+                                emit_control_event(event_journal.clone(), .ActionProposed { step: first_index + i + 1, action: session_action(p.clone()), applied: false })
                             },
                         }
                     }
@@ -1222,9 +1224,10 @@ pub fn run_session_with_records_cancellable(opts: SessionOptions, cfg: blooddriv
                         mut journal,
                         false,
                     )?
-                    for p in outcome.applied.clone() {
+                    for i in 0..outcome.applied.len() {
+                        let p = outcome.applied[i].clone()
                         turn_prims.push(p.clone())
-                        emit_control_event(event_journal.clone(), .ActionProposed { step: first_index + 1, action: session_action(p.clone()), applied: true })
+                        emit_control_event(event_journal.clone(), .ActionProposed { step: first_index + i + 1, action: session_action(p.clone()), applied: true })
                     }
                     for receipt in outcome.lineage.entries() {
                         turn_receipts.push(receipt.clone())

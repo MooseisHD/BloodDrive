@@ -746,3 +746,83 @@ test "regression: a drag is refused when its destination crosses a blocked regio
         assert records[0].note.contains("blocked")
     }
 }
+
+test "streaming session executes an SSE brain reply" {
+    provide { blooddrive.desktop.Fake, http.Client.Stub(.empty()), std.tasks.Tasks.Deterministic, std.sys.Stdio.Null, blooddrive.engine.AutoConfirm, std.sys.Env.Test, std.sys.MemFs(), std.sys.Clock.Fixed } {
+        let sse = r#"data: {"choices":[{"delta":{"content":"{\"actions\":[],\"summary\":\"streamed\",\"status\":\"completed\"}"}}]}
+
+data: [DONE]
+
+"#
+        http.ClientStubCtrl.on_post("/v1/chat/completions", 200, sse)
+        let opts = SessionOptions { prompt: .Some("stream"), text_only: true, transcript: false, headless: false, task_kind: .Some(TaskKind.Run), config_path: .None, stream_replies: true }
+        let result = run_session(opts, stub_cfg(.None), stub_bundle(), [])?
+        assert result.summary == "streamed"
+        assert result.turns == 1 && result.observations == 1
+        assert http.ClientStubCtrl.request_count() == 1
+    }
+}
+
+test "role providers have deterministic no-provider fallbacks" {
+    provide { http.Client.Stub(.empty()), std.tasks.Tasks.Deterministic } {
+        let bundle = stub_bundle()
+        let messages = Vec.new<blooddrive.models.BrainMessage>()
+        let decision = decide_or_fallback(bundle.clone(), messages.clone())?
+        let motor = motor_or_fallback(bundle.clone(), messages.clone())?
+        let verification = verify_or_fallback(bundle, messages)
+        assert decision.text == "unavailable" && motor.text == "unavailable"
+        assert verification_disposition(verification) is .Unavailable
+        assert http.ClientStubCtrl.request_count() == 0
+    }
+}
+
+test "session events use the default session id and structural lifecycle" {
+    provide { blooddrive.desktop.Fake, http.Client.Stub(.empty()), std.tasks.Tasks.Deterministic, std.sys.Stdio.Null, blooddrive.engine.AutoConfirm, std.sys.Env.Test, std.sys.MemFs(), std.sys.Clock.Fixed } {
+        http.ClientStubCtrl.on_post("/v1/chat/completions", 200, r#"{"choices":[{"message":{"content":"{\"actions\":[],\"summary\":\"done\",\"status\":\"completed\"}"}}]}"#)
+        let opts = SessionOptions { prompt: .Some("event"), text_only: true, transcript: false, headless: false, task_kind: .Some(TaskKind.Run), config_path: .None, control_path: .Some("/run/control"), state_path: .Some("/run/session.json") }
+        let _result = run_session(opts, stub_cfg(.None), stub_bundle(), [])?
+        let journal = blooddrive.session.EventJournal.at("/run", "default", "control-session")
+        let events = blooddrive.session.read_session_events(journal)?
+        let opened: u64 = 0
+        let published: u64 = 0
+        let closed: u64 = 0
+        for event in events {
+            assert event.session_id == "default"
+            match event.fact.clone() {
+                .TurnOpened { .. } => opened = opened + 1,
+                .ObservationPublished { .. } => published = published + 1,
+                .TurnClosed { .. } => closed = closed + 1,
+                _ => { () },
+            }
+        }
+        assert opened == 1 && published == 1 && closed == 1
+    }
+}
+
+test "explicit recording captures session frames only while active" {
+    provide { blooddrive.desktop.Fake, http.Client.Stub(.empty()), std.tasks.Tasks.Deterministic, std.sys.Stdio.Null, blooddrive.engine.AutoConfirm, std.sys.Env.Fixed(std.sys.EnvMap.from([("HOME", "/home/actions")])?), std.sys.MemFs(), std.sys.Clock.Fixed } {
+        http.ClientStubCtrl.on_post("/v1/chat/completions", 200, r#"{"choices":[{"message":{"content":"{\"actions\":[],\"summary\":\"recorded\",\"status\":\"completed\"}"}}]}"#)
+        let started = blooddrive.session.recording_start(.Some("/recordings"), .None)?
+        assert started.frames == 0
+        let opts = SessionOptions { prompt: .Some("record"), text_only: true, transcript: false, headless: false, task_kind: .Some(TaskKind.Run), config_path: .None }
+        let _result = run_session(opts, stub_cfg(.None), stub_bundle(), [])?
+        assert blooddrive.session.recording_status().frames == 1
+    }
+}
+
+test "reset retires observations holds and pending prompts" {
+    provide { blooddrive.desktop.Fake } {
+        let bounds = blooddrive.desktop.default_headless_rect()
+        let ledger = blooddrive.engine.ObservationLedger.new()
+        ledger.issue_at(1, bounds, 60_000_000_000, std.perf.now_ns(), .None)
+        let holds = blooddrive.engine.HoldRegistry.new()
+        holds.press_button(blooddrive.desktop.MouseButton.Left)
+        let (next_ledger, next_holds, next_stdin) = reset_execution(mut ledger, mut holds, mut ["stale"])?
+        assert blooddrive.engine.ObservationLedger.generation(next_ledger.clone()) == 2
+        assert next_ledger.check(1, std.perf.now_ns()) is .Unknown
+        assert next_holds.is_empty()
+        assert next_stdin.len() == 0
+        let next = next_ledger.issue_next_at(bounds, 60_000_000_000, std.perf.now_ns(), .None)
+        assert next.id == 2
+    }
+}
