@@ -88,6 +88,10 @@ pub enum Refusal {
     Backend { detail: str },
     /// The confirmation gate declined the action.
     NotConfirmed { prompt: str },
+    /// A programmatic action failed validation before dispatch.
+    InvalidAction { detail: str },
+    /// A command id or workflow id was reused for a different plan.
+    IdempotencyConflict { detail: str },
     /// A structured app/region/URL/shell/drag policy refusal.
     Policy { code: blooddrive.policy.RefusalCode, reason: str },
     /// Shared cancellation or a persistent stop command interrupted input.
@@ -110,6 +114,8 @@ pub fn refusal_to_str(r: Refusal) -> str {
         .StaleObservation { id } => "observation $id is stale",
         .Backend { detail } => "backend failure: $detail",
         .NotConfirmed { prompt } => "confirmation declined: $prompt",
+        .InvalidAction { detail } => "invalid action: $detail",
+        .IdempotencyConflict { detail } => "idempotency conflict: $detail",
         .Policy { reason, .. } => reason.clone(),
         .Cancelled { reason } => "cancelled: $reason",
         .Paused => "paused at an input boundary",
@@ -431,8 +437,10 @@ pub enum ObservationVerdict {
     Unknown,
 }
 
-/// One ledgered observation: ID, bounds, issue instant, TTL and the window
-/// focus the observation expected (for focus validation before acting).
+/// One ledgered observation: ID, bounds, capture instant, TTL, focus and a
+/// content fingerprint. `issued_ns` is the monotonic capture timestamp; the
+/// fingerprint lets receipts distinguish one captured frame from another
+/// without retaining a large RGBA buffer in the ledger.
 @derive(std.Eq, std.Show)
 pub struct ObservationEntry {
     id: u64,
@@ -440,7 +448,12 @@ pub struct ObservationEntry {
     issued_ns: u64,
     ttl_ns: u64,
     expected_window: Option<blooddrive.desktop.WindowInfo>,
+    frame_hash: u64,
 }
+
+pub fn ObservationEntry.captured_at_ns(entry: ObservationEntry) -> u64 { entry.issued_ns }
+pub fn ObservationEntry.bounds(entry: ObservationEntry) -> blooddrive.desktop.Rect { entry.bounds }
+pub fn ObservationEntry.frame_hash(entry: ObservationEntry) -> u64 { entry.frame_hash }
 
 /// How a window-focus mismatch is treated (config knob `focus_mismatch`).
 @derive(Copy, std.Eq, std.Show)
@@ -451,45 +464,105 @@ pub enum FocusPolicy {
     Warn,
 }
 
-/// The observation ledger: issues observation IDs with expirations (mirrors
-/// Rust `validation.rs` stale-target rejection). Re-issuing an ID replaces
-/// the older entry.
+/// The observation ledger. IDs are monotonic even across a reset; reset
+/// invalidates every old entry and advances the generation so an action from
+/// the retired conversation cannot be dispatched accidentally.
 @derive(std.Eq, std.Show)
 pub struct ObservationLedger {
     entries: Vec<ObservationEntry>,
+    generation: u64,
+    next_id: u64,
 }
 
-/// An empty ledger.
+/// An empty ledger in generation 1.
 pub fn ObservationLedger.new() -> ObservationLedger {
-    ObservationLedger { entries: Vec.new<ObservationEntry>() }
+    ObservationLedger { entries: Vec.new<ObservationEntry>(), generation: 1, next_id: 1 }
 }
 
-/// Issues (or re-issues) an observation at an explicit instant — the pure,
-/// test-driven seam. `expected_window` is the focus the observation saw.
-pub fn ObservationLedger.issue_at(mut reg: ObservationLedger, id: u64, bounds: blooddrive.desktop.Rect, ttl_ns: u64, now_ns: u64, move expected_window: Option<blooddrive.desktop.WindowInfo>) -> ObservationEntry {
-    let entry = ObservationEntry { id: id, bounds: bounds, issued_ns: now_ns, ttl_ns: ttl_ns, expected_window: expected_window }
+/// FNV-1a over the captured RGBA bytes. This is a receipt fingerprint, not a
+/// cryptographic hash or a semantic verification verdict.
+priv fn observation_frame_hash(pixels: Vec<u8>) -> u64 {
+    let h: u64 = 14_695_981_039_346_656_037u64
+    for b in pixels {
+        h = (h ^ b.to_u64()).wrapping_mul(1_099_511_628_211u64)
+    }
+    h
+}
+
+priv fn store_observation_at(mut reg: ObservationLedger, id: u64, bounds: blooddrive.desktop.Rect, ttl_ns: u64, now_ns: u64, move expected_window: Option<blooddrive.desktop.WindowInfo>, frame_hash: u64) -> ObservationEntry {
+    let actual_id = if id == 0 { reg.next_id } else { id }
+    let entry = ObservationEntry { id: actual_id, bounds: bounds, issued_ns: now_ns, ttl_ns: ttl_ns, expected_window: expected_window, frame_hash: frame_hash }
     let kept = Vec.new<ObservationEntry>()
     for e in reg.entries {
-        if e.id != id {
+        if e.id != actual_id {
             kept.push(e.clone())
         }
     }
     kept.push(entry.clone())
     reg.entries = kept
+    if actual_id >= reg.next_id {
+        reg.next_id = actual_id.wrapping_add(1u64)
+        if reg.next_id == 0 { reg.next_id = 1 }
+    }
     entry
 }
 
-/// Issues (or re-issues) an observation on the wall clock (`std.perf.now_ns`),
-/// with no expected window recorded (focus validation then skips it).
+/// Issues (or re-issues) an observation at an explicit instant — the pure,
+/// test-driven seam. `expected_window` is the focus the observation saw.
+pub fn ObservationLedger.issue_at(mut reg: ObservationLedger, id: u64, bounds: blooddrive.desktop.Rect, ttl_ns: u64, now_ns: u64, move expected_window: Option<blooddrive.desktop.WindowInfo>) -> ObservationEntry {
+    store_observation_at(mut reg, id, bounds, ttl_ns, now_ns, expected_window, 0)
+}
+
+/// Issues the next monotonically increasing observation ID.
+pub fn ObservationLedger.issue_next_at(mut reg: ObservationLedger, bounds: blooddrive.desktop.Rect, ttl_ns: u64, now_ns: u64, move expected_window: Option<blooddrive.desktop.WindowInfo>) -> ObservationEntry {
+    let id = reg.next_id
+    store_observation_at(mut reg, id, bounds, ttl_ns, now_ns, expected_window, 0)
+}
+
+/// Issues an observation on the wall clock, with no expected window recorded.
 pub fn ObservationLedger.issue(mut reg: ObservationLedger, id: u64, bounds: blooddrive.desktop.Rect, ttl_ns: u64) -> ObservationEntry {
     ObservationLedger.issue_at(mut reg, id, bounds, ttl_ns, std.perf.now_ns(), .None)
 }
 
+/// Records an already captured frame. The caller has applied the capture
+/// privacy policy; this function validates its geometry and timestamps it.
+pub fn ObservationLedger.issue_captured(mut reg: ObservationLedger, frame: blooddrive.desktop.Frame, ttl_ns: u64, move expected_window: Option<blooddrive.desktop.WindowInfo>) -> ObservationEntry fails { blooddrive.desktop.DesktopError } {
+    let b = frame.bounds
+    let expected_len = b.width.to_u64() * 4u64 * b.height.to_u64()
+    if b.width == 0 || b.height == 0 || frame.pixels.len() != expected_len {
+        fail blooddrive.desktop.DesktopError.InvalidInput { detail: "capture geometry does not match its RGBA buffer" }
+    }
+    let hash = observation_frame_hash(frame.pixels.clone())
+    store_observation_at(mut reg, reg.next_id, b, ttl_ns, std.perf.now_ns(), expected_window, hash)
+}
+
+/// Captures, masks and ledgers an observation with an explicit ID.
+pub fn ObservationLedger.observe_at(mut reg: ObservationLedger, id: u64, cfg: blooddrive.config.AppConfig, bounds: blooddrive.desktop.Rect, ttl_ns: u64, display: Option<str>) -> ObservationEntry needs { blooddrive.desktop.Backend } fails { blooddrive.desktop.DesktopError } {
+    let frame = blooddrive.desktop.Backend.capture(bounds)?
+    let window = blooddrive.desktop.Backend.foreground_window()?
+    let masked = blooddrive.policy.apply_capture_policy(cfg, frame, bounds, display, window.clone())
+    let b = masked.bounds
+    let expected_len = b.width.to_u64() * 4u64 * b.height.to_u64()
+    if b != bounds || b.width == 0 || b.height == 0 || masked.pixels.len() != expected_len {
+        fail blooddrive.desktop.DesktopError.InvalidInput { detail: "capture geometry changed during observation" }
+    }
+    let hash = observation_frame_hash(masked.pixels.clone())
+    store_observation_at(mut reg, id, b, ttl_ns, std.perf.now_ns(), window, hash)
+}
+
+/// Captures, masks and ledgers the next observation in one operation.
+pub fn ObservationLedger.observe(mut reg: ObservationLedger, cfg: blooddrive.config.AppConfig, bounds: blooddrive.desktop.Rect, ttl_ns: u64, display: Option<str>) -> ObservationEntry needs { blooddrive.desktop.Backend } fails { blooddrive.desktop.DesktopError } {
+    let id = reg.next_id
+    ObservationLedger.observe_at(mut reg, id, cfg, bounds, ttl_ns, display)?
+}
+
 /// The freshness verdict of `id` at `now_ns` (`.Unknown` when never issued).
+/// A clock moving backwards also makes an entry stale; TTL arithmetic cannot
+/// overflow at the upper end of the monotonic clock.
 pub fn ObservationLedger.check(reg: ObservationLedger, id: u64, now_ns: u64) -> ObservationVerdict {
     for e in reg.entries {
         if e.id == id {
-            if now_ns >= e.issued_ns + e.ttl_ns { return ObservationVerdict.Stale } else { return ObservationVerdict.Fresh }
+            if now_ns < e.issued_ns || now_ns - e.issued_ns >= e.ttl_ns { return ObservationVerdict.Stale } else { return ObservationVerdict.Fresh }
         }
     }
     ObservationVerdict.Unknown
@@ -503,6 +576,24 @@ pub fn ObservationLedger.expected_window(reg: ObservationLedger, id: u64) -> Opt
         }
     }
     .None
+}
+
+pub fn ObservationLedger.entry(reg: ObservationLedger, id: u64) -> Option<ObservationEntry> {
+    for e in reg.entries {
+        if e.id == id { return .Some(e.clone()) }
+    }
+    .None
+}
+
+pub fn ObservationLedger.generation(reg: ObservationLedger) -> u64 { reg.generation }
+pub fn ObservationLedger.next_id(reg: ObservationLedger) -> u64 { reg.next_id }
+
+/// Clears all observations and retires the generation. The next ID is
+/// deliberately not reused, so a delayed receipt can never alias a new frame.
+pub fn ObservationLedger.reset(mut reg: ObservationLedger) {
+    reg.entries = Vec.new<ObservationEntry>()
+    reg.generation = reg.generation.wrapping_add(1u64)
+    if reg.generation == 0 { reg.generation = 1 }
 }
 
 /// Pre-action validation of one observation target (mirrors Rust
@@ -535,14 +626,36 @@ priv fn validate_action_target(reg: ObservationLedger, id: u64, now_ns: u64, foc
 /// How many characters of the model reply a lineage entry keeps.
 pub const LINEAGE_EXCERPT_CHARS: u64 = 120
 
-/// One primitive's provenance: which observation, which turn and which
-/// model reply (excerpt) produced it (mirrors Rust `lineage.rs` receipts).
+/// Post-action observation state. `Captured` means a fresh frame was ledgered;
+/// it does not claim that a model verifier proved the requested effect.
+@derive(Copy, std.Eq, std.Show)
+pub enum VerificationDisposition {
+    Pending,
+    Captured,
+    Confirmed,
+    Contradicted,
+    Unavailable,
+    Uncertain,
+}
+
+/// One primitive's provenance and dispatch/verification receipt. The original
+/// `observation_id` field remains the post-action observation ID for
+/// compatibility; `source_observation_id` identifies the frame the action
+/// targeted. A zero post ID means no fresh frame was available.
 @derive(std.Eq, std.Show)
 pub struct LineageEntry {
+    action_id: str,
     prim: blooddrive.desktop.Primitive,
     observation_id: u64,
+    source_observation_id: u64,
     turn: u64,
     reply_excerpt: str,
+    started_ns: u64,
+    completed_ns: u64,
+    observed_after_ns: u64,
+    frame_hash: u64,
+    verification: VerificationDisposition,
+    dispatch_uncertain: bool,
 }
 
 /// The action lineage of one workflow: every applied primitive mapped back
@@ -557,14 +670,25 @@ pub fn ActionLineage.new() -> ActionLineage {
     ActionLineage { entries: Vec.new<LineageEntry>() }
 }
 
-/// Records one lineage entry (receipt).
-pub fn ActionLineage.record(mut lin: ActionLineage, move entry: LineageEntry) {
+/// Records or replaces one action receipt. Action IDs, rather than primitive
+/// equality, make repeated identical primitives independently retryable.
+pub fn ActionLineage.record(mut lin: ActionLineage, move entry: LineageEntry) -> ActionLineage {
+    if entry.action_id.len() > 0 {
+        let kept = Vec.new<LineageEntry>()
+        for old in lin.entries {
+            if old.action_id != entry.action_id {
+                kept.push(old.clone())
+            }
+        }
+        kept.push(entry.clone())
+        lin.entries = kept
+        return lin.clone()
+    }
     lin.entries.push(entry)
+    lin.clone()
 }
 
 /// The lineage entry for `prim` (`.None` when it was never recorded).
-/// Integration seam: production callers read an applied primitive's receipt
-/// back through this (the lead wires receipt reporting from the main path).
 pub fn ActionLineage.find(lin: ActionLineage, prim: blooddrive.desktop.Primitive) -> Option<LineageEntry> {
     for e in lin.entries {
         if e.prim == prim {
@@ -574,8 +698,17 @@ pub fn ActionLineage.find(lin: ActionLineage, prim: blooddrive.desktop.Primitive
     .None
 }
 
-/// How many entries the lineage holds. Integration seam: production callers
-/// report turn size through this (the lead wires receipt reporting).
+/// Looks up a stable workflow action ID, including duplicate primitives.
+pub fn ActionLineage.find_action(lin: ActionLineage, action_id: str) -> Option<LineageEntry> {
+    for e in lin.entries {
+        if e.action_id == action_id {
+            return .Some(e.clone())
+        }
+    }
+    .None
+}
+
+/// How many entries the lineage holds.
 pub fn ActionLineage.len(lin: ActionLineage) -> u64 {
     lin.entries.len()
 }
@@ -583,6 +716,10 @@ pub fn ActionLineage.len(lin: ActionLineage) -> u64 {
 /// All lineage entries (snapshot copy).
 pub fn ActionLineage.entries(lin: ActionLineage) -> Vec<LineageEntry> {
     lin.entries.clone()
+}
+
+pub fn ActionLineage.clear(mut lin: ActionLineage) {
+    lin.entries = Vec.new<LineageEntry>()
 }
 
 /// Truncates a model reply to `max_chars` characters (UTF-8 safe: never
@@ -648,8 +785,18 @@ priv fn default_knobs() -> EngineKnobs {
 /// yet); every knob is an engine-side default until the lead adds the
 /// fields listed on `EngineKnobs` — then read them here.
 pub fn knobs_from_config(cfg: blooddrive.config.ControlSettings) -> EngineKnobs {
-    let _ = cfg
-    default_knobs()
+    let d = default_knobs()
+    EngineKnobs {
+        motion_speed: cfg.execution_speed ?? d.motion_speed,
+        max_actions_per_turn: cfg.max_actions_per_turn ?? d.max_actions_per_turn,
+        confirm_destructive: cfg.confirm_destructive ?? d.confirm_destructive,
+        observation_ttl_ns: cfg.observation_ttl_ns ?? d.observation_ttl_ns,
+        claim_ttl_ns: cfg.claim_ttl_ns ?? d.claim_ttl_ns,
+        focus_policy: match cfg.focus_mismatch {
+            .Some(value) if value == "warn" => FocusPolicy.Warn,
+            _ => FocusPolicy.Refuse,
+        },
+    }
 }
 
 /// The target one bounded workflow acts against: the observation ID to
@@ -660,6 +807,11 @@ pub struct WorkflowTarget {
     observation_id: u64,
     bounds: blooddrive.desktop.Rect,
     expected_window: Option<blooddrive.desktop.WindowInfo>,
+    /// Zero is the legacy wildcard; production targets carry the ledger
+    /// generation so reset invalidates outstanding actions.
+    generation: u64 = 0,
+    /// Display used to mask post-action verification captures.
+    display: Option<str> = .None,
 }
 
 /// The outcome of a bounded workflow (mirrors Rust `execution.rs`: bounded
@@ -681,6 +833,69 @@ pub struct BoundedOutcome {
     note: str,
     /// True when every primitive was applied (no early stop).
     completed: bool,
+    /// Number of already-journaled actions skipped on this invocation.
+    replayed: u64 = 0,
+    /// Latest post-action observation issued by this invocation.
+    last_observation_id: u64 = 0,
+    /// Capture timestamp of that observation.
+    observed_after_ns: u64 = 0,
+}
+
+/// One stable action in a retryable workflow. The ID is supplied by the
+/// caller and must be unique within the plan; identical primitives may have
+/// different IDs and therefore execute independently.
+@derive(std.Eq, std.Show)
+pub struct WorkflowAction {
+    action_id: str,
+    prim: blooddrive.desktop.Primitive,
+}
+
+/// A bounded, generation-scoped sequence of primitive actions.
+@derive(std.Eq, std.Show)
+pub struct WorkflowPlan {
+    workflow_id: str,
+    generation: u64,
+    actions: Vec<WorkflowAction>,
+}
+
+/// In-memory idempotency journal for one plan. The caller retains it across
+/// retries. A reset retires the journal generation as well as the observation
+/// generation; old plans cannot execute again after a reset.
+@derive(std.Eq, std.Show)
+pub struct WorkflowJournal {
+    workflow_id: str,
+    fingerprint: str,
+    generation: u64,
+    lineage: ActionLineage,
+}
+
+pub fn WorkflowJournal.empty() -> WorkflowJournal {
+    WorkflowJournal { workflow_id: "", fingerprint: "", generation: 0, lineage: ActionLineage.new() }
+}
+
+pub fn WorkflowJournal.new(plan: WorkflowPlan) -> WorkflowJournal {
+    WorkflowJournal {
+        workflow_id: plan.workflow_id.clone(),
+        fingerprint: std.text.show(plan.actions),
+        generation: plan.generation,
+        lineage: ActionLineage.new(),
+    }
+}
+
+pub fn WorkflowJournal.matches(journal: WorkflowJournal, plan: WorkflowPlan) -> bool {
+    journal.workflow_id == plan.workflow_id && journal.fingerprint == std.text.show(plan.actions) && journal.generation == plan.generation
+}
+
+pub fn WorkflowJournal.has_action(journal: WorkflowJournal, action_id: str) -> bool {
+    ActionLineage.find_action(journal.lineage, action_id) is .Some(_)
+}
+
+pub fn WorkflowJournal.receipts(journal: WorkflowJournal) -> ActionLineage { journal.lineage.clone() }
+
+pub fn WorkflowJournal.reset(mut journal: WorkflowJournal) {
+    journal.lineage = ActionLineage.new()
+    journal.generation = journal.generation.wrapping_add(1u64)
+    if journal.generation == 0 { journal.generation = 1 }
 }
 
 /// The double-Escape emergency-stop window: two Escape presses within this
@@ -729,6 +944,49 @@ pub fn prim_points(p: blooddrive.desktop.Primitive) -> Vec<blooddrive.desktop.No
         .Press { .. } | .Release { .. } | .Key { .. } | .Text { .. } => { () }
     }
     out
+}
+
+/// Validates one programmatic primitive before any backend input is sent.
+/// Model JSON is normalized by `blooddrive.control`, but MCP/daemon callers
+/// can construct these values directly and must get the same checks.
+pub fn validate_primitive_at(p: blooddrive.desktop.Primitive, bounds: blooddrive.desktop.Rect) -> Result<(), Refusal> {
+    if bounds.width == 0 || bounds.height == 0 {
+        return .Err { error: Refusal.InvalidAction { detail: "observation bounds must have positive width and height" } }
+    }
+    for point in prim_points(p.clone()) {
+        if !point.x.is_finite() || !point.y.is_finite() || !blooddrive.desktop.norm_point_valid(point) {
+            return .Err { error: Refusal.InvalidAction { detail: "normalized point must be finite and within [0, 1]" } }
+        }
+    }
+    match p {
+        .Click { count, .. } => {
+            if count == 0 || count > 3 {
+                return .Err { error: Refusal.InvalidAction { detail: "click count must be in [1, 3]" } }
+            }
+        },
+        .Scroll { delta, .. } => {
+            if delta == 0 || delta < -20 || delta > 20 {
+                return .Err { error: Refusal.InvalidAction { detail: "scroll delta must be a nonzero integer in [-20, 20]" } }
+            }
+        },
+        .Key { chord } => {
+            if chord.len() == 0 || chord.len() > 8 {
+                return .Err { error: Refusal.InvalidAction { detail: "key chord must contain between 1 and 8 keys" } }
+            }
+            for key in chord {
+                if key.trim().len() == 0 {
+                    return .Err { error: Refusal.InvalidAction { detail: "key names must not be blank" } }
+                }
+            }
+        },
+        .Text { text } => {
+            if text.len() == 0 {
+                return .Err { error: Refusal.InvalidAction { detail: "text action must not be empty" } }
+            }
+        },
+        _ => { () },
+    }
+    .Ok { value: () }
 }
 
 /// The action class a primitive exercises (for permission checks).
@@ -935,6 +1193,366 @@ pub fn apply_primitive_cancellable(
 ///   policy refusal) releases every held input and returns the partial
 ///   lineage with the refusal reason; on a normal stop it also releases
 ///   whatever is still held, so nothing stays down after a turn.
+priv fn empty_bounded(refusal: Refusal, note: str) -> BoundedOutcome {
+    BoundedOutcome {
+        applied: Vec.new<blooddrive.desktop.Primitive>(),
+        lineage: ActionLineage.new(),
+        refusal: .Some(refusal.clone()),
+        warning: .None,
+        note: note.clone(),
+        completed: false,
+        replayed: 0,
+        last_observation_id: 0,
+        observed_after_ns: 0,
+    }
+}
+
+/// Re-checks generation, bounds, TTL and focus immediately before dispatch.
+priv fn verify_workflow_target(ledger: ObservationLedger, target: WorkflowTarget, focus: FocusPolicy) -> Result<Option<str>, Refusal> needs { blooddrive.desktop.Backend } fails { blooddrive.desktop.DesktopError } {
+    if target.generation != 0 && target.generation != ObservationLedger.generation(ledger) {
+        return .Err { error: Refusal.StaleObservation { id: target.observation_id } }
+    }
+    let entry = ObservationLedger.entry(ledger.clone(), target.observation_id)
+    if entry is .None {
+        return .Err { error: Refusal.StaleObservation { id: target.observation_id } }
+    }
+    let .Some(observed) = entry else {
+        return .Err { error: Refusal.StaleObservation { id: target.observation_id } }
+    }
+    if observed.bounds != target.bounds {
+        return .Err { error: Refusal.StaleObservation { id: target.observation_id } }
+    }
+    let checked = validate_action_target(ledger.clone(), target.observation_id, std.perf.now_ns(), focus)?
+    if checked is .Err { error: refusal } {
+        return .Err { error: refusal }
+    }
+    let warning: Option<str> = .None
+    if target.expected_window is .Some(expected) {
+        let current = blooddrive.desktop.Backend.foreground_window()?
+        let matched = match current {
+            .None => false,
+            .Some(c) => c.id == expected.id,
+        }
+        if !matched && focus is .Warn {
+            warning = .Some("window focus changed since the observation (warn mode)")
+        }
+    }
+    .Ok { value: warning }
+}
+
+/// Captures a fresh post-action frame and ledgers it only after dispatch has
+/// completed. A capture failure is returned to the workflow as an unverified
+/// receipt; it never causes the input to be dispatched a second time.
+priv fn capture_post_observation(mut ledger: ObservationLedger, cfg: blooddrive.config.AppConfig, target: WorkflowTarget, ttl_ns: u64) -> ObservationEntry needs { blooddrive.desktop.Backend } fails { blooddrive.desktop.DesktopError } {
+    let frame = blooddrive.desktop.Backend.capture(target.bounds)?
+    if frame.bounds != target.bounds {
+        fail blooddrive.desktop.DesktopError.StaleObservation { observation_id: target.observation_id }
+    }
+    let window = blooddrive.desktop.Backend.foreground_window()?
+    let masked = blooddrive.policy.apply_capture_policy(cfg, frame, target.bounds, target.display.clone(), window.clone())
+    ObservationLedger.issue_captured(mut ledger, masked, ttl_ns, window)?
+}
+
+/// Runs a generation-scoped workflow with an idempotency journal. Retries
+/// skip captured actions. If a previous dispatch succeeded but its frame was
+/// unavailable, only the capture is retried. If the dispatch itself was
+/// partial or uncertain, no input is retried until the caller reconciles it.
+pub fn execute_workflow_from(
+    plan: WorkflowPlan,
+    cfg: blooddrive.config.AppConfig,
+    mut ledger: ObservationLedger,
+    target: WorkflowTarget,
+    claim: Claim,
+    mut holds: HoldRegistry,
+    knobs: EngineKnobs,
+    turn: u64,
+    reply_text: str,
+    on_action: (blooddrive.desktop.Primitive, u64) -> (),
+    source: ConfirmationSource,
+    cancel: std.tasks.CancelSource,
+    control_path: Option<str>,
+    mut journal: WorkflowJournal,
+    release_on_success: bool,
+) -> BoundedOutcome needs { blooddrive.desktop.Backend, ConfirmGate, std.sys.Fs } fails { blooddrive.desktop.DesktopError } {
+    // Work on an owned target so each post-action frame can become the next
+    // primitive's target without mutating the caller's read-only parameter.
+    let target = target.clone()
+    if claim.token == 0 {
+        return empty_bounded(Refusal.NotOwner, "stopped: the claim token is empty (no engine grant)")
+    }
+    if !WorkflowJournal.matches(journal.clone(), plan.clone()) {
+        return empty_bounded(Refusal.IdempotencyConflict { detail: "workflow id, plan or generation changed between retries" }, "stopped: idempotency conflict")
+    }
+    if plan.generation != ObservationLedger.generation(ledger) || (target.generation != 0 && target.generation != plan.generation) {
+        return empty_bounded(Refusal.StaleObservation { id: target.observation_id }, "stopped: the workflow generation was reset")
+    }
+    // Validate the complete plan before the first input edge. In particular,
+    // a bad coordinate late in a reply cannot leave earlier actions applied.
+    let ids = Vec.new<str>()
+    for action in plan.actions.clone() {
+        if action.action_id.len() == 0 || ids.contains(action.action_id.clone()) {
+            return empty_bounded(Refusal.InvalidAction { detail: "workflow action IDs must be nonempty and unique" }, "stopped: invalid workflow action ID")
+        }
+        ids.push(action.action_id.clone())
+        let valid = validate_primitive_at(action.prim.clone(), target.bounds)
+        if valid is .Err { error: refusal } {
+            return empty_bounded(refusal.clone(), "stopped: ${refusal_to_str(refusal)}")
+        }
+    }
+    let initial_target = verify_workflow_target(ledger.clone(), target.clone(), knobs.focus_policy)?
+    let warning: Option<str> = match initial_target {
+        .Ok { value: w } => w,
+        .Err { error: refusal } => return empty_bounded(refusal.clone(), "stopped: ${refusal_to_str(refusal)}"),
+    }
+    let excerpt = reply_excerpt(reply_text, LINEAGE_EXCERPT_CHARS)
+    let applied = Vec.new<blooddrive.desktop.Primitive>()
+    let lineage = ActionLineage.new()
+    let stopped_early = false
+    let refusal: Option<Refusal> = .None
+    let note = ""
+    let replayed: u64 = 0
+    let last_observation_id: u64 = 0
+    let observed_after_ns: u64 = 0
+    let executed: u64 = 0
+    for action in plan.actions.clone() {
+        let previous = ActionLineage.find_action(journal.lineage.clone(), action.action_id.clone())
+        if previous is .Some(old) {
+            // A backend error may have happened after only one edge of a
+            // gesture. Never guess that it is safe to repeat that gesture.
+            if old.dispatch_uncertain {
+                refusal = .Some(Refusal.Backend { detail: "previous dispatch for action '${action.action_id}' is uncertain; reconcile it before retrying" })
+                note = "stopped: uncertain dispatch requires reconciliation"
+                stopped_early = true
+                break
+            }
+            if old.verification is .Captured {
+                replayed = replayed + 1
+                continue
+            }
+            // The input is already known to have been dispatched. Retry only
+            // the observation, never the primitive.
+            let post: Result<ObservationEntry, blooddrive.desktop.DesktopError> = try {
+                .Ok { value: capture_post_observation(mut ledger, cfg.clone(), target.clone(), knobs.observation_ttl_ns)? }
+            } catch {
+                e => .Err { error: e },
+            }
+            match post {
+                .Ok { value: entry } => {
+                    let updated = LineageEntry {
+                        action_id: action.action_id.clone(),
+                        prim: action.prim.clone(),
+                        observation_id: entry.id,
+                        source_observation_id: target.observation_id,
+                        turn: turn,
+                        reply_excerpt: excerpt.clone(),
+                        started_ns: old.started_ns,
+                        completed_ns: old.completed_ns,
+                        observed_after_ns: entry.issued_ns,
+                        frame_hash: entry.frame_hash,
+                        verification: VerificationDisposition.Captured,
+                        dispatch_uncertain: false,
+                    }
+                    journal.lineage = journal.lineage.record(updated.clone())
+                    lineage = lineage.record(updated)
+                    replayed = replayed + 1
+                    last_observation_id = entry.id
+                    observed_after_ns = entry.issued_ns
+                    on_action(action.prim.clone(), entry.id)
+                },
+                .Err { error: e } => {
+                    refusal = .Some(Refusal.Backend { detail: "action '${action.action_id}' executed but post-action capture failed: ${std.text.show(e)}" })
+                    note = "stopped: post-action observation unavailable; retry capture only"
+                    stopped_early = true
+                    break
+                },
+            }
+            continue
+        }
+        if executed >= knobs.max_actions_per_turn {
+            stopped_early = true
+            note = "stopped: max ${knobs.max_actions_per_turn} actions per turn reached"
+            break
+        }
+        let live_target = verify_workflow_target(ledger.clone(), target.clone(), knobs.focus_policy)?
+        match live_target {
+            .Ok { value: w } => {
+                if warning is .None && w is .Some(_) { warning = w }
+            },
+            .Err { error: r } => {
+                release_holds(mut holds)?
+                refusal = .Some(r.clone())
+                note = "stopped: ${refusal_to_str(r)}"
+                stopped_early = true
+                break
+            },
+        }
+        let p = action.prim.clone()
+        let window = blooddrive.desktop.Backend.foreground_window()?
+        let rules = blooddrive.policy.policy_rules_from_config(cfg.clone())
+        if check_task_action(blooddrive.control.TaskKind.Run, p.clone(), rules, window, target.bounds, .None) is .Some(r) {
+            release_holds(mut holds)?
+            refusal = .Some(r.clone())
+            note = "stopped: ${refusal_to_str(r)}"
+            stopped_early = true
+            break
+        }
+        if knobs.confirm_destructive && prim_is_destructive(p.clone()) {
+            let prompt = "Apply ${describe_prim(p)}?"
+            let approved = if source is .LocalUser { ConfirmGate.confirm(prompt.clone()) } else { false }
+            if !confirmation_permitted(source, approved) {
+                release_holds(mut holds)?
+                refusal = .Some(Refusal.NotConfirmed { prompt: prompt.clone() })
+                note = "stopped: confirmation declined"
+                stopped_early = true
+                break
+            }
+        }
+        let started_ns = std.perf.now_ns()
+        let input: Result<blooddrive.desktop.Primitive, Refusal> = try {
+            let result = apply_primitive_cancellable(p.clone(), target.bounds, cancel, control_path)?
+            match result {
+                .Ok { .. } => .Ok { value: p.clone() },
+                .Err { error } => .Err { error: error },
+            }
+        } catch {
+            blooddrive.desktop.DesktopError.Unavailable { detail } => .Err { error: Refusal.Backend { detail: detail.clone() } },
+            blooddrive.desktop.DesktopError.InvalidInput { detail } => .Err { error: Refusal.Backend { detail: detail.clone() } },
+            blooddrive.desktop.DesktopError.Backend { detail } => .Err { error: Refusal.Backend { detail: detail.clone() } },
+            blooddrive.desktop.DesktopError.StaleObservation { observation_id } => .Err { error: Refusal.StaleObservation { id: observation_id } },
+            blooddrive.desktop.DesktopError.Cancelled => .Err { error: Refusal.Cancelled { reason: "desktop backend cancelled" } },
+        }
+        match input {
+            .Err { error: r } => {
+                let completed_ns = std.perf.now_ns()
+                let uncertain = LineageEntry {
+                    action_id: action.action_id.clone(),
+                    prim: p.clone(),
+                    observation_id: 0,
+                    source_observation_id: target.observation_id,
+                    turn: turn,
+                    reply_excerpt: excerpt.clone(),
+                    started_ns: started_ns,
+                    completed_ns: completed_ns,
+                    observed_after_ns: 0,
+                    frame_hash: 0,
+                    verification: VerificationDisposition.Uncertain,
+                    dispatch_uncertain: true,
+                }
+                journal.lineage = journal.lineage.record(uncertain.clone())
+                lineage = lineage.record(uncertain)
+                release_holds(mut holds)?
+                refusal = .Some(r.clone())
+                note = "stopped: ${refusal_to_str(r)}; dispatch outcome is uncertain"
+                stopped_early = true
+                break
+            },
+            .Ok { value: applied_prim } => {
+                let completed_ns = std.perf.now_ns()
+                match applied_prim {
+                    .Press { button } => holds.press_button(button),
+                    .Release { button } => holds.release_button(button),
+                    _ => { () }
+                }
+                applied.push(applied_prim.clone())
+                executed = executed + 1
+                let post: Result<ObservationEntry, blooddrive.desktop.DesktopError> = try {
+                    .Ok { value: capture_post_observation(mut ledger, cfg.clone(), target.clone(), knobs.observation_ttl_ns)? }
+                } catch {
+                    e => .Err { error: e },
+                }
+                match post {
+                    .Ok { value: entry } => {
+                        let receipt = LineageEntry {
+                            action_id: action.action_id.clone(),
+                            prim: applied_prim.clone(),
+                            observation_id: entry.id,
+                            source_observation_id: target.observation_id,
+                            turn: turn,
+                            reply_excerpt: excerpt.clone(),
+                            started_ns: started_ns,
+                            completed_ns: completed_ns,
+                            observed_after_ns: entry.issued_ns,
+                            frame_hash: entry.frame_hash,
+                            verification: VerificationDisposition.Captured,
+                            dispatch_uncertain: false,
+                        }
+                        journal.lineage = journal.lineage.record(receipt.clone())
+                        lineage = lineage.record(receipt)
+                        last_observation_id = entry.id
+                        observed_after_ns = entry.issued_ns
+                        on_action(applied_prim.clone(), entry.id)
+                        // The next primitive is grounded in the frame just
+                        // captured, not in a frame that predates this input.
+                        target = WorkflowTarget {
+                            observation_id: entry.id,
+                            bounds: entry.bounds,
+                            expected_window: entry.expected_window,
+                            generation: ObservationLedger.generation(ledger),
+                            display: target.display.clone(),
+                        }
+                    },
+                    .Err { error: e } => {
+                        // Keep the dispatch receipt even though verification
+                        // failed. A retry will recapture, not redispatch.
+                        let unavailable = LineageEntry {
+                            action_id: action.action_id.clone(),
+                            prim: applied_prim.clone(),
+                            observation_id: 0,
+                            source_observation_id: target.observation_id,
+                            turn: turn,
+                            reply_excerpt: excerpt.clone(),
+                            started_ns: started_ns,
+                            completed_ns: completed_ns,
+                            observed_after_ns: 0,
+                            frame_hash: 0,
+                            verification: VerificationDisposition.Unavailable,
+                            dispatch_uncertain: false,
+                        }
+                        journal.lineage = journal.lineage.record(unavailable.clone())
+                        lineage = lineage.record(unavailable)
+                        on_action(applied_prim.clone(), 0)
+                        refusal = .Some(Refusal.Backend { detail: "action '${action.action_id}' executed but post-action capture failed: ${std.text.show(e)}" })
+                        note = "stopped: post-action observation unavailable; retry capture only"
+                        stopped_early = true
+                        break
+                    },
+                }
+            },
+        }
+    }
+    if release_on_success || refusal is .Some(_) {
+        if !holds.is_empty() {
+            release_holds(mut holds)?
+        }
+    }
+    let all_captured = true
+    for action in plan.actions.clone() {
+        let receipt = ActionLineage.find_action(journal.lineage.clone(), action.action_id.clone())
+        if receipt is .None || !(receipt is .Some(e) && e.verification is .Captured) {
+            all_captured = false
+        }
+    }
+    let completed = all_captured && !stopped_early
+    if completed {
+        note = "completed: ${applied.len()} new action(s) applied, ${replayed} replayed"
+    } else if refusal is .None && note.len() == 0 {
+        note = "stopped: ${applied.len()} new action(s) applied; workflow remains retryable"
+    }
+    BoundedOutcome {
+        applied: applied,
+        lineage: lineage,
+        refusal: refusal,
+        warning: warning,
+        note: note,
+        completed: completed,
+        replayed: replayed,
+        last_observation_id: last_observation_id,
+        observed_after_ns: observed_after_ns,
+    }
+}
+
+/// Compatibility wrapper for callers that only have a primitive list. It
+/// creates stable per-turn IDs and retains the old release-on-success behavior.
 pub fn execute_bounded_from(
     prims: Vec<blooddrive.desktop.Primitive>,
     cfg: blooddrive.config.AppConfig,
@@ -950,150 +1568,15 @@ pub fn execute_bounded_from(
     cancel: std.tasks.CancelSource,
     control_path: Option<str>,
 ) -> BoundedOutcome needs { blooddrive.desktop.Backend, ConfirmGate, std.sys.Fs } fails { blooddrive.desktop.DesktopError } {
-    if claim.token == 0 {
-        return BoundedOutcome {
-            applied: Vec.new<blooddrive.desktop.Primitive>(),
-            lineage: ActionLineage.new(),
-            refusal: .Some(Refusal.NotOwner),
-            warning: .None,
-            note: "stopped: the claim token is empty (no engine grant)",
-            completed: false,
-        }
-    }
-    let now = std.perf.now_ns()
-    // Stale-target rejection: the observation must still be fresh.
-    let verdict = ledger.check(target.observation_id, now)
-    if verdict is .Stale || verdict is .Unknown {
-        return BoundedOutcome {
-            applied: Vec.new<blooddrive.desktop.Primitive>(),
-            lineage: ActionLineage.new(),
-            refusal: .Some(Refusal.StaleObservation { id: target.observation_id }),
-            warning: .None,
-            note: "stopped: observation ${target.observation_id} is stale",
-            completed: false,
-        }
-    }
-    // Window focus validation before acting.
-    let current = blooddrive.desktop.Backend.foreground_window()?
-    let warning: Option<str> = .None
-    if target.expected_window is .Some(expected) {
-        let matched = match current {
-            .None => false,
-            .Some(c) => c.id == expected.id,
-        }
-        if !matched {
-            match knobs.focus_policy {
-                .Refuse => return BoundedOutcome {
-                    applied: Vec.new<blooddrive.desktop.Primitive>(),
-                    lineage: ActionLineage.new(),
-                    refusal: .Some(Refusal.StaleObservation { id: target.observation_id }),
-                    warning: .None,
-                    note: "stopped: the window focus changed since the observation",
-                    completed: false,
-                },
-                .Warn => warning = .Some("window focus changed since the observation (warn mode)"),
-            }
-        }
-    }
-    let excerpt = reply_excerpt(reply_text, LINEAGE_EXCERPT_CHARS)
-    let applied = Vec.new<blooddrive.desktop.Primitive>()
-    let lineage = ActionLineage.new()
-    let stopped_early = false
-    let refusal: Option<Refusal> = .None
-    let note = ""
+    let actions = Vec.new<WorkflowAction>()
+    let index: u64 = 0
     for p in prims {
-        // Bounded: at most `max_actions_per_turn` primitives per turn.
-        if applied.len() >= knobs.max_actions_per_turn {
-            stopped_early = true
-            note = "stopped: max ${knobs.max_actions_per_turn} actions per turn reached"
-            break
-        }
-        // Per-primitive policy: the same authoritative rules used by Run,
-        // Plan and Guide, including the complete drag path.
-        let window = blooddrive.desktop.Backend.foreground_window()?
-        let rules = blooddrive.policy.policy_rules_from_config(cfg.clone())
-        let prim_refusal = check_task_action(blooddrive.control.TaskKind.Run, p.clone(), rules, window, target.bounds, .None)
-        if prim_refusal is .Some(r) {
-            release_holds(mut holds)?
-            refusal = .Some(r.clone())
-            note = "stopped: ${refusal_to_str(r)}"
-            stopped_early = true
-            break
-        }
-        // Confirmation seam for destructive actions. Remote callers never
-        // silently approve, even when a test/headless AutoConfirm is present.
-        if knobs.confirm_destructive && prim_is_destructive(p) {
-            let prompt = "Apply ${describe_prim(p)}?"
-            let approved = if source is .LocalUser { ConfirmGate.confirm(prompt.clone()) } else { false }
-            if !confirmation_permitted(source, approved) {
-                release_holds(mut holds)?
-                refusal = .Some(Refusal.NotConfirmed { prompt: prompt.clone() })
-                note = "stopped: confirmation declined"
-                stopped_early = true
-                break
-            }
-        }
-        // Apply, tracking held inputs; a backend failure recovers the same
-        // way: release everything held, keep the partial lineage.
-        let outcome: Result<blooddrive.desktop.Primitive, Refusal> = try {
-            let input = apply_primitive_cancellable(p.clone(), target.bounds, cancel, control_path)?
-            match input {
-                .Ok { .. } => .Ok { value: p.clone() },
-                .Err { error } => .Err { error: error },
-            }
-        } catch {
-            blooddrive.desktop.DesktopError.Unavailable { detail } => .Err { error: Refusal.Backend { detail: detail.clone() } },
-            blooddrive.desktop.DesktopError.InvalidInput { detail } => .Err { error: Refusal.Backend { detail: detail.clone() } },
-            blooddrive.desktop.DesktopError.Backend { detail } => .Err { error: Refusal.Backend { detail: detail.clone() } },
-            blooddrive.desktop.DesktopError.StaleObservation { observation_id } => .Err { error: Refusal.StaleObservation { id: observation_id } },
-            blooddrive.desktop.DesktopError.Cancelled => .Err { error: Refusal.Cancelled { reason: "desktop backend cancelled" } },
-        }
-        match outcome {
-            .Ok { value: applied_prim } => {
-                // Hold bookkeeping: record the edges this primitive leaves held.
-                match applied_prim {
-                    .Press { button } => holds.press_button(button),
-                    .Release { button } => holds.release_button(button),
-                    _ => { () }
-                }
-                applied.push(applied_prim.clone())
-                let obs_id = target.observation_id + applied.len()
-                lineage.record(LineageEntry {
-                    prim: applied_prim.clone(),
-                    observation_id: obs_id,
-                    turn: turn,
-                    reply_excerpt: excerpt.clone(),
-                })
-                // Post-action observation: a fresh ledger entry capturing the
-                // focus after the action, then the caller's hook.
-                let post_window = blooddrive.desktop.Backend.foreground_window()?
-                let _ = ledger.issue_at(obs_id, target.bounds, knobs.observation_ttl_ns, std.perf.now_ns(), post_window)
-                on_action(applied_prim, obs_id)
-            }
-            .Err { error: r } => {
-                release_holds(mut holds)?
-                refusal = .Some(r.clone())
-                note = "stopped: ${refusal_to_str(r)}"
-                stopped_early = true
-                break
-            }
-        }
+        actions.push(WorkflowAction { action_id: "${turn}:${index}", prim: p.clone() })
+        index = index + 1
     }
-    // Nothing stays held after a bounded workflow: release leftovers.
-    if !holds.is_empty() {
-        release_holds(mut holds)?
-    }
-    if !stopped_early {
-        note = "completed: ${applied.len()} action(s) applied"
-    }
-    BoundedOutcome {
-        applied: applied,
-        lineage: lineage,
-        refusal: refusal,
-        warning: warning,
-        note: note,
-        completed: !stopped_early,
-    }
+    let plan = WorkflowPlan { workflow_id: "legacy-${turn}", generation: ObservationLedger.generation(ledger), actions: actions }
+    let journal = WorkflowJournal.new(plan.clone())
+    execute_workflow_from(plan, cfg, mut ledger, target, claim, mut holds, knobs, turn, reply_text, on_action, source, cancel, control_path, mut journal, true)?
 }
 
 /// Compatibility wrapper with a fresh shared source. It is fail-closed for
@@ -1161,20 +1644,22 @@ pub fn run_bounded_turn_from(
             completed: false,
         }
     }
-    let knobs = default_knobs()
-    // Issue the turn's target observation so the bounded workflow can validate it.
+    let knobs = knobs_from_config(cfg.control.clone())
+    // Capture a real target observation. The bounded workflow validates this
+    // exact generation, bounds and foreground window before injecting input.
     let ledger = ObservationLedger.new()
-    let _ = ledger.issue(observation_id, bounds, knobs.observation_ttl_ns)
-    // The turn's eased pointer approach: from the caller's current pointer
-    // position to the capture centre (the motion plan the prims animate along).
-    let centre = blooddrive.desktop.NormPoint { x: 0.5, y: 0.5 }
-    let _approach = ease_motion(from, centre, 8)
-    // The target validates the observation; its expected window is the one the
-    // ledger recorded for it (`.None` skips the focus check).
+    let observed = ledger.observe_at(observation_id, cfg.clone(), bounds, knobs.observation_ttl_ns, .None)?
+    // Validate the caller's motion origin as well; normalized coordinates from
+    // another surface must not silently become desktop pixels.
+    let origin_valid = validate_primitive_at(blooddrive.desktop.Primitive.Move { point: from }, observed.bounds)
+    if origin_valid is .Err { error: refusal } {
+        return empty_bounded(refusal.clone(), "stopped: ${refusal_to_str(refusal)}")
+    }
     let target = WorkflowTarget {
-        observation_id: observation_id,
-        bounds: bounds,
-        expected_window: ObservationLedger.expected_window(ledger, observation_id),
+        observation_id: observed.id,
+        bounds: observed.bounds,
+        expected_window: observed.expected_window,
+        generation: ObservationLedger.generation(ledger),
     }
     let holds = HoldRegistry.new()
     let outcome = execute_bounded_from(prims, cfg, mut ledger, target, claim, mut holds, knobs, turn, reply_text, on_action, source, cancel, control_path)?
@@ -1419,7 +1904,6 @@ pub layer Standard: Engine needs { blooddrive.desktop.Backend, ConfirmGate, std.
         -> Result<Vec<blooddrive.desktop.Primitive>, Refusal> fails { blooddrive.desktop.DesktopError } {
         let cancel = std.tasks.CancelSource.new()
         defer std.tasks.CancelSource.close(move cancel)
-        let source = ConfirmationSource.Automated
         let now = std.perf.now_ns()
         let verdict = std.sync.Mutex.with(core, |c| {
             match c.active {
@@ -1434,60 +1918,26 @@ pub layer Standard: Engine needs { blooddrive.desktop.Backend, ConfirmGate, std.
         if verdict == "expired" {
             return .Err { error: Refusal.Expired }
         }
-        // Policy: the same authoritative app/region/drag rules as every
-        // other task mode.
-        let window = blooddrive.desktop.Backend.foreground_window()?
-        let rules = blooddrive.policy.policy_rules_from_config(policy_cfg.clone())
-        for p in prims {
-            if check_task_action(blooddrive.control.TaskKind.Run, p.clone(), rules.clone(), window.clone(), bounds, .None) is .Some(r) {
-                return .Err { error: r }
-            }
-        }
-        // Permission: every primitive's action class must be in the grant.
         let allowed = std.sync.Mutex.with(core, |c| c.allowed.clone())
-        for p in prims {
-            let class = class_of_prim(p)
-            if !allowed.contains(class) {
-                return .Err { error: Refusal.NoPermission { class: class } }
+        for p in prims.clone() {
+            if !allowed.contains(class_of_prim(p.clone())) {
+                return .Err { error: Refusal.NoPermission { class: class_of_prim(p.clone()) } }
             }
         }
-        // Confirmation seam: destructive actions ask the local gate first.
-        if knobs.confirm_destructive {
-            for p in prims {
-                if prim_is_destructive(p) {
-                    let prompt = "Apply ${describe_prim(p)}?"
-                    let approved = if source is .LocalUser { ConfirmGate.confirm(prompt.clone()) } else { false }
-                    if !confirmation_permitted(source, approved) {
-                        return .Err { error: Refusal.NotConfirmed { prompt: prompt.clone() } }
-                    }
-                }
-            }
+        let ledger = ObservationLedger.new()
+        let observed = ledger.observe(policy_cfg.clone(), bounds, knobs.observation_ttl_ns, .None)?
+        let target = WorkflowTarget {
+            observation_id: observed.id,
+            bounds: observed.bounds,
+            expected_window: observed.expected_window,
+            generation: ObservationLedger.generation(ledger),
         }
-        // Apply, tracking held inputs; a failure releases everything held.
-        let applied = Vec.new<blooddrive.desktop.Primitive>()
-        errdefer {
-            // Best-effort recovery: report the failure instead of swallowing it.
-            let _ = blooddrive.desktop.Backend.release_all_inputs() catch { e => { dbg("engine: recovery release_all_inputs failed: ${std.text.show(e)}"); () } }
-            let _ = std.sync.Mutex.with(core, |c| {
-                c.holds = HoldRegistry.new()
-            })
+        let holds = HoldRegistry.new()
+        let outcome = execute_bounded_from(prims, policy_cfg.clone(), mut ledger, target, claim, mut holds, knobs, 0, "", { (p, id) -> () => { let _ = (describe_prim(p), id) } }, ConfirmationSource.Automated, cancel, .None)?
+        if outcome.refusal is .Some(r) {
+            return .Err { error: r }
         }
-        for p in prims {
-            let input = apply_primitive_cancellable(p.clone(), bounds, cancel, .None)?
-            match input {
-                .Ok { .. } => { () },
-                .Err { error } => return .Err { error: error },
-            }
-            let _ = std.sync.Mutex.with(core, |c| {
-                match p {
-                    .Press { button } => c.holds.press_button(button),
-                    .Release { button } => c.holds.release_button(button),
-                    _ => { () }
-                }
-            })
-            applied.push(p.clone())
-        }
-        .Ok { value: applied }
+        .Ok { value: outcome.applied }
     }
 }
 
@@ -1515,35 +1965,20 @@ pub layer Permissive: Engine needs { blooddrive.desktop.Backend, ConfirmGate, st
         -> Result<Vec<blooddrive.desktop.Primitive>, Refusal> fails { blooddrive.desktop.DesktopError } {
         let cancel = std.tasks.CancelSource.new()
         defer std.tasks.CancelSource.close(move cancel)
-        let source = ConfirmationSource.Automated
         let _ = claim
-        let window = blooddrive.desktop.Backend.foreground_window()?
-        let rules = blooddrive.policy.policy_rules_from_config(policy_cfg.clone())
-        for p in prims {
-            if check_task_action(blooddrive.control.TaskKind.Run, p.clone(), rules.clone(), window.clone(), bounds, .None) is .Some(r) {
-                return .Err { error: r }
-            }
+        let ledger = ObservationLedger.new()
+        let observed = ledger.observe(policy_cfg.clone(), bounds, default_knobs().observation_ttl_ns, .None)?
+        let target = WorkflowTarget {
+            observation_id: observed.id,
+            bounds: observed.bounds,
+            expected_window: observed.expected_window,
+            generation: ObservationLedger.generation(ledger),
         }
-        if default_knobs().confirm_destructive {
-            for p in prims {
-                if prim_is_destructive(p) {
-                    let prompt = "Apply ${describe_prim(p)}?"
-                    let approved = if source is .LocalUser { ConfirmGate.confirm(prompt.clone()) } else { false }
-                    if !confirmation_permitted(source, approved) {
-                        return .Err { error: Refusal.NotConfirmed { prompt: prompt.clone() } }
-                    }
-                }
-            }
+        let holds = HoldRegistry.new()
+        let outcome = execute_bounded_from(prims, policy_cfg.clone(), mut ledger, target, Claim { token: 1, holder: "permissive" }, mut holds, default_knobs(), 0, "", { (p, id) -> () => { let _ = (describe_prim(p), id) } }, ConfirmationSource.Automated, cancel, .None)?
+        if outcome.refusal is .Some(r) {
+            return .Err { error: r }
         }
-        let applied = Vec.new<blooddrive.desktop.Primitive>()
-        for p in prims {
-            let input = apply_primitive_cancellable(p.clone(), bounds, cancel, .None)?
-            match input {
-                .Ok { .. } => { () },
-                .Err { error } => return .Err { error: error },
-            }
-            applied.push(p.clone())
-        }
-        .Ok { value: applied }
+        .Ok { value: outcome.applied }
     }
 }
