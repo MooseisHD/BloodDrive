@@ -541,20 +541,30 @@ priv fn capture_live(fmt: AudioFormat, ms: u64, device: Option<str>) -> AudioFra
     std.sys.arg(mut cmd, "${spec.channels}")
     std.sys.arg(mut cmd, "-t")
     std.sys.arg(mut cmd, "raw")
+    std.sys.arg(mut cmd, "-s")
+    std.sys.arg(mut cmd, "${wanted}")
     let selected: str = if device is .Some(d) { d.clone() } else { "" }
     if selected.len() > 0 {
         std.sys.arg(mut cmd, "-D")
         std.sys.arg(mut cmd, selected)
     }
     cmd.timeout_ns = ms * 1000000 + 2000000000
-    let out = std.sys.run_bytes(cmd, std.num.max(bytes, 1)) catch {
-        e => fail AudioError.Unavailable { detail: "arecord: ${std.text.show(e)}" }
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped()) catch {
+        e => fail AudioError.Unavailable { detail: "arecord spawn: ${std.text.show(e)}" }
     }
-    if out.spawn is .Some(e) {
-        fail AudioError.Unavailable { detail: "arecord: ${std.text.show(e)}" }
+    std.sys.IoChild.close_stdin(mut child)
+    let pcm = std.bytes.Bytes.new()
+    while pcm.len() < bytes {
+        let n = try { std.sys.IoChild.read_stdout_within(mut child, mut pcm, 2000000000)? } catch {
+            e => {
+                std.sys.IoChild.abort(move child)
+                fail AudioError.Unavailable { detail: "arecord read: ${std.text.show(e)}" }
+            }
+        }
+        if n == 0 { break }
     }
-    if out.timed_out {
-        fail AudioError.Unavailable { detail: "microphone stalled" }
+    let out = std.sys.IoChild.close(move child) catch {
+        e => fail AudioError.Unavailable { detail: "arecord close: ${std.text.show(e)}" }
     }
     if out.status is .Code { code: c } {
         if c != 0 {
@@ -562,7 +572,7 @@ priv fn capture_live(fmt: AudioFormat, ms: u64, device: Option<str>) -> AudioFra
         }
     }
     AudioFrame {
-        samples: pcm_to_mono(out.stdout.view_of(), spec.channels, spec.bits_per_sample, wanted),
+        samples: pcm_to_mono(pcm.view_of(), spec.channels, spec.bits_per_sample, wanted),
         sample_rate: spec.sample_rate,
     }
 }
@@ -694,6 +704,8 @@ priv fn capture_cancellable(control: view std.sync.Shared<std.sync.Mutex<AudioCo
     std.sys.arg(mut cmd, "${spec.channels}")
     std.sys.arg(mut cmd, "-t")
     std.sys.arg(mut cmd, "raw")
+    std.sys.arg(mut cmd, "-s")
+    std.sys.arg(mut cmd, "${wanted}")
     let selected_input = audio_input_device(control)
     if selected_input.len() > 0 {
         std.sys.arg(mut cmd, "-D")

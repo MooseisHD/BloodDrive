@@ -395,7 +395,22 @@ pub fn run_doctor(cfg: blooddrive.config.AppConfig, session_note: str, dir: Opti
         }
         .Some(AudioReport { input_devices: ins.len(), output_devices: outs.len(), default_input: def, mic_test: mic_test })
     } catch {
-        blooddrive.audio.AudioError.Unavailable { .. } | blooddrive.audio.AudioError.Device { .. } | blooddrive.audio.AudioError.Format { .. } | blooddrive.audio.AudioError.Busy { .. } => .None,
+        blooddrive.audio.AudioError.Unavailable { detail } => {
+            notes.push("audio probe unavailable: $detail")
+            .None
+        },
+        blooddrive.audio.AudioError.Device { detail } => {
+            notes.push("audio probe device error: $detail")
+            .None
+        },
+        blooddrive.audio.AudioError.Format { detail } => {
+            notes.push("audio probe format error: $detail")
+            .None
+        },
+        blooddrive.audio.AudioError.Busy { detail } => {
+            notes.push("audio probe device busy: $detail")
+            .None
+        },
     }
     if audio_report is .None { notes.push("audio devices unavailable in this environment") }
 
