@@ -114,6 +114,22 @@ pub struct BlockedRegion {
     height: u32,
 }
 
+/// Source text retained by `load_config_file` for a three-way save. The wrapper
+/// is defaulted so existing `AppConfig` literals need no changes. Equality and
+/// display deliberately ignore this persistence-only metadata.
+pub struct ConfigSource {
+    pub text: Option<str> = .None,
+    pub path: Option<str> = .None,
+}
+
+impl std.Eq for ConfigSource {
+    fn eq(_a: Self, _b: Self) -> bool { true }
+}
+
+impl std.Show for ConfigSource {
+    fn show(_x: Self, mut s: str) { s.push("ConfigSource { .. }") }
+}
+
 /// The whole settings document. (`std.Json` is derived on the nested types;
 /// the tuple-shaped `providers` map is encoded by the CLI's ConfigOutput.)
 @derive(std.Eq, std.Show)
@@ -126,6 +142,7 @@ pub struct AppConfig {
     blocked_apps: Vec<str>,
     private_apps: Vec<str>,
     blocked_regions: Vec<BlockedRegion>,
+    pub source: ConfigSource = ConfigSource { text: .None, path: .None },
 }
 
 /// The defaults every missing key falls back to (mirrors the Rust
@@ -217,6 +234,39 @@ priv fn opt_f64(v: toml.Value, key: str, prefix: str) -> Option<f64> fails { Con
     fail ConfigError.InvalidValue { key: "${prefix}.${key}", detail: "expected a number" }
 }
 
+priv fn optional_table(v: toml.Value, key: str, prefix: str) -> Option<toml.Value> fails { ConfigError } {
+    let found = v.get(key)
+    let .Some(val) = found else { return .None }
+    if val is .Table { .. } { return .Some(val) }
+    fail ConfigError.InvalidValue { key: "${prefix}.${key}", detail: "expected a table" }
+}
+
+priv fn optional_array(v: toml.Value, key: str, prefix: str) -> Option<Vec<toml.Value>> fails { ConfigError } {
+    let found = v.get(key)
+    let .Some(val) = found else { return .None }
+    if val is .Array { items } { return .Some(items) }
+    fail ConfigError.InvalidValue { key: "${prefix}.${key}", detail: "expected an array" }
+}
+
+priv fn opt_i64(v: toml.Value, key: str, prefix: str) -> Option<i64> fails { ConfigError } {
+    if v.get(key) is .None { return .None }
+    let found = v.get(key)
+    let .Some(val) = found else { return .None }
+    if val is .Int { v: n } { return .Some(n) }
+    fail ConfigError.InvalidValue { key: "${prefix}.${key}", detail: "expected an integer" }
+}
+
+priv fn opt_u32(v: toml.Value, key: str, prefix: str) -> Option<u32> fails { ConfigError } {
+    let n = opt_u64(v, key, prefix)?
+    if n is .Some(v) {
+        if v > 4294967295u64 {
+            fail ConfigError.InvalidValue { key: "${prefix}.${key}", detail: "integer is too large" }
+        }
+        return .Some(v.to_u32())
+    }
+    .None
+}
+
 priv fn opt_str_list(v: toml.Value, key: str, prefix: str) -> Option<Vec<str>> fails { ConfigError } {
     if v.get(key) is .None { return .None }
     let found = v.get(key)
@@ -245,10 +295,7 @@ pub fn decode_provider(v: toml.Value, prefix: str) -> ProviderConfig fails { Con
         credential_name: opt_str(v, "credential_name", prefix)?,
         thinking: opt_bool(v, "thinking", prefix)?,
         timeout_secs: opt_u64(v, "timeout_secs", prefix)?,
-        vision_max_edge: match opt_u64(v, "vision_max_edge", prefix)? {
-            .Some(n) => .Some(n.to_u32()),
-            .None => .None,
-        },
+        vision_max_edge: opt_u32(v, "vision_max_edge", prefix)?,
     }
 }
 
@@ -264,6 +311,98 @@ priv fn decode_role_route(v: toml.Value, key: str, prefix: str, fallback: RoleRo
     fail ConfigError.InvalidValue { key: "${prefix}.${key}", detail: "expected a string or a table with provider" }
 }
 
+/// Validates values at the persistence boundary as well as while decoding.
+/// Unknown extension keys are intentionally left for their owning modules.
+priv fn validate_config(cfg: AppConfig) fails { ConfigError } {
+    if cfg.version is .Some(v) && v != 0 && v != 1 && v != 2 {
+        fail ConfigError.InvalidValue { key: "version", detail: "expected schema version 1 or 2" }
+    }
+    if cfg.routing.prompt_target != "local_brain" && cfg.routing.prompt_target != "agent_shell" {
+        fail ConfigError.InvalidValue { key: "routing.prompt_target", detail: "expected local_brain or agent_shell" }
+    }
+    for role in [cfg.routing.speech.clone(), cfg.routing.brain.clone(), cfg.routing.decide.clone(), cfg.routing.motor.clone(), cfg.routing.verify.clone()] {
+        if role.provider.trim().is_empty() {
+            fail ConfigError.InvalidValue { key: "routing.provider", detail: "provider must not be empty" }
+        }
+        if role.model is .Some(m) && m.trim().is_empty() {
+            fail ConfigError.InvalidValue { key: "routing.model", detail: "model must not be empty" }
+        }
+    }
+    for (name, p) in cfg.providers {
+        if name.trim().is_empty() {
+            fail ConfigError.InvalidValue { key: "providers", detail: "provider name must not be empty" }
+        }
+        if p.kind.trim().is_empty() {
+            fail ConfigError.InvalidValue { key: "providers.${name}.kind", detail: "provider kind must not be empty" }
+        }
+        if p.model is .Some(m) && m.trim().is_empty() {
+            fail ConfigError.InvalidValue { key: "providers.${name}.model", detail: "model must not be empty" }
+        }
+        if p.api_key_env is .Some(v) && v.trim().is_empty() {
+            fail ConfigError.InvalidValue { key: "providers.${name}.api_key_env", detail: "credential reference must not be empty" }
+        }
+        if p.credential_name is .Some(v) && v.trim().is_empty() {
+            fail ConfigError.InvalidValue { key: "providers.${name}.credential_name", detail: "credential reference must not be empty" }
+        }
+        if p.timeout_secs is .Some(0) {
+            fail ConfigError.InvalidValue { key: "providers.${name}.timeout_secs", detail: "timeout must be positive" }
+        }
+        if p.vision_max_edge is .Some(0) {
+            fail ConfigError.InvalidValue { key: "providers.${name}.vision_max_edge", detail: "vision size must be positive" }
+        }
+    }
+    if cfg.control.task_kind != "run" && cfg.control.task_kind != "plan" && cfg.control.task_kind != "guide" {
+        fail ConfigError.InvalidValue { key: "control.task_kind", detail: "expected run, plan or guide" }
+    }
+    if cfg.control.default_capture_source != "foreground_display" && cfg.control.default_capture_source != "full_desktop" {
+        fail ConfigError.InvalidValue { key: "control.default_capture_source", detail: "expected foreground_display or full_desktop" }
+    }
+    if cfg.control.model_timeout_secs is .Some(0) || cfg.control.max_task_responses is .Some(0) || cfg.control.max_task_secs is .Some(0) {
+        fail ConfigError.InvalidValue { key: "control", detail: "task limits must be positive" }
+    }
+    if cfg.control.visible_reply_bytes is .Some(b) && (b < 2000 || b > 262144) {
+        fail ConfigError.InvalidValue { key: "control.visible_reply_bytes", detail: "expected 2000 through 262144 bytes" }
+    }
+    if cfg.control.wake_enabled && cfg.control.wake_words.len() == 0 {
+        fail ConfigError.InvalidValue { key: "control.wake_words", detail: "wake mode requires at least one phrase" }
+    }
+    for word in cfg.control.wake_words {
+        if word.trim().is_empty() {
+            fail ConfigError.InvalidValue { key: "control.wake_words", detail: "wake phrases must not be empty" }
+        }
+    }
+    if cfg.control.early_asr_ms > cfg.control.min_silence_ms || cfg.control.min_speech_ms == 0 {
+        fail ConfigError.InvalidValue { key: "control", detail: "invalid speech timing" }
+    }
+    if cfg.control.focus_mismatch is .Some(f) && f != "refuse" && f != "warn" {
+        fail ConfigError.InvalidValue { key: "control.focus_mismatch", detail: "expected refuse or warn" }
+    }
+    if cfg.control.stt_engine != "local" && cfg.control.stt_engine != "bundled" && cfg.control.stt_engine != "echo" {
+        fail ConfigError.InvalidValue { key: "control.stt_engine", detail: "expected local, bundled or echo" }
+    }
+    if cfg.control.tts_engine != "local" && cfg.control.tts_engine != "piper" && cfg.control.tts_engine != "kokoro" && cfg.control.tts_engine != "flite" && cfg.control.tts_engine != "echo" {
+        fail ConfigError.InvalidValue { key: "control.tts_engine", detail: "expected local, piper, kokoro, flite or echo" }
+    }
+    if cfg.control.execution_speed is .Some(v) && (!v.is_finite() || v <= 0.0) {
+        fail ConfigError.InvalidValue { key: "control.execution_speed", detail: "expected a positive finite number" }
+    }
+    if cfg.control.tts_speed is .Some(v) && (!v.is_finite() || v <= 0.0) {
+        fail ConfigError.InvalidValue { key: "control.tts_speed", detail: "expected a positive finite number" }
+    }
+    if cfg.control.tts_volume is .Some(v) && (!v.is_finite() || v < 0.0) {
+        fail ConfigError.InvalidValue { key: "control.tts_volume", detail: "expected a finite non-negative number" }
+    }
+    if cfg.ui.hud_scale is .Some(s) && (!s.is_finite() || s < 0.5 || s > 3.0) {
+        fail ConfigError.InvalidValue { key: "ui.hud_scale", detail: "expected a scale from 0.5 to 3.0" }
+    }
+    for blocked in cfg.blocked_regions {
+        if blocked.display.trim().is_empty() || blocked.width == 0 || blocked.height == 0 {
+            fail ConfigError.InvalidValue { key: "blocked_regions", detail: "region display and positive dimensions are required" }
+        }
+    }
+    ()
+}
+
 /// Decodes a whole parsed document into an `AppConfig`, applying defaults
 /// for every absent key and rejecting wrong-typed values.
 pub fn decode_config(doc: toml.Value) -> AppConfig fails { ConfigError } {
@@ -273,13 +412,16 @@ pub fn decode_config(doc: toml.Value) -> AppConfig fails { ConfigError } {
     if cfg.version is .Some(0) { cfg.version = .Some(2) }
 
     // [providers]
-    let p_table = doc.get_table("providers")
+    let p_table = optional_table(doc.clone(), "providers", "root")?
     if p_table is .Some(t) {
         let providers = Vec.new<(str, ProviderConfig)>()
         let .Table(entries) = t else {
             fail ConfigError.InvalidValue { key: "providers", detail: "expected a table" }
         }
         for e in entries {
+            if !(e.value is .Table { .. }) {
+                fail ConfigError.InvalidValue { key: "providers.${e.key}", detail: "expected a provider table" }
+            }
             let pc = decode_provider(e.value, "providers.${e.key}")?
             providers.push((e.key.clone(), pc))
         }
@@ -287,7 +429,7 @@ pub fn decode_config(doc: toml.Value) -> AppConfig fails { ConfigError } {
     }
 
     // [routing]
-    let r = doc.get_table("routing")
+    let r = optional_table(doc.clone(), "routing", "root")?
     if r is .Some(t) {
         let d = cfg.routing
         cfg.routing = RoleRoutes {
@@ -304,7 +446,7 @@ pub fn decode_config(doc: toml.Value) -> AppConfig fails { ConfigError } {
     }
 
     // [control]
-    let c = doc.get_table("control")
+    let c = optional_table(doc.clone(), "control", "root")?
     if c is .Some(t) {
         let d = cfg.control
         let task_kind = opt_str(t, "task_kind", "control")?
@@ -375,13 +517,13 @@ pub fn decode_config(doc: toml.Value) -> AppConfig fails { ConfigError } {
         if cfg.control.stt_engine != "local" && cfg.control.stt_engine != "bundled" && cfg.control.stt_engine != "echo" {
             fail ConfigError.InvalidValue { key: "control.stt_engine", detail: "expected local, bundled or echo" }
         }
-        if cfg.control.tts_engine != "local" && cfg.control.tts_engine != "piper" && cfg.control.tts_engine != "flite" && cfg.control.tts_engine != "echo" {
-            fail ConfigError.InvalidValue { key: "control.tts_engine", detail: "expected local, piper, flite or echo" }
+        if cfg.control.tts_engine != "local" && cfg.control.tts_engine != "piper" && cfg.control.tts_engine != "kokoro" && cfg.control.tts_engine != "flite" && cfg.control.tts_engine != "echo" {
+            fail ConfigError.InvalidValue { key: "control.tts_engine", detail: "expected local, piper, kokoro, flite or echo" }
         }
     }
 
     // [ui]
-    let u = doc.get_table("ui")
+    let u = optional_table(doc.clone(), "ui", "root")?
     if u is .Some(t) {
         let d = cfg.ui
         let locale = opt_str(t, "locale", "ui")?
@@ -406,7 +548,7 @@ pub fn decode_config(doc: toml.Value) -> AppConfig fails { ConfigError } {
     }
 
     // Privacy subset (phase 1): top-level arrays.
-    let ba = doc.get_array("blocked_apps")
+    let ba = optional_array(doc.clone(), "blocked_apps", "root")?
     if ba is .Some(items) {
         let apps = Vec.new<str>()
         for item in items {
@@ -416,7 +558,7 @@ pub fn decode_config(doc: toml.Value) -> AppConfig fails { ConfigError } {
         }
         cfg.blocked_apps = apps
     }
-    let pa = doc.get_array("private_apps")
+    let pa = optional_array(doc.clone(), "private_apps", "root")?
     if pa is .Some(items) {
         let apps = Vec.new<str>()
         for item in items {
@@ -426,17 +568,33 @@ pub fn decode_config(doc: toml.Value) -> AppConfig fails { ConfigError } {
         }
         cfg.private_apps = apps
     }
-    let br = doc.get_array("blocked_regions")
+    let br = optional_array(doc.clone(), "blocked_regions", "root")?
     if br is .Some(items) {
         let regions = Vec.new<BlockedRegion>()
         for item in items {
             if item is .Table { .. } {
                 regions.push(BlockedRegion {
                     display: expect_str(item, "display", "blocked_regions")?,
-                    x: match opt_u64(item, "x", "blocked_regions")? { .Some(n) => n.to_i32(), .None => 0 },
-                    y: match opt_u64(item, "y", "blocked_regions")? { .Some(n) => n.to_i32(), .None => 0 },
-                    width: match opt_u64(item, "width", "blocked_regions")? { .Some(n) => n.to_u32(), .None => 0 },
-                    height: match opt_u64(item, "height", "blocked_regions")? { .Some(n) => n.to_u32(), .None => 0 },
+                    x: match opt_i64(item, "x", "blocked_regions")? {
+                        .Some(n) => {
+                            if n < -2147483648i64 || n > 2147483647i64 {
+                                fail ConfigError.InvalidValue { key: "blocked_regions.x", detail: "coordinate is out of range" }
+                            }
+                            n.to_i32()
+                        },
+                        .None => 0,
+                    },
+                    y: match opt_i64(item, "y", "blocked_regions")? {
+                        .Some(n) => {
+                            if n < -2147483648i64 || n > 2147483647i64 {
+                                fail ConfigError.InvalidValue { key: "blocked_regions.y", detail: "coordinate is out of range" }
+                            }
+                            n.to_i32()
+                        },
+                        .None => 0,
+                    },
+                    width: opt_u32(item, "width", "blocked_regions")? ?? 0,
+                    height: opt_u32(item, "height", "blocked_regions")? ?? 0,
                 })
             } else {
                 fail ConfigError.InvalidValue { key: "blocked_regions", detail: "expected an array of tables" }
@@ -444,6 +602,7 @@ pub fn decode_config(doc: toml.Value) -> AppConfig fails { ConfigError } {
         }
         cfg.blocked_regions = regions
     }
+    validate_config(cfg.clone())?
     cfg
 }
 
@@ -455,15 +614,17 @@ pub fn load_config_file(path: str) -> AppConfig needs { std.sys.Fs } fails { Con
         std.sys.IoError { .. } => fail ConfigError.Io { detail: "cannot read '$path'" },
         std.Malformed { .. } => fail ConfigError.Io { detail: "'$path' is not valid UTF-8" },
     }
-    let doc = toml.parse(text) catch { e => fail ConfigError.Parse { detail: std.text.show(e) } }
-    decode_config(doc)?
+    let doc = toml.parse_with(text, .V1_0) catch { e => fail ConfigError.Parse { detail: std.text.show(e) } }
+    let cfg: AppConfig = decode_config(doc)?
+    cfg.source = ConfigSource { text: .Some(text.clone()), path: .Some(path.clone()) }
+    cfg
 }
 
 /// The config directory: `$XDG_CONFIG_HOME` or `$HOME/.config`.
 pub fn config_dir() -> Option<str> needs { std.sys.Env } {
-    let xdg = std.sys.Env.var("XDG_CONFIG_HOME")
+    let xdg = std.sys.Env.var_non_empty("XDG_CONFIG_HOME")
     if xdg is .Some(d) { return .Some(d) }
-    let home = std.sys.Env.var("HOME")
+    let home = std.sys.Env.var_non_empty("HOME")
     if home is .Some(h) { .Some("$h/.config") } else { .None }
 }
 
@@ -592,16 +753,599 @@ pub fn encode_config(cfg: AppConfig) -> str {
     out.to_str() ?? ""
 }
 
-/// Saves the config to `path`, creating parent directories.
+/// Empty table used when an optional TOML section is absent.
+priv fn empty_table() -> toml.Value {
+    toml.Value.Table { entries: [] }
+}
+
+/// Returns a table value, or an empty table for an absent optional section.
+priv fn table_or_empty(v: Option<toml.Value>) -> toml.Value {
+    match v {
+        .Some(t) => if t is .Table { .. } { t.clone() } else { empty_table() },
+        .None => empty_table(),
+    }
+}
+
+/// Returns a table from a document without hiding a wrong type: callers have
+/// already strictly decoded that document before reaching the merge.
+priv fn doc_table(doc: toml.Value, key: str) -> toml.Value {
+    table_or_empty(doc.get_table(key))
+}
+
+/// Semantic TOML equality for the scalar and array values edited by the
+/// configuration schema. Integer/float pairs compare by numeric value so an
+/// explicit `1` and a later `1.0` do not cause a rewrite on every save.
+priv fn toml_values_equal(a: toml.Value, b: toml.Value) -> bool {
+    match (a, b) {
+        (.Str { v: x }, .Str { v: y }) => x == y,
+        (.Int { v: x }, .Int { v: y }) => x == y,
+        (.Float { v: x }, .Float { v: y }) => x == y,
+        (.Int { v: x }, .Float { v: y }) => x.to_f64() == y,
+        (.Float { v: x }, .Int { v: y }) => x == y.to_f64(),
+        (.Bool { v: x }, .Bool { v: y }) => x == y,
+        (.Array { items: x }, .Array { items: y }) => {
+            if x.len() != y.len() { return false }
+            for i in 0..x.len() {
+                if !toml_values_equal(x[i].clone(), y[i].clone()) { return false }
+            }
+            true
+        },
+        _ => false,
+    }
+}
+
+priv fn toml_options_equal(a: Option<toml.Value>, b: Option<toml.Value>) -> bool {
+    match (a, b) {
+        (.None, .None) => true,
+        (.Some(x), .Some(y)) => toml_values_equal(x, y),
+        _ => false,
+    }
+}
+
+priv fn empty_array_value(v: Option<toml.Value>) -> bool {
+    match v {
+        .Some(t) => if t is .Array { items } { items.len() == 0 } else { false },
+        .None => false,
+    }
+}
+
+/// Writes a TOML value rather than JSON. In particular, inline tables use
+/// `key = value`, not JSON's `key: value` spelling.
+priv fn write_raw_toml(v: toml.Value, mut out: std.bytes.Bytes) {
+    match v {
+        .Str { v: text } => out.push_str(toml.format_toml_string(text)),
+        .Int { v: number } => out.push_i64(number),
+        .Float { v: number } => {
+            if number.is_nan() {
+                out.push_str("nan")
+            } else if number == std.f64.INFINITY {
+                out.push_str("inf")
+            } else if number == std.f64.NEG_INFINITY {
+                out.push_str("-inf")
+            } else {
+                out.push_str(std.text.show(number))
+            }
+        },
+        .Bool { v: boolean } => out.push_str(if boolean { "true" } else { "false" }),
+        .DateTime { raw, .. } => out.push_str(raw),
+        .Array { items } => {
+            out.push_byte('[')
+            for i in 0..items.len() {
+                if i > 0 { out.push_str(", ") }
+                write_raw_toml(items[i].clone(), mut out)
+            }
+            out.push_byte(']')
+        },
+        .Table { entries } => {
+            out.push_str("{ ")
+            for i in 0..entries.len() {
+                if i > 0 { out.push_str(", ") }
+                let entry = entries[i].clone()
+                toml.write_toml_key_seg(mut out, entry.key)
+                out.push_str(" = ")
+                write_raw_toml(entry.value, mut out)
+            }
+            out.push_str(" }")
+        },
+    }
+}
+
+priv fn raw_toml(v: toml.Value) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    write_raw_toml(v, mut out)
+    out.to_str() ?? ""
+}
+
+priv fn query_value(doc: toml.Value, path: str) -> Option<toml.Value> fails { ConfigError } {
+    toml.Value.query(move doc.clone(), path) catch { e => fail ConfigError.Parse { detail: "cannot query '$path': ${std.text.show(e)}" } }
+}
+
+/// Applies only keys whose values changed between the baseline and requested
+/// documents. Missing defaults and explicit empty arrays are semantically
+/// identical, which keeps no-change saves byte-for-byte stable.
+priv fn sync_known_table(
+    text: str,
+    current_doc: toml.Value,
+    base: toml.Value,
+    desired: toml.Value,
+    defaults: toml.Value,
+    prefix: str,
+    keys: [str],
+) -> str fails { ConfigError } {
+    let out = text.clone()
+    for key in keys {
+        let before = base.get(key)
+        let after = desired.get(key)
+        if toml_options_equal(before.clone(), after.clone()) { continue }
+        let default_value = defaults.get(key)
+        if before is .None && after is .Some(_) && toml_options_equal(after.clone(), default_value.clone()) {
+            continue
+        }
+        if after is .None && default_value is .None && empty_array_value(before.clone()) { continue }
+        let path: str = if prefix.len() == 0 { key.clone() } else { "${prefix}.${key}" }
+        if after is .Some(v) {
+            let current = query_value(current_doc.clone(), path.clone())?
+            if toml_options_equal(current, after.clone()) { continue }
+            out = toml.set_value(out, path.clone(), raw_toml(v)) catch {
+                e => fail ConfigError.InvalidValue { key: path.clone(), detail: std.text.show(e) }
+            }
+        } else {
+            let current = query_value(current_doc.clone(), path.clone())?
+            if default_value is .None && empty_array_value(current.clone()) { continue }
+            out = toml.delete_path_with(out, path.clone(), true, .V1_0) catch {
+                e => fail ConfigError.InvalidValue { key: path.clone(), detail: std.text.show(e) }
+            }
+        }
+    }
+    out
+}
+
+priv fn find_provider(providers: Vec<(str, ProviderConfig)>, name: str) -> Option<ProviderConfig> {
+    for (candidate, provider) in providers {
+        if candidate == name { return .Some(provider.clone()) }
+    }
+    .None
+}
+
+priv fn provider_names(providers: Vec<(str, ProviderConfig)>) -> Vec<str> {
+    let names: Vec<str> = []
+    for (name, _provider) in providers { names.push(name.clone()) }
+    names
+}
+
+priv fn provider_path(name: str) -> str {
+    "providers.${toml.format_toml_string(name)}"
+}
+
+/// Merges provider tables by name. Unknown provider keys and nested tables,
+/// including `http_headers` and `cache`, are never regenerated.
+priv fn merge_providers(
+    text: str,
+    current_doc: toml.Value,
+    current_cfg: AppConfig,
+    base_doc: toml.Value,
+    base_cfg: AppConfig,
+    desired_doc: toml.Value,
+    desired_cfg: AppConfig,
+) -> str fails { ConfigError } {
+    let out = text.clone()
+    let base_table = doc_table(base_doc.clone(), "providers")
+    let desired_table = doc_table(desired_doc.clone(), "providers")
+    for name in provider_names(base_cfg.providers.clone()) {
+        if find_provider(desired_cfg.providers.clone(), name.clone()) is .None {
+            let path = provider_path(name)
+            out = toml.delete_path_with(out, path.clone(), true, .V1_0) catch {
+                e => fail ConfigError.InvalidValue { key: path.clone(), detail: std.text.show(e) }
+            }
+        }
+    }
+    for name in provider_names(desired_cfg.providers.clone()) {
+        let wanted = find_provider(desired_cfg.providers.clone(), name.clone()) ?? return fail ConfigError.Missing { key: "providers.${name}" }
+        let previous = find_provider(base_cfg.providers.clone(), name.clone())
+        let current = find_provider(current_cfg.providers.clone(), name.clone())
+        let path = provider_path(name.clone())
+        if previous is .None {
+            if current is .Some(existing) {
+                if existing != wanted {
+                    fail ConfigError.InvalidValue { key: path.clone(), detail: "provider was added concurrently; retry the edit" }
+                }
+                continue
+            }
+            let .Some(raw) = desired_table.get(name.clone()) else { continue }
+            out = toml.set_value(out, path.clone(), raw_toml(raw)) catch {
+                e => fail ConfigError.InvalidValue { key: path.clone(), detail: std.text.show(e) }
+            }
+            continue
+        }
+        let before = previous ?? return fail ConfigError.Missing { key: "providers.${name}" }
+        if before == wanted { continue }
+        if current is .None {
+            fail ConfigError.InvalidValue { key: path.clone(), detail: "provider was removed concurrently; retry the edit" }
+        }
+        let before_raw = table_or_empty(base_table.get(name.clone()))
+        let after_raw = table_or_empty(desired_table.get(name.clone()))
+        out = sync_known_table(
+            out,
+            current_doc.clone(),
+            before_raw,
+            after_raw,
+            empty_table(),
+            path,
+            ["kind", "protocol", "keyless", "endpoint", "model", "api_key_env", "credential_name", "thinking", "timeout_secs", "vision_max_edge"],
+        )?
+    }
+    out
+}
+
+priv fn route_named(routes: RoleRoutes, role: str) -> RoleRoute {
+    match role {
+        "speech" => routes.speech.clone(),
+        "brain" => routes.brain.clone(),
+        "decide" => routes.decide.clone(),
+        "motor" => routes.motor.clone(),
+        _ => routes.verify.clone(),
+    }
+}
+
+/// Role routes retain table form when possible, so unknown route keys and
+/// comments survive provider/model edits as well as scalar edits.
+priv fn merge_routing(
+    text: str,
+    current_doc: toml.Value,
+    current_cfg: AppConfig,
+    base_cfg: AppConfig,
+    desired_cfg: AppConfig,
+    desired_doc: toml.Value,
+) -> str fails { ConfigError } {
+    let out = text.clone()
+    if base_cfg.routing.prompt_target != desired_cfg.routing.prompt_target && current_cfg.routing.prompt_target != desired_cfg.routing.prompt_target {
+        let target = desired_cfg.routing.prompt_target.clone()
+        out = toml.set_value(out, "routing.prompt_target", toml.format_toml_string(target)) catch {
+            e => fail ConfigError.InvalidValue { key: "routing.prompt_target", detail: std.text.show(e) }
+        }
+    }
+    let current_routing = doc_table(current_doc, "routing")
+    let desired_routing = doc_table(desired_doc.clone(), "routing")
+    for role in ["speech", "brain", "decide", "motor", "verify"] {
+        let before = route_named(base_cfg.routing.clone(), role)
+        let wanted = route_named(desired_cfg.routing.clone(), role)
+        if before == wanted { continue }
+        let current = route_named(current_cfg.routing.clone(), role)
+        if current == wanted { continue }
+        let current_raw = current_routing.get(role)
+        if current_raw is .Some(t) && t is .Table { .. } {
+            if current.provider != wanted.provider {
+                out = toml.set_value(out, "routing.${role}.provider", toml.format_toml_string(wanted.provider.clone())) catch {
+                    e => fail ConfigError.InvalidValue { key: "routing.${role}.provider", detail: std.text.show(e) }
+                }
+            }
+            if wanted.model is .Some(model) {
+                if current.model != wanted.model {
+                    out = toml.set_value(out, "routing.${role}.model", toml.format_toml_string(model)) catch {
+                        e => fail ConfigError.InvalidValue { key: "routing.${role}.model", detail: std.text.show(e) }
+                    }
+                }
+            } else if current.model is .Some(_) {
+                out = toml.delete_path_with(out, "routing.${role}.model", true, .V1_0) catch {
+                    e => fail ConfigError.InvalidValue { key: "routing.${role}.model", detail: std.text.show(e) }
+                }
+            }
+            continue
+        }
+        let .Some(raw) = desired_routing.get(role) else { continue }
+        out = toml.set_value(out, "routing.${role}", raw_toml(raw)) catch {
+            e => fail ConfigError.InvalidValue { key: "routing.${role}", detail: std.text.show(e) }
+        }
+    }
+    out
+}
+
+/// Replaces only the region list when it actually changed. Region edits are
+/// list-level operations; unrelated arrays and all extension tables remain.
+priv fn merge_regions(
+    text: str,
+    current_cfg: AppConfig,
+    base_cfg: AppConfig,
+    desired_cfg: AppConfig,
+    desired_doc: toml.Value,
+) -> str fails { ConfigError } {
+    if base_cfg.blocked_regions == desired_cfg.blocked_regions { return text.clone() }
+    if current_cfg.blocked_regions == desired_cfg.blocked_regions { return text.clone() }
+    let out = toml.delete_path_with(text, "blocked_regions", true, .V1_0) catch {
+        e => fail ConfigError.InvalidValue { key: "blocked_regions", detail: std.text.show(e) }
+    }
+    if desired_cfg.blocked_regions.len() == 0 { return out }
+    let .Some(raw) = desired_doc.get("blocked_regions") else {
+        fail ConfigError.Missing { key: "blocked_regions" }
+    }
+    toml.set_value(out, "blocked_regions", raw_toml(raw)) catch {
+        e => fail ConfigError.InvalidValue { key: "blocked_regions", detail: std.text.show(e) }
+    }
+}
+
+priv fn merge_document(
+    current_source: str,
+    current_doc: toml.Value,
+    current_cfg: AppConfig,
+    base_doc: toml.Value,
+    base_cfg: AppConfig,
+    desired_doc: toml.Value,
+    desired_cfg: AppConfig,
+    default_doc: toml.Value,
+) -> str fails { ConfigError } {
+    let out = sync_known_table(
+        current_source,
+        current_doc.clone(),
+        base_doc.clone(),
+        desired_doc.clone(),
+        default_doc.clone(),
+        "",
+        ["version", "blocked_apps", "private_apps"],
+    )?
+    let out = merge_providers(out, current_doc.clone(), current_cfg.clone(), base_doc.clone(), base_cfg.clone(), desired_doc.clone(), desired_cfg.clone())?
+    let out = merge_routing(out, current_doc.clone(), current_cfg.clone(), base_cfg.clone(), desired_cfg.clone(), desired_doc.clone())?
+    let out = sync_known_table(
+        out,
+        current_doc.clone(),
+        doc_table(base_doc.clone(), "control"),
+        doc_table(desired_doc.clone(), "control"),
+        doc_table(default_doc.clone(), "control"),
+        "control",
+        ["task_kind", "model_timeout_secs", "max_task_responses", "max_task_secs", "monitor_id", "default_capture_source", "visible_reply_bytes", "wake_enabled", "wake_words", "early_asr_ms", "min_silence_ms", "min_speech_ms", "execution_speed", "max_actions_per_turn", "confirm_destructive", "observation_ttl_ns", "claim_ttl_ns", "focus_mismatch", "stt_engine", "stt_model", "stt_language", "tts_engine", "tts_voice", "tts_speed", "tts_volume", "push_to_talk", "echo_suppression"],
+    )?
+    let out = sync_known_table(
+        out,
+        current_doc,
+        doc_table(base_doc, "ui"),
+        doc_table(desired_doc.clone(), "ui"),
+        doc_table(default_doc, "ui"),
+        "ui",
+        ["locale", "hud_anchor", "hud_style", "skin", "hud_scale", "share_annotations", "hud_monitor"],
+    )?
+    merge_regions(out, current_cfg, base_cfg, desired_cfg, desired_doc)?
+}
+
+priv fn create_private_dir(path: str) needs { std.sys.Fs } fails { ConfigError } {
+    std.sys.Fs.create_dir_mode(path, 0o700) catch {
+        std.sys.IoError { kind: std.sys.IoKind.Exists, .. } => {
+            let st = std.sys.Fs.lstat(path) catch {
+                std.sys.IoError { .. } => fail ConfigError.Io { detail: "cannot inspect directory '$path'" }
+            }
+            if !(st.kind is std.sys.FileKind.Dir) {
+                fail ConfigError.Io { detail: "'$path' is not a directory" }
+            }
+        },
+        std.sys.IoError { .. } => fail ConfigError.Io { detail: "cannot create private directory '$path'" }
+    }
+}
+
+/// Creates only missing directories with owner-only permissions. Existing
+/// directories keep their modes, and a symlink is never followed.
+priv fn make_private_dirs(path: str) needs { std.sys.Fs } fails { ConfigError } {
+    if path.len() == 0 || path == "." || path == "/" || path == ".." { return }
+    let present = std.sys.Fs.exists(path) catch {
+        std.sys.IoError { .. } => fail ConfigError.Io { detail: "cannot inspect directory '$path'" }
+    }
+    if present {
+        let st = std.sys.Fs.lstat(path) catch {
+            std.sys.IoError { .. } => fail ConfigError.Io { detail: "cannot inspect directory '$path'" }
+        }
+        if st.kind is std.sys.FileKind.Dir { return }
+        fail ConfigError.Io { detail: "'$path' is not a directory" }
+    }
+    let parent = std.path.parent(path) catch { std.NotFound { .. } => "" }
+    if parent.len() == 0 {
+        create_private_dir(path)?
+        return
+    }
+    if parent != path { make_private_dirs(parent)? }
+    create_private_dir(path)?
+    ()
+}
+
+/// Writes a private staging file, flushes it and the parent directory, then
+/// atomically renames it over `path`. MemFs ignores mode bits but follows the
+/// same staging/rename path, so tests exercise recovery behavior in memory.
+priv fn atomic_write_private(path: str, text: str) needs { std.sys.Fs } fails { ConfigError } {
+    let staged: std.sys.AtomicFile = std.sys.AtomicFile.create(path, 0o600) catch {
+        std.sys.IoError { .. } => fail ConfigError.Io { detail: "cannot stage '$path'" }
+    }
+    let failure: Option<std.sys.IoError> = try {
+        std.sys.AtomicFile.write_all(staged, text)?
+        .None
+    } catch {
+        e => .Some(e)
+    }
+    if failure is .Some(e) {
+        std.sys.AtomicFile.abort(move staged)
+        fail ConfigError.Io { detail: "cannot write staging file for '$path'" }
+    }
+    std.sys.AtomicFile.commit_durable(move staged, .Stable) catch {
+        std.sys.IoError { .. } => fail ConfigError.Io { detail: "cannot atomically replace '$path'; see '.bak' for recovery" }
+    }
+}
+
+priv fn parse_config_text(text: str) -> toml.Value fails { ConfigError } {
+    toml.parse_with(text, .V1_0) catch { e => fail ConfigError.Parse { detail: std.text.show(e) } }
+}
+
+priv fn addr_path(addr: [toml.AddrPart]) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    for part in addr {
+        if out.len() > 0 { out.push_str(".") }
+        out.push_str(toml.format_toml_string(part.key))
+        if part.aot_index is .Some(index) { out.push_str("[${index}]") }
+    }
+    out.to_str() ?? ""
+}
+
+priv fn entry_path(addr: [toml.AddrPart], keys: [toml.KeySegment]) -> str {
+    let path = addr_path(addr)
+    for key in keys {
+        if path.len() > 0 { path.push(".") }
+        path.push(toml.format_toml_string(key.name))
+    }
+    path
+}
+
+priv fn append_source_block(out: str, block: str) -> str {
+    let out = out.clone()
+    if out.len() > 0 {
+        if !out.ends_with("\n") { out.push("\n") }
+        if !out.ends_with("\n\n") { out.push("\n") }
+    }
+    out.push(block)
+    if !block.ends_with("\n") { out.push("\n") }
+    out
+}
+
+/// Unions two source documents with the overlay taking precedence. CST spans
+/// keep the overlay's original scalar spelling, while missing sections are
+/// appended verbatim so comments and practical formatting are not regenerated.
+priv fn merge_source_text(
+    base_text: str,
+    overlay_text: str,
+    base_doc: toml.Value,
+    overlay_doc: toml.Value,
+) -> str fails { ConfigError } {
+    let base_cst = toml.parse_cst_bytes_with(base_text, .V1_0) catch {
+        e => fail ConfigError.Parse { detail: std.text.show(e) }
+    }
+    let overlay_cst = toml.parse_cst_bytes_with(overlay_text, .V1_0) catch {
+        e => fail ConfigError.Parse { detail: std.text.show(e) }
+    }
+    let out = base_text.clone()
+    for si in 0..overlay_cst.sections.len() {
+        let section = overlay_cst.sections[si].clone()
+        let section_path = addr_path(section.addr.view_of())
+        if si > 0 {
+            let existing = query_value(base_doc.clone(), section_path.clone())?
+            if existing is .None || !(existing is .Some(t) && t is .Table { .. }) {
+                if existing is .Some(_) {
+                    out = toml.delete_path_with(out, section_path.clone(), true, .V1_0) catch {
+                        e => fail ConfigError.InvalidValue { key: section_path.clone(), detail: std.text.show(e) }
+                    }
+                }
+                let block = overlay_text[section.start_offset..section.end_offset].clone()
+                out = append_source_block(out, block)
+                continue
+            }
+        }
+        for item in section.items {
+            let .Entry(entry) = item else { continue }
+            let path = entry_path(section.addr.view_of(), entry.keys.view_of())
+            let overlay_value = query_value(overlay_doc.clone(), path.clone())?
+            let base_value = query_value(base_doc.clone(), path.clone())?
+            let base_is_table = base_value is .Some(t) && t is .Table { .. }
+            let overlay_is_table = overlay_value is .Some(t) && t is .Table { .. }
+            if base_is_table != overlay_is_table {
+                out = toml.delete_path_with(out, path.clone(), true, .V1_0) catch {
+                    e => fail ConfigError.InvalidValue { key: path.clone(), detail: std.text.show(e) }
+                }
+            }
+            let span = entry.value_span
+            let raw = overlay_text[span.start..span.end].clone()
+            out = toml.set_value(out, path.clone(), raw) catch {
+                e => fail ConfigError.InvalidValue { key: path.clone(), detail: std.text.show(e) }
+            }
+        }
+    }
+    out
+}
+
+/// The locked read/merge/write half of `save_config`.
+priv fn save_config_locked(path: str, cfg: AppConfig) needs { std.sys.Fs } fails { ConfigError } {
+    let desired_text = encode_config(cfg.clone())
+    let desired_doc = parse_config_text(desired_text.clone())?
+    let _ = decode_config(desired_doc.clone())?
+    let existing: Option<std.sys.Stat> = try {
+        .Some(std.sys.Fs.lstat(path)?)
+    } catch {
+        std.sys.IoError { kind: std.sys.IoKind.NotFound, .. } => .None,
+        std.sys.IoError { .. } => fail ConfigError.Io { detail: "cannot inspect '$path'" }
+    }
+    if existing is .Some(st) && !(st.kind is std.sys.FileKind.File) {
+        fail ConfigError.Io { detail: "'$path' is not a regular file" }
+    }
+    if existing is .None {
+        atomic_write_private(path, desired_text)?
+        return
+    }
+    let current_source = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } => fail ConfigError.Io { detail: "cannot read '$path'" },
+        std.Malformed { .. } => fail ConfigError.Io { detail: "'$path' is not valid UTF-8" },
+    }
+    let original_source = current_source.clone()
+    let current_doc = parse_config_text(current_source.clone())?
+    let current_cfg = decode_config(current_doc.clone())?
+    let same_source_path = cfg.source.path is .Some(source_path) && source_path == path
+    let loaded_text = cfg.source.text.clone()
+    if !same_source_path && loaded_text is .Some(source) {
+        let loaded_doc = parse_config_text(source.clone())?
+        current_source = merge_source_text(source, current_source.clone(), loaded_doc.clone(), current_doc.clone())?
+        current_doc = parse_config_text(current_source.clone())?
+        current_cfg = decode_config(current_doc.clone())?
+    }
+    let base_doc = if same_source_path && loaded_text is .Some(source) {
+        parse_config_text(source.clone())?
+    } else {
+        current_doc.clone()
+    }
+    let base_cfg = decode_config(base_doc.clone())?
+    let source_merge_changed = current_source != original_source
+    if base_cfg == cfg && !source_merge_changed { return }
+    let default_doc = parse_config_text(encode_config(default_config()))?
+    let output = merge_document(
+        current_source.clone(),
+        current_doc.clone(),
+        current_cfg,
+        base_doc,
+        base_cfg,
+        desired_doc,
+        cfg,
+        default_doc,
+    )?
+    let output_doc = parse_config_text(output.clone())?
+    let _ = decode_config(output_doc)?
+    if output == original_source { return }
+    atomic_write_private("$path.bak", original_source)?
+    atomic_write_private(path, output)?
+    ()
+}
+
+/// Saves only the caller's changes to the latest locked document. The loaded
+/// source baseline provides three-way merging; programmatic configs without a
+/// baseline fall back to a two-way diff. Existing files receive a private
+/// `.bak` containing the exact pre-write bytes.
 pub fn save_config(path: str, cfg: AppConfig) needs { std.sys.Fs } fails { ConfigError } {
-    let text = encode_config(cfg)
+    let updated: AppConfig = AppConfig { version: .Some(2), ..cfg.clone() }
+    validate_config(updated.clone())?
     let dir = std.path.parent(path) catch { std.NotFound { .. } => "." }
     if dir.len() > 0 {
-        std.sys.Fs.make_dir_all(dir) catch { std.sys.IoError { .. } => fail ConfigError.Io { detail: "cannot create '$dir'" } }
+        make_private_dirs(dir)?
     }
-    std.sys.write_text(path, text) catch {
-        std.sys.IoError { .. } => fail ConfigError.Io { detail: "cannot write '$path'" }
+    let lock_path = "$path.lock"
+    let lock_fd: std.os.Fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(lock_path.clone()), .ReadWriteCreateNoFollow, 0o600) catch {
+        std.sys.IoError { .. } => fail ConfigError.Io { detail: "cannot open lock '$lock_path'" }
     }
+    defer std.sys.close_quiet(move lock_fd)
+    let lock_stat = std.sys.Fs.stat_fd(lock_fd) catch {
+        std.sys.IoError { .. } => fail ConfigError.Io { detail: "cannot inspect lock '$lock_path'" }
+    }
+    if !(lock_stat.kind is std.sys.FileKind.File) {
+        fail ConfigError.Io { detail: "'$lock_path' is not a regular file" }
+    }
+    if std.sys.Fs.native_fd(lock_fd) is .Some(_) {
+        std.sys.set_file_mode(lock_fd, 0o600) catch {
+            std.sys.IoError { .. } => fail ConfigError.Io { detail: "cannot make lock '$lock_path' private" }
+        }
+    }
+    std.sys.Fs.lock(lock_fd, .Exclusive) catch {
+        std.sys.IoError { .. } => fail ConfigError.Io { detail: "cannot lock '$lock_path'" }
+    }
+    defer { let _ = try std.sys.Fs.lock(lock_fd, .Unlock); }
+    save_config_locked(path, updated)?
+    ()
 }
 
 test "defaults parse from an empty document" {

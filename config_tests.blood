@@ -1,0 +1,347 @@
+namespace blooddrive.config
+
+/// A representative settings document. Extension sections are deliberately not
+/// part of `AppConfig`: persistence must retain them as source TOML.
+priv const EXTENSION_CONFIG: str = """
+# operator settings — keep this header
+version = 2
+future_setting = 'preserve-me'
+blocked_apps = ['code', 'firefox'] # privacy boundaries
+private_apps = ['1password']
+
+[[blocked_regions]]
+display = 'DP-1'
+x = -10
+y = 20
+width = 100
+height = 50 # physical pixels
+
+[providers.work]
+kind = 'openai-compatible' # provider kind
+protocol = 'chat'
+keyless = false
+endpoint = 'https://api.example.com/v1'
+model = 'model-a'
+api_key_env = 'EXAMPLE_KEY'
+credential_name = 'work'
+thinking = false
+timeout_secs = 45
+vision_max_edge = 1024
+
+[providers.work.http_headers]
+X-Trace = 'trace-id' # public, non-secret header
+
+[routing]
+prompt_target = 'local_brain'
+speech = 'disabled'
+brain = { provider = 'work', model = 'model-a', future_route = 'keep' } # brain route
+decide = 'local'
+motor = 'direct'
+verify = 'os'
+
+[control]
+task_kind = 'plan'
+model_timeout_secs = 60
+max_task_responses = 100
+max_task_secs = 300
+monitor_id = 'DP-1'
+default_capture_source = 'full_desktop'
+visible_reply_bytes = 32768
+wake_enabled = true
+wake_words = ['hey blooddrive']
+early_asr_ms = 300
+min_silence_ms = 700
+min_speech_ms = 120
+execution_speed = 1.25
+max_actions_per_turn = 20
+confirm_destructive = true
+observation_ttl_ns = 1000
+claim_ttl_ns = 2000
+focus_mismatch = 'warn'
+stt_engine = 'local'
+stt_model = 'whisper-large'
+stt_language = 'en'
+tts_engine = 'echo'
+tts_voice = 'test-voice'
+tts_speed = 1.1
+tts_volume = 0.8
+push_to_talk = true
+echo_suppression = false
+
+[logging]
+level = 'control=debug'
+format = 'jsonl'
+file = 'ops.log'
+max_file_bytes = 4096
+
+[privacy]
+excluded_apps = ['1password']
+allowed_apps = ['code']
+allow_desktop = true
+
+[voice_output]
+enabled = true
+endpoint = 'http://localhost/v1/audio/speech'
+model = 'whisper-large'
+
+[shell]
+selected = 'work'
+timeout_secs = 60
+
+[shells.work]
+kind = 'codex'
+desktop = 'required'
+
+[recording]
+output_dir = '/tmp/recordings'
+include_hud = false
+max_disk_mb = 512
+
+[aliases.apps.editor]
+linux = 'code'
+macos = 'com.microsoft.VSCode'
+
+[aliases.phrases]
+"Open editor" = { launch_app = "editor" } # keep this phrase
+"show docs" = { open_url = "https://example.org/docs" }
+
+[ui]
+locale = 'en'
+hud_anchor = 'top-right'
+hud_style = 'pill'
+skin = 'default'
+hud_scale = 1.5
+share_annotations = true # toggled by the regression
+hud_monitor = 'DP-1'
+voice_transcript = true
+native_ocr = true
+motion_trail = true
+onboarding_completed = true
+
+[future_nested]
+# This unknown nested table must survive verbatim.
+policy = 'private'
+"""
+
+test "save edits one setting and preserves the complete source document" {
+    provide { std.sys.MemFs() } {
+        let path: str = "/config/blooddrive.toml"
+        std.sys.Fs.make_dir_all("/config")?
+        std.sys.write_text(path, EXTENSION_CONFIG)?
+        let cfg: AppConfig = load_config_file(path)?
+        let ui: UiSettings = UiSettings {
+            share_annotations: .Some(false),
+            ..cfg.ui.clone()
+        }
+        let updated: AppConfig = AppConfig { ui: ui, ..cfg }
+        save_config(path, updated)?
+
+        let after: str = std.sys.Fs.read_text(path)?
+        let expected: str = toml.set_value(EXTENSION_CONFIG, "ui.share_annotations", "false")?
+        assert after == expected
+        assert after.contains("# operator settings")
+        assert after.contains("[aliases.phrases]")
+        assert after.contains("[providers.work.http_headers]")
+        assert after.contains("[logging]")
+        assert after.contains("[privacy]")
+        assert after.contains("[voice_output]")
+        assert after.contains("[shells.work]")
+        assert after.contains("[recording]")
+        assert after.contains("native_ocr = true")
+        assert std.sys.Fs.read_text("$path.bak")? == EXTENSION_CONFIG
+
+        let reloaded: AppConfig = load_config_file(path)?
+        assert reloaded.ui.share_annotations == .Some(false)
+        assert reloaded.ui.hud_scale == .Some(1.5)
+        assert reloaded.providers[0].1.timeout_secs == .Some(45)
+
+        // A complete load/save round-trip is a no-op, including comments and
+        // the original practical formatting.
+        save_config(path, reloaded)?
+        assert std.sys.Fs.read_text(path)? == expected
+    }
+}
+
+test "provider model edit preserves HTTP headers and every other setting" {
+    provide { std.sys.MemFs() } {
+        let path: str = "/provider/blooddrive.toml"
+        std.sys.Fs.make_dir_all("/provider")?
+        std.sys.write_text(path, EXTENSION_CONFIG)?
+        let cfg: AppConfig = load_config_file(path)?
+        let provider: ProviderConfig = cfg.providers[0].1.clone()
+        provider.model = .Some("model-b")
+        let updated: AppConfig = AppConfig { providers: [("work", provider)], ..cfg }
+        save_config(path, updated)?
+
+        let expected: str = toml.set_value(
+            EXTENSION_CONFIG,
+            "providers.work.model",
+            toml.format_toml_string("model-b"),
+        )?
+        let after: str = std.sys.Fs.read_text(path)?
+        assert after == expected
+        assert after.contains("[providers.work.http_headers]\nX-Trace = 'trace-id' # public, non-secret header")
+        assert after.contains("future_route = 'keep'")
+        assert std.sys.Fs.read_text("$path.bak")? == EXTENSION_CONFIG
+
+        let reloaded: AppConfig = load_config_file(path)?
+        assert reloaded.providers[0].1.model == .Some("model-b")
+        assert reloaded.providers[0].1.endpoint == .Some("https://api.example.com/v1")
+        assert reloaded.routing.brain.model == .Some("model-a")
+        save_config(path, reloaded)?
+        assert std.sys.Fs.read_text(path)? == expected
+    }
+}
+
+test "three-way save retains concurrent and unknown edits" {
+    provide { std.sys.MemFs() } {
+        let path: str = "/concurrent/blooddrive.toml"
+        std.sys.Fs.make_dir_all("/concurrent")?
+        std.sys.write_text(path, EXTENSION_CONFIG)?
+        let baseline: AppConfig = load_config_file(path)?
+
+        // Another writer advances both known and unknown settings after the
+        // caller loaded its baseline.
+        let concurrent: str = toml.set_value(EXTENSION_CONFIG, "ui.locale", toml.format_toml_string("fr"))?
+        let concurrent: str = toml.set_value(concurrent, "control.task_kind", toml.format_toml_string("guide"))?
+        let concurrent: str = toml.set_value(concurrent, "future_setting", toml.format_toml_string("changed-concurrently"))?
+        std.sys.write_text(path, concurrent)?
+
+        let ui: UiSettings = UiSettings {
+            share_annotations: .Some(false),
+            ..baseline.ui.clone()
+        }
+        let updated: AppConfig = AppConfig { ui: ui, ..baseline }
+        save_config(path, updated)?
+
+        let expected: str = toml.set_value(concurrent, "ui.share_annotations", "false")?
+        assert std.sys.Fs.read_text(path)? == expected
+        assert std.sys.Fs.read_text("$path.bak")? == concurrent
+        let reloaded: AppConfig = load_config_file(path)?
+        assert reloaded.control.task_kind == "guide"
+        assert reloaded.ui.locale == .Some("fr")
+        assert reloaded.ui.share_annotations == .Some(false)
+        let doc = toml.parse_with(expected, .V1_0)?
+        assert doc.get_str("future_setting") == .Some("changed-concurrently")
+    }
+}
+
+test "saving a loaded config to another path diffs against the target" {
+    provide { std.sys.MemFs() } {
+        std.sys.Fs.make_dir_all("/source")?
+        std.sys.Fs.make_dir_all("/target")?
+        std.sys.write_text("/source/blooddrive.toml", EXTENSION_CONFIG)?
+        let cfg: AppConfig = load_config_file("/source/blooddrive.toml")?
+        let target_source: str = "future_setting = 'keep-target'\n[ui]\nlocale = 'target'\n"
+        std.sys.write_text("/target/blooddrive.toml", target_source)?
+
+        save_config("/target/blooddrive.toml", cfg)?
+        let after: str = std.sys.Fs.read_text("/target/blooddrive.toml")?
+        assert after.contains("future_setting = 'keep-target'")
+        assert after.contains("[aliases.phrases]")
+        assert after.contains("# keep this phrase")
+        let reloaded: AppConfig = load_config_file("/target/blooddrive.toml")?
+        assert reloaded.ui.locale == .Some("en")
+        assert reloaded.control.task_kind == "plan"
+        assert reloaded.providers.len() == 1
+    }
+}
+
+test "invalid input never replaces the config or creates a backup" {
+    provide { std.sys.MemFs() } {
+        let invalid_path: str = "/invalid/blooddrive.toml"
+        std.sys.Fs.make_dir_all("/invalid")?
+        let invalid_source: str = "[control]\ntask_kind = 3\n"
+        std.sys.write_text(invalid_path, invalid_source)?
+        let failed: bool = try {
+            save_config(invalid_path, default_config())?
+            false
+        } catch {
+            e => true,
+        }
+        assert failed
+        assert std.sys.Fs.read_text(invalid_path)? == invalid_source
+        assert !std.sys.Fs.exists("$invalid_path.bak")?
+
+        let valid_path: str = "/invalid/programmatic.toml"
+        std.sys.write_text(valid_path, EXTENSION_CONFIG)?
+        let base: AppConfig = default_config()
+        let control: ControlSettings = ControlSettings {
+            task_kind: "invalid",
+            ..base.control.clone()
+        }
+        let bad: AppConfig = AppConfig { control: control, ..base }
+        let rejected: bool = try {
+            save_config(valid_path, bad)?
+            false
+        } catch {
+            ConfigError.InvalidValue { key: "control.task_kind" } => true,
+            e => false,
+        }
+        assert rejected
+        assert std.sys.Fs.read_text(valid_path)? == EXTENSION_CONFIG
+        assert !std.sys.Fs.exists("$valid_path.bak")?
+    }
+}
+
+test "explicit path and XDG then HOME precedence are stable" {
+    provide { std.sys.MemFs(), std.sys.Env.Test } {
+        std.sys.Fs.make_dir_all("/xdg/blooddrive")?
+        std.sys.Fs.make_dir_all("/home/blooddrive")?
+        std.sys.write_text("/xdg/blooddrive/blooddrive.toml", "[ui]\nlocale = 'xdg'\n")?
+        std.sys.write_text("/home/blooddrive/blooddrive.toml", "[ui]\nlocale = 'home'\n")?
+        std.sys.write_text("/explicit.toml", "[ui]\nlocale = 'explicit'\n")?
+        std.sys.Env.Test.set("XDG_CONFIG_HOME", "/xdg")
+        std.sys.Env.Test.set("HOME", "/home")
+
+        assert default_config_path() == .Some("/xdg/blooddrive/blooddrive.toml")
+        let xdg: AppConfig = load_config(.None)?
+        assert xdg.ui.locale == .Some("xdg")
+        let explicit: AppConfig = load_config(.Some("/explicit.toml"))?
+        assert explicit.ui.locale == .Some("explicit")
+
+        std.sys.Env.Test.set("XDG_CONFIG_HOME", "")
+        assert default_config_path() == .Some("/home/.config/blooddrive/blooddrive.toml")
+        // Use the actual HOME fallback location for the final precedence check.
+        std.sys.Fs.make_dir_all("/home/.config/blooddrive")?
+        std.sys.write_text("/home/.config/blooddrive/blooddrive.toml", "[ui]\nlocale = 'home-fallback'\n")?
+        let home: AppConfig = load_config(.None)?
+        assert home.ui.locale == .Some("home-fallback")
+    }
+}
+
+@target(os: "linux", os: "macos")
+test "atomic config, lock and backup files are private on a temp filesystem" {
+    provide { std.sys.SystemFs } {
+        let dir: std.r#test.TempDir = std.r#test.TempDir.new_in("/tmp/opencode", "dd-config-perm")?
+        let root: str = std.r#test.TempDir.keep(move dir)
+        let path: str = std.path.join(root, "nested/blooddrive.toml")
+
+        save_config(path, default_config())?
+        let before: str = std.sys.Fs.read_text(path)?
+        let cfg: AppConfig = load_config_file(path)?
+        let ui: UiSettings = UiSettings {
+            share_annotations: .Some(false),
+            ..cfg.ui.clone()
+        }
+        save_config(path, AppConfig { ui: ui, ..cfg })?
+
+        let parent: str = std.path.parent(path) catch { std.NotFound { .. } => "." }
+        let config_stat = std.sys.Fs.lstat(path)?
+        let backup_stat = std.sys.Fs.lstat("$path.bak")?
+        let lock_stat = std.sys.Fs.lstat("$path.lock")?
+        let dir_stat = std.sys.Fs.lstat(parent)?
+        assert (config_stat.mode & 511u16) == 384u16
+        assert (backup_stat.mode & 511u16) == 384u16
+        assert (lock_stat.mode & 511u16) == 384u16
+        assert (dir_stat.mode & 511u16) == 448u16
+        assert std.sys.Fs.read_text("$path.bak")? == before
+
+        let entries = std.sys.Fs.list(parent)?
+        assert entries.len() == 3u64
+        for entry in entries {
+            assert !entry.name.contains("blood-tmp")
+        }
+        std.sys.Fs.remove_tree(root)?
+    }
+}
