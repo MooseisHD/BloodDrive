@@ -22,16 +22,16 @@ Updated 2026-12-30 by the integration lead. Status levels: 0 missing, 1 designed
 | 16 | Complete MCP feature parity | 4 | Shared engine mutations and JSON-RPC-only stdout implemented; full field audit remains | 14 tools discovered; MCP tests and stop/refusal regression pass |
 | 17 | OpenCode and coding-agent integration | 5 | Installed path configured; remaining host presets and app-level MCP Apps permission need review | opencode mcp list shows blooddrive and rea connected; installed-binary screen_capture returned 1920x1080 |
 | 18 | Foreground agents and automation | 4 | ACP/Codex/custom presets, supervision and handoff implemented; CLI selection integration remains | 12 host tests and live ACP test pass |
-| 19 | Native floating HUD and tray | 5 | Native states/model/task/confirmation and Guide canvas captured; tray and native wl_surface remain; Wayland capture exclusion unknown | 27 overlay + 18 TUI tests passed; GNOME HUD state screenshots in /tmp/opencode/hud-*.png |
+| 19 | Native floating HUD and tray | 6 | Interactive pill/panel, drag persistence, focus restoration, and persistent settings are hardware-verified; KDE tray and native wl_surface remain; Wayland capture exclusion unknown | 524/524 project tests and native event tests pass; final 500x90 pill and 650x800 panel captured; ChatGPT focus preserved through Expand/Close |
 | 20 | Guide mode and visual annotations | 4 | Annotation rasterization and Guide rendering implemented; native annotation acceptance remains | Overlay tests pass; draw mocks only |
-| 21 | Interactive terminal UI and settings | 5 | Retained interactive console and 453-key/nine-locale catalogs implemented; full settings acceptance remains | Scripted first-run and normal consoles accepted q and exited 0 |
+| 21 | Interactive terminal UI and settings | 6 | Persistent setup, model discovery, and reload verification are hardware-verified; full daemon-backed terminal acceptance remains | Real first-run setup saved onboarding_completed and mistral, then reopened the normal console; 524/524 tests pass |
 | 22 | Session events, memory and telemetry | 4 | Structural JSONL events, cursors, metrics and redacted memory implemented; production emission audit remains | Event/telemetry tests pass |
 | 23 | Recording, screenshots and surfaces | 5 | Explicit recording, ffmpeg encoding, exports and history implemented; other surfaces and sustained recording acceptance remain | Recording/export tests pass; explicit X11 recording produced a valid 0.5 s MP4 |
 | 24 | Performance and resource optimization | 5 | Full-desktop capture optimization and sustained workload acceptance remain | Wayland primary median 100.41 ms/p95 146.01 ms; full-desktop median 1665.88 ms/p95 1990.70 ms; daemon idle previously measured 0% CPU and 8.8 MiB RSS |
 | 25 | Reliability and error recovery | 4 | Portal cleanup/retry, fail-closed capture and agent recovery implemented; sustained failure testing remains | Portal and ACP recovery tests pass; SIGKILL recovery passed |
 | 26 | Installation, packaging and documentation | 5 | MIT/Apache notices, voice setup and parity docs added; final notice/release review remains | User install preserved config; checksum-matched binary/service installed; OpenCode connected; SIGKILL recovery and clean stop passed |
 | 27 | Cross-platform parity | 3 | Windows/macOS native backends are not integrated; only contracts and honest unavailable layers exist | 17 platform contract tests pass; no Windows/macOS hardware verification |
-| 28 | End-to-end acceptance testing | 4 | Scripted harness passes its expected baseline; workflow 29 is not accepted by the harness, workflow 30 is unimplemented, and hardware workflows 31-35 remain pending | 52/52 targeted harness cases and 493/493 full project tests pass; 28 scripted Pass, 2 Fail, 5 Pending-Hardware |
+| 28 | End-to-end acceptance testing | 4 | Scripted harness passes its expected baseline; workflow 29 is not accepted by the harness, workflow 30 is unimplemented, and hardware workflows 31-35 remain pending | 52/52 targeted harness cases and 524/524 full project tests pass; 28 scripted Pass, 2 Fail, 5 Pending-Hardware |
 
 ## Active workstreams
 
@@ -43,6 +43,12 @@ Updated 2026-12-30 by the integration lead. Status levels: 0 missing, 1 designed
 
 ## Verification log
 
+- `519785c`: integrated the interactive native pill/panel, Xft typography, XRandR placement,
+  persistent dragging, focus restoration, Basalt discovery/setup, provider role tests, daemon desktop
+  operations, and native confirmation. Full uncached tests **524/524 PASS**, lint **0 findings**,
+  compiler/native/installer checks and release build PASS. Real panel settings and a Basalt Plan task
+  completed with `applied: 0`; OpenCode shows both servers connected. Native `wl_surface`, tray,
+  capture exclusion, resident executors, and sustained soak remain open.
 - Offline voice acceptance: a live interactive loop transcribed the user’s “Hello blood drive,”
   produced Basalt summary `Hello! How can I help you with a blood drive?`, and completed the
   spoken-response path with one completed utterance and no feedback errors. Physical microphone

@@ -8,7 +8,7 @@ BloodDrive is an **in-progress** port of [lymvista/DeskDive](https://github.com/
 `hardware verified` require the named evidence; `production ready` requires all acceptance gates.
 No subsystem is currently production ready.
 
-The current integrated run for commit `6a174fc` passed `blood check --all-errors`, passed **493/493**
+The current integrated run for commit `519785c` passed `blood check --all-errors`, passed **524/524**
 uncached project tests, and completed a release build. Targeted acceptance/platform tests passed
 **52/52 harness cases**, including expected explicit failures and hardware-pending results. `blood
 lint` passes with **0 findings** under the documented allowances in `blood-lint.json` (`sleep_in_test`,
@@ -16,6 +16,26 @@ lint` passes with **0 findings** under the documented allowances in `blood-lint.
 successfully in three consecutive cycles; real MCP full-desktop and per-monitor captures also passed.
 The earlier `7dd0be3` run (383/383) is historical evidence
 only. Packaging shell and installer checks are recorded in [HANDOFF.md](HANDOFF.md).
+
+## Native controller milestone — `519785c`
+
+- Real interactive pill and 11-tab panel are implemented in X11/XWayland with Xft bold text and an
+  Xlib fallback. Buttons emit intents to the shared execution/control plane; no control is a mock.
+- Whole-pill dragging works from buttons and padding. Position persists across restart and monitor
+  changes. XRandR placement handles actual X11 roots, rotation, fractional scaling, and negative
+  origins. Expand/Close preserves the previous application's X input focus.
+- First-run setup discovers Basalt models and atomically saves provider/model/voice/HUD settings.
+  The real profile routes brain/decide/speech to `basalt`/`mistral` and marks onboarding complete.
+- Provider discovery supports Basalt/OpenAI and Ollama catalog shapes. Real role-specific inference
+  tests pass, provider renames preserve routes, and bound providers cannot be removed.
+- Daemon IPC v2 adds typed desktop operations and prompt-scoped local approval. Native confirmation
+  fails closed on stale answers, Stop, Pause, timeout, and missing runtime state.
+- Verification: **524/524** uncached tests, **0** lint findings, clean compiler/native checks,
+  release build, installer checks, and **52/52** acceptance/platform harness cases with the documented
+  two failures and five hardware-pending entries. Real panel Plan execution completed with
+  `applied: 0`; OpenCode shows `blooddrive` and `rea` connected.
+- Still not production ready: native `wl_surface`, KDE tray, verified Wayland capture exclusion,
+  resident task/voice executors, full-desktop performance, sustained soak, and Windows/macOS.
 
 ## Core agent loop
 
@@ -38,8 +58,8 @@ only. Packaging shell and installer checks are recorded in [HANDOFF.md](HANDOFF.
 
 | DeskDive module | BloodDrive home | Implementation state | Verification / remaining work |
 |---|---|---|---|
-| `overlay/` | `overlay.blood`, `blooddrive_hud.c`, `tui.blood` | Native HUD states, model/task/confirmation content, and Guide canvas captured on GNOME; 27 overlay + 18 TUI tests passed | Tray, native `wl_surface`, and Wayland capture exclusion remain unverified |
-| `tui/` | `tui.blood` | Core/static frame and retained interactive console exist | Scripted first-run/normal consoles accepted `q` and exited 0; full interactive settings acceptance remains |
+| `overlay/` | `overlay.blood`, `blooddrive_hud.c`, `tui.blood` | Interactive pill/panel, persistent dragging, Xft text, live settings, and focus restoration hardware-verified; 524/524 tests pass | KDE tray, native `wl_surface`, and Wayland capture exclusion remain unverified |
+| `tui/` | `tui.blood` | Persistent Basalt discovery, first-run setup, atomic save, and reload verified on the real profile | Full daemon-backed terminal loop and remaining settings acceptance remain |
 | `audio/` | `audio.blood`, `voice.blood` | Implemented/partial | Real offline Piper synthesis and faster-whisper transcription were verified; physical microphone/speaker and mid-task interruption acceptance remain |
 | `mcp/`, `mcp.rs` | `mcp_server.blood` | Implemented/partial | 14-tool catalog, IPC/idempotency tests, and stop refusal regression pass; full protocol parity remains |
 | `connect/` | `connect.blood` | Implemented/partial | OpenCode 2.7.0 showed live registration/discovery; backup/rollback and remaining host presets need verification |

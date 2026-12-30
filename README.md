@@ -14,11 +14,13 @@ with small C shims for the native desktop APIs.
 
 ## Current verification snapshot
 
-The last full integrated run recorded for commit `7dd0be3` passed `blood check --all-errors`,
-passed **383/383** uncached project tests, and completed a release build. These are historical
-results for that run, not a blanket acceptance claim for later edits. The packaging pass records
-its own shell and installer checks in [HANDOFF.md](HANDOFF.md); its latest partial Blood test run
-was not green because of concurrent `daemon.blood` edits.
+The current integrated run for commit `519785c` passed `blood check --all-errors`, passed
+**524/524** uncached project tests, completed a release build, and reported **0 lint findings**.
+The acceptance/platform harness remains **52/52** with its documented two explicit failures and
+five hardware-pending entries. Native pill/panel controls, persistent dragging, focus restoration,
+Basalt discovery/setup, and a real panel Plan task were also verified on GNOME. These results do
+not make the remaining hardware or reliability workflows production ready. See
+[HANDOFF.md](HANDOFF.md) for the current evidence and blockers.
 
 The following native/integration results were also recorded in the verification log:
 
@@ -77,6 +79,18 @@ The installer exposes the same release workflow as `./install.sh check` and
 `./install.sh build`. `install --build` runs check, test, and the release build before installing.
 Do not confuse the release build with the development binary used for iteration.
 
+## Floating controller and application launcher
+
+Run `blooddrive hud` to open the persistent floating PC-control pill. It provides microphone,
+pause/resume, emergency stop, dragging, and an expanded 11-tab control panel. The pill is draggable
+from any surface and restores its dropped monitor on restart. The expanded panel keeps other
+content click-through and preserves the previous application's keyboard focus.
+
+The installer adds `blooddrive.desktop` and `blooddrive.svg` under the user's XDG applications and
+icon directories. The desktop entry executes the installed binary as `blooddrive hud`, so the
+application menu opens the floating controller directly. `blooddrive ui` remains the terminal
+console, and `blooddrive mcp` exposes the PC-control function to OpenCode, Basalt, and Claude Code.
+
 ## User installation and removal
 
 From the source directory, with a release `blooddrive` binary already present:
@@ -92,9 +106,12 @@ The default user-level destinations are:
 - binary: `$HOME/.local/bin/blooddrive` (or `$PREFIX/bin/blooddrive`);
 - service: `${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user/blooddrive.service`;
 - configuration: `${XDG_CONFIG_HOME:-$HOME/.config}/blooddrive`;
-- data and voice models: `${XDG_DATA_HOME:-$HOME/.local/share}/blooddrive`.
+- data and voice models: `${XDG_DATA_HOME:-$HOME/.local/share}/blooddrive`;
+- desktop launcher: `${XDG_DATA_HOME:-$HOME/.local/share}/applications/blooddrive.desktop`;
+- application icon: `${XDG_DATA_HOME:-$HOME/.local/share}/icons/hicolor/scalable/apps/blooddrive.svg`.
 
-`BLOODDRIVE_BIN_DIR` and `BLOODDRIVE_SERVICE_DIR` can override the two install destinations.
+`BLOODDRIVE_BIN_DIR`, `BLOODDRIVE_SERVICE_DIR`, `BLOODDRIVE_DESKTOP_DIR`, and `BLOODDRIVE_ICON_DIR`
+can override the install destinations.
 The installer copies files through temporary files and renames them into place. Before installing
 files, it copies the complete existing BloodDrive config directory, including settings,
 `env`, `credentials`, memory, and the portal restore token, to a user-only directory under
@@ -118,7 +135,7 @@ journalctl --user -u blooddrive.service -b
 The unit runs the foreground daemon with `blooddrive daemon run`. Use `blooddrive daemon stop`
 for the file/IPC control plane, or `systemctl --user stop blooddrive.service` for the service.
 
-Remove only the installed binary and unit:
+Remove only the installed binary, unit, desktop launcher, and icon:
 
 ```sh
 ./install.sh uninstall

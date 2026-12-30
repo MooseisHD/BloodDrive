@@ -1,9 +1,9 @@
 # BloodDrive handoff: current state and next work
 
-Current integration handoff: 2026-12-30, code milestone `6a174fc` (not pushed); this documentation handoff is committed separately.
+Current integration handoff: 2026-12-30, code milestone `519785c` (committed locally; not pushed); this documentation handoff is committed separately.
 
 **BloodDrive is not production ready.** The current workspace passes `blood check --all-errors`,
-**493/493** uncached tests, a release build, and `blood lint` with **0 findings** under the
+**524/524** uncached tests, a release build, and `blood lint` with **0 findings** under the
 documented allowances in `blood-lint.json`. The targeted acceptance/platform run passes
 **52/52 harness cases**, but its baseline explicitly contains two failures and five hardware-pending
 workflows.
@@ -16,6 +16,44 @@ provider. The 36-byte portal restore token remains mode `0600` with unchanged SH
 state was not toggled. DP-4 pointer movement and AT-SPI editor-buffer text insertion remain verified
 historically; on-disk editor save, physical audio, Windows/macOS native backends, and the remaining
 hardware workflows are not verified.
+
+## Native desktop controller — commit `519785c`
+
+- The X11/XWayland pill now has real expand, microphone, pause/resume, and emergency-stop controls.
+  The expanded 11-tab panel provides Home, Task, Models, Voice, Desktop, Automation, Connections,
+  Memory, History, Settings, and Diagnostics. Controls emit intents to the shared control plane; they
+  do not simulate backend success.
+- The pill is draggable from any surface, including padding and non-expand buttons. Drag coordinates
+  persist in `run/hud-position`, select the dropped monitor on restart, and survive panel expansion.
+  XRandR placement now uses actual X11 root bounds, including DP-4, DP-5, rotated HDMI-3, fractional
+  scaling, and negative origins. The final effective pill is 500x90 with 10-point DejaVu Sans Bold
+  Xft text and an Xlib fallback.
+- Native presentation preserves the previous X input focus through show, expand, close, and hide.
+  A real ChatGPT focus check remained `0xc00004` through both transitions. Only the prompt editor
+  takes keyboard focus; other panel content is click-through and the title bar remains draggable.
+- First-run setup now discovers Basalt models and saves atomically. The real profile contains
+  `basalt`/`mistral` for brain, decide, and speech, Piper TTS, and `ui.onboarding_completed = true`.
+  Reopening `blooddrive ui` enters the normal console instead of setup.
+- Provider discovery accepts Basalt/OpenAI `data` and `models` arrays plus Ollama `/api/tags` and
+  `name`/`model` identifiers. `provider test` sends real inference for the selected role. Provider
+  rename preserves routes, `keyless` survives edits, and bound providers cannot be removed.
+- Daemon IPC v2 adds typed task, voice, configuration, activity, recording, diagnostics, provider,
+  and local-approval operations while preserving stalled-client isolation, instance-scoped replay,
+  request watermarks, and crash recovery. Start/listening operations remain explicitly unsupported
+  until a resident executor owns them.
+- The native confirmation gate publishes the exact pending prompt and accepts only a single-use,
+  prompt-scoped local answer. Stop, Pause, timeout, stale answers, and missing runtime state refuse.
+- Final validation: `blood check --all-errors` PASS, **524/524** uncached tests PASS, **0 lint
+  findings**, release build PASS, native C event tests PASS, installer/shell/desktop checks PASS.
+  The acceptance/platform harness remains **52/52** with its two explicit failures and five
+  hardware-pending entries. Self-check/doctor captured **1920x1080** successfully.
+- Real panel task submission completed a Basalt Plan turn with `applied: 0`; no desktop input was
+  injected. Settings persisted `task_kind = "plan"` and `hud_opacity = 0.85`, and the native opacity
+  property matched. OpenCode again reports `blooddrive` and `rea` connected.
+- Remaining blockers: native `wl_surface`, KDE tray, verified Wayland capture exclusion, full
+  three-monitor capture optimization, resident task/voice executors, sustained stress/soak tests,
+  and Windows/macOS backends. BloodDrive remains a PC-control function for OpenCode/Basalt/Claude
+  Code; it does not stop or replace the running Basalt inference server.
 
 ## CHUNK 26 packaging delivered (historical `7dd0be3` review)
 

@@ -20,10 +20,10 @@ hardware verification, and hardware verification is not production readiness.
 
 ## Verification evidence ledger
 
-The current integrated run for commit `6a174fc` reports:
+The current integrated run for commit `519785c` reports:
 
 - `blood check --all-errors` passed;
-- uncached `blood test` passed **493/493** project tests;
+- uncached `blood test` passed **524/524** project tests;
 - the release build succeeded (with the existing release `dbg` warning);
 - targeted acceptance/platform tests passed **52/52 harness cases**, including two expected explicit
   failures and five hardware-pending results;
@@ -39,6 +39,12 @@ installer, and unit-file checks in `HANDOFF.md`.
 
 Additional named integration/hardware evidence from the verification log:
 
+- at `519785c`, the native pill/panel provides real expand, microphone, pause/resume, stop, tab,
+  prompt, approval, and drag intents. The 500x90 pill and 650x800 panel were captured on GNOME;
+  dragging persisted `(100,1400)` on DP-5 across restart. XRandR placement now honors actual X11
+  bounds, rotation, fractional scaling, and negative origins. ChatGPT focus `0xc00004` survived
+  Expand and Close. First-run setup discovered and saved Basalt `mistral`, and a real panel Plan
+  task completed with `applied: 0`. Native `wl_surface`, tray, and Wayland exclusion remain open.
 - at `6a174fc`, physical ALSA capture and faster-whisper transcription verified the user’s spoken
   “Hello blood drive” phrase; `doctor --test-microphone default` captured 1000 ms with nonzero RMS.
   ALSA sample-count bounds and raw-pipe diagnostics are fixed. A live interactive loop completed
@@ -148,9 +154,9 @@ claim is made from the tests or smoke tests above.
 
 | Feature | Blood home | Current status | Remaining gap |
 |---|---|---|---|
-| HUD domain and layout | `overlay.blood`, `blooddrive_hud.c`, `tui.blood` | Native Listening/Thinking/Working/Paused/Stopped, model/task/confirmation text, and Guide canvas captured on GNOME; 27 overlay + 18 TUI tests passed | Wayland capture exclusion remains `unknown`/unverified; native tray and `wl_surface` remain |
+| HUD domain and layout | `overlay.blood`, `blooddrive_hud.c`, `tui.blood` | Interactive pill/panel, drag persistence, Xft text, real model/task/settings, and focus restoration hardware-verified; 524/524 project and native event tests pass | KDE tray, native `wl_surface`, and Wayland capture exclusion remain unverified |
 | Guide annotations and visible HUD states | `overlay.blood` | Domain implemented; visible rendering missing | Hardware-verified annotations and exclusion |
-| Interactive TUI console | `tui.blood` | Core/static frame and scripted first-run/retained-console smoke tests | Full interactive terminal loop, wizard, and settings acceptance |
+| Interactive TUI console | `tui.blood` | Persistent first-run discovery/setup and reload verified on the real profile; 524/524 tests pass | Full daemon-backed terminal loop and remaining settings acceptance |
 | i18n catalog | `i18n.blood` | Implemented catalog; historical unit tests | Complete translations and localized CLI output |
 | Recording, screenshot export, external surfaces | `session.blood`, recording helpers | Implemented/partial; scripted exports pass and an explicit X11 recording produced a valid 0.5 s MP4 | Companion signals and sustained recording acceptance remain |
 | Windows and macOS backends | `desktop_platform.blood` | Contracts and unavailable layers implemented; native backends missing | Native backend implementations and hardware tests |
