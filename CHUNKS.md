@@ -4,10 +4,10 @@ Updated 2026-12-30 by the integration lead. Status levels: 0 missing, 1 designed
 
 | Chunk | Scope | Status | Dependencies / remaining issues | Verification |
 |---|---|---:|---|---|
-| 01 | Emergency stop and cancellation | 2 | Shared stop integration across CLI/MCP/voice/daemon remains; control workstream active | Mock regression tests being added |
-| 02 | Unified desktop permission engine | 2 | Route every MCP/daemon mutation through the engine; control workstream active | Plan/Guide/app/region tests in progress |
-| 03 | Privacy and local confirmation | 2 | Genuine local approval and fail-closed window identity need integration | Confirmation regression tests in progress |
-| 04 | Configuration and data preservation | 2 | Atomic writes, unknown-key warnings and migration need final review | Config round-trip tests in progress |
+| 01 | Emergency stop and cancellation | 4 | Shared stop integration across CLI/MCP/voice/daemon remains; live latency unverified | 327 project tests pass; control regressions pass |
+| 02 | Unified desktop permission engine | 4 | Allow-list schema and daemon target checks need final review | Plan/Guide/app/region/MCP tests pass |
+| 03 | Privacy and local confirmation | 4 | Genuine local console approval wired; hardware dialog verification pending | Confirmation and privacy regressions pass |
+| 04 | Configuration and data preservation | 4 | Unknown-key warning and live CLI round-trip remain | 7 config tests plus full suite pass |
 | 05 | GNOME Wayland screen capture | 5 | Native portal descriptor fix works in one live run; reconnect and per-monitor acceptance remain | Real 3-stream frames consumed; full-desktop PNGs 7680x2560, non-black and changing |
 | 06 | Multi-monitor and input control | 2 | Click/move/drag/scroll/type verification on all three monitors remains | Monitor enumeration only; no input acceptance yet |
 | 07 | Window intelligence and semantic control | 1 | AT-SPI tree, OCR, aliases and semantic discovery not integrated | No hardware verification |
@@ -15,12 +15,12 @@ Updated 2026-12-30 by the integration lead. Status levels: 0 missing, 1 designed
 | 09 | Screenshot and vision optimization | 1 | Apply vision_max_edge in the actual outgoing request | No production measurement yet |
 | 10 | Basalt and local model integration | 2 | Role routing, streaming, failover and verification remain | Existing Basalt smoke tests only |
 | 11 | Advanced model providers | 1 | Responses, Anthropic, Gemini and realtime adapters remain | No live provider verification |
-| 12 | Real local speech recognition | 2 | EchoSTT must be test-only; resident engine and microphone reconnect remain | Voice workstream active; no microphone verification |
-| 13 | Real local text-to-speech | 2 | Resident Piper/Kokoro/Flite and playback cancellation remain | Voice workstream active; no speaker verification |
-| 14 | Natural conversational voice | 2 | Mid-task stop, barge-in and echo suppression need production integration | No end-to-end spoken conversation yet |
-| 15 | Production daemon and IPC | 2 | Unix-socket protocol, multiple clients and recovery remain | Daemon workstream active |
-| 16 | Complete MCP feature parity | 2 | Stdout fix and upstream response compatibility remain | MCP capture round-trip works; full parity unfinished |
-| 17 | OpenCode and coding-agent integration | 2 | Backup/rollback and live discovery verification remain | Registration tests in progress |
+| 12 | Real local speech recognition | 4 | Resident faster-whisper/whisper.cpp and service fallback implemented; real microphone verification pending | Voice/audio mock and process tests pass |
+| 13 | Real local text-to-speech | 4 | Resident Piper/Kokoro/Flite fallback and 20 ms cancellation implemented; speaker verification pending | Voice tests pass |
+| 14 | Natural conversational voice | 4 | Shared playback gate, PTT dictation and concurrent stop watcher wired; live conversation pending | 327 project tests pass; no hardware verification |
+| 15 | Production daemon and IPC | 4 | Unix-socket auth/multiple clients implemented; forced-crash recovery test pending | Daemon/IPC regressions pass |
+| 16 | Complete MCP feature parity | 4 | Shared engine mutations and stdout fix implemented; full upstream field audit pending | MCP tests and real capture round-trip pass |
+| 17 | OpenCode and coding-agent integration | 4 | Backup/preservation implemented; live OpenCode discovery pending | Connect regression tests pass |
 | 18 | Foreground agents and automation | 1 | Agent launch, supervision and context handoff remain | Not integration tested |
 | 19 | Native floating HUD and tray | 1 | Native rendering and tray remain | Existing layout only |
 | 20 | Guide mode and annotations | 1 | Visible annotation rendering remains | No hardware verification |
@@ -29,7 +29,7 @@ Updated 2026-12-30 by the integration lead. Status levels: 0 missing, 1 designed
 | 23 | Recording, screenshots and surfaces | 1 | Opt-in recording/export/history remain | Recording disabled by default |
 | 24 | Performance and resource optimization | 1 | Measure after functional integration | Earlier capture measurements are stale |
 | 25 | Reliability and error recovery | 1 | Portal/audio/model/daemon failure recovery remains | Portal session retirement added |
-| 26 | Installation, packaging and documentation | 1 | License, release packaging and accurate docs remain | Documentation update pending |
+| 26 | Installation, packaging and documentation | 4 | MIT/Apache notices and README/parity corrections added; release packaging remains | License comparisons and doc checks pass |
 | 27 | Cross-platform parity | 1 | Linux first; Windows/macOS later | Not hardware verified |
 | 28 | End-to-end acceptance testing | 0 | Run after chunks 01-27 are integrated | Not started |
 

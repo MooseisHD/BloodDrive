@@ -1,92 +1,96 @@
-# DeskDive-Blood feature checklist
+# DeskDive → BloodDrive feature checklist
 
-Full port of [lymvista/DeskDive](https://github.com/lymvista/blooddrive) (Rust) to Blood.
-Every Rust module maps to a Blood home below. Status: `done` / `in progress` / `planned`.
+BloodDrive is an **in-progress** port of [lymvista/DeskDive](https://github.com/lymvista/DeskDive)
+(Rust) to Blood. This checklist records implementation separately from verification. See
+[PARITY.md](PARITY.md) for the authoritative completion levels and evidence requirements.
 
-## Core (phase 1) — agent loop
+**Status terms:** `implemented` means code exists; `unit tested`, `integration tested`, and
+`hardware verified` require the named evidence; `production ready` requires all acceptance gates.
+No subsystem is currently production ready. No build or test was run for this documentation
+update.
 
-| Rust module | Blood home | Features | Status |
+## Core agent loop
+
+| DeskDive module | BloodDrive home | Implementation state | Verification / remaining work |
 |---|---|---|---|
-| `desktop/` (types, geometry) | `desktop.blood` | Rect, NormPoint, MonitorInfo, PointerState, WindowInfo, MouseButton, Primitive, InputEvent/Kind/Source, Frame, CaptureRequest, Receipt, Capabilities, DesktopError, capture_bounds | done |
-| `desktop/x11` (capture+input) | `desktop_x11.blood` + `blooddrive_x11.c` | X11 root-window capture (RGBA8), XTEST move/click/key/type/wheel, release_all, pointer query, EWMH foreground title | done (phase-1 scope) |
-| `desktop/fake` | `desktop_fake.blood` | deterministic test/headless backend | done |
-| `config/` (schema, TOML) | `config.blood` | v2 schema: providers, routing (5 roles), control, ui, privacy subset; defaults; decode/encode; load/save | done |
-| `config/credentials`, `config/memory` | `credentials.blood` | env file, credentials store, profile memory | done |
-| `config/aliases`, `config/shell`, `config/legacy`, `config/migrate`, `config/policy`, `config/persist` | `config.blood` (later) | app aliases, shell profiles, v1 migration, block policy | planned |
-| `models/` (routing, brain) | `models.blood` | provider kinds (openai-compatible/deepseek/ollama/gemini), brain chat w/ vision, ModelError, role resolution | done |
-| `models/speech`, `voice_output`, `aggregate`, `catalog`, `decider`, `exchange`, `motor`, `verify`, `wire` | `models.blood` + later files | STT/TTS, decider, motor, verify, speech events | planned |
-| `control/` (TaskKind, loop) | `control.blood` | run/plan/guide, action parse from model JSON, capture→brain→act loop, limits, TaskFinish | done |
-| `control/owner`, `authority`, `gate`, `hold`, `motion`, `block`, `lineage`, `policy`, `validation`, `claim`, `instant`, `canvas`, `native`, `execution`, `work` | `control.blood` + later | grants/leases, Confirm gates, held inputs, eased motion, workflows, policy | planned |
-| `cli/` | `cli.blood` | @derive(cli.Command): run/plan/guide/mcp/self-check/doctor/config/provider/credential/memory/session/stop/record/connect/usage/history/ui | done |
-| `doctor.rs`, `diagnostics.rs` | `doctor.blood` | self-check (capture/HUD/input), doctor (config, providers, audio, routes) | done |
-| `main.rs` | `main.blood` | dispatch, exit codes, JSON/text output | done |
-| `logging/` | `logging.blood` | level+domain overrides, text/jsonl, file rotation | done |
-| `runtime_scope.rs`, `utc.rs`, `decimal.rs`, `interactive.rs`, `headless.rs`, `screenshots.rs`, `frame.rs`, `ui_copy.rs` | `main.blood`/helpers | runtime paths, exit codes, interactive stdio | planned |
+| `desktop/` types and geometry | `desktop.blood` | Implemented | Historical unit coverage; current compile/test status not re-established |
+| `desktop/x11/` capture and input | `desktop_x11.blood`, `blooddrive_x11.c` | Implemented | Historical X11 hardware smoke; native Wayland-window limitation remains |
+| `desktop/fake/` | `desktop_fake.blood` | Implemented | Historical deterministic tests; pointer-takeover regression must remain current |
+| `config/` schema, persistence, migration | `config.blood`, `credentials.blood` | Implemented/partial | Atomic preservation changes exist; unknown-key and migration review remains |
+| `models/` routing and brain chat | `models.blood` | Implemented/partial | Basalt smoke history; role use, streaming, failover, and provider acceptance remain |
+| `control/` task kinds and agent loop | `control.blood` | Implemented | Historical plan/guide regressions; current multi-step acceptance remains |
+| `control/owner`, `authority`, `gate`, `hold`, `motion`, `block`, `lineage`, `policy`, `validation`, `claim`, `instant`, `canvas`, `native`, `execution`, `work` | `control.blood`, `engine.blood`, `policy.blood` | Implemented/partial | Connect all MCP/daemon mutations; genuine local confirmation and fail-closed identity remain |
+| `cli/` | `cli.blood` | Implemented | Positional prompt syntax documented; current parser/integration tests need a fresh run |
+| `doctor.rs`, `diagnostics.rs` | `doctor.blood` | Implemented/partial | Re-run real desktop and provider diagnostics |
+| `main.rs` dispatch | `main.blood` | Implemented | Contains pre-existing uncommitted integration changes at documentation review; verify before release |
+| `logging/` | `logging.blood` | Implemented | Current integration check pending |
+| Runtime, screenshot, frame, and UI helper modules | `main.blood` and helpers | Partial | Record/export and native UI integration remain |
 
-## Interaction (phase 2)
+## Interaction
 
-| Rust module | Blood home | Features | Status |
+| DeskDive module | BloodDrive home | Implementation state | Verification / remaining work |
 |---|---|---|---|
-| `overlay/` | `overlay.blood` | floating HUD: pill, canvas annotations, panels, skins, anchors, styles, scaling | planned |
-| `tui/` | `tui.blood` | terminal console (pkg/tui): tabs, panels, input | planned |
-| `audio/` | `audio.blood` | mic capture, playback, wake words, ASR events, audio topology | done |
-| `mcp/`, `mcp.rs` | `mcp_server.blood` | stdio MCP server (pkg/mcp): screen_capture, click, type, key, scroll tools | done |
-| `connect/` | `connect.blood` | register/disconnect: claude-code, codex, opencode, cursor, antigravity, github-copilot | done |
-| `session.rs` (Linux) | `session.blood` | session detection: XDG_SESSION_TYPE, X11/Wayland probe, --session, --forget-session | done |
+| `overlay/` | `overlay.blood` | Domain implemented | Native HUD window, tray, and visible Guide annotations remain |
+| `tui/` | `tui.blood` | Core/static frame implemented | Interactive console and settings remain |
+| `audio/` | `audio.blood` | Implemented/partial | Real STT/TTS hardware and reconnect acceptance remain |
+| `mcp/`, `mcp.rs` | `mcp_server.blood` | Implemented/partial | Historical 14-tool and capture smoke; full protocol parity remains |
+| `connect/` | `connect.blood` | Implemented/partial | Backup/rollback and live host discovery remain |
+| Linux session detection | `session.blood` | Implemented | Current X11/Wayland/headless integration check pending |
 
-## Platform & persistence (phase 3)
+## Platform and persistence
 
-| Rust module | Blood home | Features | Status |
+| DeskDive module | BloodDrive home | Implementation state | Verification / remaining work |
 |---|---|---|---|
-| `daemon/` | `daemon.blood` | resident daemon, IPC server/client, start/stop/status/logs | planned |
-| `host/` | `host.blood` | IpcHost, ClientId, PostAction, SubmitOptions, ShellRoute | planned |
-| `desktop/wayland`, `desktop/macos`, `desktop/win32` | backends | Wayland (xdg-shell + input), macOS (CoreGraphics/CPAL), Windows (Win32/UIA) | planned |
-| `desktop/semantic` (AT-SPI) | `desktop_semantic.blood` | accessibility tree, focused-entry evidence | planned |
-| `desktop/preflight` | in `desktop_x11.blood` | target stability checks before dispatch | planned |
-| `surface/` | `surface.blood` | SurfaceBinding, gestures, kinds | planned |
-| `recording/` | `recording.blood` | session recording (video/frames), record start/stop/status | planned |
-| `telemetry/` | `telemetry.blood` | JSONL ledger, usage/cost summary, history | planned |
-| `shell/`, `subprocess/` | `shell.blood` | foreground agent CLIs (codex etc.), process spawn | planned |
-| `i18n/` | `i18n.blood` | 8 locales, MsgKey catalog | planned |
-| `context/` | `context.blood` | context capabilities, receipts, budgets | planned |
-| `session_events/` | `session_events.blood` | session event stream | planned |
-| `private_fs/` | `private_fs.blood` | private file sandbox | planned |
-| `tray/` | `tray.blood` | KDE tray (zbus) | planned |
-| `bench/`, `bench.rs` | `bench.blood` | capture/model benchmarks, JSONL/JSON/CSV reports | planned |
-| `desktop/kwin`, `desktop/xdg`, `desktop/focus`, `desktop/index`, `desktop/driver`, `desktop/viewport`, `desktop/geometry` extras | per module | KWin Wayland perms, XDG, focus ranking, window index | planned |
+| `daemon/` | `daemon.blood` | Implemented/partial | Multi-client, recovery, locks, and sustained-session acceptance remain |
+| `host/` | `host.blood` | Implemented/partial | Observe tokens, receipts, and persistent sessions remain |
+| `desktop/wayland/` | `desktop_wayland.blood`, `blooddrive_wayland.c`, `blooddrive_portal.c` | Implemented/partial | See the GNOME blocker below; per-monitor input is unverified |
+| `desktop/macos`, `desktop/win32` | — | Missing | Native backends and hardware tests |
+| `desktop/semantic/` | — | Missing | AT-SPI tree and focused-entry evidence |
+| `desktop/preflight/` | `desktop.blood` types only | Missing workflow | Target stability checks before dispatch |
+| `surface/` | — | Missing | Surface bindings and gestures |
+| `recording/` | — | Missing | Recording start/stop/status |
+| `telemetry/`, `session_events/` | `telemetry.blood` | Partial | Event projection, retention, pricing, and live stream |
+| `shell/`, `subprocess/` | Process support in `main.blood` | Missing/partial | Foreground agents, ACP, supervision, and handoff |
+| `i18n/` | `i18n.blood` | Catalog implemented | Complete translations and localized CLI output |
+| `context/` | `control.blood`, `engine.blood` | Partial | Context budgeting and receipts |
+| `private_fs/` | `credentials.blood` store | Partial | Private filesystem sandbox |
+| `tray/` | `overlay.blood` seam | Missing native layer | KDE tray integration |
+| `bench/` | `main.blood` command | Implemented/partial | Current capture/model benchmark acceptance |
+| KWin/XDG/focus/driver/geometry extras | `desktop*.blood`, `policy.blood` | Partial | Native focus, viewport, registration, and geometry integration |
+
+## GNOME Wayland blocker and region refactor
+
+- GNOME inhibits new RemoteDesktop sessions while earlier sessions remain live. The C shim has
+  process-exit session cleanup, but repeated creation and reconnect behavior are not hardware
+  verified.
+- One historical live run consumed three portal streams and produced changing, non-black
+  full-desktop MCP PNGs. That result was recorded **before the region refactor**.
+- Region-origin capture, stream cropping/compositing, and pointer-stream selection are
+  implemented but **not live-verified**.
+- Independent clicks, movement, dragging, scrolling, and typing still need acceptance on every
+  scaled or rotated monitor.
+- Portal denial, closure, stale restore tokens, and reconnection need failure-path testing.
 
 ## Quality gates
 
-- `blood check` clean after every module
-- `blood test` all green (unit + Fake-backend integration + stub-HTTP model tests)
-- `blood lint` clean; `blood build` produces a stripped binary
-- `blooddrive self-check` and `blooddrive doctor` pass on a real X11 session
+These are release gates, not claims that the current workspace has passed them:
 
-## Wave 3 — full-parity workstreams (see WAVE3.md + PARITY.md)
+- [ ] `blood check --all-errors` passes on the current integrated workspace.
+- [ ] `blood test` passes, including pointer-following takeover and config-preservation regressions.
+- [ ] `blood lint` passes without undocumented seams.
+- [ ] The integration lead builds the binary successfully.
+- [ ] `blooddrive self-check` and `blooddrive doctor` pass on the target desktop.
+- [ ] GNOME portal capture, reconnect, inhibition cleanup, and every monitor region pass hardware tests.
+- [ ] Real STT/TTS, spoken interruption, local confirmation, and config preservation pass acceptance.
+- [ ] Release packaging and third-party notices are reviewed.
 
-| Module | Blood file(s) | Status |
-|---|---|---|
-| Shared control engine (phase 2: ownership, claims, gates, holds, motion, validation, lineage, bounded execution, double-Escape) | `engine.blood` | unit tested (17); integration seams documented |
-| Local voice (phase 3: STT local-service + bundled whisper, TTS local/piper/flite, VAD, wake, PTT, emergency stop, recovery) | `voice.blood` | unit tested (35); config mapping wired |
-| Models/Basalt (phase 5: normalization, keyless loopback, resize, streaming SSE, discovery, caps, retry, prompt cache) | `models.blood` | unit tested (27) + hardware verified against live Basalt |
-| Wayland backend (phase 4: wlr-screencopy capture, portal/KWin seams, XTEST input, honest capabilities) | `desktop_wayland.blood` + `blooddrive_wayland.c` + `blooddrive_portal.c` | unit tests + live GNOME portal capture verified on 3 streams; per-monitor input acceptance still pending |
-| Overlay HUD domain (phase 8: anchors, styles, skins, annotations, states, trails, shortcuts) | `overlay.blood` | unit tested; native pkg/ui layer = seam |
-| TUI console core (phase 8: tabs, wizard, dashboard, render core) | `tui.blood` | unit tested; terminal loop = seam |
-| i18n (9 locales × 49 keys) | `i18n.blood` | unit tested |
-| Policy enforcement (defects 8/9: blocked/private apps, blocked regions, MCP parity) | `policy.blood` | unit tested + live smoke |
-| Phase-1 critical defects 1–12, 15, 16 | control/main/cli/mcp/doctor/config | regression-tested + live-verified |
+## Current integration handoff
 
-Completion levels per feature: see `PARITY.md` (the authoritative matrix).
-
-## Wave-3 integration updates (lead)
-
-- Voice pipeline integrated: `--voice` flag on run/plan/guide (12 engine combos),
-  live-verified (mic -> echo STT -> Basalt brain -> echo TTS), push-to-talk,
-  emergency-stop phrases, partial-transcript fallback, cancel-on-stop.
-- Engine HoldRegistry wired into the session loop (held keys/buttons per action,
-  turn-end hold report); `run_bounded_turn` remains the documented composition seam.
-- Doctor reports provider capabilities (probe_caps + list_models).
-- `ui` command: i18n welcome + TUI console frame + session (live-verified).
-- HUD options bridge: config [ui] -> overlay.HudOptions in task_command.
-- Lint: 2 accepted documented seams remain (engine.run_bounded_turn,
-  models.brain_chat_stream); everything else resolved.
+- Control, cancellation, permissions, configuration, voice, daemon, MCP, and OpenCode workstreams
+  remain active; their source changes must be integrated before acceptance.
+- EchoSTT is a test stand-in, not real speech recognition.
+- HUD and tray do not provide native visible rendering; the TUI is not a complete interactive console.
+- Earlier `done`, `live-verified`, and test-count claims in older document revisions were not
+  treated as current evidence.
+- Licensing and attribution files have been added; upstream links and positional-prompt examples
+  have been corrected.

@@ -1,75 +1,124 @@
 # BloodDrive
 
-**DeskDive ported to the [Blood](https://github.com/anomalyco/blood) language.**
+**BloodDrive is an in-progress Blood port of [DeskDive](https://github.com/lymvista/DeskDive).**
 
-[DeskDive](https://github.com/lymvista/blooddrive) is a native desktop-control agent: it gives AI
-models and coding agents desktop eyes and hands — screen capture, mouse/keyboard injection, an MCP
-server, a floating HUD, voice and a resident daemon. This repository is a complete reimplementation
-of that feature set in Blood, a safe systems language with zero `unsafe`, typed effects, ownership
-checking and a self-hosting compiler.
+DeskDive is a native desktop-control agent: it gives AI models and coding agents desktop eyes
+and hands through screen capture, mouse/keyboard injection, an MCP server, a floating HUD, voice,
+and a resident daemon. BloodDrive is reimplementing that feature set in [Blood](https://github.com/anomalyco/blood)
+with small C shims for the native desktop APIs.
 
-## Why Blood
+> **Status:** this is a work in progress, not a complete or production-ready port. “Implemented”
+> means source exists; it does not imply that the feature compiles in the current workspace,
+> passes tests, works on hardware, or is ready for release. See [PARITY.md](PARITY.md) and
+> [FEATURE_CHECKLIST.md](FEATURE_CHECKLIST.md) for the evidence and remaining gaps.
 
-- **Typed effects everywhere.** Every function declares the services it uses (`needs`) and what it
-  can fail with (`fails`); the desktop backend, audio and model providers are services, so tests
-  swap in `Fake`/`Silent`/stub layers with `provide { ... }` — no trait objects, no mocking crates.
-- **Incremental checks.** `blood check`/`blood test` reuse earlier results, which keeps the
-  iterate-fix loop fast on a port this size.
-- **One binary, native speed.** Same target as the Rust original: a stripped native binary, no
-  Electron, no VM.
+## Implemented areas
 
-## Status
+The following Blood modules and native shims exist. Their verification levels are recorded
+separately in the progress documents; no area is currently marked production-ready.
 
-The port is phased; see [`FEATURE_CHECKLIST.md`](FEATURE_CHECKLIST.md) for the module-by-module
-map from the Rust tree to Blood files. Landed and green:
-
-| Area | Blood files | Notes |
+| Area | Blood files / native shims | Important remaining work |
 |---|---|---|
-| Desktop backend | `desktop.blood`, `desktop_x11.blood` + `blooddrive_x11.c`, `desktop_fake.blood` | X11 root-window capture (RGBA8 via a small C shim), XTEST input injection, EWMH foreground window; deterministic `Fake` backend for tests/headless |
-| Config v2 | `config.blood`, `credentials.blood` | TOML schema (providers, 5 routing roles, control, ui, privacy subset), env file, credentials store, profile memory |
-| CLI | `cli.blood` | `@derive(cli.Command)` — every DeskDive subcommand |
-| Dispatch | `main.blood`, `doctor.blood` | exit codes, JSON/text output, `self-check`, `doctor`, bench reports |
-| Models | `models.blood` | provider resolution, OpenAI-compatible brain chat with vision (PNG data URLs) |
-| Control | `control.blood` | run/plan/guide task kinds, model-JSON action parsing, capture→brain→act loop with limits and user-interrupt |
-| Logging / telemetry / session | `logging.blood`, `telemetry.blood`, `session.blood` | log specs + rotation, JSONL usage ledger, X11/Wayland/headless detection |
-| MCP + hosts | `mcp_server.blood`, `connect.blood` | stdio MCP server with desktop tools; register/disconnect for 6 coding-agent hosts |
-| Audio | `audio.blood` | device enumeration, capture/playback, wake-word gating |
+| Desktop backends | `desktop.blood`, `desktop_x11.blood`, `desktop_wayland.blood`, `desktop_fake.blood`; `blooddrive_x11.c`, `blooddrive_wayland.c`, `blooddrive_portal.c` | Finish Wayland input, multi-monitor acceptance, and portal recovery |
+| Configuration and privacy | `config.blood`, `credentials.blood`, `policy.blood` | Complete migration, unknown-key, and fail-closed policy review |
+| CLI and dispatch | `cli.blood`, `main.blood`, `doctor.blood` | Re-run integration checks against the current workspace |
+| Control engine | `control.blood`, `engine.blood` | Connect all execution paths and complete end-to-end acceptance |
+| Models | `models.blood` | Finish role routing, streaming use, failover, and verification |
+| MCP, daemon, and hosts | `mcp_server.blood`, `daemon.blood`, `host.blood`, `connect.blood` | Complete protocol parity, multi-client recovery, and live discovery |
+| Audio and voice | `audio.blood`, `voice.blood` | Verify real STT/TTS devices and mid-task interruption |
+| HUD, TUI, and i18n | `overlay.blood`, `tui.blood`, `i18n.blood` | Native rendering, interactive console, and visible Guide annotations remain |
 
-## Build
+## Build and check
 
-Requires [Blood](https://github.com/anomalyco/blood) 0.0.26+ and Clang 16+.
+Use a Blood toolchain compatible with `package.blood` and a C11 compiler. The native shims use
+X11, Xtst, Xext, Wayland client, and D-Bus; GNOME portal capture also uses GStreamer with
+`pipewiresrc` and `gst-launch-1.0`.
+
+The integration lead can run the following commands. They were **not** run during this
+documentation-only update:
 
 ```sh
-blood check          # incremental type/effect check
-blood test           # unit + Fake-backend integration tests
+blood check --all-errors
+blood test
 blood build blooddrive.main -o blooddrive
 ./blooddrive self-check
 ./blooddrive doctor
 ```
 
-The X11 backend links `libX11` and `libXtst` (the small C shim `blooddrive_x11.c` converts
-`XImage` pixels to RGBA8 and reads window properties).
+A successful build and test run is not hardware verification. Desktop, audio, and portal claims
+must also be checked on the target machine.
 
 ## CLI
 
+The task prompt is a **positional** argument, not `--prompt`:
+
 ```text
-blooddrive run [--prompt TEXT] [--text-only] [--transcript] [--headless] [--task-kind run|plan|guide]
-blooddrive plan | guide          # same options, no side effects
-blooddrive mcp [--print-config]  # stdio MCP server with desktop tools
-blooddrive self-check            # capture + input + pointer probe
+blooddrive run [PROMPT] [--text-only] [--transcript] [--headless] [--voice] [--task-kind run|plan|guide]
+blooddrive plan [PROMPT] [shared task options]
+blooddrive guide [PROMPT] [shared task options]
+blooddrive mcp [--print-config] [--headless]
+blooddrive self-check
 blooddrive doctor [--auth] [--all-routes]
-blooddrive config show | block-app | private-app | block-region | migrate
-blooddrive provider list | add | edit | remove | route | test
-blooddrive credential list | set | remove
-blooddrive memory list | add | forget | edit | reload
-blooddrive connect <host> | disconnect <host>
-blooddrive usage | history | bench | session | stop
+blooddrive config show
+blooddrive config block-app <app>
+blooddrive config private-app <app>
+blooddrive config block-region <display> <x> <y> <width> <height>
+blooddrive config migrate [--preview | --apply]
+blooddrive provider list
+blooddrive provider add <name> [provider fields]
+blooddrive provider edit <name> [provider fields]
+blooddrive provider remove <name>
+blooddrive provider route <role> <provider>
+blooddrive provider test <name>
+blooddrive credential list
+blooddrive credential set <name>
+blooddrive credential remove <name>
+blooddrive memory list
+blooddrive memory add <entry>
+blooddrive memory forget <index>
+blooddrive memory edit
+blooddrive memory reload
+blooddrive connect <host>
+blooddrive disconnect <host>
+blooddrive daemon start
+blooddrive daemon stop
+blooddrive daemon status
+blooddrive daemon logs
+blooddrive usage
+blooddrive history
+blooddrive bench <output>
+blooddrive session stop
+blooddrive stop
 ```
+
+For example:
+
+```sh
+blooddrive run "Describe the active window" --text-only
+```
+
+## Current GNOME portal blocker
+
+GNOME's `xdg-desktop-portal-gnome` inhibits new RemoteDesktop sessions while earlier sessions
+are still live. BloodDrive has process-exit cleanup that closes the portal session, but repeated
+session creation, portal denial/closure, and reconnect behavior still require hardware testing.
+
+The authorized PipeWire descriptor and three-stream capture worked in one historical live run
+**before the region refactor**. Region-origin capture, cropping/compositing, and pointer-stream
+selection are implemented, but **the region refactor is not live-verified**. Per-monitor input
+acceptance is also unverified. Do not treat the earlier full-desktop capture result as acceptance
+of the current region code.
+
+## License and attribution
+
+BloodDrive retains DeskDive's **MIT OR Apache-2.0** license; you may choose either license.
+See [LICENSE-MIT](LICENSE-MIT), [LICENSE-APACHE](LICENSE-APACHE), and the attribution and
+modification notices in [NOTICE](NOTICE).
 
 ## Provenance
 
-Port of DeskDive v0.5.2 (MIT OR Apache-2.0) by lymvista. The original's architecture —
-`DesktopBackend`/`Driver` split, role-based model routing, file-based control plane, observation
-capture — is preserved; Blood's services replace Rust traits, and its effects replace `Box<dyn
-Error>` plumbing. Pre-alpha language caveat: Blood is early pre-alpha with no backward
-compatibility before 1.0, and its crypto/TLS are unaudited.
+This is a derivative Blood port of DeskDive v0.5.2 by lymvista and the DeskDive contributors.
+The original's desktop-backend/driver separation, role-based model routing, file-based control
+plane, and observation capture inform the port. Blood services replace Rust traits, and typed
+effects replace Rust error plumbing. Blood is still pre-alpha; compatibility, crypto, and TLS
+should be reviewed before production use.
