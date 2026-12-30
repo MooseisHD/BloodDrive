@@ -75,8 +75,8 @@ only. Packaging shell and installer checks are recorded in [HANDOFF.md](HANDOFF.
   full-desktop MCP PNGs. That result was recorded **before the region refactor**.
 - Region-origin capture, stream cropping/compositing, and pointer-stream selection are
   implemented but **not live-verified**.
-- Independent clicks, movement, dragging, scrolling, and typing still need acceptance on every
-  scaled or rotated monitor.
+- Movement, left/right clicks, and scrolling passed on DP-4, DP-5, and rotated HDMI-3 at their
+  expected centers. Drag selection and typing on every scaled/rotated monitor remain pending.
 - Portal denial, closure, stale restore tokens, and reconnection need failure-path testing.
 - The rebuilt `0233f34` self-check and doctor captured **1920x1080** successfully in three
   consecutive cycles; full-desktop MCP captures were **7680x2920** and changed between calls.
@@ -121,6 +121,8 @@ These are release gates, not claims that the current workspace has passed them:
 - Current integrated code is committed locally as `cfeef73`; nothing has been pushed.
 - Control, cancellation, permissions, configuration, voice, daemon, MCP, and OpenCode workstreams
   have integrated changes; the hardware gates below remain open. Lint passes with the documented allowances.
+- Real MCP input acceptance at `cfeef73` verified exact pointer centers, left/right clicks, and
+  scrolling on DP-4, DP-5, and rotated HDMI-3. Drag selection and per-monitor typing remain open.
 - Commit `cfeef73` adds native AT-SPI Ctrl+A replacement and editable focus. The disposable editor
   saved exactly `BloodDrive final acceptance 2026-12-30.` and preserved it after reopen; Firefox
   Save As dialog focus changes remain a repeated multi-window limitation.

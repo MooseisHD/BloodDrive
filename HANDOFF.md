@@ -53,6 +53,13 @@ blanket acceptance evidence for later workspace edits.
 
 ## Verification results
 
+### Multi-monitor input acceptance — commit `cfeef73`
+
+- Real MCP normalized motion reached the expected centers on every connected display: DP-4
+  `(6912,1728)`, DP-5 `(1920,2376)`, and rotated HDMI-3 `(11424,3136)`. Left click, right click,
+  and scrolling completed without tool errors on all three. These are named hardware results;
+  drag selection and repeated application-focus acceptance remain separately scoped.
+
 ### Native editor acceptance — commit `cfeef73`
 
 - The AT-SPI shim now tracks Ctrl+A, selects the editable document, and uses

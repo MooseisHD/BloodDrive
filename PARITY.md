@@ -48,6 +48,8 @@ Additional named integration/hardware evidence from the verification log:
 - at `383ee66`, local memory/reset commands, BloodDrive-specific profile directories, structured
   boundaries/privacy, IPC v2 persistent results, and MCP stop/resume regressions passed in the full
   suite; portal C/fd/region smoke tests and 37 Wayland tests passed without claiming live capture;
+- at `cfeef73`, real MCP pointer centers and left/right clicks plus scrolling passed independently on
+  DP-4, DP-5, and rotated HDMI-3; drag selection remains separately scoped.
 - at `cfeef73`, native AT-SPI Ctrl+A replacement and editable focus were implemented. A disposable
   editor saved exactly `BloodDrive final acceptance 2026-12-30.` and preserved it after reopen;
   Firefox Save As dialog focus changes remain a limitation for repeated multi-window acceptance.
@@ -74,7 +76,7 @@ claim is made from the tests or smoke tests above.
 | Fake desktop backend | `desktop_fake.blood` | Implemented; historical unit and Fake-backend integration coverage | Keep pointer-following and takeover regressions in the current suite |
 | GNOME ScreenCast portal capture | `desktop_wayland.blood`, `blooddrive_portal.c` | Implemented; three consecutive 1920x1080 self-check/doctor cycles and real 7680x2920 changing full-desktop MCP captures passed | Denial/cancellation, negative-origin gaps, and remaining region/reconnect cases need hardware verification |
 | Region-origin capture and cropping | `desktop_wayland.blood`, `blooddrive_portal.c` | Implemented; full-desktop and DP-4/DP-5/rotated HDMI-3 MCP captures passed with correct labels | Verify negative origins, gaps, and every remaining region/scale case |
-| Portal RemoteDesktop input | `desktop_wayland.blood`, `blooddrive_portal.c`, `blooddrive_wayland.c` | Notify paths plus XWarpPointer synchronization and AT-SPI EditableText insertion; DP-4 pointer and editor-buffer acceptance verified | Independent click, move, drag, scroll, native Wayland focus, and on-disk save acceptance on every monitor |
+| Portal RemoteDesktop input | `desktop_wayland.blood`, `blooddrive_portal.c`, `blooddrive_wayland.c` | DP-4 `(6912,1728)`, DP-5 `(1920,2376)`, rotated HDMI-3 `(11424,3136)` centers verified; left/right click and scroll passed on all three; AT-SPI editor save/reopen passed | Drag selection and repeated native-focus acceptance remain |
 | GNOME session inhibition recovery | `blooddrive_portal.c` | Implemented process-exit `Close` cleanup | GNOME inhibits new RemoteDesktop sessions while earlier sessions remain live; repeated-session and restart behavior is unverified |
 | KWin ScreenShot2 capture | `desktop_wayland.blood` | Implemented seam/fallback; portal path is used on GNOME | KWin-specific live capture remains unverified |
 | Wayland monitor enumeration | `desktop_wayland.blood` | Implemented; enumeration was reported live | Multi-monitor acceptance remains pending |
