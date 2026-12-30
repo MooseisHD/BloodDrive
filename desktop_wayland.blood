@@ -966,6 +966,77 @@ priv fn x11_for_input() -> std.ffi.MutPtr<u8> needs { WaylandX11Sys, std.sys.Env
     dpy
 }
 
+priv fn parse_x11_dimension(text: str) -> u32 {
+    let n = std.num.parse_u64(text) catch { std.Malformed { .. } | std.Overflow { .. } => 0 }
+    n.to_u32()
+}
+
+/// Physical monitor rectangles from XRandR, keyed by the same output names as
+/// the Wayland output facts. This is used only by the XTEST fallback.
+priv fn x11_monitor_rects() -> Vec<(str, Rect)> needs { std.sys.Process } fails { DesktopError } {
+    let cmd = std.sys.command("xrandr")
+    std.sys.arg(mut cmd, "--query")
+    let out = std.sys.Process.run(cmd) catch {
+        std.sys.IoError { .. } => fail DesktopError.Unavailable { detail: "xrandr could not run for input coordinate mapping" },
+        std.sys.Nonzero { .. } => fail DesktopError.Backend { detail: "xrandr --query failed" },
+    }
+    let records = Vec.new<(str, Rect)>()
+    for line in out.stdout.lines() {
+        if !std.text.contains(line, " connected") { continue }
+        let fields = line.split(" ")
+        let name = fields.get_cloned(0) ?? ""
+        let geometry: Option<str> = .None
+        for i in 0..fields.len() {
+            let field = fields.get_cloned(i) ?? ""
+            if std.text.contains(field, "x") && std.text.contains(field, "+") {
+                geometry = .Some(field)
+                break
+            }
+        }
+        let .Some(g) = geometry else { continue }
+        let wh = g.split("x")
+        let width = parse_x11_dimension(wh.get_cloned(0) ?? "")
+        let rest = wh.get_cloned(1) ?? ""
+        let xyz = rest.split("+")
+        let height = parse_x11_dimension(xyz.get_cloned(0) ?? "")
+        let x = parse_x11_dimension(xyz.get_cloned(1) ?? "")
+        let y = parse_x11_dimension(xyz.get_cloned(2) ?? "")
+        if width > 0 && height > 0 {
+            records.push((name, Rect { x: x.to_i32(), y: y.to_i32(), width: width, height: height }))
+        }
+    }
+    records
+}
+
+/// Maps a point in the Wayland native monitor grid to the physical X11 root
+/// grid. Monitor order and IDs come from the two independent native queries.
+priv fn x11_fallback_point(x: i32, y: i32) -> (i32, i32) needs { WaylandSys, std.sys.Process } {
+    let logical = shm_monitors() catch { _ => [] }
+    let physical = x11_monitor_rects() catch { _ => [] }
+    for i in 0..logical.len() {
+        let .Some(m) = logical.get_cloned(i) else { continue }
+        let b = m.bounds
+        if x >= b.x && x < b.x + b.width.to_i32() && y >= b.y && y < b.y + b.height.to_i32() {
+            let matched: Option<Rect> = .None
+            for j in 0..physical.len() {
+                let .Some(pair) = physical.get_cloned(j) else { continue }
+                if pair.0 == m.id {
+                    matched = .Some(pair.1)
+                    break
+                }
+            }
+            let .Some(pr) = matched else { return (x, y) }
+            if pr.width == 0 || pr.height == 0 || b.width == 0 || b.height == 0 { return (x, y) }
+            let fx = (x - b.x).to_f64() / b.width.to_f64()
+            let fy = (y - b.y).to_f64() / b.height.to_f64()
+            let px = pr.x + (fx * pr.width.to_f64()).to_i32()
+            let py = pr.y + (fy * pr.height.to_f64()).to_i32()
+            return (px, py)
+        }
+    }
+    (x, y)
+}
+
 // --- Restore-token persistence (user-only file) ---
 // The C shim keeps the token in memory only. The durable copy lives in a
 // user-only file: loaded at startup (the first portal handshake of the
@@ -1262,7 +1333,7 @@ priv fn runtime_wayland_capabilities() -> Capabilities needs { WaylandSys, Porta
 /// The live Wayland backend: xdg-output monitors + zwlr_screencopy shm
 /// capture, ScreenCast with KMS/fbdev fallback, portal/XTEST input, and
 /// native AT-SPI foreground semantics with EWMH fallback.
-pub layer Wayland: Backend needs { WaylandSys, WaylandX11Sys, PortalSys, std.sys.Env, std.sys.Process, std.sys.Fs, std.mem.Arena } {
+pub layer Wayland: Backend needs { WaylandSys, WaylandX11Sys, PortalSys, std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Clock, std.mem.Arena } {
     fn name() -> str { "wayland" }
 
     fn capabilities() -> Capabilities {
@@ -1309,7 +1380,8 @@ pub layer Wayland: Backend needs { WaylandSys, WaylandX11Sys, PortalSys, std.sys
             return
         }
         let dpy = x11_for_input()?
-        WaylandX11Sys.XTestFakeMotionEvent(dpy, 0, x, y, 0)
+        let (px, py) = x11_fallback_point(x, y)
+        WaylandX11Sys.XTestFakeMotionEvent(dpy, 0, px, py, 0)
         WaylandX11Sys.XSync(dpy, 0)
         let _ = WaylandX11Sys.XCloseDisplay(dpy)
     }
@@ -1393,6 +1465,9 @@ pub layer Wayland: Backend needs { WaylandSys, WaylandX11Sys, PortalSys, std.sys
             WaylandX11Sys.XTestFakeKeyEvent(dpy, keycode.to_u32(), 1, 0)
             WaylandX11Sys.XTestFakeKeyEvent(dpy, keycode.to_u32(), 0, 0)
             if upper && shift != 0 { WaylandX11Sys.XTestFakeKeyEvent(dpy, shift.to_u32(), 0, 0) }
+            // Zero-delay synthetic chords are dropped by some Wayland text
+            // editors. Pace characters so every key transition is delivered.
+            std.time.sleep(std.time.millis(10))
         }
         WaylandX11Sys.XSync(dpy, 0)
         let _ = WaylandX11Sys.XCloseDisplay(dpy)
