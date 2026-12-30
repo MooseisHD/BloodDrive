@@ -1,83 +1,97 @@
-# BloodDrive handoff: bugs and finish order
+# BloodDrive handoff: what is left
 
-Snapshot: 2026-12-29 23:39, last commit `abb6443` plus uncommitted work. The tree was being
-edited while this was written, so re-run `blood check --all-errors` and trust that over the
-counts and line numbers here.
+Snapshot: 2026-12-30 00:20, last commit `d2bacc2` plus uncommitted work. Agents were still
+editing, so trust a fresh `blood check --all-errors` over the counts and line numbers here.
 
 ## State
 
-- Last commit: `blood check` passes, `blood test` 104/104 (run on an exported copy).
-- Current tree: does **not** compile. 44 diagnostics, 36 definitions refused:
+- Commit `d2bacc2`: tests 260/260 pass, but `blood check` refuses one definition
+  (`overlay.blood:823`, `hud_for_options`: `HudRecorder.show` argument 2 needs `.clone()` or
+  `move`).
+- Working tree: 15 diagnostics, mostly in the new `daemon.blood`, `host.blood` and
+  `engine_tests.blood`. 263 tests pass, 3 are refused. It still builds.
+- `engine`, `voice`, `tui` and `i18n` are not referenced by `main`, `control`, `mcp_server`,
+  `doctor` or `cli`. Passing unit tests does not mean a feature works in the app.
 
-  | File | Diagnostics |
-  |---|---|
-  | `voice.blood` | 25 |
-  | `models.blood` | 8 |
-  | `voice_tests.blood` | 6 |
-  | `models_tests.blood` | 3 |
-  | `control.blood` | 1 (`run_session_with_records` needs `std.tasks.Tasks`, line 764) |
-  | `engine.blood` | 1 (`ObservationLedger.issue_at`, line 431) |
+## Fix first
 
-  The compiler stops at the first failure in each definition, so expect more after these.
-- Earlier scratch build without `engine` and `voice`, using the committed `models`: 159/159 tests
-  passed. So `overlay`, `tui`, `i18n` and `policy` were healthy at that point.
-- `engine.blood` and `voice.blood` are not used by the app yet. `overlay`, `tui` and `i18n` are
-  not connected either.
+### 1. The agent's own pointer moves still count as a user takeover
 
-## Bugs
+`control.blood` around line 682. `last_observed_pointer` is set only at the start of a turn,
+**before** the actions, so the next turn compares against a position the agent has since moved
+away from. The comment there says this is fixed; it is not.
 
-### 1. Screen capture is all black on GNOME Wayland
+The existing test "regression: the agent's own pointer moves are not a user takeover" passes
+only because `CountingFake.pointer()` never changes.
 
-The committed X11 shim captured 12864x5120 with 0.000% non-black pixels (measured in memory on
-this machine). XWayland's root window does not contain native Wayland windows.
-`blooddrive self-check` still reports `capture: ok`.
+Reproduced on `d2bacc2`: a fake whose `pointer()` follows `move_to`, one `move` per turn,
+`max_task_responses = 3`. Expected `result.turns == 3` and `!result.stopped_by_user`; got
+`turns == 1`.
 
-- Make `self-check` and `doctor` fail or warn on an all-black frame.
-- The real fix is step 3 below.
+- Fix: after the model replies and before applying its actions, compare the pointer with the
+  baseline. After applying them, set the baseline again.
+- Add that pointer-following fake as the regression test. Keep "a moved pointer stops the
+  session as a user interrupt" passing.
+- Not verified: on GNOME, XWayland may not report pointer movement over native Wayland windows.
+  If so, this detection cannot see the user there at all. Test it on the real desktop.
 
-### 2. The agent's own pointer moves are treated as a user takeover
+### 2. Screen capture is black on GNOME Wayland
 
-`control.blood` (around line 906) compares the pointer with where it was at the end of the
-previous turn. Actions run in between, so two turns that click in different places should end
-the session with `stopped: the user took over the pointer`. Found by reading the code, not run.
+`self-check` reports `backend: wayland`, `capture: ok (1920x1080)` and a note that the frame is
+all black. GNOME takes the X11 root fallback, which does not contain native Wayland windows.
+`blooddrive_wayland.c` uses `wlr_screencopy_manager_v1`, which GNOME (Mutter) does not provide.
 
-- Tests miss it because `desktop.Fake.pointer()` always returns the screen centre, whatever
-  `move_to` was called with.
-- Suggested fix: take the baseline after the agent's actions, and compare it just before the
-  next turn's actions are applied.
-- Regression test: a backend whose pointer follows `move_to`; two turns moving to different
-  points must not stop. Keep the existing "a moved pointer stops the session" test passing.
+- Implement XDG desktop portals: `ScreenCast` (PipeWire stream) for capture and
+  `RemoteDesktop` for pointer and keyboard. Both are only documented seams today.
+- Report `capture: failed` for an all-black frame, not `ok`, and reword the note: it says "the
+  Wayland backend reports real capture" while running the Wayland backend.
 
-### 3. `blooddrive_wayland.c` will not work on GNOME
+### 3. Saving config deletes settings
 
-It captures with `wlr_screencopy_manager_v1`, which GNOME (Mutter) does not provide. It is also
-not listed in `package.blood`, and there is no `desktop_wayland.blood` yet.
+`blooddrive --config <file> config block-app x` on a test file lost the comment,
+`[aliases.phrases]`, `[logging]` and `[providers.local.http_headers]`. `encode_config` rebuilds
+the file from the known fields only.
 
-## Finish order
+- Edit the parsed document in place, or carry unknown tables and keys through.
+- Regression test: load, change one setting, save, and compare everything else.
 
-1. Get the tree compiling and tests green, then commit.
-2. Fix bug 2 with its regression test.
-3. GNOME capture and input through XDG desktop portals: `ScreenCast` (PipeWire stream) for
-   capture, `RemoteDesktop` for pointer and keyboard. `WAVE3.md` contract N names ScreenCast
-   but not RemoteDesktop. Keep wlr-screencopy only for wlroots compositors, if wanted.
-4. Route every action (CLI, MCP, voice) through `blooddrive.engine`, with a local confirm
-   dialog that MCP cannot approve.
-5. Add `engine_tests.blood` (none exists). `policy` has inline tests, and `voice_tests.blood`
-   does not compile yet.
-6. Connect speech-to-text and text-to-speech, then the HUD window and TUI loop.
-7. Test on this machine: capture, input injection, and a live run against the local Basalt
-   model. None of input or a live model run has been checked.
-8. Only if full DeskDive parity is wanted: daemon/host, recording, semantic (AT-SPI), surface,
-   shell, tray, macOS, Windows.
+## Areas in progress
 
-Suggested scope: finish steps 1-7 for a solid Linux assistant before any of step 8.
+| Area | Needed |
+|---|---|
+| Engine | Send the run loop and MCP tools through `blooddrive.engine`. Until then its confirmation gate protects nothing. MCP must not be able to approve. |
+| UI | A real HUD window (`NullHud` draws nothing) and tray (`NullTray`). A TUI loop: `blooddrive ui` currently runs a task prompt. Use `i18n` from the app. Show `overlay_annotate` shapes. |
+| Models | The run loop only calls `brain_chat`. Use streaming and model discovery, or drop the claim. Gemini is unsupported. |
+| Voice | A voice command or loop in the app. No speech engine was found here: `whisper-cli`, `piper` and the `faster_whisper` module are missing, and nothing answers on port 8178. |
+| Config | Fix 3. Add aliases, shells, logging, the rest of privacy, and screenshots. There is no `~/.config/blooddrive/blooddrive.toml` on this machine, so the brain provider is unset by default. |
+| Daemon / host | Being written. Get it compiling, then wire the `daemon` commands, which still print "lands in phase 3". |
+
+Basalt answered on `http://127.0.0.1:8081/v1/models` (HTTP 200).
+
+## Not built yet
+
+Session recording, the session event stream (both still print "lands in a later phase"),
+accessibility tree (AT-SPI), surface, macOS, Windows.
+
+## Done means, on this desktop
+
+1. It sees native Wayland windows.
+2. It finishes a task of several clicks using Basalt.
+3. It stops when the user moves the mouse or says "stop".
+4. It asks before a destructive action.
+5. It shows that it is listening or working.
+6. It keeps settings after a config change.
+
+Connect and test what exists before adding more. Start with fixes 1 and 2. Leave macOS and
+Windows out unless full DeskDive parity is wanted.
 
 ## Housekeeping
 
-- `README.md` and `FEATURE_CHECKLIST.md` link to `github.com/lymvista/blooddrive`; upstream is
+- `PARITY.md`: re-check its "done" and "hardware verified" rows. X11 capture is marked verified
+  although the captured frame was black, and XTEST input cites `self-check`, which only reads
+  the pointer.
+- `README.md` links to `github.com/lymvista/blooddrive`; upstream is
   `github.com/lymvista/deskdive`.
-- `README.md` and the last commit message describe the port as complete. It is not.
 - No license files, although this ports MIT OR Apache-2.0 code.
-- `AGENTS.md`, `ARCHITECTURE.md` and `WAVE2.md` point at `/tmp/opencode/blooddrive` for the
-  Rust source; the clone is at `/tmp/opencode/deskdive`. Anything in `/tmp` may not survive a
-  reboot.
+- Some docs point at `/tmp/opencode/blooddrive`; the Rust clone is at `/tmp/opencode/deskdive`.
+  Anything in `/tmp` may not survive a reboot.

@@ -36,7 +36,7 @@ pub enum ActionClass {
 }
 
 /// Every action class (the default grant allows all of them).
-pub fn all_classes() -> Vec<ActionClass> {
+priv fn all_classes() -> Vec<ActionClass> {
     [ActionClass.Mouse, ActionClass.Keyboard, ActionClass.Text, ActionClass.Capture, ActionClass.Audio, ActionClass.Overlay, ActionClass.Record]
 }
 
@@ -118,12 +118,12 @@ pub struct OwnerGrant {
 }
 
 /// True when `grant` still permits `class` at `now_ns`.
-pub fn grant_permits(grant: OwnerGrant, class: ActionClass, now_ns: u64) -> bool {
+priv fn grant_permits(grant: OwnerGrant, class: ActionClass, now_ns: u64) -> bool {
     now_ns < grant.expires_ns && grant.allowed.contains(class)
 }
 
 /// The refusal for `class` under `grant` at `now_ns` (`.None` when allowed).
-pub fn refusal_for_grant(grant: OwnerGrant, class: ActionClass, now_ns: u64) -> Option<Refusal> {
+priv fn refusal_for_grant(grant: OwnerGrant, class: ActionClass, now_ns: u64) -> Option<Refusal> {
     if now_ns >= grant.expires_ns { .Some(Refusal.Expired) }
     else if !grant.allowed.contains(class) { .Some(Refusal.NoPermission { class: class }) }
     else { .None }
@@ -141,7 +141,7 @@ pub struct Claim {
 
 /// True when a claim issued at `issued_ns` with lifetime `ttl_ns` has
 /// expired at `now_ns` (expiry is inclusive: `now >= issued + ttl`).
-pub fn claim_is_expired(issued_ns: u64, ttl_ns: u64, now_ns: u64) -> bool {
+priv fn claim_is_expired(issued_ns: u64, ttl_ns: u64, now_ns: u64) -> bool {
     now_ns >= issued_ns + ttl_ns
 }
 
@@ -174,6 +174,8 @@ pub fn HoldRegistry.new() -> HoldRegistry {
 
 /// Records a key press (idempotent: pressing an already-held key is a
 /// no-op). Key names are compared exactly; callers normalize first.
+/// Part of `HoldRegistry`'s production surface (the lead wires keyboard
+/// holds from the main path).
 pub fn HoldRegistry.press_key(mut reg: HoldRegistry, move name: str) {
     if !reg.keys.contains(name) {
         reg.keys.push(name)
@@ -181,7 +183,7 @@ pub fn HoldRegistry.press_key(mut reg: HoldRegistry, move name: str) {
 }
 
 /// Records a key release (idempotent: releasing a key that is not held is
-/// a no-op).
+/// a no-op). Part of `HoldRegistry`'s production surface.
 pub fn HoldRegistry.release_key(mut reg: HoldRegistry, move name: str) {
     let kept = Vec.new<str>()
     for k in reg.keys {
@@ -210,12 +212,14 @@ pub fn HoldRegistry.release_button(mut reg: HoldRegistry, move button: blooddriv
     reg.buttons = kept
 }
 
-/// The keys currently held (snapshot copy).
+/// The keys currently held (snapshot copy). Part of `HoldRegistry`'s
+/// production surface (callers report what automation holds).
 pub fn HoldRegistry.held_keys(reg: HoldRegistry) -> Vec<str> {
     reg.keys.clone()
 }
 
-/// The buttons currently held (snapshot copy).
+/// The buttons currently held (snapshot copy). Part of `HoldRegistry`'s
+/// production surface (callers report what automation holds).
 pub fn HoldRegistry.held_buttons(reg: HoldRegistry) -> Vec<blooddrive.desktop.MouseButton> {
     reg.buttons.clone()
 }
@@ -341,14 +345,14 @@ pub fn ease_motion_speed(from: blooddrive.desktop.NormPoint, to: blooddrive.desk
 /// The pacing delay between two samples of an eased path at `speed`
 /// (speed 1.0 = the default 30 fps frame period; the engine sleeps this
 /// between backend moves when playback drives the path).
-pub fn motion_step_delay_ns(speed: f64) -> u64 {
+priv fn motion_step_delay_ns(speed: f64) -> u64 {
     if speed <= 0.0 { DEFAULT_MOTION_FRAME_NS } else { (DEFAULT_MOTION_FRAME_NS.to_f64() / speed).to_u64() }
 }
 
 /// The monitor's logical (scale-adjusted) size: physical bounds divided by
 /// the scale factor, rounded. Fractional scaling aware (a 1920x1080 panel
 /// at 1.5x reports 1280x720 logical).
-pub fn monitor_logical_size(m: blooddrive.desktop.MonitorInfo) -> (u32, u32) {
+priv fn monitor_logical_size(m: blooddrive.desktop.MonitorInfo) -> (u32, u32) {
     let scale = if m.scale_factor <= 0.0 { 1.0 } else { m.scale_factor }
     let w = (m.bounds.width.to_f64() / scale + 0.5).to_u32()
     let h = (m.bounds.height.to_f64() / scale + 0.5).to_u32()
@@ -358,7 +362,7 @@ pub fn monitor_logical_size(m: blooddrive.desktop.MonitorInfo) -> (u32, u32) {
 /// Normalized point to physical pixel inside the monitor, honoring the
 /// scale factor (fractional aware): the normalized coordinate spans the
 /// monitor's LOGICAL size, physical = logical * scale.
-pub fn norm_to_pixel_on_monitor(p: blooddrive.desktop.NormPoint, m: blooddrive.desktop.MonitorInfo) -> (i32, i32) {
+priv fn norm_to_pixel_on_monitor(p: blooddrive.desktop.NormPoint, m: blooddrive.desktop.MonitorInfo) -> (i32, i32) {
     let scale = if m.scale_factor <= 0.0 { 1.0 } else { m.scale_factor }
     let (lw, lh) = monitor_logical_size(m)
     let x = m.bounds.x + (p.x * lw.to_f64() * scale).to_i32()
@@ -368,7 +372,7 @@ pub fn norm_to_pixel_on_monitor(p: blooddrive.desktop.NormPoint, m: blooddrive.d
 
 /// Physical pixel to normalized point on the monitor (logical-relative):
 /// the inverse of `norm_to_pixel_on_monitor`, fractional-scale aware.
-pub fn pixel_to_norm_on_monitor(x: i32, y: i32, m: blooddrive.desktop.MonitorInfo) -> blooddrive.desktop.NormPoint {
+priv fn pixel_to_norm_on_monitor(x: i32, y: i32, m: blooddrive.desktop.MonitorInfo) -> blooddrive.desktop.NormPoint {
     let scale = if m.scale_factor <= 0.0 { 1.0 } else { m.scale_factor }
     let (lw, lh) = monitor_logical_size(m)
     blooddrive.desktop.NormPoint {
@@ -471,7 +475,7 @@ pub fn ObservationLedger.expected_window(reg: ObservationLedger, id: u64) -> Opt
 /// foreground window must match the window the observation expected. A
 /// stale entry — or, under `FocusPolicy.Refuse`, a focus mismatch — fails
 /// with `Refusal.StaleObservation` (the stale-target rejection).
-pub fn validate_action_target(reg: ObservationLedger, id: u64, now_ns: u64, focus: FocusPolicy) -> Result<(), Refusal> needs { blooddrive.desktop.Backend } fails { blooddrive.desktop.DesktopError } {
+priv fn validate_action_target(reg: ObservationLedger, id: u64, now_ns: u64, focus: FocusPolicy) -> Result<(), Refusal> needs { blooddrive.desktop.Backend } fails { blooddrive.desktop.DesktopError } {
     let verdict = reg.check(id, now_ns)
     if verdict is .Stale || verdict is .Unknown {
         return .Err { error: Refusal.StaleObservation { id: id } }
@@ -590,7 +594,7 @@ pub struct EngineKnobs {
 
 /// The engine-side defaults (see `EngineKnobs` for the config fields the
 /// lead must add to make them configurable).
-pub fn default_knobs() -> EngineKnobs {
+priv fn default_knobs() -> EngineKnobs {
     EngineKnobs {
         motion_speed: DEFAULT_MOTION_SPEED,
         max_actions_per_turn: 12,
@@ -690,7 +694,7 @@ pub fn prim_points(p: blooddrive.desktop.Primitive) -> Vec<blooddrive.desktop.No
 }
 
 /// The action class a primitive exercises (for permission checks).
-pub fn class_of_prim(p: blooddrive.desktop.Primitive) -> ActionClass {
+priv fn class_of_prim(p: blooddrive.desktop.Primitive) -> ActionClass {
     match p {
         .Move { .. } | .Click { .. } | .Press { .. } | .Release { .. } | .Drag { .. } | .Scroll { .. } => ActionClass.Mouse,
         .Key { .. } => ActionClass.Keyboard,
@@ -931,6 +935,49 @@ priv fn release_holds(mut holds: HoldRegistry) needs { blooddrive.desktop.Backen
 }
 
 // ---------------------------------------------------------------------------
+// 10. Integration seam (main.blood-style callers)
+// ---------------------------------------------------------------------------
+
+/// One bounded turn of engine control — the lightest production wiring for the
+/// service-level engine APIs. main.blood-style callers take a `Claim` from the
+/// `Engine` service and route the turn through here: the emergency-stop chord
+/// (`escape_chord_detected`) halts the turn before acting, the turn issues its
+/// target observation into a fresh `ObservationLedger`, and `execute_bounded`
+/// applies the prims over a fresh `HoldRegistry`, releasing everything it
+/// holds. Eased pointer paths for animated moves come from `ease_motion`
+/// (callers build them before handing prims to this seam).
+pub fn run_bounded_turn(
+    prims: Vec<blooddrive.desktop.Primitive>,
+    cfg: blooddrive.config.AppConfig,
+    observation_id: u64,
+    bounds: blooddrive.desktop.Rect,
+    observed_chord: Vec<str>,
+    claim: Claim,
+    turn: u64,
+    reply_text: str,
+    on_action: (blooddrive.desktop.Primitive, u64) -> (),
+) -> BoundedOutcome needs { blooddrive.desktop.Backend, ConfirmGate } fails { blooddrive.desktop.DesktopError } {
+    // Emergency stop: the double-Escape chord halts the turn before acting.
+    if escape_chord_detected(observed_chord) {
+        return BoundedOutcome {
+            applied: Vec.new<blooddrive.desktop.Primitive>(),
+            lineage: ActionLineage.new(),
+            refusal: .None,
+            warning: .None,
+            note: "stopped: emergency stop chord observed",
+            completed: false,
+        }
+    }
+    let knobs = default_knobs()
+    // Issue the turn's target observation so the bounded workflow can validate it.
+    let ledger = ObservationLedger.new()
+    let _ = ledger.issue(observation_id, bounds, knobs.observation_ttl_ns)
+    let target = WorkflowTarget { observation_id: observation_id, bounds: bounds, expected_window: .None }
+    let holds = HoldRegistry.new()
+    execute_bounded(prims, cfg, mut ledger, target, claim, mut holds, knobs, turn, reply_text, on_action)?
+}
+
+// ---------------------------------------------------------------------------
 // 9. Policy integration (consumes blooddrive.policy)
 // ---------------------------------------------------------------------------
 
@@ -1123,7 +1170,8 @@ pub layer Standard: Engine needs { blooddrive.desktop.Backend, ConfirmGate } {
         // Apply, tracking held inputs; a failure releases everything held.
         let applied = Vec.new<blooddrive.desktop.Primitive>()
         errdefer {
-            let _ = blooddrive.desktop.Backend.release_all_inputs() catch { _ => () }
+            // Best-effort recovery: report the failure instead of swallowing it.
+            let _ = blooddrive.desktop.Backend.release_all_inputs() catch { e => { dbg("engine: recovery release_all_inputs failed: ${std.text.show(e)}"); () } }
             let _ = std.sync.Mutex.with(core, |c| {
                 c.holds = HoldRegistry.new()
             })

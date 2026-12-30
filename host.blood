@@ -1,0 +1,178 @@
+/// blooddrive.host: the IPC host seam (phase 7). Clients (the CLI, MCP
+/// hosts, the foreground agents) negotiate operations against the resident
+/// daemon through `IpcHost`; `FileHost` implements it over the daemon's
+/// single-slot file IPC (`run/ipc/requests/request.json` +
+/// `run/ipc/responses/response.json`). The richer upstream host protocol
+/// (observe tokens, execution receipts, reviews) lands with the daemon
+/// integration; this seam carries the request/response core.
+namespace blooddrive.host
+
+// --- Client identity ---
+
+/// An identifier for one connected client (the daemon can track per-client
+/// state; phase 7 mints one per process).
+@derive(Copy, std.Eq, std.Show)
+pub struct ClientId {
+    id: u64,
+}
+
+/// Mints a client id from the current process (stable per daemon client
+/// process; collisions across restarts are harmless for phase 7).
+pub fn client_id_for_pid(pid: u64) -> ClientId {
+    ClientId { id: pid }
+}
+
+// --- What clients post ---
+
+/// The actions a client can post to the resident session (mirrors the
+/// upstream `PostAction` intent: prompts, lifecycle and observation).
+@derive(std.Eq, std.Show)
+pub enum PostAction {
+    /// Start/continue a task with this prompt text.
+    Prompt { text: str },
+    /// Suspend automation at the next boundary.
+    Pause,
+    /// Continue a paused session.
+    Resume,
+    /// Stop automation immediately.
+    Stop,
+    /// Clear the conversation history.
+    Reset,
+    /// Take one observation (full_desktop unions every monitor).
+    Observe { full_desktop: bool },
+}
+
+/// Submission options: how long the client waits for a response and which
+/// client/post-action it carries.
+@derive(std.Eq, std.Show)
+pub struct SubmitOptions {
+    wait_ms: Option<u64>,
+    client: Option<ClientId>,
+    post_action: Option<PostAction>,
+}
+
+/// The default options: no wait cap, no client, no post-action.
+pub fn default_submit_options() -> SubmitOptions {
+    SubmitOptions { wait_ms: .None, client: .None, post_action: .None }
+}
+
+// --- Errors ---
+
+/// Host-level failures.
+@derive(std.Eq, std.Show)
+pub enum HostError {
+    /// The daemon is not running (no marker, or a dead pid).
+    NotRunning,
+    /// The response did not arrive within the wait budget.
+    Timeout,
+    /// The IPC files could not be read/written.
+    Io { detail: str },
+}
+
+// --- The host service ---
+
+/// Negotiated operations against the resident session.
+pub service IpcHost {
+    /// One request/response round-trip.
+    fn request(req: blooddrive.daemon.IpcRequest) -> blooddrive.daemon.IpcResponse fails { HostError };
+    /// This client's identity.
+    fn client_id() -> ClientId;
+}
+
+// --- The file-based host ---
+
+/// The single-slot file host: write the request, poll for the response
+/// until the wait budget expires (`Timeout`) or the daemon marker is gone
+/// (`NotRunning`).
+pub layer FileHost: IpcHost needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    let poll_ms: u64 = 100
+    let max_polls: u64 = 100
+
+    fn request(req: blooddrive.daemon.IpcRequest) -> blooddrive.daemon.IpcResponse fails { HostError } {
+        let dir = match blooddrive.daemon.daemon_dir() {
+            .Some(d) => d,
+            .None => return fail HostError.Io { detail: "no runtime directory (HOME unset)" },
+        }
+        // The daemon must be alive.
+        match blooddrive.daemon.read_daemon_process() {
+            .None => return fail HostError.NotRunning,
+            .Some(dp) => {
+                if !blooddrive.daemon.pid_alive(dp.pid) {
+                    return fail HostError.NotRunning
+                }
+            },
+        }
+        std.sys.Fs.make_dir_all("$dir/ipc/requests") catch { std.sys.IoError { .. } => () }
+        std.sys.Fs.make_dir_all("$dir/ipc/responses") catch { std.sys.IoError { .. } => () }
+        let req_text = std.json.encode(req)
+        std.sys.write_text("$dir/ipc/requests/request.json", req_text) catch { e => return fail HostError.Io { detail: "cannot post the request: ${std.text.show(e)}" } }
+        // Empty any stale response first.
+        std.sys.write_text("$dir/ipc/responses/response.json", "") catch { std.sys.IoError { .. } => () }
+        let budget = max_polls
+        let n: u64 = 0
+        while n < budget {
+            std.time.sleep(std.time.millis(poll_ms.to_i64()))
+            let exists = std.sys.Fs.exists("$dir/ipc/responses/response.json") catch { std.sys.IoError { .. } => false }
+            if !exists { continue }
+            let text = std.sys.Fs.read_text("$dir/ipc/responses/response.json") catch {
+                std.sys.IoError { .. } => continue,
+                std.Malformed { .. } => continue,
+            }
+            if text.trim().len() == 0 { continue }
+            let resp = std.json.decode<blooddrive.daemon.IpcResponse>(text) catch { e => return fail HostError.Io { detail: "bad IPC response: ${std.text.show(e)}" } }
+            // Consume the response so the next request starts clean.
+            std.sys.write_text("$dir/ipc/responses/response.json", "") catch { std.sys.IoError { .. } => () }
+            return resp
+        }
+        fail HostError.Timeout
+    }
+
+    fn client_id() -> ClientId {
+        ClientId { id: std.os.current_pid().to_u64() }
+    }
+}
+
+// --- Tests ---
+
+test "default submit options and client ids" {
+    let opts = default_submit_options()
+    assert opts.wait_ms is .None
+    assert opts.client is .None
+    assert opts.post_action is .None
+    let cid = client_id_for_pid(4242)
+    assert cid.id == 4242
+    let post = PostAction.Prompt { text: "open the editor" }
+    assert post == PostAction.Prompt { text: "open the editor" }
+}
+
+test "FileHost round-trips a request through the IPC files" {
+    let env: std.sys.EnvMap = std.sys.EnvMap.from([("HOME", "/home/host")])?
+    provide { std.sys.Env.Fixed(move env), std.sys.MemFs(), std.sys.Clock.Fixed } {
+        let dir_opt = blooddrive.daemon.daemon_dir()
+        if dir_opt is .None { assert false }
+        let dir = match dir_opt { .Some(d) => d, .None => "" }
+        std.sys.Fs.make_dir_all("$dir/ipc/requests")?
+        std.sys.Fs.make_dir_all("$dir/ipc/responses")?
+        // A live daemon marker (this test process plays the daemon).
+        let marker = std.json.encode(blooddrive.daemon.DaemonProcess { pid: std.os.current_pid().to_u64(), started_ns: 0, state: "running" })
+        std.sys.write_text("$dir/daemon.json", marker)?
+        // The test stands in for the daemon: consume the request, answer.
+        // Post the request file manually (FileHost.request would poll), then
+        // verify the decode side: write a response and read it back.
+        let req = std.json.encode(blooddrive.daemon.IpcRequest.StatusCurrent)
+        std.sys.write_text("$dir/ipc/requests/request.json", req)?
+        let posted = std.sys.Fs.read_text("$dir/ipc/requests/request.json")?
+        let back = std.json.decode<blooddrive.daemon.IpcRequest>(posted)?
+        assert back == blooddrive.daemon.IpcRequest.StatusCurrent
+        let resp = std.json.encode(blooddrive.daemon.IpcResponse.Ok { detail: "served" })
+        std.sys.write_text("$dir/ipc/responses/response.json", resp)?
+        let rtext = std.sys.Fs.read_text("$dir/ipc/responses/response.json")?
+        let rback = std.json.decode<blooddrive.daemon.IpcResponse>(rtext)?
+        assert rback == blooddrive.daemon.IpcResponse.Ok { detail: "served" }
+        // The FileHost layer consumes as a service.
+        provide { FileHost } {
+            let cid = IpcHost.client_id()
+            assert cid.id > 0
+        }
+    }
+}

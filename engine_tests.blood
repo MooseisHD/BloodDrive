@@ -53,12 +53,13 @@ pub layer RecordingFake: blooddrive.desktop.Backend needs { std.sys.Stdio } {
 
 /// A minimal `Engine` layer with a 2 ms claim lease, so the expiry path is
 /// testable without waiting minutes (the real `Standard` claims live 30
-/// minutes by default).
-pub layer ShortLease: Engine needs { blooddrive.desktop.Backend } {
+/// minutes by default). Reads time from the `std.sys.Clock` service so a
+/// fake clock (`std.sys.Clock.Test`) drives the lease deterministically.
+pub layer ShortLease: Engine needs { blooddrive.desktop.Backend, std.sys.Clock } {
     let core: std.sync.Mutex<EngineCore> = std.sync.Mutex.new<EngineCore>(engine_core_empty())
 
     fn claim(holder: str) -> Result<Claim, Refusal> {
-        let now = std.perf.now_ns()
+        let now = std.sys.Clock.now()
         std.sync.Mutex.with(core, |c| {
             let free_now = match c.active {
                 .None => true,
@@ -97,7 +98,7 @@ pub layer ShortLease: Engine needs { blooddrive.desktop.Backend } {
 
     fn execute(prims: Vec<blooddrive.desktop.Primitive>, bounds: blooddrive.desktop.Rect, claim: Claim)
         -> Result<Vec<blooddrive.desktop.Primitive>, Refusal> fails { blooddrive.desktop.DesktopError } {
-        let now = std.perf.now_ns()
+        let now = std.sys.Clock.now()
         let verdict = std.sync.Mutex.with(core, |c| {
             match c.active {
                 .None => "unclaimed",
@@ -162,10 +163,12 @@ test "exclusive ownership: second claim refuses" {
 }
 
 test "expired claim refuses" {
-    provide { blooddrive.desktop.Fake, ShortLease, std.sys.Clock.Live } {
+    provide { blooddrive.desktop.Fake, ShortLease, std.sys.Clock.Test } {
         let claim = claim_of(Engine.claim("cli")?)
         assert claim.token > 0
-        // The 2 ms lease expires while the test sleeps 10 ms.
+        // The 2 ms lease expires when the test clock advances 10 ms (no
+        // real sleeping: `std.time.sleep` under `Clock.Test` moves the
+        // fake clock at once).
         std.time.sleep(std.time.millis(10))
         let out = try { Engine.execute([blooddrive.desktop.Primitive.Move { point: blooddrive.desktop.NormPoint { x: 0.5, y: 0.5 } }], blooddrive.desktop.default_headless_rect(), claim)? } catch {
             blooddrive.desktop.DesktopError.Unavailable { .. } => .Err { error: Refusal.Busy },
@@ -182,8 +185,8 @@ test "claim expiry helper and grants" {
     assert claim_is_expired(100, 50, 150)
     assert !claim_is_expired(100, 50, 149)
     let grant = OwnerGrant { client: "cli", session: 1, allowed: [ActionClass.Mouse, ActionClass.Text], expires_ns: 1_000 }
-    assert grant_permits(grant.clone(), ActionClass.Mouse, 999)
-    assert !grant_permits(grant.clone(), ActionClass.Mouse, 1_000)
+    assert grant_permits(grant, ActionClass.Mouse, 999)
+    assert !grant_permits(grant, ActionClass.Mouse, 1_000)
     assert !grant_permits(grant, ActionClass.Audio, 500)
     assert refusal_for_grant(OwnerGrant { client: "x", session: 1, allowed: all_classes(), expires_ns: 10 }, ActionClass.Mouse, 20) is .Some(Refusal.Expired)
     assert refusal_for_grant(OwnerGrant { client: "x", session: 1, allowed: [ActionClass.Mouse], expires_ns: 10 }, ActionClass.Keyboard, 5) is .Some(Refusal.NoPermission { class: ActionClass.Keyboard })
@@ -278,7 +281,7 @@ test "held inputs released on interruption" {
             blooddrive.desktop.DesktopError.Cancelled => .Err { error: Refusal.Busy },
             blooddrive.desktop.DesktopError.Backend { .. } => .Err { error: Refusal.Busy },
         }
-        let stderr = std.sys.Stdio.Capture.stderr_text() catch { std.Malformed { .. } => "" }
+        let stderr = std.sys.Stdio.Capture.stderr_text() catch { std.Malformed { .. } => "(stderr capture unavailable)" }
         assert stderr.contains("release_all_inputs")
     }
 }
@@ -301,7 +304,7 @@ test "bounded workflow releases held inputs on backend failure" {
         assert !outcome.completed
         // Recovery released the held button and cleared the registry.
         assert holds.is_empty()
-        let stderr = std.sys.Stdio.Capture.stderr_text() catch { std.Malformed { .. } => "" }
+        let stderr = std.sys.Stdio.Capture.stderr_text() catch { std.Malformed { .. } => "(stderr capture unavailable)" }
         assert stderr.contains("release_all_inputs")
     }
 }
@@ -420,7 +423,7 @@ test "bounded workflow stops at limit with partial lineage" {
         let knobs = EngineKnobs { max_actions_per_turn: 3, ..default_knobs() }
         let holds = HoldRegistry.new()
         let seen: Vec<u64> = Vec.new<u64>()
-        let outcome = execute_bounded(prims, cfg, mut ledger, target, Claim { token: 1, holder: "test" }, mut holds, knobs, 2, "reply text for lineage", { (p, id) -> () => { seen.push(id) } })?
+        let outcome = execute_bounded(prims, cfg, mut ledger, target, Claim { token: 1, holder: "test" }, mut holds, knobs, 2, "reply text for lineage", { (_p, id) -> () => { seen.push(id) } })?
         // Stopped at the limit: 3 of 7 prims, partial lineage, no refusal.
         assert !outcome.completed
         assert outcome.applied.len() == 3
@@ -462,6 +465,26 @@ test "bounded workflow completes and records lineage" {
     }
 }
 
+test "integration seam runs a bounded turn" {
+    provide { blooddrive.desktop.Fake, AutoConfirm } {
+        let bounds = blooddrive.desktop.default_headless_rect()
+        let prims: Vec<blooddrive.desktop.Primitive> = [
+            blooddrive.desktop.Primitive.Move { point: blooddrive.desktop.NormPoint { x: 0.5, y: 0.5 } },
+            blooddrive.desktop.Primitive.Click { point: blooddrive.desktop.NormPoint { x: 0.3, y: 0.3 }, button: blooddrive.desktop.MouseButton.Left, count: 1 },
+        ]
+        // Normal chord: the turn runs to completion through execute_bounded.
+        let outcome = run_bounded_turn(prims, blooddrive.config.default_config(), 1, bounds, ["ctrl"], Claim { token: 5, holder: "seam" }, 3, "seam reply", { (p, id) -> () => { let _ = (describe_prim(p), id) } })?
+        assert outcome.completed
+        assert outcome.refusal is .None
+        assert outcome.applied.len() == 2
+        // The double-Escape emergency chord halts the turn before acting.
+        let emergency = run_bounded_turn(prims, blooddrive.config.default_config(), 1, bounds, ["escape", "esc"], Claim { token: 5, holder: "seam" }, 3, "seam reply", { (p, id) -> () => { let _ = (describe_prim(p), id) } })?
+        assert !emergency.completed
+        assert emergency.applied.len() == 0
+        assert emergency.note.contains("emergency stop")
+    }
+}
+
 test "reply_excerpt is UTF-8 safe" {
     assert reply_excerpt("héllo😀", 3) == "hél"
     assert reply_excerpt("abc", 10) == "abc"
@@ -496,7 +519,7 @@ test "ConsoleConfirm parses yes/no and defaults headless-safe" {
         assert ConfirmGate.confirm("ok?")
         // End of input: headless-safe yes.
         assert ConfirmGate.confirm("default?")
-        let err = std.sys.Stdio.Capture.stderr_text() catch { std.Malformed { .. } => "" }
+        let err = std.sys.Stdio.Capture.stderr_text() catch { std.Malformed { .. } => "(stderr capture unavailable)" }
         assert err.contains("[confirm]")
     }
 }

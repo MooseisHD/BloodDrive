@@ -41,7 +41,7 @@ Upstream reference: lymvista/deskdive @ `68349a8` (~208K LOC, 303 files).
 | Guide observes+annotates | `control/canvas.rs` | `control.blood [guide]` output | unit (HUD annotations pending overlay integration) |
 | Run applies | `control/work.rs` | `control.blood` | unit |
 | Blocked verdict skips actions | `control/mod.rs` | `control.blood execute_actions` + regression 7 | unit |
-| Stop/pause/resume/reset control plane | `daemon` + `owner/session.rs` | `policy.blood ControlCommand` + `control.blood` polling | unit (regression 4/5/6; live stop pending) |
+| Stop/pause/resume/reset control plane | `daemon` + `owner/session.rs` | `policy.blood ControlCommand` + `control.blood` polling + daemon IPC | unit (regression 4/5/6) + live daemon smoke |
 | Interrupt mid-model-request | `owner/session.rs` CancellationToken | best-effort: in-flight request discarded, waits interruptible | impl (documented; true mid-request cancel needs async http) |
 | Release held inputs on exit | `hold.rs`, `Work::release_all` | `defer release_all_inputs()` + regression 6 | unit |
 | Held-input registry (Held/Releasing/ReleasePending) | `control/hold.rs` | `engine.blood HoldRegistry` | unit (integration into session loop pending) |
@@ -131,10 +131,10 @@ Upstream reference: lymvista/deskdive @ `68349a8` (~208K LOC, 303 files).
 | stdio JSON-RPC server | `mcp.rs` | `mcp_server.blood` (pkg/mcp Session+LineFramer) | done (live --print-config + server loop) |
 | 8 desktop tools (capture/click/move/type/key/scroll/window/url) | flatter than upstream 6 | `mcp_server.blood tool_catalog` | unit+integration |
 | Policy enforcement in tools | `mcp.rs` | policy checks | unit (2 regression tests) |
-| Upstream 6-tool catalog (desktop_observe/act/overlay_annotate/session_status/resume/stop) | `mcp.rs:1193` | — | missing (phase-6 convergence pending) |
-| Envelopes/request_id/receipts/get_result/wait_ms | `mcp.rs` | — | missing |
-| Capability negotiation beyond initialize (server/discover, state_handle) | `mcp/protocol.rs` | basic initialize | impl |
-| Hold/release actions, workflows, semantic updates | `mcp.rs` | — | missing |
+| Upstream 6-tool catalog (desktop_observe/act/overlay_annotate/session_status/resume/stop) | `mcp.rs:1193` | `mcp_server.blood` (all six + 8 extensions = 14 tools) | done (unit + live stdio smoke) |
+| Envelopes/request_id/receipts/get_result/wait_ms | `mcp.rs` | command_id echo receipts, wait_ms status polling, post-action observations | unit (envelope fields beyond command_id pending) |
+| Capability negotiation beyond initialize (server/discover, state_handle) | `mcp/protocol.rs` | basic initialize | impl (discover/state_handle pending) |
+| Hold/release actions, workflows, semantic updates | `mcp.rs` | hold/release/release_all/annotate/begin_turn/finish actions | unit (workflow blocks pending) |
 | ROI/max_size/include_image observe options | `mcp.rs` | full_desktop flag only | impl |
 | --attach-only mode | `mcp/controller.rs` | — | missing |
 | JPEG vs PNG images | `mcp.rs` | PNG | done (port choice) |
@@ -143,13 +143,13 @@ Upstream reference: lymvista/deskdive @ `68349a8` (~208K LOC, 303 files).
 
 | Feature | Upstream | BloodDrive home | Level |
 |---|---|---|---|
-| Resident daemon start/stop/status/run/logs | `daemon/` | `main.blood daemon_command` honest stubs | impl (phase-7 pending) |
-| IPC protocol (msgpack, unix socket) | `daemon/ipc.rs` | control-file plane (policy.blood) | impl (interim; upstream IPC pending) |
-| Persistent sessions, multi-client | `daemon/server/persistent.rs` | — | missing |
-| Crash recovery, runtime locks | `daemon/lifecycle.rs`, `watch.rs` | — | missing |
-| systemd user service | — | — | missing |
+| Resident daemon start/stop/status/run/logs | `daemon/` | `daemon.blood` + `main.blood daemon_command` | done (live: start→status→IPC stop→graceful shutdown, rotating log) |
+| IPC protocol (msgpack, unix socket) | `daemon/ipc.rs` | file IPC plane (`daemon.blood` request/response slot) + control-file plane | unit + live (msgpack/unix-socket transport pending) |
+| Persistent sessions, multi-client | `daemon/server/persistent.rs` | single-slot IPC; multi-client queues pending | impl |
+| Crash recovery, runtime locks | `daemon/lifecycle.rs`, `watch.rs` | dead-marker detection (session + daemon), stale clears | unit |
+| systemd user service | — | — | missing (detached nohup start works) |
 | Session events stream + projection | `session_events/` | telemetry history | impl (events command stub) |
-| Host abstraction (IpcHost, ObserveToken, receipts) | `host/` | — | missing |
+| Host abstraction (IpcHost, ObserveToken, receipts) | `host/` | `host.blood` IpcHost/FileHost seam + PostAction/SubmitOptions | unit (observe tokens/receipts pending) |
 | Handoff lifecycle | `owner/session.rs:609` | — | missing |
 | StopBound nonce-bound stops | `daemon/ipc.rs` | control file | impl |
 
@@ -205,7 +205,7 @@ Upstream reference: lymvista/deskdive @ `68349a8` (~208K LOC, 303 files).
 | Install/uninstall + launcher | `cli register` | register_command (.desktop entry) | impl |
 | Release packaging | — | — | missing |
 | Windows/macOS backends | `desktop/win32|macos` | — | missing (after Linux) |
-| GeminiCli connect host | `connect/` HostKind | — | missing (6 of 7 hosts done) |
+| GeminiCli connect host | `connect/` HostKind | `connect.blood` (~/.gemini/settings.json) | done (7 of 7 hosts, unit tested) |
 | Exit codes 130/143 (SIGINT/SIGTERM) | `cli ExitStatusCode` | 0-5 only | impl (signal handling pending) |
 | --dev redacted event tracing | `main.rs:344` | dbg() traces | impl |
 

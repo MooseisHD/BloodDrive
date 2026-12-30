@@ -305,6 +305,10 @@ pub layer LocalService(endpoint: str, model: str): SpeechToText needs { http.Cli
 /// The [[LocalService]] transcription core (pure of layer state so tests and
 /// other callers can drive it): encode WAV -> multipart -> POST -> parse
 /// `{"text": ..., "language": ...}`.
+///
+/// Accepted unwired (pub on purpose): the [[LocalService]] layer is the
+/// production entry the daemon provides; this core stays public so the lead
+/// can drive STT without instantiating the layer.
 pub fn local_service_transcribe(endpoint: str, model: str, frame: blooddrive.audio.AudioFrame, lang: Option<str>) -> Transcript needs { http.Client } fails { VoiceError } {
     let wav = frame_to_wav_bytes(frame)?
     let body = transcription_multipart(model, lang, wav)
@@ -411,6 +415,10 @@ pub fn which_binary(name: str) -> Option<str> needs { std.sys.Process } fails { 
 /// stdout as the transcript. Residency note: this fallback shells to a fresh
 /// engine process per call; the [[LocalService]] seam is the resident-model
 /// path (the service process holds the model — no per-call reload).
+///
+/// Accepted unwired (pub on purpose): the [[BundledWhisper]] layer is the
+/// production entry the daemon provides; this core stays public so the lead
+/// can drive STT without instantiating the layer.
 pub fn bundled_whisper_transcribe(opts: WhisperOptions, frame: blooddrive.audio.AudioFrame, lang: Option<str>) -> Transcript needs { std.sys.Process, std.sys.Fs, std.sys.Env } fails { VoiceError } {
     let engine = if opts.engine == "whisper-cpp" { "whisper-cpp" } else { "faster-whisper" }
     let candidates = whisper_candidates(engine)
@@ -419,12 +427,16 @@ pub fn bundled_whisper_transcribe(opts: WhisperOptions, frame: blooddrive.audio.
         if program.len() > 0 {
             continue
         }
-        // A candidate that cannot be probed (`which` failed) counts as
-        // missing: [[which_binary]] fails Unavailable for that; the rest
-        // propagate (this function fails VoiceError too).
+        // Probe failures count as "candidate missing": Unavailable is the
+        // expected one ([[which_binary]] maps IO/non-zero exits to it); the
+        // other VoiceError cases are mapped for totality (every arm reports
+        // a value, so no failure is silently dropped).
         let found = which_binary(cand) catch {
             VoiceError.Unavailable { .. } => .None,
-            _ => ?,
+            VoiceError.Device { .. } => .None,
+            VoiceError.BadResponse { .. } => .None,
+            VoiceError.Http { .. } => .None,
+            VoiceError.Cancelled => .None,
         }
         if found is .Some(p) {
             program = p.clone()
@@ -539,6 +551,11 @@ pub fn gate_mic_allowed(g: PlaybackGate) -> bool {
 /// A fresh shared gate handle for TTS layers and pipelines. Share it into
 /// both with `std.sync.Shared.share` so one flag drives mic gating and
 /// playback interruption.
+///
+/// Accepted unwired (pub on purpose): a [[PlaybackGate]] helper the daemon
+/// calls when wiring the shared half-duplex gate into the TTS layers and
+/// the pipeline (this wave owns voice.blood only; main.blood integration
+/// lands with the lead).
 pub fn new_shared_gate() -> std.sync.Shared<std.sync.Mutex<PlaybackGate>> {
     std.sync.Shared.new_mutex<PlaybackGate>(new_playback_gate())
 }
@@ -636,6 +653,10 @@ priv struct SpeechWire {
 /// (`{"model", "input", "voice", "speed", "response_format": "pcm"}`) and
 /// decode the raw PCM response (sample rate from `Content-Type`, else
 /// 24000 Hz). An empty body decodes as an empty silent frame.
+///
+/// Accepted unwired (pub on purpose): the [[LocalTts]] layer is the
+/// production entry the daemon provides; this core stays public so the lead
+/// can drive TTS without instantiating the layer.
 pub fn local_tts_synthesize(endpoint: str, model: str, text: str, opts: VoiceOptions) -> blooddrive.audio.AudioFrame needs { http.Client } fails { VoiceError } {
     let body = SpeechWire {
         model: model.clone(),
@@ -673,7 +694,7 @@ pub layer LocalTts(endpoint: str, model: str, gate: std.sync.Shared<std.sync.Mut
         std.sync.Shared.with_mutex<PlaybackGate, ()>(gate, |mut g: PlaybackGate| {
             g = gate_begin_speech(g)
         })
-        let frame = local_tts_synthesize(endpoint.clone(), model.clone(), text, opts)?
+        let frame = local_tts_synthesize(endpoint, model, text, opts)?
         let voiced = apply_volume(frame, opts.volume)
         let _ = play_chunked(gate, voiced, 200) catch {
             e => fail VoiceError.Unavailable { detail: "playback failed: ${std.text.show(e)}" },
@@ -786,8 +807,9 @@ pub layer PiperTts(model: str, gate: std.sync.Shared<std.sync.Mutex<PlaybackGate
 // ============================== FliteFallback ==============================
 
 /// Escapes single quotes for a lavfi `flite=text='...'` option value
-/// (`'` -> `'\''`). Pure.
-pub fn lavfi_escape(text: str) -> str {
+/// (`'` -> `'\''`). Pure. Package-local helper (driven by [[flite_synthesize]]
+/// and tests), so it is private.
+priv fn lavfi_escape(text: str) -> str {
     let parts = std.text.split(text, "'")
     std.text.join(parts, "'\\''")
 }
@@ -1312,6 +1334,10 @@ pub fn voice_options_from(s: VoiceSettings) -> VoiceOptions {
 /// [[PiperTts]] / [[FliteFallback]] / [[EchoTTS]]. The TTS layers and the
 /// pipeline share one half-duplex gate ([[new_shared_gate]] shared with the
 /// pipeline's [[PlaybackGate]]) so mic capture stays closed while TTS plays.
+///
+/// Accepted unwired (composition root): this factory is the seam the lead
+/// wires from `blooddrive.main` in the integration wave (this wave owns
+/// voice.blood only) — until then no production code reaches it.
 pub fn voice_services_for(cfg: blooddrive.config.AppConfig) -> VoicePipeline {
     new_voice_pipeline(voice_settings_from(cfg))
 }
@@ -1349,8 +1375,10 @@ pub fn new_voice_pipeline_with_gate(settings: VoiceSettings, gate: PlaybackGate)
     }
 }
 
-/// The pipeline's current playback gate state (a pure copy).
-pub fn pipeline_gate(p: VoicePipeline) -> PlaybackGate {
+/// The pipeline's current playback gate state (a pure copy). Package-local
+/// convenience (the daemon reads [[mic_allowed]] or drives [[listen_cycle]]),
+/// so it is private.
+priv fn pipeline_gate(p: VoicePipeline) -> PlaybackGate {
     p.gate
 }
 
@@ -1361,22 +1389,29 @@ pub fn pipeline_wake(p: VoicePipeline) -> blooddrive.audio.WakeSettings {
 
 /// Half-duplex: true when the mic may capture (TTS not playing). The
 /// pipeline checks this in [[listen_cycle]] when echo suppression is on.
-pub fn mic_allowed(p: VoicePipeline) -> bool {
+/// Package-local convenience, so it is private.
+priv fn mic_allowed(p: VoicePipeline) -> bool {
     gate_mic_allowed(p.gate)
 }
 
 /// Flags TTS playback starting in the pipeline gate (mic closes).
-pub fn mark_speaking(mut p: VoicePipeline) {
+/// Package-local convenience, so it is private.
+priv fn mark_speaking(mut p: VoicePipeline) {
     p.gate = gate_begin_speech(p.gate)
 }
 
-/// Flags playback finished (mic reopens).
-pub fn mark_idle(mut p: VoicePipeline) {
+/// Flags playback finished (mic reopens). Package-local convenience, so it
+/// is private.
+priv fn mark_idle(mut p: VoicePipeline) {
     p.gate = gate_end_speech(p.gate)
 }
 
 /// Requests cancellation of the in-progress speech (chunked playback skips
 /// the remaining chunks).
+///
+/// Accepted unwired: a pipeline production API the daemon calls on user
+/// interruption (this wave owns voice.blood only; main.blood integration
+/// lands with the lead).
 pub fn cancel_speech(mut p: VoicePipeline) {
     p.gate = gate_cancel(p.gate)
 }
@@ -1384,6 +1419,10 @@ pub fn cancel_speech(mut p: VoicePipeline) {
 /// Sets the push-to-talk flag ([[VoiceSettings.push_to_talk]]): while true
 /// the integration captures only on this flag (e.g. from a global hotkey);
 /// [[listen_cycle]] returns an empty transcript otherwise.
+///
+/// Accepted unwired: a pipeline production API the daemon calls from its
+/// hotkey handler (this wave owns voice.blood only; main.blood integration
+/// lands with the lead).
 pub fn set_push_to_talk(mut p: VoicePipeline, active: bool) {
     p.ptt_active = active
 }
@@ -1451,6 +1490,10 @@ pub fn capture_with_recovery(
 /// Push-to-talk mode captures only while [[set_push_to_talk]] is set.
 /// Echo suppression (default on) skips capture while TTS plays
 /// ([[mic_allowed]]) — the half-duplex self-hearing guard.
+///
+/// Accepted unwired: the pipeline's hands-free capture entry — a production
+/// API the daemon drives from its listen loop (this wave owns voice.blood
+/// only; main.blood integration lands with the lead).
 pub fn listen_cycle(
     mut p: VoicePipeline,
     max_frames: u64,
@@ -1507,6 +1550,10 @@ pub fn listen_cycle(
 /// sits in `EarlyAsr`: transcribes what is accumulated so far, marked
 /// non-final ([[Transcript.final]] false). The committed utterance follows
 /// at `UtteranceComplete` via [[listen_cycle]].
+///
+/// Accepted unwired: a pipeline production API the daemon drives for
+/// speculative display (this wave owns voice.blood only; main.blood
+/// integration lands with the lead).
 pub fn pipeline_partial(p: VoicePipeline) -> Transcript needs { SpeechToText } fails { VoiceError } {
     let joined = join_audio_frames(p.buffer)
     let t = SpeechToText.transcribe(joined, p.settings.stt_language)?
@@ -1518,6 +1565,10 @@ pub fn pipeline_partial(p: VoicePipeline) -> Transcript needs { SpeechToText } f
 /// payloads never reach the ear. The playback state is mirrored into the
 /// pipeline gate (the TTS layer sets the shared gate too; both writes are
 /// idempotent) so concurrent mic gating sees the speech window.
+///
+/// Accepted unwired: the pipeline's TTS feedback entry — a production API
+/// the daemon drives after each assistant turn (this wave owns voice.blood
+/// only; main.blood integration lands with the lead).
 pub fn speak_response(mut p: VoicePipeline, text: str) needs { TextToSpeech } fails { VoiceError } {
     let visible = filter_internal_text(text)
     if visible.trim().len() > 0 {

@@ -190,7 +190,7 @@ pub fn run_cli(c: cli.Cli, detected: session.Session) -> u8 needs { std.sys.Env,
         .Disconnect { host, host_config } => connect_command(host, host_config, false)?,
         .Usage { days } => usage_command(days, c.json)?,
         .History { days } => history_command(days, c.json)?,
-        .Daemon(sub) => daemon_command(sub, dir)?,
+        .Daemon(sub) => daemon_command(sub)?,
         .Record(sub) => record_command(sub, dir)?,
         .Events { jsonl, after } => events_command(jsonl, after)?,
         .Register { overwrite } => register_command(overwrite)?,
@@ -1108,40 +1108,74 @@ pub fn history_command(days: u64, json: bool) -> u8 needs { std.sys.Stdio, std.s
     EXIT_OK
 }
 
-// --- Phase-3 stubs (honest messages, real state reads where cheap) ---
+// --- Resident daemon (phase 7: real implementation over blooddrive.daemon) ---
 
-pub fn daemon_command(sub: cli.DaemonCommand, dir: Option<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
-    match sub {
-        .Status => {
-            let st = read_run_state(state_file_path(dir))?
-            match st {
-                .Some(s) => {
-                    print_kv("session", s.status)?
-                    print_kv("turns", "${s.turns}")?
-                    print_kv("note", "standalone session; the resident daemon lands in phase 3")?
-                    EXIT_OK
-                }
-                .None => {
-                    print_line("daemon: no active session (the resident daemon lands in phase 3; 'blooddrive run' covers interactive control today)")?
-                    EXIT_UNAVAILABLE
-                }
-            }
+/// Prints one daemon IPC response.
+priv fn print_daemon_response(resp: blooddrive.daemon.IpcResponse) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    match resp {
+        .Status { status, turns, summary, daemon } => {
+            print_kv("daemon", daemon)?
+            print_kv("session", status)?
+            print_kv("turns", "${turns}")?
+            print_kv("summary", summary)?
+            EXIT_OK
         }
+        .Ok { detail } => {
+            print_kv("daemon", detail)?
+            EXIT_OK
+        }
+        .Memory { entries } => {
+            if entries.len() == 0 {
+                print_line("memory: no entries")?
+            }
+            for i in 0..entries.len() {
+                print_kv("${i}", entries[i])?
+            }
+            EXIT_OK
+        }
+        .Record { recording, detail } => {
+            print_kv("recording", if recording { "active" } else { "inactive" })?
+            print_kv("daemon", detail)?
+            EXIT_OK
+        }
+        .Error { detail } => {
+            std.sys.Stdio.eprintln("error: $detail")
+            EXIT_RUNTIME
+        }
+    }
+}
+
+pub fn daemon_command(sub: cli.DaemonCommand) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    match sub {
         .Run => {
-            print_line("daemon run: the resident daemon lands in phase 3; use 'blooddrive run' for a standalone session")?
-            EXIT_UNAVAILABLE
+            // Foreground resident daemon: serves the IPC slot until a Stop
+            // request arrives or the marker is cleared.
+            print_line("daemon running in the foreground (blooddrive daemon stop to shut down)")?
+            blooddrive.daemon.daemon_run()
+            EXIT_OK
         }
         .Start => {
-            print_line("daemon start: the resident daemon lands in phase 3; use 'blooddrive run' for a standalone session")?
-            EXIT_UNAVAILABLE
+            let binary = std.sys.Process.self_path() catch { std.sys.IoError { .. } => "blooddrive" }
+            let resp = blooddrive.daemon.daemon_start(binary)
+            print_daemon_response(resp)?
         }
         .Stop => {
-            print_line("daemon stop: use 'blooddrive stop' for standalone sessions; the resident daemon lands in phase 3")?
-            EXIT_UNAVAILABLE
+            let resp = blooddrive.daemon.daemon_stop()
+            print_daemon_response(resp)?
         }
-        .Logs => {
-            print_line("daemon logs: operational logs go to stderr today (--log SPEC, --log-format, --log-file); the daemon log rotation lands in phase 3")?
-            EXIT_UNAVAILABLE
+        .Status => {
+            let resp = blooddrive.daemon.daemon_status()
+            print_daemon_response(resp)?
+        }
+        .Logs { lines } => {
+            let entries = blooddrive.daemon.daemon_logs(lines)
+            if entries.len() == 0 {
+                print_line("daemon logs: empty (the daemon has not run yet)")?
+            }
+            for line in entries {
+                print_line(line)?
+            }
+            EXIT_OK
         }
     }
 }
