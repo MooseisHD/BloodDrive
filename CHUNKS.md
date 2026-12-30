@@ -56,4 +56,5 @@ Updated 2026-12-30 by the integration lead. Status levels: 0 missing, 1 designed
 - `blooddrive ui` first-run and normal retained consoles both accepted scripted `q` and exited 0.
 - Explicit X11 recording captured one frame and produced a valid MP4 (`ffprobe` duration 0.5 s); raw paths now work across CLI processes.
 - Isolated install/uninstall and real systemd user start/status/stop all passed; configuration and voice models were preserved.
+- X11 capture benchmark: 20 samples, median 788.4 ms, mean 790.8 ms. Daemon idle measured 0% CPU and 8.8 MiB RSS; SIGKILL restart and graceful stop passed.
 - Current GNOME portal inhibition remains a hardware blocker; region-origin capture and per-monitor input are not claimed live-verified.
