@@ -1,0 +1,806 @@
+/// blooddrive.overlay: the HUD's pure domain plus its native-windowing seam.
+///
+/// Ported from DeskDive's `src/overlay/` (`mod.rs`, `layout.rs`, the
+/// annotation layer in `control/`, and the plan-preview geometry) and
+/// `src/tray/`: anchors, styles, skins, the pure pill placement math,
+/// guide-mode annotations, the plan preview, the HUD state machine, live
+/// transcript content, draggable per-monitor placement, pointer trails,
+/// button actions, keyboard shortcuts and the tray seam. Native windowing
+/// (`pkg/ui`) lands behind the `Hud` service; `NullHud` is the stateless
+/// test/headless layer and `HudRecorder` records calls for tests.
+namespace blooddrive.overlay
+
+// --- Anchors, styles, skins ---
+
+/// Where on the monitor the HUD docks (mirrors `config::HudAnchor`).
+@derive(Copy, std.Eq, std.Show)
+pub enum HudAnchor {
+    TopCenter,
+    TopLeft,
+    TopRight,
+    BottomCenter,
+    BottomLeft,
+    BottomRight,
+}
+
+/// Every anchor, for exhaustive layout tests.
+pub fn hud_anchors_all() -> [HudAnchor; 6] {
+    [.TopCenter, .TopLeft, .TopRight, .BottomCenter, .BottomLeft, .BottomRight]
+}
+
+/// The HUD surface style (mirrors `config::HudStyle`).
+@derive(Copy, std.Eq, std.Show)
+pub enum HudStyle {
+    Pill,
+    Panel,
+    Compact,
+}
+
+/// Every style, for exhaustive layout tests.
+pub fn hud_styles_all() -> [HudStyle; 3] {
+    [.Pill, .Panel, .Compact]
+}
+
+/// Themes/skins: the pure palette choice behind `HudOptions.skin`.
+/// `Transparent` dims the surface (see `skin_alpha`) so the desktop reads
+/// through; the native layer maps these to `pkg/ui` palettes.
+@derive(Copy, std.Eq, std.Show)
+pub enum Skin {
+    Dark,
+    Light,
+    HighContrast,
+    Transparent,
+}
+
+/// Parses a skin name from config/CLI (case-insensitive; "high-contrast"
+/// and "highcontrast" both parse).
+pub fn skin_from_str(s: str) -> Option<Skin> {
+    match std.text.ascii_lower_str(s.trim()) {
+        "dark" => .Some(.Dark),
+        "light" => .Some(.Light),
+        "high-contrast" => .Some(.HighContrast),
+        "highcontrast" => .Some(.HighContrast),
+        "transparent" => .Some(.Transparent),
+        _ => .None,
+    }
+}
+
+/// The surface alpha for one skin (1.0 opaque; Transparent lets the desktop
+/// show through). The native layer multiplies window opacity by this.
+pub fn skin_alpha(skin: Skin) -> f64 {
+    match skin {
+        .Dark => 1.0,
+        .Light => 1.0,
+        .HighContrast => 1.0,
+        .Transparent => 0.85,
+    }
+}
+
+// --- Options ---
+
+/// HUD placement and presentation options (mirrors `overlay::HudOptions`).
+@derive(std.Eq, std.Show)
+pub struct HudOptions {
+    /// Whether shared annotations are shown to other session clients.
+    share_annotations: bool,
+    /// Physical pixels from the monitor edge (default 18, clears notches).
+    top_offset: u64,
+    /// UI scale; None means 1.0. Clamped to [0.5, 3.0] during layout.
+    scale: Option<f64>,
+    anchor: HudAnchor,
+    style: HudStyle,
+    /// Skin name ("dark", "light", "high-contrast", "transparent").
+    skin: Option<str>,
+    /// Locale tag for HUD strings (parsed by `blooddrive.i18n`).
+    locale: Option<str>,
+    /// The HUD's display, independent of the capture monitor.
+    monitor_id: Option<str>,
+}
+
+/// The Rust default: centered pill, 18px offset, no annotations shared.
+pub fn default_hud_options() -> HudOptions {
+    HudOptions {
+        share_annotations: false,
+        top_offset: 18,
+        scale: .None,
+        anchor: .TopCenter,
+        style: .Pill,
+        skin: .None,
+        locale: .None,
+        monitor_id: .None,
+    }
+}
+
+/// Presentation flags the native layer honours.
+@derive(Copy, std.Eq, std.Show)
+pub struct HudFlags {
+    /// When true the HUD ignores pointer events (annotations only, the
+    /// desktop stays fully interactive beneath it).
+    click_through: bool,
+    /// When true the HUD window is marked skip-capture so screenshots and
+    /// observations exclude it automatically (the Rust capture-exclusion
+    /// strategy).
+    exclude_from_capture: bool,
+}
+
+/// The default flags: HUD receives clicks, but never appears in captures.
+pub fn default_hud_flags() -> HudFlags {
+    HudFlags { click_through: false, exclude_from_capture: true }
+}
+
+// --- Placement math ---
+
+/// The placed HUD surface: bitmap rectangle plus the monitor it sits on.
+@derive(std.Eq, std.Show)
+pub struct PillLayout {
+    x: i32,
+    y: i32,
+    width: u32,
+    height: u32,
+    monitor: blooddrive.desktop.Rect,
+}
+
+/// Clamps a value into [lo, hi] (returns lo when the range is empty).
+fn clamp_i32(v: i32, lo: i32, hi: i32) -> i32 {
+    if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+/// The scaled surface size for one style (base pixels x options scale,
+/// scale clamped to [0.5, 3.0] like the Rust layout).
+fn style_size(opts: HudOptions) -> (u32, u32) {
+    let base_w: u32 = match opts.style {
+        .Pill => 240,
+        .Panel => 360,
+        .Compact => 160,
+    }
+    let base_h: u32 = match opts.style {
+        .Pill => 44,
+        .Panel => 140,
+        .Compact => 32,
+    }
+    let scale = opts.scale ?? 1.0
+    if scale < 0.5 { scale = 0.5 }
+    if scale > 3.0 { scale = 3.0 }
+    let w = (base_w.to_f64() * scale + 0.5).to_u32()
+    let h = (base_h.to_f64() * scale + 0.5).to_u32()
+    (w, h)
+}
+
+/// The monitor rect the HUD should live on: the configured `monitor_id`
+/// when it matches a connected monitor, else the primary, else the first
+/// monitor, else None (caller falls back to the full desktop).
+pub fn hud_monitor_for(
+    opts: HudOptions,
+    monitors: Vec<blooddrive.desktop.MonitorInfo>,
+) -> Option<blooddrive.desktop.Rect> {
+    let fallback: Option<blooddrive.desktop.Rect> = .None
+    for m in monitors {
+        if opts.monitor_id is .Some(id) && m.id == id {
+            return .Some(m.bounds)
+        }
+        if m.primary {
+            return .Some(m.bounds)
+        }
+        if fallback is .None {
+            fallback = .Some(m.bounds)
+        }
+    }
+    fallback
+}
+
+/// Pure placement: sizes the surface by style, scales it, then docks it at
+/// `opts.anchor` inside `monitor` (the host display, never the virtual
+/// desktop union), keeping the surface fully inside the monitor.
+/// `desktop` is the whole virtual screen (kept for future spanning rules;
+/// placement itself is per-monitor like the Rust `place_pill`).
+pub fn pill_layout(opts: HudOptions, desktop: blooddrive.desktop.Rect, monitor: blooddrive.desktop.Rect) -> PillLayout {
+    pill_layout_at(opts, desktop, monitor, .None)
+}
+
+/// `pill_layout` with an optional user drag offset: the surface is placed
+/// at `monitor` origin + offset (clamped inside the monitor), so a drag
+/// never loses the pill off-screen. The offset is in physical pixels
+/// relative to the monitor's top-left corner.
+pub fn pill_layout_at(
+    opts: HudOptions,
+    desktop: blooddrive.desktop.Rect,
+    monitor: blooddrive.desktop.Rect,
+    drag_offset: Option<(i32, i32)>,
+) -> PillLayout {
+    let _ = desktop
+    let (w, h) = style_size(opts)
+    let offset = opts.top_offset.to_i32()
+    match drag_offset {
+        .Some((dx, dy)) => {
+            let x = clamp_i32(monitor.x + dx, monitor.x, monitor.x + (monitor.width.to_i32() - w.to_i32()))
+            let y = clamp_i32(monitor.y + dy, monitor.y, monitor.y + (monitor.height.to_i32() - h.to_i32()))
+            PillLayout { x, y, width: w, height: h, monitor }
+        }
+        .None => {
+            let left = monitor.x
+            let right = monitor.x + monitor.width.to_i32() - w.to_i32()
+            let center_x = monitor.x + (monitor.width.to_i32() - w.to_i32()) / 2
+            let top = monitor.y + offset
+            let bottom = monitor.y + monitor.height.to_i32() - h.to_i32() - offset
+            let (x, y) = match opts.anchor {
+                .TopCenter => (center_x, top),
+                .TopLeft => (left, top),
+                .TopRight => (right, top),
+                .BottomCenter => (center_x, bottom),
+                .BottomLeft => (left, bottom),
+                .BottomRight => (right, bottom),
+            }
+            let cx = clamp_i32(x, monitor.x, monitor.x + (monitor.width.to_i32() - w.to_i32()))
+            let cy = clamp_i32(y, monitor.y, monitor.y + (monitor.height.to_i32() - h.to_i32()))
+            PillLayout { x: cx, y: cy, width: w, height: h, monitor }
+        }
+    }
+}
+
+// --- Annotations ---
+
+/// The guide-mode annotation shapes (mirrors the shared-annotation kinds).
+@derive(Copy, std.Eq, std.Show)
+pub enum AnnotationKind {
+    Line,
+    Rect,
+    Text,
+    Arrow,
+}
+
+/// One annotation: an id, a kind, physical-pixel points, a packed ARGB
+/// color and an optional label.
+@derive(std.Eq, std.Show)
+pub struct Annotation {
+    id: u64,
+    kind: AnnotationKind,
+    points: Vec<(i32, i32)>,
+    color: u32,
+    label: Option<str>,
+}
+
+/// An immutable annotation layer: helpers return new layers, so a renderer
+/// can snapshot one without aliasing (mirrors the Rust `AnnotationLayer`).
+@derive(std.Eq, std.Show)
+pub struct AnnotationLayer {
+    annotations: Vec<Annotation>,
+    next_id: u64,
+}
+
+/// An empty layer (ids start at 1, like the Rust observation ids).
+pub fn annotation_layer_new() -> AnnotationLayer {
+    AnnotationLayer { annotations: [], next_id: 1 }
+}
+
+/// Appends one annotation, assigning the next id; returns the new layer.
+pub fn annotation_add(
+    layer: AnnotationLayer,
+    kind: AnnotationKind,
+    move points: Vec<(i32, i32)>,
+    color: u32,
+    move label: Option<str>,
+) -> AnnotationLayer {
+    let items = layer.annotations.clone()
+    items.push(Annotation { id: layer.next_id, kind, points, color, label })
+    AnnotationLayer { annotations: items, next_id: layer.next_id + 1 }
+}
+
+/// Drops every annotation but keeps the id sequence moving forward.
+pub fn annotation_clear(layer: AnnotationLayer) -> AnnotationLayer {
+    AnnotationLayer { annotations: [], next_id: layer.next_id }
+}
+
+/// Shifts every point of the annotation with `id` by (dx, dy).
+pub fn annotation_move(layer: AnnotationLayer, id: u64, dx: i32, dy: i32) -> AnnotationLayer {
+    let items: Vec<Annotation> = Vec.new<Annotation>()
+    for a in layer.annotations {
+        let next = a.clone()
+        if next.id == id {
+            let pts: Vec<(i32, i32)> = Vec.new<(i32, i32)>()
+            for (px, py) in next.points {
+                pts.push((px + dx, py + dy))
+            }
+            next.points = pts
+        }
+        items.push(next)
+    }
+    AnnotationLayer { annotations: items, next_id: layer.next_id }
+}
+
+/// Guide-mode presets (id 0 is a placeholder; `annotation_add` reassigns).
+pub fn preset_arrow(from: (i32, i32), to: (i32, i32)) -> Annotation {
+    let pts: Vec<(i32, i32)> = Vec.new<(i32, i32)>()
+    pts.push(from)
+    pts.push(to)
+    Annotation { id: 0, kind: .Arrow, points: pts, color: 0xFFFF6B35, label: .None }
+}
+
+/// A circle preset: a Rect-kind annotation over the circle's bounding box.
+pub fn preset_circle(center: (i32, i32), radius: u32) -> Annotation {
+    let r = radius.to_i32()
+    let pts: Vec<(i32, i32)> = Vec.new<(i32, i32)>()
+    pts.push((center.0 - r, center.1 - r))
+    pts.push((center.0 + r, center.1 + r))
+    Annotation { id: 0, kind: .Rect, points: pts, color: 0xFF3DD6D2, label: .None }
+}
+
+/// A box preset from a corner and a size.
+pub fn preset_box(x: i32, y: i32, w: u32, h: u32) -> Annotation {
+    let pts: Vec<(i32, i32)> = Vec.new<(i32, i32)>()
+    pts.push((x, y))
+    pts.push((x + w.to_i32(), y + h.to_i32()))
+    Annotation { id: 0, kind: .Rect, points: pts, color: 0xFF4E9F3D, label: .None }
+}
+
+/// A label preset: pins `text` at a physical point.
+pub fn preset_label(at: (i32, i32), move text: str) -> Annotation {
+    let pts: Vec<(i32, i32)> = Vec.new<(i32, i32)>()
+    pts.push(at)
+    Annotation { id: 0, kind: .Text, points: pts, color: 0xFFF2E8CF, label: .Some(text) }
+}
+
+// --- Plan preview ---
+
+/// Guide-mode preview content: numbered step descriptions plus the highlight
+/// rectangles for each action's target.
+@derive(std.Eq, std.Show)
+pub struct PlanPreview {
+    steps: Vec<str>,
+    highlights: Vec<blooddrive.desktop.Rect>,
+}
+
+/// The nominal observation canvas for previews: normalized primitive points
+/// become pixel rects against this (the same default the headless backend
+/// uses), so a preview is deterministic without a live capture.
+fn preview_bounds() -> blooddrive.desktop.Rect {
+    blooddrive.desktop.default_headless_rect()
+}
+
+/// A point action's mouse-button name.
+fn button_name(b: blooddrive.desktop.MouseButton) -> str {
+    match b {
+        .Left => "left",
+        .Right => "right",
+        .Middle => "middle",
+    }
+}
+
+/// A small highlight rect centered on a physical pixel.
+fn highlight_at(x: i32, y: i32) -> blooddrive.desktop.Rect {
+    let size: i32 = 48
+    blooddrive.desktop.Rect {
+        x: x - size / 2,
+        y: y - size / 2,
+        width: size.to_u32(),
+        height: size.to_u32(),
+    }
+}
+
+/// Maps each desktop primitive to a step description and (for point-shaped
+/// actions) a highlight rect. Pure: no backend, no side effects; the numbers
+/// come from the nominal preview canvas (`preview_bounds`).
+pub fn plan_preview_from_actions(actions: Vec<blooddrive.desktop.Primitive>) -> PlanPreview {
+    let bounds = preview_bounds()
+    let steps: Vec<str> = Vec.new<str>()
+    let highlights: Vec<blooddrive.desktop.Rect> = Vec.new<blooddrive.desktop.Rect>()
+    let index: u64 = 1
+    for a in actions {
+        match a {
+            .Move { point } => {
+                let (px, py) = blooddrive.desktop.norm_to_pixel(point, bounds)
+                steps.push("${index}. Move to (${px}, ${py})")
+                highlights.push(highlight_at(px, py))
+            }
+            .Click { point, button, count } => {
+                let (px, py) = blooddrive.desktop.norm_to_pixel(point, bounds)
+                let times = if count > 1 { " x$count" } else { "" }
+                steps.push("${index}. Click ${button_name(button)} at (${px}, ${py})${times}")
+                highlights.push(highlight_at(px, py))
+            }
+            .Press { button } => {
+                steps.push("${index}. Press ${button_name(button)}")
+            }
+            .Release { button } => {
+                steps.push("${index}. Release ${button_name(button)}")
+            }
+            .Drag { from, to, button } => {
+                let (fx, fy) = blooddrive.desktop.norm_to_pixel(from, bounds)
+                let (tx, ty) = blooddrive.desktop.norm_to_pixel(to, bounds)
+                steps.push("${index}. Drag ${button_name(button)} from (${fx}, ${fy}) to (${tx}, ${ty})")
+                let x = if fx < tx { fx } else { tx }
+                let y = if fy < ty { fy } else { ty }
+                let w = (if fx < tx { tx - fx } else { fx - tx }).to_u32() + 48
+                let h = (if fy < ty { ty - fy } else { fy - ty }).to_u32() + 48
+                highlights.push(blooddrive.desktop.Rect { x, y, width: w, height: h })
+            }
+            .Scroll { target, delta } => {
+                let (px, py) = blooddrive.desktop.norm_to_pixel(target, bounds)
+                let dir = if delta >= 0 { "up" } else { "down" }
+                let amount = if delta >= 0 { delta } else { -delta }
+                steps.push("${index}. Scroll ${dir} ${amount}")
+                highlights.push(highlight_at(px, py))
+            }
+            .Key { chord } => {
+                steps.push("${index}. Press ${std.text.join(chord, "+")}")
+            }
+            .Text { text } => {
+                steps.push("${index}. Type: ${text}")
+            }
+        }
+        index = index + 1
+    }
+    PlanPreview { steps, highlights }
+}
+
+// --- HUD state machine ---
+
+/// The HUD lifecycle states (phase 8: Idle/Listening/Thinking/Speaking/
+/// Executing/Paused on top of the wave-2 surface states).
+@derive(Copy, std.Eq, std.Show)
+pub enum HudState {
+    Idle,
+    Listening,
+    Thinking,
+    Speaking,
+    Executing,
+    Paused,
+}
+
+/// Every state, for reachability tests.
+pub fn hud_states_all() -> [HudState; 6] {
+    [.Idle, .Listening, .Thinking, .Speaking, .Executing, .Paused]
+}
+
+/// The events that drive the machine (mic, model, action, TTS and user).
+@derive(Copy, std.Eq, std.Show)
+pub enum HudEvent {
+    MicOpen,
+    ModelRequest,
+    ModelResponse,
+    ActionApplied,
+    TtsStart,
+    TtsDone,
+    UserPause,
+    UserResume,
+    Error,
+}
+
+/// The pure HUD state machine (mirrors the Rust `PillState` transitions):
+/// mic open listens, a model request thinks, the response executes, TTS
+/// speaks, the user pause freezes everything (and errors pause too), and
+/// resume returns to Idle. Unhandled events hold the current state.
+pub fn next_state(current: HudState, event: HudEvent) -> HudState {
+    match event {
+        .UserPause => .Paused,
+        .Error => .Paused,
+        .UserResume => match current {
+            .Paused => .Idle,
+            _ => current,
+        },
+        .MicOpen => match current {
+            .Idle => .Listening,
+            _ => current,
+        },
+        .ModelRequest => match current {
+            .Listening => .Thinking,
+            _ => current,
+        },
+        .ModelResponse => match current {
+            .Thinking => .Executing,
+            _ => current,
+        },
+        .TtsStart => match current {
+            .Listening => .Speaking,
+            .Thinking => .Speaking,
+            .Executing => .Speaking,
+            _ => current,
+        },
+        .TtsDone => match current {
+            .Speaking => .Listening,
+            _ => current,
+        },
+        .ActionApplied => match current {
+            .Executing => .Executing,
+            _ => current,
+        },
+    }
+}
+
+/// Pause/resume/stop button actions as pure state transitions: pause
+/// freezes, resume wakes from a pause, stop ends the surface back to Idle.
+pub fn hud_button_next(current: HudState, button: HudButton) -> HudState {
+    match button {
+        .Pause => .Paused,
+        .Resume => match current {
+            .Paused => .Idle,
+            _ => current,
+        },
+        .Stop => .Idle,
+    }
+}
+
+/// The HUD surface buttons.
+@derive(Copy, std.Eq, std.Show)
+pub enum HudButton {
+    Pause,
+    Resume,
+    Stop,
+}
+
+/// Keyboard shortcuts as a pure map: chord -> action (the native layer
+/// registers these globally; defaults mirror the Rust HUD shortcuts).
+@derive(Copy, std.Eq, std.Show)
+pub enum HudShortcutAction {
+    Pause,
+    Resume,
+    Stop,
+    ToggleHud,
+}
+
+/// Maps a chord ("ctrl+alt+p" style) to a HUD action.
+pub fn shortcut_action(chord: str) -> Option<HudShortcutAction> {
+    match std.text.ascii_lower_str(chord.trim()) {
+        "ctrl+alt+p" => .Some(.Pause),
+        "ctrl+alt+r" => .Some(.Resume),
+        "ctrl+alt+s" => .Some(.Stop),
+        "ctrl+alt+h" => .Some(.ToggleHud),
+        _ => .None,
+    }
+}
+
+/// The default shortcut table (chord, action) pairs.
+pub fn default_shortcuts() -> Vec<(str, HudShortcutAction)> {
+    let pairs: Vec<(str, HudShortcutAction)> = Vec.new<(str, HudShortcutAction)>()
+    pairs.push(("ctrl+alt+p", .Pause))
+    pairs.push(("ctrl+alt+r", .Resume))
+    pairs.push(("ctrl+alt+s", .Stop))
+    pairs.push(("ctrl+alt+h", .ToggleHud))
+    pairs
+}
+
+// --- Live content ---
+
+/// The extendable HUD content: live transcript (partial + final), the mic
+/// indicator level and the current status text. The native layer renders
+/// these into the pill/panel; tests build and diff them purely.
+@derive(std.Eq, std.Show)
+pub struct HudContent {
+    partial: str,
+    final: str,
+    mic_level: f64,
+    status: str,
+}
+
+/// Empty content (status unset, mic silent).
+pub fn hud_content_new() -> HudContent {
+    HudContent { partial: "", final: "", mic_level: 0.0, status: "" }
+}
+
+/// Replaces the partial (live) transcript line.
+pub fn set_partial(move content: HudContent, move text: str) -> HudContent {
+    HudContent { partial: text, ..content }
+}
+
+/// Replaces the finalized transcript line.
+pub fn set_final(move content: HudContent, move text: str) -> HudContent {
+    HudContent { final: text, ..content }
+}
+
+/// Sets the mic indicator level (0.0 silent .. 1.0 clipping).
+pub fn set_mic_level(move content: HudContent, level: f64) -> HudContent {
+    HudContent { mic_level: level, ..content }
+}
+
+/// Sets the status text shown beside the state.
+pub fn set_status_text(move content: HudContent, move status: str) -> HudContent {
+    HudContent { status: status, ..content }
+}
+
+// --- Pointer trails ---
+
+/// One point of a pointer trail (physical pixels + nanoseconds).
+@derive(Copy, std.Eq, std.Show)
+pub struct TrailPoint {
+    x: i32,
+    y: i32,
+    ns: u64,
+}
+
+/// Appends a point to a trail, keeping at most `max_len` newest points
+/// (the native layer draws these as a fading guide-mode trail).
+pub fn trail_append(trail: Vec<TrailPoint>, point: TrailPoint, max_len: u64) -> Vec<TrailPoint> {
+    let items: Vec<TrailPoint> = Vec.new<TrailPoint>()
+    let total = trail.len() + 1
+    let start = if total > max_len { total - max_len } else { 0 }
+    let i = start
+    while i < total {
+        if i == trail.len() {
+            items.push(point)
+        } else {
+            items.push(trail.get(i) ?? TrailPoint { x: 0, y: 0, ns: 0 })
+        }
+        i = i + 1
+    }
+    items
+}
+
+/// Drops trail points older than `max_age_ns` before `now_ns`.
+pub fn trail_drop_stale(trail: Vec<TrailPoint>, now_ns: u64, max_age_ns: u64) -> Vec<TrailPoint> {
+    let cutoff = if now_ns > max_age_ns { now_ns - max_age_ns } else { 0 }
+    let items: Vec<TrailPoint> = Vec.new<TrailPoint>()
+    for p in trail {
+        if p.ns >= cutoff { items.push(p) }
+    }
+    items
+}
+
+// --- Errors, service and layers ---
+
+/// HUD failures: the native window is unavailable, or the placement math
+/// produced an unusable surface.
+@derive(std.Eq, std.Show)
+pub enum OverlayError {
+    Unavailable { detail: str },
+    Layout { detail: str },
+}
+
+/// The HUD service seam. A `pkg/ui`-backed layer would create one
+/// transparent, always-on-top window per monitor (placement from
+/// `pill_layout`, palette from `Skin`, trails/annotations drawn each frame)
+/// and push `HudContent`/`HudState` updates into it; `NullHud` is the
+/// stateless layer for tests and headless runs.
+pub service Hud {
+    /// Shows the HUD with `opts` (placement resolved per monitor).
+    fn show(opts: HudOptions) fails { OverlayError };
+    /// Hides the surface (the tray keeps the session alive).
+    fn hide() fails { OverlayError };
+    /// Pushes guide-mode content: the plan preview plus annotations.
+    fn update(preview: PlanPreview, annotations: AnnotationLayer) fails { OverlayError };
+    /// Sets the status text (e.g. a localized `MsgKey` string).
+    fn set_status(status: str) fails { OverlayError };
+    /// Sets the live transcript/mic content.
+    fn set_content(content: HudContent) fails { OverlayError };
+    /// Sets the lifecycle state (drives the orb color and phase text).
+    fn set_state(state: HudState) fails { OverlayError };
+}
+
+/// The stateless test/headless HUD: every method succeeds and does nothing
+/// (mirrors the Rust `NoopOverlay`). Pair it with `HudRecorder` when a test
+/// needs to observe what the HUD was asked to do.
+pub layer NullHud: Hud {
+    fn show(opts: HudOptions) fails { OverlayError } {
+        let _ = opts
+    }
+
+    fn hide() fails { OverlayError } {
+        ()
+    }
+
+    fn update(preview: PlanPreview, annotations: AnnotationLayer) fails { OverlayError } {
+        let _ = (preview.clone(), annotations.clone())
+    }
+
+    fn set_status(status: str) fails { OverlayError } {
+        let _ = status
+    }
+
+    fn set_content(content: HudContent) fails { OverlayError } {
+        let _ = content
+    }
+
+    fn set_state(state: HudState) fails { OverlayError } {
+        let _ = state
+    }
+}
+
+/// The system tray seam (mirrors `tray::TrayHost`): the native layer owns
+/// the status-icon icon and menu; this service is the pure contract.
+pub service TrayService {
+    /// Updates the tooltip text.
+    fn set_tooltip(text: str) fails { TrayError };
+    /// Shows or hides the tray icon.
+    fn set_visible(visible: bool) fails { TrayError };
+    /// Reports the tray icon was activated (left-click seam).
+    fn activate() -> bool fails { TrayError };
+}
+
+/// Tray failures: no tray host on this desktop (headless, minimal WM).
+@derive(std.Eq, std.Show)
+pub enum TrayError {
+    Unavailable { detail: str },
+}
+
+/// The headless tray: always available, never visible, never activated
+/// (mirrors the Rust `NoopTrayHost`).
+pub layer NullTray: TrayService {
+    fn set_tooltip(text: str) fails { TrayError } {
+        let _ = text
+    }
+
+    fn set_visible(visible: bool) fails { TrayError } {
+        let _ = visible
+    }
+
+    fn activate() -> bool fails { TrayError } {
+        false
+    }
+}
+
+// --- Recorder (test seam) ---
+
+/// A recording HUD stand-in: same operations as the `Hud` service but pure
+/// and observable, so tests (and the lead's integration harness) can assert
+/// what the HUD was asked to show without a native window.
+@derive(std.Eq, std.Show)
+pub struct HudRecorder {
+    visible: bool,
+    opts: Option<HudOptions>,
+    state: HudState,
+    status: str,
+    content: HudContent,
+    preview: Option<PlanPreview>,
+    annotations: AnnotationLayer,
+    calls: Vec<str>,
+}
+
+/// A fresh recorder: hidden, Idle, empty content.
+pub fn HudRecorder.new() -> HudRecorder {
+    HudRecorder {
+        visible: false,
+        opts: .None,
+        state: .Idle,
+        status: "",
+        content: hud_content_new(),
+        preview: .None,
+        annotations: annotation_layer_new(),
+        calls: [],
+    }
+}
+
+/// Records a show call.
+pub fn HudRecorder.show(move r: HudRecorder, move opts: HudOptions) -> HudRecorder {
+    r.visible = true
+    r.opts = .Some(opts)
+    r.calls.push("show")
+    r
+}
+
+/// Records a hide call.
+pub fn HudRecorder.hide(move r: HudRecorder) -> HudRecorder {
+    r.visible = false
+    r.calls.push("hide")
+    r
+}
+
+/// Records an update call (preview + annotations).
+pub fn HudRecorder.update(
+    move r: HudRecorder,
+    move preview: PlanPreview,
+    move annotations: AnnotationLayer,
+) -> HudRecorder {
+    r.preview = .Some(preview)
+    r.annotations = annotations
+    r.calls.push("update")
+    r
+}
+
+/// Records a status set.
+pub fn HudRecorder.set_status(move r: HudRecorder, move status: str) -> HudRecorder {
+    r.status = status
+    r.calls.push("set_status")
+    r
+}
+
+/// Records a content set.
+pub fn HudRecorder.set_content(move r: HudRecorder, move content: HudContent) -> HudRecorder {
+    r.content = content
+    r.calls.push("set_content")
+    r
+}
+
+/// Records a state set.
+pub fn HudRecorder.set_state(move r: HudRecorder, state: HudState) -> HudRecorder {
+    r.state = state
+    r.calls.push("set_state")
+    r
+}

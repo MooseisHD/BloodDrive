@@ -14,6 +14,29 @@ pub enum DoctorError {
 
 // --- Self-check ---
 
+/// The fraction of sampled pixels that are black (r=g=b=0; alpha ignored).
+/// Samples every 16th pixel so large frames stay cheap. An empty pixel
+/// buffer counts as fully black.
+pub fn black_pixel_fraction(pixels: Vec<u8>) -> f64 {
+    let pixel_count = pixels.len() / 4
+    if pixel_count == 0 { return 1.0 }
+    let sampled: u64 = 0
+    let black: u64 = 0
+    let i: u64 = 0
+    while i < pixel_count {
+        let idx = i * 4
+        if idx + 2 < pixels.len() {
+            sampled = sampled + 1
+            if pixels[idx] == 0 && pixels[idx + 1] == 0 && pixels[idx + 2] == 0 {
+                black = black + 1
+            }
+        }
+        i = i + 16
+    }
+    if sampled == 0 { return 1.0 }
+    black.to_f64() / sampled.to_f64()
+}
+
 /// What `blooddrive self-check` reports: capture, input injection and the
 /// current pointer/foreground window, with notes for every soft failure.
 @derive(std.Eq, std.Show, std.Json)
@@ -39,6 +62,12 @@ pub fn self_check() -> SelfCheckResult needs { blooddrive.desktop.Backend } {
     let bounds = blooddrive.desktop.capture_bounds(blooddrive.desktop.CaptureRequest { monitor_id: .None, max_size: .None, full_desktop: false }, mons)
     let capture_size: Option<str> = try {
         let f = blooddrive.desktop.Backend.capture(bounds)?
+        // Bug fix (HANDOFF #1): an all-black frame is reported, never as a
+        // silent "ok" — on XWayland the X11 root window may not contain the
+        // native Wayland windows.
+        if black_pixel_fraction(f.pixels) >= 0.999 {
+            notes.push("capture looks all-black: on XWayland the X11 root may not contain native Wayland windows; the Wayland backend reports real capture")
+        }
         .Some("${f.bounds.width}x${f.bounds.height}")
     } catch {
         blooddrive.desktop.DesktopError.Unavailable { .. } | blooddrive.desktop.DesktopError.StaleObservation { .. } | blooddrive.desktop.DesktopError.InvalidInput { .. } | blooddrive.desktop.DesktopError.Cancelled | blooddrive.desktop.DesktopError.Backend { .. } => .None,

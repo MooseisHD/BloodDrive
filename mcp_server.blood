@@ -129,11 +129,27 @@ pub fn parse_mouse_button(name: str) -> Option<blooddrive.desktop.MouseButton> {
     }
 }
 
+/// The display name regions are matched against: the configured monitor,
+/// else the first monitor (defect 9: MCP tools enforce the same region
+/// policy as the session loop).
+priv fn display_for(cfg: blooddrive.config.AppConfig, monitors: Vec<blooddrive.desktop.MonitorInfo>) -> str {
+    match cfg.control.monitor_id {
+        .Some(mid) => mid.clone(),
+        .None => if monitors.len() > 0 { monitors[0].id.clone() } else { "" },
+    }
+}
+
+/// The app-level policy decision for the foreground window (defect 9).
+priv fn app_decision(cfg: blooddrive.config.AppConfig) -> blooddrive.policy.Decision needs { blooddrive.desktop.Backend } fails { McpError } {
+    let window = blooddrive.desktop.Backend.foreground_window() catch { e => fail McpError.Backend { detail: desktop_detail(e) } }
+    blooddrive.policy.check_app(cfg, window)
+}
+
 /// Looks up one member of a JSON object by key (`.None` when the document is
 /// not an object or the key is absent). Production paths decode into typed
 /// arg/result structs; this helper serves the tests that inspect encoded
-/// JSON directly (accepted as a test-support export by the lead).
-fn json_member(doc: std.json.Value, key: str) -> Option<std.json.Value> {
+/// JSON directly (private to the namespace: test-support only).
+priv fn json_member(doc: std.json.Value, key: str) -> Option<std.json.Value> {
     if doc is .Object { keys, values } {
         let n = std.num.min<u64>(keys.len(), values.len())
         let i: u64 = 0
@@ -217,13 +233,17 @@ pub fn tool_catalog() -> Vec<mcp.Tool> fails { McpError } {
 
 // --- Per-tool handlers (public so they can be unit-tested with blooddrive.desktop.Fake) ---
 
-/// Captures the desktop and returns it as base64 PNG image content.
+/// Captures the desktop and returns it as base64 PNG image content. Blocked
+/// regions are masked and private apps' frames are fully masked before the
+/// image is returned (defect 9: the same capture policy as sessions).
 pub fn capture_screen(full_desktop: bool, cfg: blooddrive.config.AppConfig) -> mcp.Tool.Result needs { blooddrive.desktop.Backend } fails { McpError } {
     let req = blooddrive.desktop.CaptureRequest { monitor_id: cfg.control.monitor_id.clone(), max_size: .None, full_desktop }
     let monitors = blooddrive.desktop.Backend.monitors() catch { e => fail McpError.Backend { detail: desktop_detail(e) } }
     let bounds = blooddrive.desktop.capture_bounds(req, monitors)
     let frame = blooddrive.desktop.Backend.capture(bounds) catch { e => fail McpError.Backend { detail: desktop_detail(e) } }
-    let png = frame_to_png(frame) catch { _ => fail McpError.Backend { detail: "screen capture PNG encode failed" } }
+    let window = blooddrive.desktop.Backend.foreground_window() catch { e => fail McpError.Backend { detail: desktop_detail(e) } }
+    let masked = blooddrive.policy.apply_capture_policy(cfg, frame, bounds, .Some(display_for(cfg, monitors)), window)
+    let png = frame_to_png(masked) catch { _ => fail McpError.Backend { detail: "screen capture PNG encode failed" } }
     let b64 = std.enc.base64_str(png.view_of(), std.enc.Base64.Standard)
     mcp.Tool.Result { content: [.Image { data_base64: b64, mime_type: "image/png" }] }
 }
@@ -243,6 +263,11 @@ pub fn click_point(args: ClickArgs, cfg: blooddrive.config.AppConfig) -> mcp.Too
     }
     let monitors = blooddrive.desktop.Backend.monitors() catch { e => fail McpError.Backend { detail: desktop_detail(e) } }
     let bounds = blooddrive.desktop.capture_bounds(blooddrive.desktop.CaptureRequest { monitor_id: cfg.control.monitor_id.clone(), max_size: .None, full_desktop: false }, monitors)
+    // Defect 9: blocked screen regions are enforced for MCP actions too.
+    match blooddrive.policy.check_point(cfg, point, bounds, .Some(display_for(cfg, monitors))) {
+        .Allow => (),
+        .Refuse { reason } => return mcp.Tool.Result.error("refused: $reason"),
+    }
     let (px, py) = blooddrive.desktop.norm_to_pixel(point, bounds)
     blooddrive.desktop.Backend.move_to(px, py) catch { e => fail McpError.Backend { detail: desktop_detail(e) } }
     let n: u8 = 0
@@ -262,22 +287,33 @@ pub fn move_cursor(args: PointArgs, cfg: blooddrive.config.AppConfig) -> mcp.Too
     }
     let monitors = blooddrive.desktop.Backend.monitors() catch { e => fail McpError.Backend { detail: desktop_detail(e) } }
     let bounds = blooddrive.desktop.capture_bounds(blooddrive.desktop.CaptureRequest { monitor_id: cfg.control.monitor_id.clone(), max_size: .None, full_desktop: false }, monitors)
+    // Defect 9: blocked screen regions are enforced for MCP actions too.
+    match blooddrive.policy.check_point(cfg, point, bounds, .Some(display_for(cfg, monitors))) {
+        .Allow => (),
+        .Refuse { reason } => return mcp.Tool.Result.error("refused: $reason"),
+    }
     let (px, py) = blooddrive.desktop.norm_to_pixel(point, bounds)
     blooddrive.desktop.Backend.move_to(px, py) catch { e => fail McpError.Backend { detail: desktop_detail(e) } }
     mcp.Tool.Result.text("moved cursor to (${args.x}, ${args.y})")
 }
 
-/// Types literal text through the backend.
-pub fn type_text(text: str) -> mcp.Tool.Result needs { blooddrive.desktop.Backend } fails { McpError } {
+/// Types literal text through the backend. Blocked foreground apps refuse
+/// typing (defect 9: the same app policy as sessions).
+pub fn type_text(text: str, cfg: blooddrive.config.AppConfig) -> mcp.Tool.Result needs { blooddrive.desktop.Backend } fails { McpError } {
     if text.len() == 0 {
         return mcp.Tool.Result.error("text must not be empty")
+    }
+    match app_decision(cfg)? {
+        .Allow => (),
+        .Refuse { reason } => return mcp.Tool.Result.error("refused: $reason"),
     }
     blooddrive.desktop.Backend.type_text(text) catch { e => fail McpError.Backend { detail: desktop_detail(e) } }
     mcp.Tool.Result.text("typed ${text.len()} characters")
 }
 
-/// Presses a chord: every key down in order, then up in reverse.
-pub fn press_chord(args: PressKeyArgs) -> mcp.Tool.Result needs { blooddrive.desktop.Backend } fails { McpError } {
+/// Presses a chord: every key down in order, then up in reverse. Blocked
+/// foreground apps refuse key input (defect 9).
+pub fn press_chord(args: PressKeyArgs, cfg: blooddrive.config.AppConfig) -> mcp.Tool.Result needs { blooddrive.desktop.Backend } fails { McpError } {
     let keys: Vec<str> = if args.keys is .Some(ks) {
         ks.clone()
     } else if args.chord is .Some(cs) {
@@ -287,6 +323,10 @@ pub fn press_chord(args: PressKeyArgs) -> mcp.Tool.Result needs { blooddrive.des
     }
     if keys.len() == 0 {
         return mcp.Tool.Result.error("keys must not be empty")
+    }
+    match app_decision(cfg)? {
+        .Allow => (),
+        .Refuse { reason } => return mcp.Tool.Result.error("refused: $reason"),
     }
     for k in keys.view_of() {
         blooddrive.desktop.Backend.key(k, true) catch { e => fail McpError.Backend { detail: desktop_detail(e) } }
@@ -314,6 +354,11 @@ pub fn scroll_point(args: ScrollArgs, cfg: blooddrive.config.AppConfig) -> mcp.T
     }
     let monitors = blooddrive.desktop.Backend.monitors() catch { e => fail McpError.Backend { detail: desktop_detail(e) } }
     let bounds = blooddrive.desktop.capture_bounds(blooddrive.desktop.CaptureRequest { monitor_id: cfg.control.monitor_id.clone(), max_size: .None, full_desktop: false }, monitors)
+    // Defect 9: blocked screen regions are enforced for MCP actions too.
+    match blooddrive.policy.check_point(cfg, point, bounds, .Some(display_for(cfg, monitors))) {
+        .Allow => (),
+        .Refuse { reason } => return mcp.Tool.Result.error("refused: $reason"),
+    }
     let (px, py) = blooddrive.desktop.norm_to_pixel(point, bounds)
     blooddrive.desktop.Backend.move_to(px, py) catch { e => fail McpError.Backend { detail: desktop_detail(e) } }
     blooddrive.desktop.Backend.wheel(args.delta) catch { e => fail McpError.Backend { detail: desktop_detail(e) } }
@@ -377,11 +422,11 @@ pub fn handle_tool_call(call: mcp.Tool.Call, cfg: blooddrive.config.AppConfig) -
         }
         "type_text" => {
             let args: TextArgs = call.decode() catch { bad => fail McpError.BadArguments { detail: bad.format() } }
-            type_text(args.text)?
+            type_text(args.text, cfg)?
         }
         "press_key" => {
             let args: PressKeyArgs = call.decode() catch { bad => fail McpError.BadArguments { detail: bad.format() } }
-            press_chord(args)?
+            press_chord(args, cfg)?
         }
         "scroll" => {
             let args: ScrollArgs = call.decode() catch { bad => fail McpError.BadArguments { detail: bad.format() } }

@@ -1,0 +1,920 @@
+/// blooddrive.desktop: the Wayland backend — native Linux desktop support
+/// prioritizing GNOME Wayland (the user's machine) while staying compatible
+/// with KDE Plasma/KWin, Sway and Hyprland, with X11/XWayland fallback.
+///
+/// Ported from DeskDive's `src/desktop/wayland.rs` + `wayland/` (portal,
+/// virtual_input, physical), `xdg.rs`, `kwin.rs`, `semantic.rs` and
+/// `preflight.rs`. Strategy (mirrors upstream `CaptureTool::detect`):
+///
+///   * Monitors: xdg-output enumeration through the C shim
+///     (`blooddrive_wayland.c`): name, logical bounds and native pixel size
+///     per output; fractional scale = native/logical; multi-monitor physical
+///     placement ports upstream's `place_monitors`/`output_origins`.
+///   * Capture (chosen primary path): the wlroots zwlr_screencopy shm-pool
+///     protocol in the C shim — the same path `grim` speaks, no external
+///     binary. Works on wlroots compositors (Sway, Hyprland) and Niri.
+///     GNOME/Mutter and KWin do not implement it, so:
+///       - GNOME/COSMIC (Portal tool): the XDG Desktop Portal ScreenCast
+///         seam below (documented D-Bus calls + request builders +
+///         availability check); this wave falls back to X11/XWayland root
+///         capture with an honest note.
+///       - KDE (KWin tool): the KWin ScreenShot2 seam is documented; the
+///         `spectacle` shell-out fallback is implemented (PNG decoded with
+///         pkg/image).
+///   * Input: XTEST through XWayland when DISPLAY is set (the X11 fallback
+///     upstream itself uses for Wayland sessions). A pure-Wayland session
+///     without DISPLAY reports input_injection honestly (the wlroots
+///     virtual-input and portal RemoteDesktop seams stay documented,
+///     unwired this phase).
+///   * Active window: EWMH `_NET_ACTIVE_WINDOW` over XWayland; Wayland-native
+///     tracking (portal / ext-workspace-manager) is a documented seam;
+///     honest .None otherwise — never fabricated.
+///   * AT-SPI: semantic seam with honest detection (phase-4 scope).
+///   * Cursor + own-UI exclusion: the X11 fallback reads the XWayland cursor
+///     via XQueryPointer (pointer()); BloodDrive's own overlay is excluded by
+///     marking it skip-capture / compositing it out (overlay workstream).
+///
+/// One connection per call (phase-1 pattern, like desktop_x11.blood;
+/// persistent connections land with the daemon phase).
+namespace blooddrive.desktop
+
+// --- Wayland ABI (the C shim) ---
+
+/// The Wayland shim symbols: registry connect + xdg-output enumeration,
+/// zwlr_screencopy shm capture into an RGBA8 mut out-param, error strings,
+/// and the XWayland EWMH foreground window.
+extern service WaylandSys {
+    /// Enumerate outputs into the \x1f/\x1e record text; bytes written or negative.
+    fn blooddrive_wl_outputs(mut dst: [u8]) -> i64 = "blooddrive_wl_outputs";
+    /// Copy the last shim error string; bytes or negative.
+    fn blooddrive_wl_error(mut dst: [u8]) -> i64 = "blooddrive_wl_error";
+    /// Capture one output (name None = first) into tightly packed RGBA8.
+    fn blooddrive_wl_capture_output(name: Option<std.ffi.CStr>, mut dst: [u8]) -> i64 = "blooddrive_wl_capture_output";
+    /// XWayland EWMH _NET_ACTIVE_WINDOW window id (0 when none).
+    fn blooddrive_wl_foreground() -> u64 = "blooddrive_wl_foreground";
+    /// _NET_WM_NAME / WM_NAME of a window as NUL-terminated UTF-8.
+    fn blooddrive_wl_window_title(win: u64, mut dst: [u8]) -> i64 = "blooddrive_wl_window_title";
+}
+
+// --- XWayland / XTEST ABI (the X11 fallback surface) ---
+
+/// X11 symbols the Wayland layer uses for its XWayland fallback: XTEST input,
+/// pointer state and root capture. Same vocabulary as the X11 layer
+/// (desktop_x11.blood); the package already links X11/Xtst/Xext.
+extern service WaylandX11Sys {
+    fn XOpenDisplay(name: Option<std.ffi.CStr>) -> Option<std.ffi.MutPtr<u8>> = "XOpenDisplay";
+    fn XCloseDisplay(dpy: std.ffi.MutPtr<u8>) -> i32 = "XCloseDisplay";
+    fn XDefaultRootWindow(dpy: std.ffi.MutPtr<u8>) -> u64 = "XDefaultRootWindow";
+    fn XSync(dpy: std.ffi.MutPtr<u8>, discard: i32) -> i32 = "XSync";
+    fn XTestFakeMotionEvent(dpy: std.ffi.MutPtr<u8>, screen: i32, x: i32, y: i32, delay: u64) -> i32 = "XTestFakeMotionEvent";
+    fn XTestFakeButtonEvent(dpy: std.ffi.MutPtr<u8>, button: u32, is_press: i32, delay: u64) -> i32 = "XTestFakeButtonEvent";
+    fn XTestFakeKeyEvent(dpy: std.ffi.MutPtr<u8>, keycode: u32, is_press: i32, delay: u64) -> i32 = "XTestFakeKeyEvent";
+    fn XKeysymToKeycode(dpy: std.ffi.MutPtr<u8>, keysym: u64) -> u8 = "XKeysymToKeycode";
+    fn XQueryPointer(dpy: std.ffi.MutPtr<u8>, w: u64, mut root: u64, mut parent: u64, mut root_x: i32, mut root_y: i32, mut win_x: i32, mut win_y: i32, mut mask: u32) -> i32 = "XQueryPointer";
+    /// The existing X11 shim's root capture (blooddrive_x11.c), reused for
+    /// the portal fallback on GNOME/KDE.
+    fn blooddrive_capture_rgba(dpy: std.ffi.MutPtr<u8>, d: u64, x: i32, y: i32, w: u32, h: u32, mut dst: [u8]) -> i32 = "blooddrive_capture_rgba";
+}
+
+// --- Output facts and placement (ported from upstream place_monitors) ---
+
+/// One Wayland output as the shim reports it (protocol-level facts; the
+/// placement math is pure below).
+@derive(std.Eq, std.Show)
+pub struct WaylandOutput {
+    name: str,
+    logical: Rect,
+    native: (u32, u32),
+    integer_scale: u32,
+}
+
+/// The effective scale factor: native width / logical width (fractional
+/// aware, e.g. GNOME 125% -> 1.25), falling back to the integer wl_output
+/// scale, then 1.0.
+pub fn effective_scale(o: WaylandOutput) -> f64 {
+    if o.logical.width > 0 {
+        let s = o.native.0.to_f64() / o.logical.width.to_f64()
+        if s > 0.0 { return s }
+    }
+    if o.integer_scale > 0 { return o.integer_scale.to_f64() }
+    1.0
+}
+
+/// Round-half-away-from-zero to i32 (f64 has no .round() in the cheat sheet).
+priv fn round_f64(x: f64) -> i32 {
+    if x >= 0.0 { (x + 0.5).to_i32() } else { (x - 0.5).to_i32() }
+}
+
+/// Ordering for sort_facts: (logical.x, logical.y, name) — upstream
+/// place_monitors' sort key.
+priv fn fact_lt(a: WaylandOutput, b: WaylandOutput) -> bool {
+    if a.logical.x != b.logical.x { return a.logical.x < b.logical.x }
+    if a.logical.y != b.logical.y { return a.logical.y < b.logical.y }
+    std.text.cmp(a.name, b.name) == .Less
+}
+
+/// A zeroed output (fallback for the Option-returning Vec accessor).
+priv fn default_output() -> WaylandOutput {
+    WaylandOutput { name: "", logical: Rect { x: 0, y: 0, width: 0, height: 0 }, native: (0, 0), integer_scale: 0 }
+}
+
+/// Selection sort by (logical.x, logical.y, name). Vec has no in-place
+/// insert, so the sorted list is built by repeated removal (n <= 16).
+priv fn sort_facts(facts: Vec<WaylandOutput>) -> Vec<WaylandOutput> {
+    let n = facts.len()
+    let pool = facts.clone()
+    let result = Vec.new<WaylandOutput>()
+    for _ in 0..n {
+        if pool.len() == 0 { break }
+        let best: u64 = 0
+        let best_val = pool.get_cloned(0) ?? default_output()
+        for i in 0..pool.len() {
+            let .Some(v) = pool.get_cloned(i) else { continue }
+            if fact_lt(v, best_val) {
+                best = i
+                best_val = v
+            }
+        }
+        result.push(best_val)
+        let next = Vec.new<WaylandOutput>()
+        for i in 0..pool.len() {
+            if i != best {
+                let .Some(v) = pool.get_cloned(i) else { continue }
+                next.push(v)
+            }
+        }
+        pool = next
+    }
+    result
+}
+
+/// The peak (largest) effective scale across the outputs.
+priv fn peak_scale(facts: Vec<WaylandOutput>) -> f64 {
+    let peak: f64 = 0.0
+    for f in facts {
+        let s = effective_scale(f)
+        if s > peak { peak = s }
+    }
+    let result: f64 = if peak <= 0.0 { 1.0 } else { peak }
+    result
+}
+
+/// One output's per-axis facts: (start, len, native extent, cross start,
+/// cross len). Vertical -> the y axis; horizontal -> the x axis.
+priv fn axis_of(f: WaylandOutput, vertical: bool) -> (i32, i32, f64, i32, i32) {
+    if vertical {
+        (f.logical.y, f.logical.height.to_i32(), f.native.1.to_f64(), f.logical.x, f.logical.width.to_i32())
+    } else {
+        (f.logical.x, f.logical.width.to_i32(), f.native.0.to_f64(), f.logical.y, f.logical.height.to_i32())
+    }
+}
+
+/// Per-axis physical origins (ports upstream `output_origins`): project the
+/// logical starts onto the physical grid with the peak scale, anchor
+/// touching same-scale outputs at seams, and keep at least one pixel between
+/// differing outputs. Processes the sorted outputs in order, using the
+/// already-placed ones for seams/limits.
+priv fn axis_origins(facts: Vec<WaylandOutput>, vertical: bool, peak: f64) -> Vec<i32> {
+    let origins = Vec.new<i32>()
+    for i in 0..facts.len() {
+        let .Some(f) = facts.get_view(i) else { continue }
+        let ax = axis_of(f, vertical)
+        let start = ax.0
+        let len = ax.1
+        let extent = ax.2
+        let cross_start = ax.3
+        let cross_len = ax.4
+        let backwards = start < 0
+        let sign = if backwards { -1 } else { 1 }
+        let origin = round_f64(start.to_f64() * peak)
+        if backwards && start + len == 0 && effective_scale(f) == peak {
+            origin = -extent.to_i32()
+        }
+        let seam: Option<i32> = .None
+        let limit: i64 = -2147483648
+        let placed = origins.len()
+        for j in 0..placed {
+            let .Some(g) = facts.get_view(j) else { continue }
+            let gx = axis_of(g, vertical)
+            let o_start = gx.0
+            let o_len = gx.1
+            let o_extent = gx.2
+            let o_cross_start = gx.3
+            let o_cross_len = gx.4
+            // Cross-axis overlap check (upstream: skip when disjoint).
+            if cross_start >= o_cross_start + o_cross_len || o_cross_start >= cross_start + cross_len { continue }
+            let gs = if backwards {
+                (o_start - (start + len), extent, effective_scale(f))
+            } else {
+                (start - (o_start + o_len), o_extent, effective_scale(g))
+            }
+            let gap = gs.0
+            let ext = gs.1
+            let scale_j = gs.2
+            if gap < 0 { continue }
+            let edge = sign * (origins.get_cloned(j) ?? 0) + ext.to_i32()
+            if gap == 0 && scale_j == peak {
+                seam = .Some(match seam {
+                    .Some(s) => if edge > s { edge } else { s },
+                    .None => edge,
+                })
+            }
+            let lim = edge.to_i64() + (if gap > 0 { 1 } else { 0 })
+            if lim > limit { limit = lim }
+        }
+        let base = match seam { .Some(s) => s, .None => sign * origin }
+        let best = if base.to_i64() > limit { base.to_i64() } else { limit }
+        origins.push(sign * best.to_i32())
+    }
+    origins
+}
+
+/// Places logical outputs on the physical pixel grid (ports upstream
+/// `place_monitors`): sort by (x, y, name), compute per-axis origins from the
+/// peak scale, and emit one MonitorInfo per output with the native pixel
+/// bounds and effective (fractional) scale. The first output is primary.
+pub fn place_outputs(facts: Vec<WaylandOutput>) -> Vec<MonitorInfo> {
+    if facts.len() == 0 { return Vec.new<MonitorInfo>() }
+    let sorted = sort_facts(facts)
+    let peak = peak_scale(sorted)
+    let xs = axis_origins(sorted, false, peak)
+    let ys = axis_origins(sorted, true, peak)
+    let monitors = Vec.new<MonitorInfo>()
+    for i in 0..sorted.len() {
+        let .Some(f) = sorted.get_cloned(i) else { continue }
+        let .Some(x) = xs.get_cloned(i) else { continue }
+        let .Some(y) = ys.get_cloned(i) else { continue }
+        monitors.push(MonitorInfo {
+            id: f.name.clone(),
+            bounds: Rect { x: x, y: y, width: f.native.0, height: f.native.1 },
+            scale_factor: effective_scale(f),
+            primary: i == 0,
+        })
+    }
+    monitors
+}
+
+/// Parses the shim's record text into output facts. Record format (mirrors
+/// blooddrive_wayland.c): fields \x1f-separated, records \x1e-separated:
+///   name \x1f logical_x \x1f logical_y \x1f logical_w \x1f logical_h \x1f native_w \x1f native_h \x1f integer_scale
+pub fn parse_outputs(text: str) -> Vec<WaylandOutput> {
+    let outs = Vec.new<WaylandOutput>()
+    for rec in text.split("\x1e") {
+        if rec.len() == 0 { continue }
+        let fields = rec.split("\x1f")
+        if fields.len() < 8 { continue }
+        let name = fields.get_cloned(0) ?? ""
+        let lx = std.num.parse_i32(fields.get_cloned(1) ?? "") catch { std.Malformed { .. } => 0, std.Overflow { .. } => 0 }
+        let ly = std.num.parse_i32(fields.get_cloned(2) ?? "") catch { std.Malformed { .. } => 0, std.Overflow { .. } => 0 }
+        let lw = std.num.parse_i32(fields.get_cloned(3) ?? "") catch { std.Malformed { .. } => 0, std.Overflow { .. } => 0 }
+        let lh = std.num.parse_i32(fields.get_cloned(4) ?? "") catch { std.Malformed { .. } => 0, std.Overflow { .. } => 0 }
+        let nw = std.num.parse_i32(fields.get_cloned(5) ?? "") catch { std.Malformed { .. } => 0, std.Overflow { .. } => 0 }
+        let nh = std.num.parse_i32(fields.get_cloned(6) ?? "") catch { std.Malformed { .. } => 0, std.Overflow { .. } => 0 }
+        let isc = std.num.parse_i32(fields.get_cloned(7) ?? "") catch { std.Malformed { .. } => 1, std.Overflow { .. } => 1 }
+        outs.push(WaylandOutput {
+            name: name,
+            logical: Rect { x: lx, y: ly, width: lw.to_u32(), height: lh.to_u32() },
+            native: (nw.to_u32(), nh.to_u32()),
+            integer_scale: isc.to_u32(),
+        })
+    }
+    outs
+}
+
+/// Rectangle overlap test for capture-target selection (upstream `overlaps`).
+pub fn rect_overlaps(a: Rect, b: Rect) -> bool {
+    a.x < b.x + b.width.to_i32() && b.x < a.x + a.width.to_i32() && a.y < b.y + b.height.to_i32() && b.y < a.y + a.height.to_i32()
+}
+
+/// Blits one captured output's RGBA8 rows into a canvas at (dx, dy), clipping
+/// outside the canvas (mirrors upstream copy_monitor). Pure.
+pub fn copy_region(mut canvas: Vec<u8>, canvas_w: u32, src: Vec<u8>, src_w: u32, dx: i32, dy: i32) {
+    if src_w == 0 { return }
+    let rows = src.len() / 4 / src_w.to_u64()
+    let cw = canvas_w.to_u64()
+    for y in 0..rows {
+        let cy = dy + y.to_i32()
+        if cy < 0 { continue }
+        for x in 0..src_w.to_i32() {
+            let cx = dx + x
+            if cx < 0 || cx >= canvas_w.to_i32() { continue }
+            let dst_i = (cy.to_u64() * cw + cx.to_u64()) * 4
+            if dst_i + 3 >= canvas.len() { continue }
+            let src_i = (y * src_w.to_u64() + x.to_u64()) * 4
+            canvas[dst_i] = src[src_i]
+            canvas[dst_i + 1] = src[src_i + 1]
+            canvas[dst_i + 2] = src[src_i + 2]
+            canvas[dst_i + 3] = src[src_i + 3]
+        }
+    }
+}
+
+// --- Capture-tool detection (ports upstream CaptureTool::detect_from) ---
+
+/// The capture mechanism this session uses.
+@derive(Copy, std.Eq, std.Show)
+pub enum CaptureTool {
+    /// zwlr_screencopy shm capture via the C shim (wlroots: Sway, Hyprland; Niri).
+    Shm,
+    /// KWin ScreenShot2 (KDE Plasma); spectacle shell-out fallback.
+    KWin,
+    /// XDG Desktop Portal ScreenCast (GNOME, COSMIC); X11 fallback this wave.
+    Portal,
+    /// Spectacle one-shot screenshot (KDE fallback tool).
+    Spectacle,
+}
+
+/// A set, non-empty env value (trimmed), like upstream's `active` closure.
+pub fn active_env(v: Option<str>) -> bool {
+    if v is .Some(s) { return s.trim().len() > 0 }
+    false
+}
+
+/// KDE_FULL_SESSION truthy check (upstream `kde_full_session.is_some_and`).
+pub fn kde_full_session_true(v: Option<str>) -> bool {
+    if v is .Some(s) { return std.text.ascii_lower_str(s.trim()) == "true" }
+    false
+}
+
+/// XDG_CURRENT_DESKTOP / DESKTOP_SESSION mention check (upstream closures).
+pub fn mentions_kde(value: str) -> bool {
+    for part in value.split(":") {
+        let p = std.text.ascii_lower_str(part.trim())
+        if p == "kde" || std.text.contains(p, "plasma") { return true }
+    }
+    false
+}
+
+/// GNOME / Ubuntu / COSMIC mention check (upstream `mentions_gnome` +
+/// `mentions_cosmic`; COSMIC's smithay compositor uses the portal like GNOME).
+pub fn mentions_gnome_or_cosmic(value: str) -> bool {
+    for part in value.split(":") {
+        let p = std.text.ascii_lower_str(part.trim())
+        if std.text.contains(p, "gnome") || p == "ubuntu" || p == "cosmic" { return true }
+    }
+    false
+}
+
+/// Upstream `CaptureTool::from_session`: XDG_CURRENT_DESKTOP describes the
+/// compositor the client actually runs in; DESKTOP_SESSION / KDE_FULL_SESSION
+/// are only consulted when it is absent.
+pub fn from_session(current_desktop: Option<str>, desktop_session: Option<str>, kde_full_session: Option<str>) -> CaptureTool {
+    if current_desktop is .Some(current) {
+        let t = current.trim()
+        if t.len() > 0 {
+            if mentions_kde(t) { return .KWin }
+            if mentions_gnome_or_cosmic(t) { return .Portal }
+            return .Shm
+        }
+    }
+    if desktop_session is .Some(ds) {
+        let t = ds.trim()
+        if mentions_gnome_or_cosmic(t) { return .Portal }
+        if mentions_kde(t) { return .KWin }
+    }
+    if kde_full_session_true(kde_full_session) { return .KWin }
+    .Shm
+}
+
+/// Pure capture-tool detection from session env strings (upstream
+/// `CaptureTool::detect_from`): wlroots compositors use the shm path, KDE
+/// uses KWin, GNOME/COSMIC use the portal, a bus-only session assumes the
+/// portal.
+pub fn detect_capture_tool(current_desktop: Option<str>, desktop_session: Option<str>, kde_full_session: Option<str>, hyprland: Option<str>, sway: Option<str>, session_bus: Option<str>) -> CaptureTool {
+    if active_env(hyprland) || active_env(sway) { return .Shm }
+    if !active_env(current_desktop) && !active_env(desktop_session) && !kde_full_session_true(kde_full_session) && active_env(session_bus) {
+        return .Portal
+    }
+    from_session(current_desktop, desktop_session, kde_full_session)
+}
+
+// --- Layer selection + capabilities (pure helpers for the lead) ---
+
+/// Which backend layer a session should get.
+@derive(Copy, std.Eq, std.Show)
+pub enum BackendPick {
+    /// The Wayland layer (handles XWayland internally for input, pointer and
+    /// foreground window).
+    Wayland,
+    /// The plain X11 layer.
+    X11,
+    /// The deterministic Fake layer (headless).
+    Fake,
+}
+
+/// Pure layer-selection helper for the lead's `main.blood` wiring: a Wayland
+/// session gets the Wayland layer (which falls back to XWayland internally
+/// for input/pointer/foreground), an X11 session the X11 layer, headless the
+/// Fake layer.
+pub fn pick_backend(session: blooddrive.session.Session) -> BackendPick {
+    match session {
+        .X11 => .X11,
+        .Wayland => .Wayland,
+        .Headless => .Fake,
+    }
+}
+
+/// Wayland-layer capabilities (pure): capture always works (shm capture or
+/// the documented portal/spectacle fallback); input injection only when an
+/// X server (XWayland) is reachable for the XTEST path — a pure-Wayland
+/// session without DISPLAY has no wired injection mechanism this phase.
+pub fn wayland_capabilities(has_display: bool) -> Capabilities {
+    Capabilities { capture: true, input_injection: has_display, physical_input_monitoring: false, keyboard_confirmation: false }
+}
+
+/// What each layer reports per session type (pure, for tests and doctor):
+/// X11 -> the X11 layer, Wayland -> the Wayland layer, Headless -> Fake.
+pub fn capabilities_for_session(session: blooddrive.session.Session, has_display: bool) -> Capabilities {
+    match session {
+        .X11 => Capabilities { capture: true, input_injection: true, physical_input_monitoring: false, keyboard_confirmation: false },
+        .Wayland => wayland_capabilities(has_display),
+        .Headless => Capabilities { capture: true, input_injection: true, physical_input_monitoring: false, keyboard_confirmation: false },
+    }
+}
+
+/// True when a Wayland session also has an X server (XWayland): the
+/// X11/XTEST fallback paths work, but native-only Wayland apps are
+/// invisible to XGetImage-style capture.
+pub fn xwayland_present(wayland_display: Option<str>, display: Option<str>) -> bool {
+    active_env(wayland_display) && active_env(display)
+}
+
+/// The honest limitation note for XWayland sessions (desktop_x11.blood
+/// already knows rootless windows break XGetImage; the SHM/pixmap shim paths
+/// work).
+pub fn xwayland_note() -> str {
+    "XWayland session: X11 capture sees XWayland apps only (rootless windows break plain XGetImage; the SHM/pixmap shim paths work). Native Wayland windows need the ScreenCast portal seam."
+}
+
+// --- XDG Desktop Portal ScreenCast seam (documented) ---
+//
+// The flow this seam documents (drive via gdbus/busctl or a D-Bus library):
+//
+//   service  org.freedesktop.portal.Desktop
+//   path     /org/freedesktop/portal/desktop
+//
+//   1. org.freedesktop.portal.ScreenCast.CreateSession
+//        { "handle_token": <'tok'>, "session_handle_token": <'tok'> }
+//      -> a Request object path; its Response signal carries
+//         (0, { "session_handle": 'o' }). 1 = cancelled, 2 = denied.
+//   2. org.freedesktop.portal.ScreenCast.SelectSources
+//        (session_handle, { "handle_token": <'tok'>, "types": <1u>, "multiple": <false> })
+//      -> Response (0 = approved).
+//   3. org.freedesktop.portal.ScreenCast.Start
+//        (session_handle, { "handle_token": <'tok'> })
+//      -> Response (0, { "streams": [ (node: <1u>, { "source_type": <1u>,
+//         "position": <(ii)>, "size": <(ii)> }) ] }).
+//   4. Pixels: consume the PipeWire node — e.g.
+//        gst-launch-1.0 pipewiresrc path=<node> ! videoconvert
+//          ! video/x-raw,format=BGRA ! filesink location=<file>
+//      then bgra_to_rgba below; or a libpipewire consumer (heavier, phase 5).
+//   Cursor: portal streams may carry cursor metadata; the X11 fallback reads
+//   the XWayland cursor via XQueryPointer (pointer()).
+//
+// This wave ships the request builders + availability check and falls back
+// to X11/XWayland capture with an honest note (contract-sanctioned pragmatism).
+
+/// JSON options for ScreenCast.CreateSession (pure; testable without D-Bus).
+priv fn portal_create_session_json(handle_token: str, session_handle_token: str) -> str {
+    "{\"handle_token\": \"$handle_token\", \"session_handle_token\": \"$session_handle_token\"}"
+}
+
+/// JSON options for ScreenCast.SelectSources (types: 1 = monitor).
+priv fn portal_select_sources_json(handle_token: str) -> str {
+    "{\"handle_token\": \"$handle_token\", \"types\": 1, \"multiple\": false}"
+}
+
+/// JSON options for ScreenCast.Start.
+priv fn portal_start_json(handle_token: str) -> str {
+    "{\"handle_token\": \"$handle_token\"}"
+}
+
+/// GVariant dictionary syntax for gdbus/busctl method arguments:
+/// {"handle_token": <'tok'>, ...}.
+priv fn portal_gvariant_dict(fields: Vec<(str, str)>) -> str {
+    let s = "{"
+    for (k, v) in fields {
+        if s.len() > 1 { s.push(", ") }
+        s.push("\"$k\": <'$v'>")
+    }
+    s.push("}")
+    s
+}
+
+/// Converts tightly packed BGRA8 (what pipewiresrc/videoconvert hand the
+/// portal consumer) to straight RGBA8 (the Frame contract). Trailing partial
+/// pixels are dropped. Pure.
+priv fn bgra_to_rgba(pixels: Vec<u8>) -> Vec<u8> {
+    let out = Vec.new<u8>()
+    let count = pixels.len() / 4
+    for i in 0..count {
+        let base = i * 4
+        let b = pixels.get_cloned(base) ?? 0
+        let g = pixels.get_cloned(base + 1) ?? 0
+        let r = pixels.get_cloned(base + 2) ?? 0
+        let a = pixels.get_cloned(base + 3) ?? 0
+        out.push(r)
+        out.push(g)
+        out.push(b)
+        out.push(a)
+    }
+    out
+}
+
+/// The honest note for the portal fallback (capability/error reporting).
+pub fn portal_capture_note() -> str {
+    "Wayland ScreenCast portal capture is a documented seam this phase (CreateSession -> SelectSources -> Start -> PipeWire node consumed via gst-launch-1.0 pipewiresrc or libpipewire); falling back to X11/XWayland capture, which sees XWayland apps only."
+}
+
+/// True when the session bus answers for the ScreenCast portal service
+/// (busctl --user status org.freedesktop.portal.Desktop).
+pub fn portal_available() -> bool needs { std.sys.Process } {
+    run_tool_ok("busctl", ["--user", "status", "org.freedesktop.portal.Desktop"])
+}
+
+/// Spectacle one-shot fallback (KDE): arguments mirroring upstream
+/// `spectacle_command`; the PNG is decoded with pkg/image's `decode`.
+pub fn spectacle_args(path: str) -> Vec<str> {
+    ["--background", "--nonotify", "--fullscreen", "--new-instance", "--output", path.clone()]
+}
+
+// --- AT-SPI semantic seam (phase-4 scope: detection + seam) ---
+
+/// What the semantic seam found (honest: .None means Unavailable).
+@derive(std.Eq, std.Show)
+pub struct SemanticTreeRoot {
+    /// Which AT-SPI path answered: "at-spi2-dbus" or "pyatspi".
+    backend: str,
+    /// What this seam can do this phase (full tree walk is a stub).
+    note: str,
+}
+
+/// Runs a tool to completion; true when it exits zero.
+priv fn run_tool_ok(program: str, args: Vec<str>) -> bool needs { std.sys.Process } {
+    let cmd = std.sys.command(program)
+    for a in args { std.sys.arg(mut cmd, a) }
+    try {
+        let _out = std.sys.Process.run(cmd)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+        std.sys.Nonzero { .. } => false,
+    }
+}
+
+/// True when org.a11y.atspi.Registry is an active session-bus name.
+pub fn atspi_registry_active() -> bool needs { std.sys.Process } {
+    run_tool_ok("busctl", ["--user", "status", "org.a11y.atspi.Registry"])
+}
+
+/// True when the registry activates on demand (a Peer.Ping call forces
+/// D-Bus activation if the name is activatable).
+pub fn atspi_ping_ok() -> bool needs { std.sys.Process } {
+    run_tool_ok("gdbus", ["call", "--session", "--dest", "org.a11y.atspi.Registry", "--object-path", "/org/a11y/atspi/registry", "--method", "org.freedesktop.DBus.Peer.Ping"])
+}
+
+/// True when python3 + pyatspi can walk the tree (the documented full-walk
+/// path: pyatspi.Registry.get_desktop(0) children enumeration).
+pub fn pyatspi_importable() -> bool needs { std.sys.Process } {
+    run_tool_ok("python3", ["-c", "import pyatspi"])
+}
+
+/// Detects the AT-SPI2 semantic seam (upstream `semantic::platform`'s Linux
+/// path). Honest .None when no path answers; the full tree walk is a
+/// documented phase-4 stub (focused-entry enumeration via pyatspi or the
+/// org.a11y.atspi.Registry D-Bus interfaces).
+pub fn semantic_tree_root() -> Option<SemanticTreeRoot> needs { std.sys.Process } {
+    if atspi_registry_active() {
+        return .Some(SemanticTreeRoot { backend: "at-spi2-dbus", note: "org.a11y.atspi.Registry is active; full tree walk is a phase-4 stub" })
+    }
+    if atspi_ping_ok() {
+        return .Some(SemanticTreeRoot { backend: "at-spi2-dbus", note: "org.a11y.atspi.Registry activates on demand; full tree walk is a phase-4 stub" })
+    }
+    if pyatspi_importable() {
+        return .Some(SemanticTreeRoot { backend: "pyatspi", note: "python3 + pyatspi importable; full tree walk is a phase-4 stub" })
+    }
+    .None
+}
+
+// --- Application launching seam (xdg-open / gtk-launch) ---
+
+/// Pure command choice (mirrors the xdg-open/gtk-launch split): URLs and
+/// filesystem paths go to xdg-open; .desktop ids go to gtk-launch.
+priv fn launch_program_for(target: str) -> (str, str) {
+    let t = target.trim()
+    if std.text.contains(t, "://") { return ("xdg-open", t) }
+    if t.ends_with(".desktop") { return ("gtk-launch", t[0..t.len() - ".desktop".len()].clone()) }
+    if t.starts_with("/") || t.starts_with("./") || t.starts_with("~/") { return ("xdg-open", t) }
+    ("gtk-launch", t)
+}
+
+/// Launches an application (URL, path or .desktop id) via std.sys.Process.
+pub fn open_target(target: str) -> bool needs { std.sys.Process } fails { DesktopError } {
+    let pair = launch_program_for(target)
+    let program = pair.0
+    let arg = pair.1
+    let cmd = std.sys.command(program)
+    std.sys.arg(mut cmd, arg)
+    let _ = std.sys.Process.run(cmd) catch {
+        std.sys.IoError { .. } => fail DesktopError.Unavailable { detail: "$program is not installed" },
+        std.sys.Nonzero { .. } => fail DesktopError.Backend { detail: "$program exited non-zero for '$target'" },
+    }
+    true
+}
+
+// --- The capture helpers (namespace-level, called by the layer) ---
+
+/// The last error string from the Wayland shim.
+priv fn wayland_error_text() -> str needs { WaylandSys } {
+    let buf = Vec.filled<u8>(256, 0)
+    let n = WaylandSys.blooddrive_wl_error(mut buf)
+    if n <= 0 { return "Wayland shim error" }
+    std.text.from_utf8(buf.slice(0, n.to_u64())) ?? "Wayland shim error"
+}
+
+/// Opens the X server for the XTEST input fallback (fails honestly when a
+/// pure-Wayland session has no DISPLAY).
+priv fn x11_for_input() -> std.ffi.MutPtr<u8> needs { WaylandX11Sys, std.sys.Env } fails { DesktopError } {
+    let display = std.sys.Env.var("DISPLAY")
+    if display is .None {
+        fail DesktopError.Unavailable { detail: "Wayland input: no X server (XWayland) for the XTEST fallback; the native injection seams (wlroots virtual input, portal RemoteDesktop) are documented but unwired this phase" }
+    }
+    let d = WaylandX11Sys.XOpenDisplay(.None)
+    let .Some(dpy) = d else {
+        fail DesktopError.Unavailable { detail: "no X11 display for the Wayland input fallback; set DISPLAY" }
+    }
+    dpy
+}
+
+/// True when an external tool is on PATH (upstream resolve_exec_token).
+priv fn tool_on_path(program: str) -> bool needs { std.sys.Env, std.sys.Fs } {
+    let .Some(path_env) = std.sys.Env.var("PATH") else { return false }
+    for dir in path_env.split(":") {
+        let d = dir.trim()
+        if d.len() == 0 { continue }
+        if std.sys.Fs.exists("$d/$program") catch { std.sys.IoError { .. } => false } {
+            return true
+        }
+    }
+    false
+}
+
+/// Enumerates + places Wayland outputs (shared by monitors() and capture).
+priv fn shm_monitors() -> Vec<MonitorInfo> needs { WaylandSys } fails { DesktopError } {
+    let buf = Vec.filled<u8>(4096, 0)
+    let n = WaylandSys.blooddrive_wl_outputs(mut buf)
+    if n <= 0 {
+        fail DesktopError.Unavailable { detail: wayland_error_text() }
+    }
+    let text = std.text.from_utf8(buf.slice(0, n.to_u64())) ?? ""
+    let facts = parse_outputs(text)
+    if facts.len() == 0 {
+        fail DesktopError.Unavailable { detail: "no Wayland outputs parsed from the shim" }
+    }
+    place_outputs(facts)
+}
+
+/// Shm capture path: one zwlr_screencopy frame per hit monitor, composed
+/// onto one canvas (upstream `compose_outputs` + `copy_monitor`).
+priv fn capture_shm(bounds: Rect) -> Frame needs { WaylandSys, std.mem.Arena } fails { DesktopError } {
+    let mons = shm_monitors()?
+    let hits = Vec.new<MonitorInfo>()
+    for i in 0..mons.len() {
+        let .Some(m) = mons.get_cloned(i) else { continue }
+        if rect_overlaps(m.bounds, bounds) { hits.push(m) }
+    }
+    if hits.len() == 0 {
+        fail DesktopError.Backend { detail: "capture bounds are outside every monitor" }
+    }
+    let canvas = Vec.filled<u8>(bounds.width.to_u64() * 4 * bounds.height.to_u64(), 0)
+    for i in 0..hits.len() {
+        let .Some(m) = hits.get_cloned(i) else { continue }
+        let w = m.bounds.width
+        let h = m.bounds.height
+        let buf = Vec.filled<u8>(w.to_u64() * 4 * h.to_u64(), 0)
+        let mid = m.id.clone()
+        let cname = std.ffi.CStr.from_str(mid) catch { _ => fail DesktopError.InvalidInput { detail: "monitor id is not valid UTF-8 for a C string" } }
+        let n = WaylandSys.blooddrive_wl_capture_output(.Some(cname), mut buf)
+        if n < 0 {
+            fail DesktopError.Backend { detail: wayland_error_text() }
+        }
+        copy_region(mut canvas, bounds.width, buf, w, m.bounds.x - bounds.x, m.bounds.y - bounds.y)
+    }
+    Frame { bounds, pixels: canvas }
+}
+
+/// KWin path: the documented KWin ScreenShot2 seam (org.kde.KWin.ScreenShot2
+/// CaptureScreen over D-Bus with an fd-passed QImage) is the native KDE
+/// capture; this wave falls back to `spectacle` when installed.
+priv fn capture_kwin(bounds: Rect) -> Frame needs { std.sys.Env, std.sys.Process, std.sys.Fs } fails { DesktopError } {
+    if tool_on_path("spectacle") {
+        return capture_spectacle_frame(bounds)?
+    }
+    let _ = bounds
+    fail DesktopError.Unavailable { detail: "KDE Wayland capture: the KWin ScreenShot2 seam (org.kde.KWin.ScreenShot2 CaptureScreen, fd-passed QImage over D-Bus) is documented but unwired this phase; install `spectacle` (apt install spectacle / pacman -S spectacle) or use the ScreenCast portal" }
+}
+
+/// Portal path (GNOME/COSMIC): the ScreenCast portal seam is documented
+/// (portal_create_session_json etc.); this wave falls back to X11/XWayland
+/// root capture with the honest note.
+priv fn capture_portal(bounds: Rect) -> Frame needs { WaylandX11Sys, std.sys.Env } fails { DesktopError } {
+    let display = std.sys.Env.var("DISPLAY")
+    if display is .None {
+        let _ = bounds
+        fail DesktopError.Unavailable { detail: portal_capture_note() }
+    }
+    // X11/XWayland root capture (the X11 layer's pattern; the existing shim
+    // symbol blooddrive_capture_rgba is already linked by the package).
+    let d = WaylandX11Sys.XOpenDisplay(.None)
+    let .Some(dpy) = d else {
+        let _ = bounds
+        fail DesktopError.Unavailable { detail: "Wayland portal capture fallback: no X11 display (XWayland) to fall back to" }
+    }
+    let root = WaylandX11Sys.XDefaultRootWindow(dpy)
+    let pixels = Vec.filled<u8>(bounds.width.to_u64() * 4 * bounds.height.to_u64(), 0)
+    let status = WaylandX11Sys.blooddrive_capture_rgba(dpy, root, bounds.x, bounds.y, bounds.width, bounds.height, mut pixels)
+    WaylandX11Sys.XCloseDisplay(dpy)
+    if status != 0 {
+        let note = xwayland_note()
+        fail DesktopError.Backend { detail: "XWayland fallback capture failed: $note" }
+    }
+    Frame { bounds, pixels }
+}
+
+/// Spectacle one-shot: shell out, read the PNG, decode with pkg/image.
+/// Returns the full desktop image; region mapping onto the native monitor
+/// grid (upstream map_spectacle_frame) is phase 5.
+priv fn capture_spectacle_frame(bounds: Rect) -> Frame needs { std.sys.Env, std.sys.Process, std.sys.Fs } fails { DesktopError } {
+    let _ = bounds
+    let base = std.sys.Env.var("XDG_RUNTIME_DIR") ?? "/tmp"
+    let path = "$base/blooddrive-shot.png"
+    let cmd = std.sys.command("spectacle")
+    for a in spectacle_args(path) { std.sys.arg(mut cmd, a) }
+    std.sys.timeout(mut cmd, 30000000000)
+    let _out = std.sys.Process.run(cmd) catch {
+        std.sys.IoError { .. } => fail DesktopError.Unavailable { detail: "spectacle is not installed" },
+        std.sys.Nonzero { .. } => fail DesktopError.Unavailable { detail: "spectacle exited non-zero" },
+    }
+    let bytes = std.sys.Fs.read_regular_bounded(path, 67108864) catch { _ => fail DesktopError.Backend { detail: "spectacle did not write a screenshot" } }
+    let img = image.decode(bytes.view_of(), image.Caps.default()) catch { e => fail DesktopError.Backend { detail: std.text.show(e) } }
+    Frame { bounds: Rect { x: 0, y: 0, width: img.w, height: img.h }, pixels: img.pixels }
+}
+
+// --- The layer ---
+
+/// The live Wayland backend: xdg-output monitors + zwlr_screencopy shm
+/// capture (portal/spectacle/X11 fallbacks documented), XTEST input through
+/// XWayland, EWMH foreground window. One connection per call (phase 1).
+pub layer Wayland: Backend needs { WaylandSys, WaylandX11Sys, std.sys.Env, std.sys.Process, std.sys.Fs, std.mem.Arena } {
+    fn name() -> str { "wayland" }
+
+    fn capabilities() -> Capabilities {
+        let display = std.sys.Env.var("DISPLAY")
+        // Report through the session-level composition so one function
+        // answers "what does this session get" for every layer.
+        capabilities_for_session(.Wayland, display is .Some(_))
+    }
+
+    fn monitors() -> Vec<MonitorInfo> fails { DesktopError } {
+        shm_monitors()?
+    }
+
+    fn capture(bounds: Rect) -> Frame fails { DesktopError } {
+        if bounds.width == 0 || bounds.height == 0 {
+            fail DesktopError.InvalidInput { detail: "empty capture bounds" }
+        }
+        let canvas_bytes = bounds.width.to_u64() * 4 * bounds.height.to_u64()
+        if canvas_bytes > 1073741824 {
+            fail DesktopError.Backend { detail: "capture canvas is too large" }
+        }
+        let tool = detect_capture_tool(
+            std.sys.Env.var("XDG_CURRENT_DESKTOP"),
+            std.sys.Env.var("DESKTOP_SESSION"),
+            std.sys.Env.var("KDE_FULL_SESSION"),
+            std.sys.Env.var("HYPRLAND_INSTANCE_SIGNATURE"),
+            std.sys.Env.var("SWAYSOCK"),
+            std.sys.Env.var("DBUS_SESSION_BUS_ADDRESS"),
+        )
+        match tool {
+            .Shm => capture_shm(bounds)?,
+            .KWin => capture_kwin(bounds)?,
+            .Portal => capture_portal(bounds)?,
+            .Spectacle => capture_spectacle_frame(bounds)?,
+        }
+    }
+
+    fn move_to(x: i32, y: i32) fails { DesktopError } {
+        let dpy = x11_for_input()?
+        WaylandX11Sys.XTestFakeMotionEvent(dpy, 0, x, y, 0)
+        WaylandX11Sys.XSync(dpy, 0)
+        let _ = WaylandX11Sys.XCloseDisplay(dpy)
+    }
+
+    fn button(button: MouseButton, pressed: bool) fails { DesktopError } {
+        let dpy = x11_for_input()?
+        let detail: u32 = match button { .Left => 1, .Middle => 2, .Right => 3 }
+        WaylandX11Sys.XTestFakeButtonEvent(dpy, detail, if pressed { 1 } else { 0 }, 0)
+        WaylandX11Sys.XSync(dpy, 0)
+        let _ = WaylandX11Sys.XCloseDisplay(dpy)
+    }
+
+    fn key(key: str, pressed: bool) fails { DesktopError } {
+        let dpy = x11_for_input()?
+        let keysym = resolve_keysym(key)
+        let .Some(k) = keysym else {
+            let _ = WaylandX11Sys.XCloseDisplay(dpy)
+            fail DesktopError.InvalidInput { detail: "unknown key '$key'" }
+        }
+        let keycode = WaylandX11Sys.XKeysymToKeycode(dpy, k)
+        if keycode == 0 {
+            let _ = WaylandX11Sys.XCloseDisplay(dpy)
+            fail DesktopError.InvalidInput { detail: "no keycode mapped for key '$key'" }
+        }
+        WaylandX11Sys.XTestFakeKeyEvent(dpy, keycode.to_u32(), if pressed { 1 } else { 0 }, 0)
+        WaylandX11Sys.XSync(dpy, 0)
+        let _ = WaylandX11Sys.XCloseDisplay(dpy)
+    }
+
+    fn type_text(text: str) fails { DesktopError } {
+        let dpy = x11_for_input()?
+        let shift = WaylandX11Sys.XKeysymToKeycode(dpy, 0xffe1)
+        for ch in text.chars() {
+            let u: u32 = ch
+            let keycode = WaylandX11Sys.XKeysymToKeycode(dpy, char_keysym(u))
+            if keycode == 0 { continue }
+            // ASCII upper case presses Shift around the key (phase 1 rule).
+            let upper = u >= 65 && u <= 90
+            if upper && shift != 0 { WaylandX11Sys.XTestFakeKeyEvent(dpy, shift.to_u32(), 1, 0) }
+            WaylandX11Sys.XTestFakeKeyEvent(dpy, keycode.to_u32(), 1, 0)
+            WaylandX11Sys.XTestFakeKeyEvent(dpy, keycode.to_u32(), 0, 0)
+            if upper && shift != 0 { WaylandX11Sys.XTestFakeKeyEvent(dpy, shift.to_u32(), 0, 0) }
+        }
+        WaylandX11Sys.XSync(dpy, 0)
+        let _ = WaylandX11Sys.XCloseDisplay(dpy)
+    }
+
+    fn wheel(delta: i32) fails { DesktopError } {
+        let dpy = x11_for_input()?
+        // Positive delta scrolls up (button 4), negative down (button 5).
+        let detail: u32 = if delta > 0 { 4 } else { 5 }
+        let steps = if delta > 0 { delta.to_u64() } else { (-delta).to_u64() }
+        for _ in 0..steps {
+            WaylandX11Sys.XTestFakeButtonEvent(dpy, detail, 1, 0)
+            WaylandX11Sys.XTestFakeButtonEvent(dpy, detail, 0, 0)
+        }
+        WaylandX11Sys.XSync(dpy, 0)
+        let _ = WaylandX11Sys.XCloseDisplay(dpy)
+    }
+
+    fn release_all_inputs() fails { DesktopError } {
+        let dpy = x11_for_input()?
+        for b in 1..4 {
+            WaylandX11Sys.XTestFakeButtonEvent(dpy, b.to_u32(), 0, 0)
+        }
+        for k in [0xffe1u64, 0xffe3, 0xffe9, 0xffeb] {
+            let kc = WaylandX11Sys.XKeysymToKeycode(dpy, k)
+            if kc != 0 { WaylandX11Sys.XTestFakeKeyEvent(dpy, kc.to_u32(), 0, 0) }
+        }
+        WaylandX11Sys.XSync(dpy, 0)
+        let _ = WaylandX11Sys.XCloseDisplay(dpy)
+    }
+
+    fn pointer() -> Option<PointerState> fails { DesktopError } {
+        // X-based pointer state needs both a Wayland session and an X
+        // server (XWayland): honest .None when either is missing — native
+        // Wayland pointer tracking (zwp_pointer_gesture / portal seam) is
+        // documented but unwired this phase.
+        if !xwayland_present(std.sys.Env.var("WAYLAND_DISPLAY"), std.sys.Env.var("DISPLAY")) {
+            return .None
+        }
+        let d = WaylandX11Sys.XOpenDisplay(.None)
+        let .Some(dpy) = d else { return .None }
+        let root = WaylandX11Sys.XDefaultRootWindow(dpy)
+        let root_ret: u64 = 0
+        let parent_ret: u64 = 0
+        let root_x: i32 = 0
+        let root_y: i32 = 0
+        let win_x: i32 = 0
+        let win_y: i32 = 0
+        let mask: u32 = 0
+        let status = WaylandX11Sys.XQueryPointer(dpy, root, mut root_ret, mut parent_ret, mut root_x, mut root_y, mut win_x, mut win_y, mut mask)
+        WaylandX11Sys.XCloseDisplay(dpy)
+        if status == 0 { return .None }
+        // Button1Mask is 1<<8 (left), Button3Mask is 1<<10 (right).
+        .Some(PointerState { x: root_x, y: root_y, left: mask & 0x100 != 0, right: mask & 0x400 != 0 })
+    }
+
+    fn foreground_window() -> Option<WindowInfo> fails { DesktopError } {
+        let win = WaylandSys.blooddrive_wl_foreground()
+        if win == 0 {
+            // No XWayland EWMH answer: Wayland-native active-window tracking
+            // (portal / ext-workspace-manager) is a documented seam; honest
+            // None — never fabricated.
+            return .None
+        }
+        let buf = Vec.filled<u8>(512, 0)
+        let n = WaylandSys.blooddrive_wl_window_title(win, mut buf)
+        let title: str = if n > 0 { std.text.from_utf8(buf.slice(0, n.to_u64())) ?? "" } else { "" }
+        .Some(WindowInfo { id: std.text.show(win), title: title, app: .None, bounds: .None })
+    }
+}

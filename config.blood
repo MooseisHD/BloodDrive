@@ -22,6 +22,13 @@ pub enum ConfigError {
 @derive(std.Eq, std.Show, std.Json)
 pub struct ProviderConfig {
     kind: str,
+    /// Wire protocol hint (e.g. "chat", "responses"); preserved across
+    /// edits so provider updates never drop it (defect 10). Defaults to
+    /// none so existing provider literals keep compiling.
+    protocol: Option<str> = .None,
+    /// Loopback providers are keyless automatically; set this to keep a
+    /// NON-loopback openai-compatible provider keyless too (workstream M).
+    keyless: Option<bool> = .None,
     endpoint: Option<str>,
     model: Option<str>,
     api_key_env: Option<str>,
@@ -65,6 +72,23 @@ pub struct ControlSettings {
     early_asr_ms: u64,
     min_silence_ms: u64,
     min_speech_ms: u64,
+    // Engine knobs consumed by `blooddrive.engine` (defaults engine-side):
+    execution_speed: Option<f64> = .None,
+    max_actions_per_turn: Option<u64> = .None,
+    confirm_destructive: Option<bool> = .None,
+    observation_ttl_ns: Option<u64> = .None,
+    claim_ttl_ns: Option<u64> = .None,
+    focus_mismatch: Option<str> = .None,
+    // Voice settings consumed by `blooddrive.voice`:
+    stt_engine: str = "local",
+    stt_model: Option<str> = .None,
+    stt_language: Option<str> = .None,
+    tts_engine: str = "local",
+    tts_voice: Option<str> = .None,
+    tts_speed: Option<f64> = .None,
+    tts_volume: Option<f64> = .None,
+    push_to_talk: bool = false,
+    echo_suppression: bool = false,
 }
 
 /// HUD and presentation defaults (`[ui]`), phase-1 subset. The overlay
@@ -213,6 +237,8 @@ priv fn opt_str_list(v: toml.Value, key: str, prefix: str) -> Option<Vec<str>> f
 pub fn decode_provider(v: toml.Value, prefix: str) -> ProviderConfig fails { ConfigError } {
     ProviderConfig {
         kind: expect_str(v, "kind", prefix)?,
+        protocol: opt_str(v, "protocol", prefix)?,
+        keyless: opt_bool(v, "keyless", prefix)?,
         endpoint: opt_str(v, "endpoint", prefix)?,
         model: opt_str(v, "model", prefix)?,
         api_key_env: opt_str(v, "api_key_env", prefix)?,
@@ -293,6 +319,21 @@ pub fn decode_config(doc: toml.Value) -> AppConfig fails { ConfigError } {
         let early_asr = opt_u64(t, "early_asr_ms", "control")?
         let min_silence = opt_u64(t, "min_silence_ms", "control")?
         let min_speech = opt_u64(t, "min_speech_ms", "control")?
+        let execution_speed = opt_f64(t, "execution_speed", "control")?
+        let max_actions = opt_u64(t, "max_actions_per_turn", "control")?
+        let confirm_destructive = opt_bool(t, "confirm_destructive", "control")?
+        let observation_ttl = opt_u64(t, "observation_ttl_ns", "control")?
+        let claim_ttl = opt_u64(t, "claim_ttl_ns", "control")?
+        let focus_mismatch = opt_str(t, "focus_mismatch", "control")?
+        let stt_engine = opt_str(t, "stt_engine", "control")?
+        let stt_model = opt_str(t, "stt_model", "control")?
+        let stt_language = opt_str(t, "stt_language", "control")?
+        let tts_engine = opt_str(t, "tts_engine", "control")?
+        let tts_voice = opt_str(t, "tts_voice", "control")?
+        let tts_speed = opt_f64(t, "tts_speed", "control")?
+        let tts_volume = opt_f64(t, "tts_volume", "control")?
+        let push_to_talk = opt_bool(t, "push_to_talk", "control")?
+        let echo_suppression = opt_bool(t, "echo_suppression", "control")?
         cfg.control = ControlSettings {
             task_kind: task_kind ?? d.task_kind,
             model_timeout_secs: if model_timeout is .Some(v) { .Some(v) } else { d.model_timeout_secs },
@@ -306,12 +347,36 @@ pub fn decode_config(doc: toml.Value) -> AppConfig fails { ConfigError } {
             early_asr_ms: if early_asr is .Some(v) { v } else { d.early_asr_ms },
             min_silence_ms: if min_silence is .Some(v) { v } else { d.min_silence_ms },
             min_speech_ms: if min_speech is .Some(v) { v } else { d.min_speech_ms },
+            execution_speed: if execution_speed is .Some(v) { .Some(v) } else { d.execution_speed },
+            max_actions_per_turn: if max_actions is .Some(v) { .Some(v) } else { d.max_actions_per_turn },
+            confirm_destructive: if confirm_destructive is .Some(v) { .Some(v) } else { d.confirm_destructive },
+            observation_ttl_ns: if observation_ttl is .Some(v) { .Some(v) } else { d.observation_ttl_ns },
+            claim_ttl_ns: if claim_ttl is .Some(v) { .Some(v) } else { d.claim_ttl_ns },
+            focus_mismatch: if focus_mismatch is .Some(v) { .Some(v) } else { d.focus_mismatch },
+            stt_engine: stt_engine ?? d.stt_engine,
+            stt_model: if stt_model is .Some(v) { .Some(v) } else { d.stt_model },
+            stt_language: if stt_language is .Some(v) { .Some(v) } else { d.stt_language },
+            tts_engine: tts_engine ?? d.tts_engine,
+            tts_voice: if tts_voice is .Some(v) { .Some(v) } else { d.tts_voice },
+            tts_speed: if tts_speed is .Some(v) { .Some(v) } else { d.tts_speed },
+            tts_volume: if tts_volume is .Some(v) { .Some(v) } else { d.tts_volume },
+            push_to_talk: if push_to_talk is .Some(v) { v } else { d.push_to_talk },
+            echo_suppression: if echo_suppression is .Some(v) { v } else { d.echo_suppression },
         }
         if cfg.control.task_kind != "run" && cfg.control.task_kind != "plan" && cfg.control.task_kind != "guide" {
             fail ConfigError.InvalidValue { key: "control.task_kind", detail: "expected run, plan or guide" }
         }
         if cfg.control.default_capture_source != "foreground_display" && cfg.control.default_capture_source != "full_desktop" {
             fail ConfigError.InvalidValue { key: "control.default_capture_source", detail: "expected foreground_display or full_desktop" }
+        }
+        if cfg.control.focus_mismatch is .Some(f) && f != "refuse" && f != "warn" {
+            fail ConfigError.InvalidValue { key: "control.focus_mismatch", detail: "expected refuse or warn" }
+        }
+        if cfg.control.stt_engine != "local" && cfg.control.stt_engine != "bundled" && cfg.control.stt_engine != "echo" {
+            fail ConfigError.InvalidValue { key: "control.stt_engine", detail: "expected local, bundled or echo" }
+        }
+        if cfg.control.tts_engine != "local" && cfg.control.tts_engine != "piper" && cfg.control.tts_engine != "flite" && cfg.control.tts_engine != "echo" {
+            fail ConfigError.InvalidValue { key: "control.tts_engine", detail: "expected local, piper, flite or echo" }
         }
     }
 
@@ -454,6 +519,8 @@ pub fn encode_config(cfg: AppConfig) -> str {
         for (name, p) in cfg.providers {
             out.push_str("\n[providers.\"$name\"]\n")
             out.push_str("kind = ${toml.format_toml_string(p.kind)}\n")
+            if p.protocol is .Some(pr) { out.push_str("protocol = ${toml.format_toml_string(pr)}\n") }
+            if p.keyless is .Some(k) { out.push_str("keyless = $k\n") }
             if p.endpoint is .Some(e) { out.push_str("endpoint = ${toml.format_toml_string(e)}\n") }
             if p.model is .Some(m) { out.push_str("model = ${toml.format_toml_string(m)}\n") }
             if p.api_key_env is .Some(e) { out.push_str("api_key_env = ${toml.format_toml_string(e)}\n") }
@@ -499,6 +566,21 @@ pub fn encode_config(cfg: AppConfig) -> str {
     out.push_str("early_asr_ms = ${cfg.control.early_asr_ms}\n")
     out.push_str("min_silence_ms = ${cfg.control.min_silence_ms}\n")
     out.push_str("min_speech_ms = ${cfg.control.min_speech_ms}\n")
+    if cfg.control.execution_speed is .Some(v) { out.push_str("execution_speed = $v\n") }
+    if cfg.control.max_actions_per_turn is .Some(v) { out.push_str("max_actions_per_turn = $v\n") }
+    if cfg.control.confirm_destructive is .Some(v) { out.push_str("confirm_destructive = $v\n") }
+    if cfg.control.observation_ttl_ns is .Some(v) { out.push_str("observation_ttl_ns = $v\n") }
+    if cfg.control.claim_ttl_ns is .Some(v) { out.push_str("claim_ttl_ns = $v\n") }
+    if cfg.control.focus_mismatch is .Some(v) { out.push_str("focus_mismatch = ${toml.format_toml_string(v)}\n") }
+    out.push_str("stt_engine = ${toml.format_toml_string(cfg.control.stt_engine)}\n")
+    if cfg.control.stt_model is .Some(v) { out.push_str("stt_model = ${toml.format_toml_string(v)}\n") }
+    if cfg.control.stt_language is .Some(v) { out.push_str("stt_language = ${toml.format_toml_string(v)}\n") }
+    out.push_str("tts_engine = ${toml.format_toml_string(cfg.control.tts_engine)}\n")
+    if cfg.control.tts_voice is .Some(v) { out.push_str("tts_voice = ${toml.format_toml_string(v)}\n") }
+    if cfg.control.tts_speed is .Some(v) { out.push_str("tts_speed = $v\n") }
+    if cfg.control.tts_volume is .Some(v) { out.push_str("tts_volume = $v\n") }
+    out.push_str("push_to_talk = ${cfg.control.push_to_talk}\n")
+    out.push_str("echo_suppression = ${cfg.control.echo_suppression}\n")
     out.push_str("\n[ui]\n")
     if cfg.ui.locale is .Some(l) { out.push_str("locale = ${toml.format_toml_string(l)}\n") }
     if cfg.ui.hud_anchor is .Some(a) { out.push_str("hud_anchor = ${toml.format_toml_string(a)}\n") }

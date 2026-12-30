@@ -1,0 +1,105 @@
+/// Tests for `blooddrive.i18n`: tag parsing, system detection over a
+/// stubbed environment, catalog fallback, and completeness of all nine
+/// locale catalogs (no empty translations, real non-English strings).
+namespace blooddrive.i18n
+
+test "locale_from_tag parses the shipped tags" {
+    assert locale_from_tag("en") == .Some(.En)
+    assert locale_from_tag("en-US") == .Some(.En)
+    assert locale_from_tag("EN") == .Some(.En)
+    assert locale_from_tag("en-GB") == .Some(.En)
+    assert locale_from_tag("zh-CN") == .Some(.ZhCn)
+    assert locale_from_tag("zh") == .Some(.ZhCn)
+    assert locale_from_tag("zh_TW") == .Some(.ZhCn)
+    assert locale_from_tag("ja") == .Some(.Ja)
+    assert locale_from_tag("ko") == .Some(.Ko)
+    assert locale_from_tag("es") == .Some(.Es)
+    assert locale_from_tag("es-419") == .Some(.Es)
+    assert locale_from_tag("pt_BR") == .Some(.PtBr)
+    assert locale_from_tag("pt-BR") == .Some(.PtBr)
+    assert locale_from_tag("pt") == .Some(.PtBr)
+    assert locale_from_tag("ru") == .Some(.Ru)
+    assert locale_from_tag("de") == .Some(.De)
+    assert locale_from_tag("de-AT") == .Some(.De)
+    assert locale_from_tag("tr") == .Some(.Tr)
+    assert locale_from_tag("ja_JP.UTF-8") == .Some(.Ja)
+    assert locale_from_tag("  de_DE ") == .Some(.De)
+    // Region fallback keeps the language; unknown languages are None.
+    assert locale_from_tag("fr") == .None
+    assert locale_from_tag("C") == .None
+    assert locale_from_tag("") == .None
+}
+
+test "tags round-trip and display names are native" {
+    assert locales_all().len() == 9
+    for l in locales_all() {
+        assert locale_from_tag(locale_tag(l)) == .Some(l)
+        assert locale_display_name(l).trim().len() > 0
+    }
+    assert locale_tag(.PtBr) == "pt-BR"
+    assert locale_display_name(.ZhCn) == "简体中文"
+}
+
+test "detect_system reads LC_ALL then LANG and falls back to En" {
+    provide { std.sys.Env.Fixed(std.sys.EnvMap.from([("LC_ALL", "ja_JP.UTF-8"), ("LANG", "de_DE.UTF-8")])?) } {
+        assert detect_system() == .Ja
+    }
+    provide { std.sys.Env.Fixed(std.sys.EnvMap.from([("LANG", "pt_BR.UTF-8")])?) } {
+        assert detect_system() == .PtBr
+    }
+    provide { std.sys.Env.Fixed(std.sys.EnvMap.from([("LC_ALL", "tr_TR.UTF-8")])?) } {
+        assert detect_system() == .Tr
+    }
+    provide { std.sys.Env.Fixed(std.sys.EnvMap.from([("LANG", "C")])?) } {
+        assert detect_system() == .En
+    }
+    provide { std.sys.Env.Fixed(std.sys.EnvMap.empty()) } {
+        assert detect_system() == .En
+    }
+    provide { std.sys.Env.Empty } {
+        assert detect_system() == .En
+    }
+}
+
+test "I18nCatalog wrapper matches the free function" {
+    let c = I18nCatalog.new(.De)
+    assert c.text(.StatusReady) == text(.StatusReady, .De)
+    assert I18nCatalog.new(.En).text(.AppName) == "BloodDrive"
+    provide { std.sys.Env.Fixed(std.sys.EnvMap.from([("LANG", "ko_KR.UTF-8")])?) } {
+        let detected = I18nCatalog.detect()
+        assert detected.text(.TabSession) == text(.TabSession, .Ko)
+    }
+}
+
+test "every locale translates every key without empty strings" {
+    for key in msg_keys_all() {
+        let english = text(key, .En)
+        assert english.trim().len() > 0
+        for l in locales_all() {
+            let t = text(key, l)
+            assert t.trim().len() > 0
+        }
+    }
+    assert msg_keys_all().len() >= 40
+}
+
+test "each non-English locale differs from English on a sample key" {
+    let english = text(.StatusReady, .En)
+    assert english == "Ready"
+    for l in locales_all() {
+        if l != .En {
+            assert text(.StatusReady, l) != english
+        }
+    }
+    // Spot-check real translations across the catalog.
+    assert text(.TabSettings, .ZhCn) == "设置"
+    assert text(.ModeRun, .Ja) == "実行"
+    assert text(.ActionCancel, .Ko) == "취소"
+    assert text(.BtnStop, .Es) == "Detener"
+    assert text(.CommonYes, .PtBr) == "Sim"
+    assert text(.DoctorTitle, .Ru) == "Проверка системы"
+    assert text(.SetupWelcome, .De).contains("BloodDrive")
+    assert text(.CommonNo, .Tr) == "Hayır"
+    // Empty-string fallback: the En column is always the safety net.
+    assert text(.StatusPaused, .ZhCn) != ""
+}

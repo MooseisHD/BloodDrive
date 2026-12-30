@@ -1,0 +1,599 @@
+/// Tests for blooddrive.voice: the LocalService/BundledWhisper/EchoSTT
+/// transcription layers, the LocalTts/PiperTts/FliteFallback/EchoTTS
+/// synthesis layers, the VAD gate on synthetic frames, wake-word gating
+/// integration, emergency phrases, internal-text filtering, the playback
+/// gate flags and the pipeline listen cycle. No live microphone required:
+/// audio is `blooddrive.audio.Silent` or small in-file test layers, HTTP is
+/// `http.Client.Stub(.empty())`, processes are `std.sys.Process.Test`.
+namespace blooddrive.voice
+
+/// A 20 ms test frame at 16 kHz filled with `level`.
+priv fn test_frame(level: f64) -> blooddrive.audio.AudioFrame {
+    blooddrive.audio.AudioFrame { samples: Vec.filled<f64>(320, level), sample_rate: 16000 }
+}
+
+/// A test microphone that always returns low-level (0.01 amplitude) frames.
+pub layer QuietMic: blooddrive.audio.Audio {
+    fn list_input_devices() -> Vec<blooddrive.audio.DeviceInfo> fails { blooddrive.audio.AudioError } {
+        []
+    }
+
+    fn list_output_devices() -> Vec<blooddrive.audio.DeviceInfo> fails { blooddrive.audio.AudioError } {
+        []
+    }
+
+    fn capture_ms(fmt: blooddrive.audio.AudioFormat, ms: u64) -> blooddrive.audio.AudioFrame fails { blooddrive.audio.AudioError } {
+        let rate = if fmt.sample_rate == 0 { 16000u64 } else { fmt.sample_rate }
+        blooddrive.audio.AudioFrame { samples: Vec.filled<f64>(ms * rate / 1000, 0.01), sample_rate: rate }
+    }
+
+    fn play(fmt: blooddrive.audio.AudioFormat, frame: blooddrive.audio.AudioFrame) fails { blooddrive.audio.AudioError } {
+        let _ = (fmt, frame.clone())
+    }
+
+    fn default_input() -> Option<str> fails { blooddrive.audio.AudioError } {
+        .None
+    }
+}
+
+/// A test microphone that fails the first `fail_first` captures with
+/// `AudioError.Unavailable`, then succeeds (disconnect/recovery testing).
+pub layer CountingMic(fail_first: std.sync.Shared<std.sync.Mutex<u64>>): blooddrive.audio.Audio {
+    fn list_input_devices() -> Vec<blooddrive.audio.DeviceInfo> fails { blooddrive.audio.AudioError } {
+        []
+    }
+
+    fn list_output_devices() -> Vec<blooddrive.audio.DeviceInfo> fails { blooddrive.audio.AudioError } {
+        []
+    }
+
+    fn capture_ms(fmt: blooddrive.audio.AudioFormat, ms: u64) -> blooddrive.audio.AudioFrame fails { blooddrive.audio.AudioError } {
+        let remaining: u64 = std.sync.Shared.with_mutex<u64, u64>(fail_first, |mut n: u64| {
+            let cur = n
+            if n > 0 {
+                n = n - 1
+            }
+            cur
+        })
+        if remaining > 0 {
+            fail blooddrive.audio.AudioError.Unavailable { detail: "test mic unavailable" }
+        }
+        let rate = if fmt.sample_rate == 0 { 16000u64 } else { fmt.sample_rate }
+        blooddrive.audio.AudioFrame { samples: Vec.filled<f64>(ms * rate / 1000, 0.25), sample_rate: rate }
+    }
+
+    fn play(fmt: blooddrive.audio.AudioFormat, frame: blooddrive.audio.AudioFrame) fails { blooddrive.audio.AudioError } {
+        let _ = (fmt, frame.clone())
+    }
+
+    fn default_input() -> Option<str> fails { blooddrive.audio.AudioError } {
+        .None
+    }
+}
+
+// --- LocalService (STT) ---
+
+test "local stt service round-trips a stubbed transcription" {
+    provide { LocalService(default_stt_endpoint(), "whisper-1"), http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_post("/v1/audio/transcriptions", 200, "{\"text\":\"click save\",\"language\":\"en\"}")
+        let frame = blooddrive.audio.AudioFrame { samples: [0.1, -0.1, 0.2, -0.2], sample_rate: 16000 }
+        let t = SpeechToText.transcribe(frame, .Some("en"))?
+        assert t.text == "click save"
+        assert t.final
+        assert t.language == .Some("en")
+    }
+}
+
+test "local stt falls back to the requested language" {
+    provide { LocalService(default_stt_endpoint(), "whisper-1"), http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_post("/v1/audio/transcriptions", 200, "{\"text\":\"hey dive\"}")
+        let frame = blooddrive.audio.AudioFrame { samples: [0.1], sample_rate: 16000 }
+        let t = SpeechToText.transcribe(frame, .Some("en"))?
+        assert t.language == .Some("en")
+        let t2 = SpeechToText.transcribe(frame, .None)?
+        assert t2.language == .None
+    }
+}
+
+test "local stt reports http failures honestly" {
+    provide { LocalService(default_stt_endpoint(), "whisper-1"), http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_error(http.Method.Post, http.StubMatch.Any, http.RequestError.Timeout { phase: http.TimeoutPhase.Total })
+        let frame = blooddrive.audio.AudioFrame { samples: [0.1], sample_rate: 16000 }
+        let r = try {
+            let _ = SpeechToText.transcribe(frame, .None)?
+            "ok"
+        } catch {
+            VoiceError.Http { .. } => "http",
+            e => std.text.show(e),
+        }
+        assert r == "http"
+    }
+}
+
+test "transcription multipart matches the openai-compatible shape" {
+    let body = transcription_multipart("whisper-1", .Some("en"), [1u8, 2u8, 3u8])
+    let text = std.bytes.Bytes.from_vec(body).to_str() ?? ""
+    assert text.starts_with("--blooddrive-voice-7f3a9c21")
+    assert text.contains("name=\"model\"")
+    assert text.contains("whisper-1")
+    assert text.contains("name=\"language\"")
+    assert text.contains("en")
+    assert text.contains("filename=\"audio.wav\"")
+    assert text.contains("audio/wav")
+    assert text.contains("--blooddrive-voice-7f3a9c21--")
+    // No language field when the request carries none.
+    let body2 = transcription_multipart("whisper-1", .None, [0u8])
+    let text2 = std.bytes.Bytes.from_vec(body2).to_str() ?? ""
+    assert !text2.contains("name=\"language\"")
+}
+
+// --- BundledWhisper (STT) ---
+
+test "bundled whisper argv construction" {
+    let opts = default_whisper_options()
+    // faster-whisper default: python3 -c <script> <wav> <model> <compute> <device> <lang>
+    let argv = whisper_argv("python3", opts, .Some("en"), "/tmp/w.wav")
+    assert argv.len() == 8
+    assert argv.get_cloned(0) == .Some("python3")
+    assert argv.get_cloned(1) == .Some("-c")
+    assert argv.get_cloned(2) == .Some(FASTER_WHISPER_SCRIPT)
+    assert argv.get_cloned(3) == .Some("/tmp/w.wav")
+    assert argv.get_cloned(4) == .Some("small.en")
+    assert argv.get_cloned(5) == .Some("int8")
+    assert argv.get_cloned(6) == .Some("cpu")
+    assert argv.get_cloned(7) == .Some("en")
+    // No language anywhere -> auto.
+    let argv_no = whisper_argv("python3", opts, .None, "/tmp/w.wav")
+    assert argv_no.get_cloned(7) == .Some("auto")
+    // The engine option's language is the fallback.
+    let fr = WhisperOptions { engine: "faster-whisper", model: "small.en", language: .Some("fr"), gpu: false, compute_type: "int8" }
+    let argv_fr = whisper_argv("python3", fr, .None, "/tmp/w.wav")
+    assert argv_fr.get_cloned(7) == .Some("fr")
+    // GPU opt-in -> cuda device.
+    let gpu = WhisperOptions { engine: "faster-whisper", model: "large-v3", language: .None, gpu: true, compute_type: "float16" }
+    let argv_gpu = whisper_argv("python3", gpu, .None, "/tmp/w.wav")
+    assert argv_gpu.get_cloned(4) == .Some("large-v3")
+    assert argv_gpu.get_cloned(6) == .Some("cuda")
+    // whisper-cpp engine: -m/-f/-l/--gpu.
+    let cpp = WhisperOptions { engine: "whisper-cpp", model: "/models/ggml-small.bin", language: .None, gpu: true, compute_type: "int8" }
+    let argv2 = whisper_argv("whisper-cli", cpp, .Some("en"), "/tmp/w.wav")
+    assert argv2.get_cloned(0) == .Some("whisper-cli")
+    assert argv2.get_cloned(1) == .Some("-m")
+    assert argv2.get_cloned(2) == .Some("/models/ggml-small.bin")
+    assert argv2.get_cloned(3) == .Some("-f")
+    assert argv2.get_cloned(4) == .Some("/tmp/w.wav")
+    assert argv2.get_cloned(5) == .Some("-l")
+    assert argv2.get_cloned(6) == .Some("en")
+    assert argv2.contains("--gpu")
+    // Candidate lists per engine.
+    assert whisper_candidates("whisper-cpp") == ["whisper-cli", "whisper-cpp"]
+    assert whisper_candidates("faster-whisper") == ["python3"]
+}
+
+test "bundled whisper reports unavailable when no engine binary exists" {
+    let env: std.sys.EnvMap = std.sys.EnvMap.from([("TMPDIR", "/wt")])?
+    provide { BundledWhisper(default_whisper_options()), std.sys.Process.Test, std.sys.MemFs, std.sys.Env.Fixed(move env) } {
+        // Process.Test answers every command with empty stdout: `which`
+        // finds nothing, so the layer fails Unavailable honestly.
+        let frame = blooddrive.audio.AudioFrame { samples: [0.1], sample_rate: 16000 }
+        let r = try {
+            let _ = SpeechToText.transcribe(frame, .None)?
+            "ok"
+        } catch {
+            VoiceError.Unavailable { .. } => "unavailable",
+            e => std.text.show(e),
+        }
+        assert r == "unavailable"
+    }
+}
+
+// --- EchoSTT (test layer) ---
+
+test "echo stt maps frame energy onto canned transcripts" {
+    provide { EchoSTT } {
+        let loud = blooddrive.audio.AudioFrame { samples: [0.5, -0.5], sample_rate: 16000 }
+        let t = SpeechToText.transcribe(loud, .None)?
+        assert t.text == "open the browser"
+        assert t.final
+        assert t.language == .None
+        let mid = blooddrive.audio.AudioFrame { samples: [0.1, -0.1], sample_rate: 16000 }
+        assert SpeechToText.transcribe(mid, .None)?.text == "click save"
+        let low = blooddrive.audio.AudioFrame { samples: [0.01], sample_rate: 16000 }
+        assert SpeechToText.transcribe(low, .Some("en"))?.text == "hey dive"
+        let silent = blooddrive.audio.AudioFrame { samples: [0.0], sample_rate: 16000 }
+        let ts = SpeechToText.transcribe(silent, .None)?
+        assert ts.text == ""
+        assert ts.final
+    }
+}
+
+// --- LocalTts ---
+
+test "local tts parses a pcm speech response" {
+    let gate = new_shared_gate()
+    defer std.sync.Shared.release_mutex<PlaybackGate>(move gate)
+    provide { LocalTts(default_tts_endpoint(), "tts", gate), http.Client.Stub(.empty()), blooddrive.audio.Silent } {
+        http.ClientStubCtrl.on_post("/v1/audio/speech", 200, "abcdefghijkl")
+        let frame = TextToSpeech.synthesize("hello", default_voice_options())?
+        assert frame.sample_rate == 24000
+        assert frame.samples.len() == 6
+    }
+}
+
+test "pcm rate comes from the content type" {
+    assert pcm_rate_from_content_type(.Some("audio/pcm;rate=16000")) == 16000
+    assert pcm_rate_from_content_type(.Some("audio/pcm;rate=22050")) == 22050
+    assert pcm_rate_from_content_type(.None) == 24000
+    assert pcm_rate_from_content_type(.Some("application/octet-stream")) == 24000
+    assert pcm_rate_from_content_type(.Some("audio/pcm;rate=abc")) == 24000
+    assert pcm_rate_from_content_type(.Some("audio/pcm;rate=0")) == 24000
+}
+
+// --- PiperTts / FliteFallback argv seams ---
+
+test "piper argv carries model, output file and length scale" {
+    let argv = piper_argv("en_US-lessac-medium.onnx", default_voice_options(), "/tmp/p.wav")
+    assert argv.get_cloned(0) == .Some("piper")
+    assert argv.get_cloned(1) == .Some("--model")
+    assert argv.get_cloned(2) == .Some("en_US-lessac-medium.onnx")
+    assert argv.get_cloned(3) == .Some("--output_file")
+    assert argv.get_cloned(4) == .Some("/tmp/p.wav")
+    assert argv.len() == 5
+    let fast = VoiceOptions { voice: .None, speed: 2.0, volume: 1.0, engine: .None }
+    let argv2 = piper_argv("m.onnx", fast, "/tmp/p.wav")
+    assert argv2.len() == 7
+    assert argv2.get_cloned(5) == .Some("--length-scale")
+}
+
+test "flite argv escapes quotes and voices" {
+    assert lavfi_escape("it's") == "it'\\''s"
+    let argv = flite_argv(default_voice_options(), "it's here", "/tmp/f.wav")
+    assert argv.get_cloned(0) == .Some("ffmpeg")
+    assert argv.get_cloned(1) == .Some("-y")
+    assert argv.get_cloned(2) == .Some("-f")
+    assert argv.get_cloned(3) == .Some("lavfi")
+    assert argv.get_cloned(4) == .Some("-i")
+    assert argv.get_cloned(5) == .Some("flite=text='it'\\''s here':voice='slt'")
+    assert argv.contains("-f")
+    assert argv.contains("wav")
+    let voiced = VoiceOptions { voice: .Some("rms"), speed: 1.5, volume: 1.0, engine: .None }
+    let argv2 = flite_argv(voiced, "hello", "/tmp/f.wav")
+    assert argv2.get_cloned(5) == .Some("flite=text='hello':voice='rms'")
+    assert argv2.contains("atempo=1.5")
+}
+
+// --- EchoTTS + playback gate ---
+
+test "echo tts synthesize returns the deterministic placeholder frame" {
+    let gate = new_shared_gate()
+    let log = new_echo_log()
+    defer std.sync.Shared.release_mutex<PlaybackGate>(move gate)
+    defer std.sync.Shared.release_mutex<Vec<str>>(move log)
+    provide { EchoTTS(gate, log) } {
+        let frame = TextToSpeech.synthesize("anything", default_voice_options())?
+        assert frame.sample_rate == 16000
+        assert frame.samples.len() == 1600
+        assert frame.samples[0] == 0.1
+    }
+}
+
+test "stop speaking flags the shared gate cancelled" {
+    let gate = new_shared_gate()
+    let log = new_echo_log()
+    defer std.sync.Shared.release_mutex<PlaybackGate>(move gate)
+    defer std.sync.Shared.release_mutex<Vec<str>>(move log)
+    provide { EchoTTS(gate, log) } {
+        TextToSpeech.stop_speaking()?
+        let cancelled: bool = std.sync.Shared.with_mutex<PlaybackGate, bool>(gate, |mut g: PlaybackGate| {
+            g.cancelled
+        })
+        assert cancelled
+        let playing: bool = std.sync.Shared.with_mutex<PlaybackGate, bool>(gate, |mut g: PlaybackGate| {
+            g.playing
+        })
+        assert !playing
+        // A fresh begin resets the cancellation.
+        let fresh = gate_begin_speech(gate_cancel(new_playback_gate()))
+        assert fresh.playing && !fresh.cancelled
+    }
+}
+
+test "playback gate flags are pure and half-duplex" {
+    let g = new_playback_gate()
+    assert !g.playing && !g.cancelled
+    assert gate_mic_allowed(g)
+    let speaking = gate_begin_speech(g)
+    assert speaking.playing && !speaking.cancelled
+    assert !gate_mic_allowed(speaking)
+    let cancelled = gate_cancel(speaking)
+    assert cancelled.playing && cancelled.cancelled
+    let idle = gate_end_speech(cancelled)
+    assert !idle.playing
+    assert gate_mic_allowed(idle)
+}
+
+// --- VAD ---
+
+test "vad gate: silence stays ambient with a low floor" {
+    let s = default_vad_settings()
+    let quiet = Vec.new<blooddrive.audio.AudioFrame>()
+    for i in 0..5 {
+        quiet.push(test_frame(0.0))
+    }
+    assert vad_gate(quiet, s) == VadDecision.Ambient { noise_floor: 0.005 }
+}
+
+test "vad gate: a loud run starts speech" {
+    let s = default_vad_settings()
+    let speaking = Vec.new<blooddrive.audio.AudioFrame>()
+    for i in 0..5 {
+        speaking.push(test_frame(0.2))
+    }
+    assert vad_gate(speaking, s) == VadDecision.SpeechStarted { speech_ms: 100 }
+}
+
+test "vad gate: a short pause is the early-asr window" {
+    let s = default_vad_settings()
+    let pausing = Vec.new<blooddrive.audio.AudioFrame>()
+    for i in 0..5 {
+        pausing.push(test_frame(0.2))
+    }
+    for i in 0..15 {
+        pausing.push(test_frame(0.0))
+    }
+    assert vad_gate(pausing, s) == VadDecision.EarlyAsr { speech_ms: 100, silence_ms: 300 }
+}
+
+test "vad gate: speech then long silence completes the utterance" {
+    let s = default_vad_settings()
+    let done = Vec.new<blooddrive.audio.AudioFrame>()
+    for i in 0..10 {
+        done.push(test_frame(0.2))
+    }
+    for i in 0..40 {
+        done.push(test_frame(0.0))
+    }
+    assert vad_gate(done, s) == VadDecision.UtteranceComplete { speech_ms: 200, silence_ms: 800 }
+}
+
+test "vad settings derive from wake settings" {
+    let w = blooddrive.audio.wake_settings_from(true, ["hey"], 300, 700, 150)
+    let v = vad_settings_from(w)
+    assert v.min_speech_ms == 150
+    assert v.min_silence_ms == 700
+    assert v.early_asr_ms == 300
+    // Energy ratios keep their defaults.
+    assert v.onset_ratio == 3.0 && v.quiet_ratio == 2.0
+}
+
+// --- Gating helpers ---
+
+test "emergency stop phrases are case-insensitive substrings" {
+    assert is_emergency_stop_phrase("Stop!")
+    assert is_emergency_stop_phrase("be quiet please")
+    assert is_emergency_stop_phrase("CANCEL the task")
+    assert is_emergency_stop_phrase("halt")
+    assert is_emergency_stop_phrase("quiet")
+    assert !is_emergency_stop_phrase("open the browser")
+    assert !is_emergency_stop_phrase("")
+}
+
+test "filter drops tool lines and internal blocks" {
+    let text = "TOOL: click(x=1)\nHello there\n<internal>reasoning here</internal>\nGoodbye\nTOOL: scroll\nDone"
+    assert filter_internal_text(text) == "Hello there\nGoodbye\nDone"
+    // A single-line internal wrap is dropped entirely.
+    assert filter_internal_text("<internal>secret</internal>") == ""
+    assert filter_internal_text("plain visible text") == "plain visible text"
+    // A multi-line internal block swallows everything up to the closing tag.
+    let multi = "visible\n<internal>\nline a\nline b\n</internal>\nalso visible"
+    assert filter_internal_text(multi) == "visible\nalso visible"
+}
+
+test "wake gating integration strips the matched word" {
+    let wake = blooddrive.audio.WakeSettings { enabled: true, words: ["hey"], early_asr_ms: 250, min_silence_ms: 600, min_speech_ms: 100 }
+    assert blooddrive.audio.detect_wake("Hey Dive, click save", wake) == .Some("hey")
+    let command = strip_wake_word("Hey Dive, click save", "hey")
+    assert command == "Dive, click save"
+    assert strip_wake_word("hey dive click save", "hey") == "dive click save"
+    // Absent word -> unchanged; lone word -> empty.
+    assert strip_wake_word("no match here", "hey") == "no match here"
+    assert strip_wake_word("hey", "hey") == ""
+    assert blooddrive.audio.detect_wake("nothing relevant", wake) == .None
+}
+
+test "loopback check gates wake-word privacy" {
+    assert is_loopback_endpoint("http://127.0.0.1:8178/v1/audio/transcriptions")
+    assert is_loopback_endpoint("http://localhost:8178/x")
+    assert is_loopback_endpoint("http://[::1]:8178/x")
+    assert !is_loopback_endpoint("https://api.example.com/v1")
+    let remote = try {
+        let _ = require_local_for_wake("https://api.example.com/v1")?
+        "ok"
+    } catch {
+        VoiceError.Unavailable { .. } => "unavailable",
+        e => std.text.show(e),
+    }
+    assert remote == "unavailable"
+    let local = try {
+        let _ = require_local_for_wake("http://127.0.0.1:8178")?
+        "ok"
+    } catch {
+        e => std.text.show(e),
+    }
+    assert local == "ok"
+}
+
+// --- Frame helpers ---
+
+test "frame splitting, volume and joining" {
+    let f = blooddrive.audio.AudioFrame { samples: Vec.filled<f64>(1000, 0.5), sample_rate: 1000 }
+    let chunks = split_audio_frame(f, 200)
+    assert chunks.len() == 5
+    let c0 = chunks.get_cloned(0) ?? blooddrive.audio.AudioFrame { samples: [], sample_rate: 16000 }
+    assert c0.samples.len() == 200
+    assert c0.sample_rate == 1000
+    // An odd tail keeps its remainder as the last chunk.
+    let odd = blooddrive.audio.AudioFrame { samples: Vec.filled<f64>(1050, 0.25), sample_rate: 1000 }
+    let oc = split_audio_frame(odd, 200)
+    assert oc.len() == 6
+    // Volume scales and clamps.
+    let v = apply_volume(blooddrive.audio.AudioFrame { samples: [1.0, -1.0, 0.5], sample_rate: 16000 }, 0.5)
+    assert v.samples.len() == 3
+    assert v.samples[0] == 0.5
+    assert v.samples[1] == -0.5
+    let v2 = apply_volume(blooddrive.audio.AudioFrame { samples: [1.0], sample_rate: 16000 }, 5.0)
+    assert v2.samples[0] == 1.0
+    // Joining concatenates and keeps the first non-zero rate.
+    let j = join_audio_frames([blooddrive.audio.AudioFrame { samples: [0.1], sample_rate: 16000 }, blooddrive.audio.AudioFrame { samples: [0.2, 0.3], sample_rate: 16000 }])
+    assert j.samples.len() == 3
+    assert j.sample_rate == 16000
+}
+
+test "join_audio_path builds v1 audio endpoints" {
+    assert join_audio_path("http://127.0.0.1:8178/v1", "/audio/transcriptions") == "http://127.0.0.1:8178/v1/audio/transcriptions"
+    assert join_audio_path("http://127.0.0.1:8178/v1/", "/audio/speech") == "http://127.0.0.1:8178/v1/audio/speech"
+    assert join_audio_path("", "/audio/speech") == "http://127.0.0.1:8178/audio/speech"
+    assert join_audio_path("http://x/v1/audio/transcriptions", "/audio/speech") == "http://x/v1/audio/transcriptions"
+}
+
+// --- Settings ---
+
+test "voice settings come from the phase-1 config" {
+    let cfg = blooddrive.config.default_config()
+    // Phase-1 config: speech route disabled -> local defaults kept, wake from control.
+    let s = voice_settings_from(cfg)
+    assert s.wake.enabled == cfg.control.wake_enabled
+    assert s.wake.words == cfg.control.wake_words.clone()
+    assert s.vad.min_speech_ms == cfg.control.min_speech_ms
+    assert s.vad.min_silence_ms == cfg.control.min_silence_ms
+    assert s.vad.early_asr_ms == cfg.control.early_asr_ms
+    assert s.stt_endpoint == default_stt_endpoint()
+    assert s.tts_endpoint == default_tts_endpoint()
+    assert s.push_to_talk == false
+    assert s.echo_suppression
+    // A configured speech provider maps onto the /v1/audio/* paths.
+    let cfg2 = blooddrive.config.AppConfig {
+        providers: [("speech1", blooddrive.config.ProviderConfig { kind: "openai-compatible", endpoint: .Some("http://127.0.0.1:9000/v1"), model: .Some("whisper-large"), api_key_env: .None, credential_name: .None, thinking: .None, timeout_secs: .None, vision_max_edge: .None })],
+        routing: blooddrive.config.RoleRoutes { prompt_target: cfg.routing.prompt_target.clone(), speech: blooddrive.config.RoleRoute { provider: "speech1", model: .Some("whisper-md") }, brain: cfg.routing.brain.clone(), decide: cfg.routing.decide.clone(), motor: cfg.routing.motor.clone(), verify: cfg.routing.verify.clone() },
+        ..cfg
+    }
+    let s2 = voice_settings_from(cfg2)
+    assert s2.stt_model == "whisper-md"
+    assert s2.stt_endpoint == "http://127.0.0.1:9000/v1/audio/transcriptions"
+    assert s2.tts_endpoint == "http://127.0.0.1:9000/v1/audio/speech"
+    let opts = voice_options_from(s2)
+    assert opts.speed == 1.0 && opts.volume == 1.0
+}
+
+// --- Microphone disconnect/recovery ---
+
+test "capture retries a flaky microphone then succeeds" {
+    let counter: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(2u64)
+    defer std.sync.Shared.release_mutex<u64>(move counter)
+    provide { CountingMic(counter), std.sys.Clock.Fixed } {
+        let f = capture_with_recovery(blooddrive.audio.default_audio_format(), 100, 5, 10)?
+        assert f.samples.len() == 100 * 16000 / 1000
+    }
+}
+
+test "capture reports the microphone failure honestly after retries" {
+    let counter: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(10u64)
+    defer std.sync.Shared.release_mutex<u64>(move counter)
+    provide { CountingMic(counter), std.sys.Clock.Fixed } {
+        let r = try {
+            let _ = capture_with_recovery(blooddrive.audio.default_audio_format(), 100, 3, 10)?
+            "ok"
+        } catch {
+            blooddrive.audio.AudioError.Unavailable { .. } => "unavailable",
+            e => std.text.show(e),
+        }
+        assert r == "unavailable"
+    }
+}
+
+// --- Pipeline ---
+
+test "listen cycle captures, transcribes and wake-gates" {
+    let settings = VoiceSettings { wake: blooddrive.audio.WakeSettings { enabled: true, words: ["hey"], early_asr_ms: 250, min_silence_ms: 600, min_speech_ms: 100 }, ..default_voice_settings() }
+    let pipe = new_voice_pipeline(settings)
+    provide { QuietMic, EchoSTT, std.sys.Clock.Fixed } {
+        // QuietMic (0.01) -> EchoSTT "hey dive" -> wake word "hey" stripped -> "dive".
+        let t = listen_cycle(mut pipe, 20)?
+        assert t.final
+        assert t.text == "dive"
+        assert t.language == .None
+    }
+}
+
+test "listen cycle gates an utterance without the wake word" {
+    let settings = VoiceSettings { wake: blooddrive.audio.WakeSettings { enabled: true, words: ["hey dive"], early_asr_ms: 250, min_silence_ms: 600, min_speech_ms: 100 }, ..default_voice_settings() }
+    let pipe = new_voice_pipeline(settings)
+    provide { blooddrive.audio.Silent, EchoSTT, std.sys.Clock.Fixed } {
+        // Silent captures zeros -> EchoSTT "" -> no wake word -> gated to "".
+        let t = listen_cycle(mut pipe, 30)?
+        assert t.text == ""
+        assert t.final
+    }
+}
+
+test "push-to-talk gates the listen cycle" {
+    let settings = VoiceSettings { push_to_talk: true, ..default_voice_settings() }
+    let pipe = new_voice_pipeline(settings)
+    provide { QuietMic, EchoSTT, std.sys.Clock.Fixed } {
+        // PTT inactive -> empty transcript without capturing.
+        let t = listen_cycle(mut pipe, 20)?
+        assert t.text == ""
+        assert t.final
+        // PTT active -> capture proceeds (no wake words configured -> no gating).
+        set_push_to_talk(mut pipe, true)
+        let t2 = listen_cycle(mut pipe, 20)?
+        assert t2.text == "hey dive"
+    }
+}
+
+test "echo suppression gates the mic while tts plays" {
+    let settings = default_voice_settings()
+    let pipe = new_voice_pipeline(settings)
+    // While speaking, the mic is closed; after idle it reopens.
+    assert mic_allowed(pipe)
+    mark_speaking(mut pipe)
+    assert !mic_allowed(pipe)
+    mark_idle(mut pipe)
+    assert mic_allowed(pipe)
+    cancel_speech(mut pipe)
+    assert pipeline_gate(pipe).cancelled
+    // A fresh begin resets the cancellation.
+    mark_speaking(mut pipe)
+    assert !pipeline_gate(pipe).cancelled
+}
+
+test "speak_response speaks only the filtered visible text" {
+    let base = new_shared_gate()
+    let log = new_echo_log()
+    defer std.sync.Shared.release_mutex<PlaybackGate>(move base)
+    defer std.sync.Shared.release_mutex<Vec<str>>(move log)
+    let pipe = new_voice_pipeline(default_voice_settings())
+    provide { EchoTTS(base, log) } {
+        speak_response(mut pipe, "TOOL: open x\nHello there\n<internal>hmm</internal>\nBye")?
+        let spoken: Vec<str> = std.sync.Shared.with_mutex<Vec<str>, Vec<str>>(log, |mut l: Vec<str>| {
+            l.clone()
+        })
+        assert spoken.len() == 1
+        assert (spoken.get_cloned(0) ?? "") == "Hello there\nBye"
+        // The layer's gate returns to idle after the utterance.
+        let playing: bool = std.sync.Shared.with_mutex<PlaybackGate, bool>(base, |mut g: PlaybackGate| {
+            g.playing
+        })
+        assert !playing
+    }
+}
+
+test "pipeline partial marks speculative transcripts non-final" {
+    let pipe = new_voice_pipeline(default_voice_settings())
+    provide { EchoSTT } {
+        // Empty buffer -> silence -> EchoSTT "" but non-final.
+        let t = pipeline_partial(pipe)?
+        assert !t.final
+        assert t.text == ""
+    }
+}

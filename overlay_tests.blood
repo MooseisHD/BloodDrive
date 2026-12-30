@@ -1,0 +1,295 @@
+/// Tests for `blooddrive.overlay`: the pure layout math per anchor and
+/// style, the plan preview mapping for every primitive kind, the HUD state
+/// machine, annotation layer operations, skins, trails, the drag/monitor
+/// seams and the `Hud` service through `NullHud` + `HudRecorder`.
+namespace blooddrive.overlay
+
+test "default options mirror the Rust defaults" {
+    let o = default_hud_options()
+    assert o.top_offset == 18
+    assert o.anchor == .TopCenter
+    assert o.style == .Pill
+    assert !o.share_annotations
+    assert o.scale is .None
+    assert o.skin is .None
+    assert o.locale is .None
+    assert o.monitor_id is .None
+}
+
+test "layout keeps the pill inside the monitor for every anchor and style" {
+    let desktop = blooddrive.desktop.Rect { x: -1920, y: 0, width: 3840, height: 1080 }
+    let monitor = blooddrive.desktop.Rect { x: 0, y: 0, width: 1920, height: 1080 }
+    for anchor in hud_anchors_all() {
+        for style in hud_styles_all() {
+            let opts = HudOptions { anchor, style, ..default_hud_options() }
+            let l = pill_layout(opts, desktop, monitor)
+            assert l.monitor == monitor
+            assert l.width > 0 && l.height > 0
+            assert l.x >= monitor.x
+            assert l.y >= monitor.y
+            assert l.x + l.width.to_i32() <= monitor.x + monitor.width.to_i32()
+            assert l.y + l.height.to_i32() <= monitor.y + monitor.height.to_i32()
+        }
+    }
+}
+
+test "anchor math places top, bottom, left, right and center correctly" {
+    let desktop = blooddrive.desktop.Rect { x: 0, y: 0, width: 1920, height: 1080 }
+    let monitor = blooddrive.desktop.Rect { x: 0, y: 0, width: 1920, height: 1080 }
+    let top_center = pill_layout(default_hud_options(), desktop, monitor)
+    assert top_center.y == 18
+    assert top_center.x == (1920 - top_center.width.to_i32()) / 2
+    let top_left = pill_layout(HudOptions { anchor: .TopLeft, ..default_hud_options() }, desktop, monitor)
+    assert top_left.x == 0 && top_left.y == 18
+    let top_right = pill_layout(HudOptions { anchor: .TopRight, ..default_hud_options() }, desktop, monitor)
+    assert top_right.x + top_right.width.to_i32() == 1920 && top_right.y == 18
+    let bottom_right = pill_layout(HudOptions { anchor: .BottomRight, ..default_hud_options() }, desktop, monitor)
+    assert bottom_right.x + bottom_right.width.to_i32() == 1920
+    assert bottom_right.y + bottom_right.height.to_i32() == 1080 - 18
+    let bottom_left = pill_layout(HudOptions { anchor: .BottomLeft, ..default_hud_options() }, desktop, monitor)
+    assert bottom_left.x == 0 && bottom_left.y + bottom_left.height.to_i32() == 1080 - 18
+    let bottom_center = pill_layout(HudOptions { anchor: .BottomCenter, ..default_hud_options() }, desktop, monitor)
+    assert bottom_center.y + bottom_center.height.to_i32() == 1080 - 18
+    assert bottom_center.x == (1920 - bottom_center.width.to_i32()) / 2
+}
+
+test "top offset moves the pill below the notch and styles resize it" {
+    let desktop = blooddrive.desktop.Rect { x: 0, y: 0, width: 1920, height: 1080 }
+    let monitor = blooddrive.desktop.Rect { x: 0, y: 0, width: 1920, height: 1080 }
+    let opts = HudOptions { top_offset: 72, ..default_hud_options() }
+    let l = pill_layout(opts, desktop, monitor)
+    assert l.y == 72
+    let pill = pill_layout(HudOptions { style: .Pill, ..default_hud_options() }, desktop, monitor)
+    let panel = pill_layout(HudOptions { style: .Panel, ..default_hud_options() }, desktop, monitor)
+    let compact = pill_layout(HudOptions { style: .Compact, ..default_hud_options() }, desktop, monitor)
+    assert panel.width > pill.width && panel.height > pill.height
+    assert compact.width < pill.width && compact.height < pill.height
+    let scaled = pill_layout(HudOptions { scale: .Some(2.0), ..default_hud_options() }, desktop, monitor)
+    assert scaled.width == pill.width * 2 && scaled.height == pill.height * 2
+}
+
+test "drag offset places the pill and clamps it inside the monitor" {
+    let desktop = blooddrive.desktop.Rect { x: 0, y: 0, width: 1920, height: 1080 }
+    let monitor = blooddrive.desktop.Rect { x: 0, y: 0, width: 1920, height: 1080 }
+    let opts = default_hud_options()
+    let dragged = pill_layout_at(opts, desktop, monitor, .Some((100, 50)))
+    assert dragged.x == 100 && dragged.y == 50
+    let far = pill_layout_at(opts, desktop, monitor, .Some((99999, 99999)))
+    assert far.x + far.width.to_i32() <= monitor.x + monitor.width.to_i32()
+    assert far.y + far.height.to_i32() <= monitor.y + monitor.height.to_i32()
+    let negative = pill_layout_at(opts, desktop, monitor, .Some((-500, -500)))
+    assert negative.x == monitor.x && negative.y == monitor.y
+}
+
+test "hud_monitor_for honors the configured monitor then the primary" {
+    let m1 = blooddrive.desktop.MonitorInfo { id: "dp-1", bounds: blooddrive.desktop.Rect { x: 0, y: 0, width: 1920, height: 1080 }, scale_factor: 1.0, primary: false }
+    let m2 = blooddrive.desktop.MonitorInfo { id: "dp-2", bounds: blooddrive.desktop.Rect { x: 1920, y: 0, width: 2560, height: 1440 }, scale_factor: 1.5, primary: true }
+    let monitors: Vec<blooddrive.desktop.MonitorInfo> = Vec.new<blooddrive.desktop.MonitorInfo>()
+    monitors.push(m1)
+    monitors.push(m2)
+    let picked = hud_monitor_for(HudOptions { monitor_id: .Some("dp-2"), ..default_hud_options() }, monitors)
+    assert picked == .Some(blooddrive.desktop.Rect { x: 1920, y: 0, width: 2560, height: 1440 })
+    let fallback = hud_monitor_for(default_hud_options(), monitors)
+    assert fallback == .Some(blooddrive.desktop.Rect { x: 1920, y: 0, width: 2560, height: 1440 })
+    let unknown = hud_monitor_for(HudOptions { monitor_id: .Some("dp-9"), ..default_hud_options() }, monitors)
+    assert unknown == .Some(blooddrive.desktop.Rect { x: 1920, y: 0, width: 2560, height: 1440 })
+    let empty = hud_monitor_for(default_hud_options(), [])
+    assert empty == .None
+}
+
+test "plan_preview maps every primitive kind to a step" {
+    let np: fn(f64, f64) -> blooddrive.desktop.NormPoint = { (x: f64, y: f64) -> blooddrive.desktop.NormPoint => blooddrive.desktop.NormPoint { x, y } }
+    let actions: Vec<blooddrive.desktop.Primitive> = Vec.new<blooddrive.desktop.Primitive>()
+    actions.push(.Move { point: np(0.5, 0.5) })
+    actions.push(.Click { point: np(0.2, 0.3), button: .Left, count: 1 })
+    actions.push(.Press { button: .Right })
+    actions.push(.Release { button: .Left })
+    actions.push(.Drag { from: np(0.1, 0.1), to: np(0.4, 0.4), button: .Left })
+    actions.push(.Scroll { target: np(0.5, 0.5), delta: -3 })
+    actions.push(.Key { chord: ["ctrl", "s"] })
+    actions.push(.Text { text: "hello" })
+    let preview = plan_preview_from_actions(actions)
+    assert preview.steps.len() == 8
+    assert preview.highlights.len() == 4
+    assert preview.steps[0].contains("Move to (640, 360)")
+    assert preview.steps[1].contains("Click left at (256, 216)")
+    assert preview.steps[2].contains("Press right")
+    assert preview.steps[3].contains("Release left")
+    assert preview.steps[4].contains("Drag left from (128, 72) to (512, 288)")
+    assert preview.steps[5].contains("Scroll down 3")
+    assert preview.steps[6].contains("Press ctrl+s")
+    assert preview.steps[7].contains("Type: hello")
+    // The drag highlight spans both endpoints (48px padding each side).
+    let drag_rect = preview.highlights[2]
+    assert drag_rect.x == 128 && drag_rect.y == 72
+    assert drag_rect.width == 432 && drag_rect.height == 264
+}
+
+test "plan_preview click count and scroll direction" {
+    let actions: Vec<blooddrive.desktop.Primitive> = Vec.new<blooddrive.desktop.Primitive>()
+    actions.push(.Click { point: blooddrive.desktop.NormPoint { x: 0.0, y: 0.0 }, button: .Middle, count: 2 })
+    actions.push(.Scroll { target: blooddrive.desktop.NormPoint { x: 0.0, y: 0.0 }, delta: 5 })
+    let preview = plan_preview_from_actions(actions)
+    assert preview.steps[0].contains("Click middle at (0, 0) x2")
+    assert preview.steps[1].contains("Scroll up 5")
+}
+
+test "state machine reaches every state and resumes from paused" {
+    assert next_state(.Idle, .MicOpen) == .Listening
+    assert next_state(.Listening, .ModelRequest) == .Thinking
+    assert next_state(.Thinking, .ModelResponse) == .Executing
+    assert next_state(.Executing, .TtsStart) == .Speaking
+    assert next_state(.Speaking, .TtsDone) == .Listening
+    assert next_state(.Listening, .UserPause) == .Paused
+    assert next_state(.Paused, .UserResume) == .Idle
+    assert next_state(.Paused, .MicOpen) == .Paused
+    assert next_state(.Idle, .Error) == .Paused
+    assert next_state(.Executing, .Error) == .Paused
+    // Unhandled events hold the state.
+    assert next_state(.Idle, .TtsDone) == .Idle
+    assert next_state(.Thinking, .MicOpen) == .Thinking
+    // Every state is reachable from Idle.
+    let reached: Vec<HudState> = Vec.new<HudState>()
+    reached.push(.Idle)
+    reached.push(next_state(.Idle, .MicOpen))
+    reached.push(next_state(.Listening, .ModelRequest))
+    reached.push(next_state(.Thinking, .ModelResponse))
+    reached.push(next_state(.Executing, .TtsStart))
+    reached.push(next_state(.Listening, .UserPause))
+    for state in hud_states_all() {
+        assert reached.contains(state)
+    }
+}
+
+test "button actions pause, resume and stop" {
+    assert hud_button_next(.Listening, .Pause) == .Paused
+    assert hud_button_next(.Paused, .Resume) == .Idle
+    assert hud_button_next(.Thinking, .Resume) == .Thinking
+    assert hud_button_next(.Executing, .Stop) == .Idle
+}
+
+test "annotation layer adds, clears and moves immutably" {
+    let layer = annotation_layer_new()
+    assert layer.annotations.len() == 0
+    let a = annotation_add(layer, .Arrow, Vec.new<(i32, i32)>(), 0xFFFF6B35, .None)
+    assert a.annotations.len() == 1
+    assert a.annotations[0].id == 1
+    let b = annotation_add(a, .Rect, Vec.new<(i32, i32)>(), 0xFF4E9F3D, .Some("box"))
+    assert b.annotations.len() == 2
+    assert b.annotations[1].id == 2
+    assert b.annotations[1].label == .Some("box")
+    // The original layer is untouched.
+    assert layer.annotations.len() == 0
+    let moved = annotation_move(b, 2, 10, -5)
+    let pts = Vec.new<(i32, i32)>()
+    pts.push((0, 0))
+    pts.push((20, 20))
+    let with_points = annotation_add(moved, .Line, pts, 0xFFFFFFFF, .None)
+    let shifted = annotation_move(with_points, 3, 10, -5)
+    assert shifted.annotations[2].points[0] == (10, -5)
+    assert shifted.annotations[2].points[1] == (30, 15)
+    // Moving an unknown id changes nothing.
+    let untouched = annotation_move(shifted, 99, 5, 5)
+    assert untouched.annotations.len() == 3
+    let cleared = annotation_clear(untouched)
+    assert cleared.annotations.len() == 0
+    assert cleared.next_id == 4
+}
+
+test "guide presets build the arrow, circle, box and label shapes" {
+    let arrow = preset_arrow((0, 0), (100, 50))
+    assert arrow.kind == .Arrow
+    assert arrow.points.len() == 2
+    let circle = preset_circle((100, 100), 30)
+    assert circle.kind == .Rect
+    assert circle.points[0] == (70, 70) && circle.points[1] == (130, 130)
+    let box = preset_box(10, 20, 200, 80)
+    assert box.kind == .Rect
+    assert box.points[1] == (210, 100)
+    let label = preset_label((5, 5), "click here")
+    assert label.kind == .Text
+    assert label.label == .Some("click here")
+}
+
+test "skins parse and transparent dims the surface" {
+    assert skin_from_str("dark") == .Some(.Dark)
+    assert skin_from_str("Light") == .Some(.Light)
+    assert skin_from_str("high-contrast") == .Some(.HighContrast)
+    assert skin_from_str("highcontrast") == .Some(.HighContrast)
+    assert skin_from_str("transparent") == .Some(.Transparent)
+    assert skin_from_str("neon") == .None
+    assert skin_alpha(.Transparent) < 1.0
+    assert skin_alpha(.Dark) == 1.0
+}
+
+test "pointer trails keep the newest points and drop stale ones" {
+    let p: fn(i32, i32, u64) -> TrailPoint = { (x: i32, y: i32, ns: u64) -> TrailPoint => TrailPoint { x, y, ns } }
+    let trail: Vec<TrailPoint> = Vec.new<TrailPoint>()
+    for i in 0..5 {
+        trail = trail_append(trail, p(i.to_i32(), 0, i), 3)
+    }
+    assert trail.len() == 3
+    assert trail[0] == p(2, 0, 2)
+    assert trail[2] == p(4, 0, 4)
+    let fresh = trail_drop_stale(trail, 6, 3)
+    assert fresh.len() == 2
+    assert fresh[0] == p(3, 0, 3)
+}
+
+test "keyboard shortcuts map chords to actions" {
+    assert shortcut_action("ctrl+alt+p") == .Some(.Pause)
+    assert shortcut_action("CTRL+ALT+R") == .Some(.Resume)
+    assert shortcut_action("ctrl+alt+s") == .Some(.Stop)
+    assert shortcut_action("ctrl+alt+h") == .Some(.ToggleHud)
+    assert shortcut_action("ctrl+alt+z") == .None
+    assert default_shortcuts().len() == 4
+}
+
+test "hud content setters are pure and composable" {
+    let c = hud_content_new()
+    assert c.partial == "" && c.final == "" && c.mic_level == 0.0
+    let live = set_partial(c, "opening the")
+    assert live.partial == "opening the"
+    let done = set_final(live, "Opening the file")
+    assert done.final == "Opening the file" && done.partial == "opening the"
+    let loud = set_mic_level(done, 0.8)
+    assert loud.mic_level == 0.8
+    let with_status = set_status_text(loud, "Listening")
+    assert with_status.status == "Listening"
+}
+
+test "NullHud satisfies the Hud service seam" {
+    provide { NullHud } {
+        let opts = default_hud_options()
+        let preview = plan_preview_from_actions([])
+        let layer = annotation_layer_new()
+        Hud.show(opts)?
+        Hud.hide()?
+        Hud.update(preview, layer)?
+        Hud.set_status("Ready")?
+        Hud.set_content(hud_content_new())?
+        Hud.set_state(.Listening)?
+    }
+}
+
+test "HudRecorder records what the HUD was asked to do" {
+    let r = HudRecorder.new()
+    assert !r.visible && r.state == .Idle
+    let shown = HudRecorder.show(r, default_hud_options())
+    assert shown.visible
+    if shown.opts is .Some(o) {
+        assert o.top_offset == 18 && o.anchor == .TopCenter
+    } else { assert false }
+    let listening = HudRecorder.set_state(shown, .Listening)
+    assert listening.state == .Listening
+    let with_status = HudRecorder.set_status(listening, "Listening")
+    assert with_status.status == "Listening"
+    let with_content = HudRecorder.set_content(with_status, set_mic_level(hud_content_new(), 0.5))
+    assert with_content.content.mic_level == 0.5
+    let preview = plan_preview_from_actions([])
+    let updated = HudRecorder.update(with_content, preview.clone(), annotation_layer_new())
+    assert updated.preview == .Some(preview)
+    assert updated.calls.len() == 5
+    let hidden = HudRecorder.hide(updated)
+    assert !hidden.visible
+}

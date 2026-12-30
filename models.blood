@@ -1,15 +1,18 @@
-/// blooddrive.models: the phase-1 core of the Rust `src/models/` — provider
+/// blooddrive.models: the model layer of the Rust `src/models/` — provider
 /// resolution (kind -> endpoint/model/credential), an OpenAI-style chat
-/// completions client over `pkg/http`, and frame -> PNG encoding over
-/// `pkg/image`. The Rust original is a large streaming architecture; this
-/// port keeps the single-shot request/response contract the control loop
-/// needs (contract A of ARCHITECTURE.md).
+/// completions client over `pkg/http`, model discovery and capability
+/// negotiation, a streaming seam, and frame -> PNG encoding over `pkg/image`.
+/// Wave 3 adds: endpoint normalization + keyless loopback auth (defect 14),
+/// real `vision_max_edge` resizing (defect 13), first-class local kinds
+/// (basalt / llama.cpp / lmstudio), retry with backoff, timeouts via
+/// `std.tasks.with_timeout` plus the http request's own `ClientTimeout`,
+/// SSE streaming, prompt caching and capability probing.
 namespace blooddrive.models
 
 // --- Errors ---
 
 /// Everything that can stop a model call or a provider resolution. The Rust
-/// `ModelError` is wider; phase 1 keeps the six variants the control loop and
+/// `ModelError` is wider; the port keeps the variants the control loop and
 /// the doctor actually report.
 @derive(std.Eq, std.Show)
 pub enum ModelError {
@@ -24,7 +27,7 @@ pub enum ModelError {
     /// The provider's `timeout_secs` elapsed. `role` carries the provider name
     /// when the timeout is raised inside `brain_chat`, which does not know roles.
     Timeout { role: str },
-    /// The provider kind needs configuration phase 1 does not resolve yet
+    /// The provider kind needs configuration the port does not resolve yet
     /// (a missing endpoint or model for that kind).
     Unsupported { kind: str },
 }
@@ -57,9 +60,10 @@ pub struct BrainReply {
 }
 
 /// A role resolved against the config. `endpoint` is the full chat-completions
-/// URL (the default path is appended per kind unless the endpoint already
-/// carries one); `api_key` is None for local providers such as ollama and for
-/// the built-in routes.
+/// URL (normalized per kind: an endpoint whose path ends in `/v1` gets only
+/// `/chat/completions` appended, a pathless endpoint gets `/v1/chat/completions`,
+/// any other path is used as-is); `api_key` is None for local providers such as
+/// ollama/basalt and for the built-in routes.
 @derive(std.Eq, std.Show)
 pub struct ResolvedProvider {
     name: str,
@@ -82,6 +86,22 @@ pub struct ModelBundle {
     speech: ResolvedProvider,
 }
 
+/// Negotiated capabilities of one model (wave 3). Probed from the server's
+/// `/v1/models` metadata when it exposes it (Basalt does: `input_modalities`,
+/// `n_ctx`); otherwise conservative defaults (`vision` false unless the kind
+/// suggests it, `tools` false, `streaming` true, `context_tokens` 8192).
+@derive(Copy, std.Eq, std.Show)
+pub struct ModelCaps {
+    /// The model accepts image input.
+    vision: bool,
+    /// The model supports tool/function calling (never assumed in this port).
+    tools: bool,
+    /// The endpoint speaks SSE streaming (`"stream": true`).
+    streaming: bool,
+    /// The model's context window in tokens as the server reports it.
+    context_tokens: u64,
+}
+
 // --- Wire types (the OpenAI-style chat-completions shape) ---
 
 @derive(std.Eq, std.Show, std.Json)
@@ -102,13 +122,17 @@ priv struct WireMessage {
     content: Vec<WireContent>,
 }
 
-/// The request body. `max_tokens` is left unset in phase 1 (encoded as null,
-/// which the compatible servers accept).
+/// The request body. `max_tokens` is left unset in this port (encoded as null,
+/// which the compatible servers accept); `stream` selects the SSE mode;
+/// `prompt_cache_key` carries the byte-stable cache hint for kinds that
+/// support prompt caching (servers that do not know the field ignore it).
 @derive(std.Eq, std.Show, std.Json)
 priv struct WireRequest {
     model: str,
     messages: Vec<WireMessage>,
     max_tokens: Option<u64>,
+    stream: bool,
+    prompt_cache_key: Option<str>,
 }
 
 @derive(Copy, std.Eq, std.Show, std.Json)
@@ -134,10 +158,166 @@ priv struct WireResponse {
     model: Option<str>,
 }
 
+// --- Streaming wire types (SSE `data:` payloads) ---
+
+/// One streaming delta part; `content` is absent on role-only chunks.
+@derive(std.Eq, std.Show, std.Json)
+priv struct WireStreamDelta {
+    content: Option<str>,
+}
+
+@derive(std.Eq, std.Show, std.Json)
+priv struct WireStreamChoice {
+    delta: Option<WireStreamDelta>,
+    message: Option<WireStreamDelta>,
+}
+
+/// One SSE chunk: `choices[0].delta.content` (or `message` for servers that
+/// echo the full shape), with `usage` on the final chunk when the server
+/// sends it (the Rust `brain::openai_compat` absorbs the same shape).
+@derive(std.Eq, std.Show, std.Json)
+priv struct WireStreamChunk {
+    choices: Vec<WireStreamChoice>,
+    usage: Option<WireUsage>,
+    model: Option<str>,
+}
+
+// --- Model-list wire types ---
+
+/// Basalt's per-model metadata block (`meta.n_ctx`, sometimes
+/// `meta.input_modalities`).
+@derive(std.Eq, std.Show, std.Json)
+priv struct WireModelMeta {
+    input_modalities: Option<Vec<str>>,
+    n_ctx: Option<u64>,
+}
+
+/// Basalt's architecture block (`architecture.input_modalities`).
+@derive(std.Eq, std.Show, std.Json)
+priv struct WireModelArch {
+    input_modalities: Option<Vec<str>>,
+}
+
+/// One entry of a `/v1/models` list. The id is optional so a metadata-rich
+/// entry without one is tolerated instead of failing the whole list.
+@derive(std.Eq, std.Show, std.Json)
+priv struct WireModelEntry {
+    id: Option<str>,
+    meta: Option<WireModelMeta>,
+    architecture: Option<WireModelArch>,
+    n_ctx: Option<u64>,
+    context_length: Option<u64>,
+}
+
+/// `{"object":"list","data":[...]}` — the plain OpenAI shape and Basalt's
+/// meta-rich shape both decode; Basalt also sends a duplicate `models` array
+/// which is tolerated but not read.
+@derive(std.Eq, std.Show, std.Json)
+priv struct WireModelList {
+    data: Vec<WireModelEntry>,
+    models: Option<Vec<WireModelEntry>>,
+}
+
+// --- Endpoint normalization (defect 14) ---
+
+/// Appends `suffix` to an endpoint base by the wave-3 rule: a path that
+/// already ends with `/v1` gets the suffix directly (Basalt
+/// `http://127.0.0.1:8081/v1` -> `.../v1/chat/completions`, never `/v1/v1/...`);
+/// an empty or root-only path gets `/v1` + suffix; any other path (e.g.
+/// `/api/openai`) is used as-is. Trailing slashes are stripped first so
+/// `/v1/` behaves like `/v1`.
+priv fn normalize_endpoint(endpoint: str, suffix: str) -> str {
+    let base = endpoint.trim()
+    let stripped = base.clone()
+    loop {
+        if stripped.len() > 1 && stripped.ends_with("/") {
+            stripped = stripped[0..stripped.len() - 1].clone()
+        } else {
+            break
+        }
+    }
+    let rest = if stripped.starts_with("https://") {
+        stripped[8..].clone()
+    } else if stripped.starts_with("http://") {
+        stripped[7..].clone()
+    } else {
+        stripped.clone()
+    }
+    let slash = rest.find("/") catch { _ => std.u64.MAX }
+    if slash == std.u64.MAX {
+        "$stripped/v1$suffix"
+    } else {
+        let path = rest[slash..].clone()
+        if path.ends_with("/v1") {
+            "$stripped$suffix"
+        } else if path == "/" {
+            "$stripped/v1$suffix"
+        } else {
+            stripped.clone()
+        }
+    }
+}
+
+/// The chat-completions URL for an endpoint base (defect 14): see
+/// `normalize_endpoint`. `http://127.0.0.1:8081/v1` becomes
+/// `http://127.0.0.1:8081/v1/chat/completions` (no doubled `/v1`).
+pub fn normalize_chat_endpoint(endpoint: str) -> str {
+    normalize_endpoint(endpoint, "/chat/completions")
+}
+
+/// The models-list URL for an endpoint base (defect 14): same rule as
+/// `normalize_chat_endpoint` with the `/models` suffix — `http://127.0.0.1:8081/v1`
+/// becomes `http://127.0.0.1:8081/v1/models`.
+pub fn normalize_models_endpoint(endpoint: str) -> str {
+    normalize_endpoint(endpoint, "/models")
+}
+
+/// The host part of an endpoint URL: scheme stripped, port and path removed,
+/// IPv6 brackets unwrapped, lowercased.
+priv fn endpoint_host(endpoint: str) -> str {
+    let rest = if endpoint.starts_with("https://") {
+        endpoint[8..].clone()
+    } else if endpoint.starts_with("http://") {
+        endpoint[7..].clone()
+    } else {
+        endpoint.clone()
+    }
+    let slash = rest.find("/") catch { _ => std.u64.MAX }
+    let hostport = if slash == std.u64.MAX { rest.clone() } else { rest[0..slash].clone() }
+    let host = if hostport.starts_with("[") {
+        let close = hostport.find("]") catch { _ => std.u64.MAX }
+        if close == std.u64.MAX { hostport.clone() } else { hostport[1..close].clone() }
+    } else {
+        let colon = hostport.find(":") catch { _ => std.u64.MAX }
+        if colon == std.u64.MAX { hostport.clone() } else { hostport[0..colon].clone() }
+    }
+    std.text.ascii_lower_str(host)
+}
+
+/// Loopback hosts work keyless (defect 14): `127.0.0.1` (and the 127/8 range),
+/// `localhost`, and `::1`.
+priv fn is_loopback_host(host: str) -> bool {
+    host == "127.0.0.1" || host == "localhost" || host == "::1" || host.starts_with("127.")
+}
+
+/// Strips a trailing `/chat/completions` so a provider's base endpoint can be
+/// re-normalized for another suffix (the models list). An endpoint without
+/// that suffix is its own base.
+priv fn strip_chat_suffix(endpoint: str) -> str {
+    if endpoint.ends_with("/chat/completions") {
+        let cut = endpoint.len() - "/chat/completions".len()
+        endpoint[0..cut].clone()
+    } else {
+        endpoint.clone()
+    }
+}
+
 // --- Resolution ---
 
 /// The default model for a kind when neither the route nor the provider sets
-/// one (mirrors the Rust `Catalog::effective_model` defaults phase 1 needs).
+/// one (mirrors the Rust `Catalog::effective_model` defaults this port needs).
+/// Local kinds (basalt, llama.cpp, lmstudio, ollama) have no universal model
+/// name: their providers must set one (the per-role route override wins).
 priv fn default_model(kind: str) -> Option<str> {
     if kind == "deepseek" || kind == "deepseek-chat" {
         return .Some("deepseek-chat")
@@ -146,8 +326,8 @@ priv fn default_model(kind: str) -> Option<str> {
 }
 
 /// The default endpoint base for a kind (mirrors the Rust
-/// `Catalog::resolve_endpoint` defaults phase 1 needs). `openai-compatible`
-/// and `gemini` have no default: their endpoint is required.
+/// `Catalog::resolve_endpoint` defaults). `openai-compatible` and `gemini`
+/// have no default: their endpoint is required.
 priv fn default_endpoint(kind: str) -> Option<str> {
     if kind == "deepseek" || kind == "deepseek-chat" {
         return .Some("https://api.deepseek.com")
@@ -155,26 +335,23 @@ priv fn default_endpoint(kind: str) -> Option<str> {
     if kind == "ollama" {
         return .Some("http://localhost:11434")
     }
+    if kind == "basalt" {
+        return .Some("http://127.0.0.1:8081/v1")
+    }
+    if kind == "llama.cpp" || kind == "llama-cpp" || kind == "llamacpp" {
+        return .Some("http://127.0.0.1:8080/v1")
+    }
+    if kind == "lmstudio" {
+        return .Some("http://127.0.0.1:1234/v1")
+    }
     .None
 }
 
-/// Appends the default chat-completions path when the endpoint carries no
-/// path yet; an endpoint that already ends with a path is used as the full
-/// chat URL.
-priv fn chat_url(endpoint: str) -> str {
-    let rest = if endpoint.starts_with("https://") {
-        endpoint[8..].clone()
-    } else if endpoint.starts_with("http://") {
-        endpoint[7..].clone()
-    } else {
-        endpoint.clone()
-    }
-    let slash = rest.find("/") catch { std.NotFound { .. } => std.u64.MAX }
-    if slash == std.u64.MAX {
-        "$endpoint/v1/chat/completions"
-    } else {
-        endpoint.clone()
-    }
+/// Kinds whose servers need no API key (local inference servers). Other kinds
+/// go keyless only when their endpoint host is loopback (defect 14).
+priv fn keyless_kind(kind: str) -> bool {
+    kind == "basalt" || kind == "llama.cpp" || kind == "llama-cpp" || kind == "llamacpp"
+        || kind == "lmstudio" || kind == "ollama"
 }
 
 /// Finds one provider by name in the config's provider list.
@@ -190,8 +367,10 @@ priv fn find_provider(providers: Vec<(str, blooddrive.config.ProviderConfig)>, n
 /// Resolves one role. The "disabled" route fails `NoProvider { role }`; the
 /// built-in routes (`passthrough`, `local`, `direct`, `os`) resolve without
 /// credentials; a named provider resolves kind -> endpoint/model and the API
-/// key via `blooddrive.config.resolve_provider_key` (env var, then env file, then
-/// credentials file). Cloud kinds require a key; ollama (local) does not.
+/// key via `blooddrive.config.resolve_provider_key` (env var, then env file,
+/// then credentials file). Keyless local kinds and loopback-host endpoints
+/// need no key; every other kind fails `MissingCredential` when no key
+/// resolves. An empty or whitespace-only key counts as missing (defect 14).
 priv fn resolve_role(
     role: str,
     route: blooddrive.config.RoleRoute,
@@ -219,6 +398,9 @@ priv fn resolve_role(
     if kind != "openai-compatible" && kind != "openai-compat" && kind != "openai"
         && kind != "deepseek" && kind != "deepseek-chat"
         && kind != "ollama"
+        && kind != "basalt"
+        && kind != "llama.cpp" && kind != "llama-cpp" && kind != "llamacpp"
+        && kind != "lmstudio"
         && kind != "gemini" && kind != "gemini-live" {
         fail ModelError.Unsupported { kind: kind }
     }
@@ -241,19 +423,27 @@ priv fn resolve_role(
     let .Some(base) = base else {
         fail ModelError.Unsupported { kind: kind }
     }
-    // API key: env var, then the env file, then the credentials file.
+    // API key: env var, then the env file, then the credentials file. Keyless
+    // local kinds and loopback hosts work without one (defect 14); every
+    // other kind requires a key.
     let key = blooddrive.config.resolve_provider_key("$kind/$model", provider.api_key_env, provider.credential_name, dir) catch {
         _ => fail ModelError.Http { detail: "credential lookup failed" },
     }
-    if key is .None && kind != "ollama" {
+    let host = endpoint_host(base)
+    if key is .None && !keyless_kind(kind) && !is_loopback_host(host) {
         fail ModelError.MissingCredential { provider: name }
+    }
+    // An empty or whitespace-only key counts as missing: no Authorization header.
+    let final_key: Option<str> = match key {
+        .Some(k) => if k.trim().len() == 0 { .None } else { .Some(k) },
+        .None => .None,
     }
     ResolvedProvider {
         name: name,
         kind: kind,
-        endpoint: .Some(chat_url(base)),
+        endpoint: .Some(normalize_chat_endpoint(base)),
         model: model,
-        api_key: key,
+        api_key: final_key,
         thinking: provider.thinking ?? false,
         timeout_secs: provider.timeout_secs,
         vision_max_edge: provider.vision_max_edge,
@@ -263,7 +453,8 @@ priv fn resolve_role(
 /// Resolves all five roles against the config into a `ModelBundle`. The
 /// built-in roles ("disabled", "passthrough", "local", "direct", "os")
 /// resolve to synthetic providers; only unknown provider names fail
-/// `ModelError.NoProvider { role }`.
+/// `ModelError.NoProvider { role }`. One provider can serve several roles
+/// (route sharing): each role resolves independently against the same config.
 pub fn build_models(cfg: blooddrive.config.AppConfig, dir: Option<str>) -> ModelBundle needs { std.sys.Env, std.sys.Fs } fails { ModelError } {
     ModelBundle {
         brain: resolve_role("brain", cfg.routing.brain, cfg, dir)?,
@@ -293,15 +484,60 @@ priv fn content_to_wire(c: BrainContent) -> WireContent {
     }
 }
 
+/// FNV-1a 64-bit hash of one string (pure; used for prompt cache keys, not
+/// for security). The empty string hashes to the FNV offset basis.
+pub fn fnv1a64(s: str) -> u64 {
+    let h: u64 = 0xcbf2_9ce4_8422_2325
+    for i in 0..s.len() {
+        h = std.u64.wrapping_mul(h ^ s.byte(i).to_u64(), 0x0000_0100_0000_01b3)
+    }
+    h
+}
+
+/// Kinds whose servers honour (or harmlessly ignore) a prompt cache key.
+priv fn kind_supports_cache(kind: str) -> bool {
+    kind == "openai-compatible" || kind == "openai-compat" || kind == "openai" || kind == "basalt"
+}
+
+/// All system-prompt text joined with newlines. The control loop rebuilds the
+/// same system prompt byte-stable every turn, which is what prompt caching
+/// rewards (the cached prefix is matched byte-for-byte).
+priv fn system_prompt_text(messages: Vec<BrainMessage>) -> str {
+    let parts: Vec<str> = Vec.new()
+    for m in messages {
+        if m.role == "system" {
+            for c in m.content {
+                if c is .Text { text: t } {
+                    parts.push(t.clone())
+                }
+            }
+        }
+    }
+    std.text.join(parts, "\n")
+}
+
+/// A byte-stable cache key from the provider name and the system prompts'
+/// FNV-1a hash ("$name-$hash"); None for kinds that do not support prompt
+/// caching. Servers that ignore the field are unharmed.
+priv fn prompt_cache_key(p: ResolvedProvider, messages: Vec<BrainMessage>) -> Option<str> {
+    if !kind_supports_cache(p.kind) {
+        return .None
+    }
+    let sys = system_prompt_text(messages)
+    let hash = std.text.show(fnv1a64(sys))
+    .Some("${p.name}-$hash")
+}
+
 /// Builds the chat-completions request for one provider: the full endpoint
-/// URL, bearer auth when a key resolved, the JSON body from the contract, and
-/// the provider's `timeout_secs` as the request's total timeout (the http
-/// package supports per-phase timeouts, so the provider budget maps onto
-/// `ClientTimeout.total_ms`).
-priv fn chat_request(p: ResolvedProvider, messages: Vec<BrainMessage>) -> http.ClientRequest fails { ModelError } {
+/// URL, bearer auth when a non-blank key resolved, the JSON body from the
+/// contract (with `stream` and `prompt_cache_key`), and the provider's
+/// `timeout_secs` as the request's total timeout (the http package supports
+/// per-phase timeouts, so the provider budget maps onto `ClientTimeout.total_ms`).
+priv fn chat_request_with_stream(p: ResolvedProvider, messages: Vec<BrainMessage>, stream: bool) -> http.ClientRequest fails { ModelError } {
     let .Some(url) = p.endpoint else {
         fail ModelError.Http { detail: "provider '${p.name}' has no chat endpoint (built-in roles do not chat)" }
     }
+    let cache_key = prompt_cache_key(p, messages)
     let wire_messages = Vec.new<WireMessage>()
     for m in messages {
         let contents = Vec.new<WireContent>()
@@ -310,9 +546,17 @@ priv fn chat_request(p: ResolvedProvider, messages: Vec<BrainMessage>) -> http.C
         }
         wire_messages.push(WireMessage { role: m.role.clone(), content: contents })
     }
-    let body = WireRequest { model: p.model.clone(), messages: wire_messages, max_tokens: .None }
+    let body = WireRequest {
+        model: p.model.clone(),
+        messages: wire_messages,
+        max_tokens: .None,
+        stream: stream,
+        prompt_cache_key: cache_key,
+    }
     let req = http.ClientRequest.post(url).with_json(body)
-    if p.api_key is .Some(key) {
+    // Bearer auth only for a present, non-blank key (defect 14: keyless
+    // loopback providers emit no Authorization header).
+    if p.api_key is .Some(key) && key.trim().len() > 0 {
         req = req.with_bearer(key) catch {
             _ => fail ModelError.Http { detail: "cannot set the Authorization header" },
         }
@@ -323,25 +567,125 @@ priv fn chat_request(p: ResolvedProvider, messages: Vec<BrainMessage>) -> http.C
     req
 }
 
-/// One OpenAI-style chat completion against a resolved provider: `POST
-/// <endpoint>` with bearer auth when a key resolved, body
-/// `{"model":...,"messages":[{"role":...,"content":[...]}],"max_tokens":...}`.
-/// The reply takes `choices[0].message.content` and the usage block (missing
-/// usage counts as 0); the reply model is the response's `model` when present,
-/// else the provider's.
-pub fn brain_chat(p: ResolvedProvider, messages: Vec<BrainMessage>) -> BrainReply needs { http.Client } fails { ModelError } {
-    let provider_name = p.name.clone()
-    let req = chat_request(p, messages)?
-    let resp = http.Client.execute(req) catch {
-        http.ClientError.Request { kind: http.RequestError.Timeout { .. } } => fail ModelError.Timeout { role: provider_name },
-        e => fail ModelError.Http { detail: e.describe() },
+/// The non-streaming chat request (contract A's `chat_request`).
+priv fn chat_request(p: ResolvedProvider, messages: Vec<BrainMessage>) -> http.ClientRequest fails { ModelError } {
+    chat_request_with_stream(p, messages, false)?
+}
+
+/// The streaming chat request: the chat body with `"stream": true` plus
+/// `Accept: text/event-stream`.
+priv fn stream_chat_request(p: ResolvedProvider, messages: Vec<BrainMessage>) -> http.ClientRequest fails { ModelError } {
+    let req = chat_request_with_stream(p, messages, true)?
+    req.with_header("Accept", "text/event-stream") catch {
+        _ => fail ModelError.Http { detail: "cannot set the Accept header" },
     }
-    let resp = resp.filter_status_ok() catch {
-        e => fail ModelError.Http { detail: e.describe() },
+}
+
+/// A GET request with the provider's bearer key (when present and non-blank)
+/// and timeout — used by model discovery and capability probing.
+priv fn get_request(url: str, p: ResolvedProvider) -> http.ClientRequest fails { ModelError } {
+    let req = http.ClientRequest.get(url)
+    let req = if p.api_key is .Some(key) && key.trim().len() > 0 {
+        req.with_bearer(key) catch {
+            _ => fail ModelError.Http { detail: "cannot set the Authorization header" },
+        }
+    } else {
+        req
     }
-    let wire = resp.json<WireResponse>() catch {
-        e => fail ModelError.BadResponse { detail: e.describe() },
+    if p.timeout_secs is .Some(secs) {
+        req.with_timeout(http.ClientTimeout { total_ms: secs * 1000 })
+    } else {
+        req
     }
+}
+
+// --- Retry + timeout policy (wave 3) ---
+
+/// The outcome of one transport attempt, classified for the retry policy:
+/// 2xx is `Sent`; 5xx, 429, timeouts and connection errors are `Transient`
+/// (retried, max 2, with backoff); everything else is `Permanent`.
+@derive(std.Eq)
+priv enum AttemptOutcome {
+    Sent { resp: http.ClientResponse },
+    Transient { timeout: bool, detail: str },
+    Permanent { err: ModelError },
+}
+
+/// HTTP statuses worth retrying: 5xx and 429 (wave-3 contract; other 4xx —
+/// including 401 — fail immediately).
+priv fn retryable_status(status: u16) -> bool {
+    status >= 500 || status == 429
+}
+
+/// Classifies an executed response by status into the retry policy.
+priv fn classify_status(move r: http.ClientResponse) -> AttemptOutcome {
+    if r.status >= 200 && r.status < 300 {
+        .Sent { resp: r }
+    } else if retryable_status(r.status) {
+        .Transient { timeout: false, detail: "HTTP ${r.status} from provider" }
+    } else {
+        .Permanent { err: ModelError.Http { detail: "HTTP ${r.status} from provider" } }
+    }
+}
+
+/// Classifies a client error: timeouts, connection/DNS/transport/body-read
+/// failures are transient; bad URLs, headers, TLS and the rest are permanent
+/// (mapped to `ModelError.Http` with the client's one-line description).
+priv fn classify_client_error(e: http.ClientError) -> AttemptOutcome {
+    match e {
+        http.ClientError.Request { kind: k, .. } => match k {
+            http.RequestError.Timeout { .. } => .Transient { timeout: true, detail: "provider request timed out" },
+            http.RequestError.Connect { .. } | http.RequestError.Dns { .. } | http.RequestError.Transport { .. } | http.RequestError.BodyRead { .. } => .Transient { timeout: false, detail: std.text.show(k) },
+            _ => .Permanent { err: ModelError.Http { detail: std.text.show(k) } },
+        },
+        http.ClientError.Response { status: s, .. } => {
+            if retryable_status(s) {
+                .Transient { timeout: false, detail: "HTTP $s from provider" }
+            } else {
+                .Permanent { err: ModelError.Http { detail: "HTTP $s from provider" } }
+            }
+        },
+    }
+}
+
+/// Sleeps the retry backoff for `attempt` (250 ms, then 500 ms ...). A
+/// cancellation during the backoff surfaces as an `Http` error.
+priv fn sleep_backoff(attempt: u64) needs { std.tasks.Tasks } fails { ModelError } {
+    let ms: i64 = 250 * attempt.to_i64()
+    std.tasks.sleep(std.time.millis(ms)) catch {
+        _ => fail ModelError.Http { detail: "cancelled during retry backoff" },
+    }
+}
+
+/// One transport attempt: the provider's `timeout_secs` bound twice — the
+/// http request's own `ClientTimeout` (set in `chat_request_with_stream` /
+/// `get_request`) and a task-level `std.tasks.with_timeout` around the call
+/// (cancellable; the http package has no separate cancel handle, so the
+/// timeout is the cancellation seam). The response is classified by status;
+/// transport errors are classified by kind. Never fails: every outcome is a
+/// value the caller's retry loop interprets.
+priv fn send_attempt(p: ResolvedProvider, req: http.ClientRequest) -> AttemptOutcome needs { http.Client, std.tasks.Tasks } {
+    let exec = match p.timeout_secs {
+        .Some(secs) => try {
+            with_timeout(std.time.seconds(secs.to_i64())) {
+                try { classify_status(http.Client.execute(req)?) } catch { e => classify_client_error(e) }
+            }
+        } catch {
+            std.tasks.Timeout {} => .Transient { timeout: true, detail: "provider request timed out" },
+        },
+        .None => try {
+            classify_status(http.Client.execute(req)?)
+        } catch {
+            e => classify_client_error(e),
+        },
+    }
+    exec
+}
+
+/// Builds a `BrainReply` from a decoded chat-completions wire response:
+/// `choices[0].message.content`, the response's `model` when present (else
+/// the provider's), and the usage block (missing usage counts as 0).
+priv fn chat_reply_from_wire(wire: WireResponse, p: ResolvedProvider) -> BrainReply fails { ModelError } {
     let text = match wire.choices.get_cloned(0) {
         .Some(choice) => choice.message.content.clone(),
         .None => fail ModelError.BadResponse { detail: "response has no choices" },
@@ -350,8 +694,7 @@ pub fn brain_chat(p: ResolvedProvider, messages: Vec<BrainMessage>) -> BrainRepl
         .Some(m) => m.clone(),
         .None => p.model.clone(),
     }
-    let usage = wire.usage
-    let (prompt_tokens, completion_tokens) = match usage {
+    let (prompt_tokens, completion_tokens) = match wire.usage {
         .Some(u) => (u.prompt_tokens ?? 0, u.completion_tokens ?? 0),
         .None => (0u64, 0u64),
     }
@@ -363,16 +706,361 @@ pub fn brain_chat(p: ResolvedProvider, messages: Vec<BrainMessage>) -> BrainRepl
     }
 }
 
-// --- Frames ---
+/// One OpenAI-style chat completion against a resolved provider: `POST
+/// <endpoint>` with bearer auth when a non-blank key resolved, body
+/// `{"model":...,"messages":[...],"max_tokens":null,"stream":false,"prompt_cache_key":...}`.
+/// Timeouts: the provider's `timeout_secs` bounds the call at the http level
+/// and via `std.tasks.with_timeout`. Retries: transient failures (HTTP 5xx,
+/// 429, timeouts, connection errors) retry up to 2 times with a small
+/// backoff; non-transient 4xx (except 429) fail immediately. The reply takes
+/// `choices[0].message.content` and the usage block (missing usage counts as
+/// 0); the reply model is the response's `model` when present, else the
+/// provider's.
+pub fn brain_chat(p: ResolvedProvider, messages: Vec<BrainMessage>) -> BrainReply needs { http.Client, std.tasks.Tasks } fails { ModelError } {
+    let req = chat_request(p, messages)?
+    let attempt: u64 = 0
+    loop {
+        let outcome = send_attempt(p, req)
+        match outcome {
+            .Sent { resp: r } => {
+                let wire = r.json<WireResponse>() catch {
+                    e => fail ModelError.BadResponse { detail: e.describe() },
+                }
+                return chat_reply_from_wire(wire, p)?
+            },
+            .Transient { timeout: to, detail: d } => {
+                if attempt >= 2 {
+                    if to {
+                        fail ModelError.Timeout { role: p.name.clone() }
+                    }
+                    fail ModelError.Http { detail: d }
+                }
+                attempt = attempt + 1
+                sleep_backoff(attempt)?
+            },
+            .Permanent { err: e } => fail e,
+        }
+    }
+}
 
-/// Encodes one captured frame as a PNG (`pkg/image` writes RGB8 when the
-/// frame is opaque, RGBA8 otherwise). A pixel count that does not match the
-/// bounds is a `BadResponse` detail.
-pub fn frame_to_png_bytes(f: blooddrive.desktop.Frame) -> Vec<u8> fails { ModelError } {
+// --- Streaming (wave 3 seam) ---
+
+/// Parses a full SSE body into its non-empty `data` payloads with the http
+/// package's WHATWG parser. LIMITATION: `http.Client.execute` buffers the
+/// whole response body, so this runs after completion — `on_delta` fires per
+/// event but not incrementally; true incremental streaming would use
+/// `Client.open` + `Client.read_body` (the seam where that lands later).
+priv fn parse_sse_data(body: str) -> Vec<str> fails { ModelError } {
+    let bytes: std.bytes.Bytes = std.bytes.Bytes.from_vec(std.bytes.of_str(body))
+    let parser: http.SseParser = http.SseParser.new()
+    let data: Vec<str> = Vec.new()
+    let _ = parser.feed(bytes, 0, bytes.len(), |ev: http.SseEvent| -> bool {
+        if ev.data.len() > 0 {
+            data.push(ev.data.clone())
+        }
+        true
+    }) catch {
+        http.BadReply { at: a } => fail ModelError.BadResponse { detail: "SSE parse error at byte $a" },
+    }
+    data
+}
+
+/// Streaming chat completion: sends `"stream": true` with
+/// `Accept: text/event-stream`, parses the SSE `data: {...}` lines (OpenAI
+/// style: `choices[0].delta.content`, falling back to `message`), accumulates
+/// the deltas into a `BrainReply`, and takes `usage` from the final chunk
+/// when the server sends it. `on_delta` receives each delta text; returning
+/// false stops further delta callbacks (the reply keeps what arrived).
+/// `data: [DONE]` and empty payloads are skipped. Same timeout/retry policy
+/// as `brain_chat` (buffered-body limitation documented on `parse_sse_data`).
+pub fn brain_chat_stream(p: ResolvedProvider, messages: Vec<BrainMessage>, on_delta: |str| -> bool) -> BrainReply needs { http.Client, std.tasks.Tasks } fails { ModelError } {
+    let req = stream_chat_request(p, messages)?
+    let attempt: u64 = 0
+    loop {
+        let outcome = send_attempt(p, req)
+        match outcome {
+            .Sent { resp: r } => {
+                let body = r.text() catch {
+                    e => fail ModelError.BadResponse { detail: e.describe() },
+                }
+                let chunks = parse_sse_data(body)?
+                if chunks.len() == 0 {
+                    fail ModelError.BadResponse { detail: "streaming response had no SSE events" }
+                }
+                let deltas: Vec<str> = Vec.new()
+                let usage: Option<WireUsage> = .None
+                let reply_model: Option<str> = .None
+                for data in chunks {
+                    if data == "[DONE]" {
+                        continue
+                    }
+                    let chunk = std.json.decode<WireStreamChunk>(data) catch {
+                        std.json.Bad { field: f, .. } => fail ModelError.BadResponse { detail: "stream chunk JSON error at field '$f'" },
+                    }
+                    let delta_text = match chunk.choices.get_cloned(0) {
+                        .Some(c) => match c.delta {
+                            .Some(d) => d.content ?? "",
+                            .None => match c.message {
+                                .Some(m) => m.content ?? "",
+                                .None => "",
+                            },
+                        },
+                        .None => "",
+                    }
+                    if delta_text.len() > 0 {
+                        deltas.push(delta_text.clone())
+                        if !on_delta(delta_text) {
+                            break
+                        }
+                    }
+                    if chunk.usage is .Some(u) {
+                        usage = .Some(u)
+                    }
+                    if chunk.model is .Some(m) {
+                        reply_model = .Some(m.clone())
+                    }
+                }
+                let final_text = std.text.join(deltas, "")
+                let model = match reply_model {
+                    .Some(m) => m,
+                    .None => p.model.clone(),
+                }
+                let (pt, ct) = match usage {
+                    .Some(u) => (u.prompt_tokens ?? 0, u.completion_tokens ?? 0),
+                    .None => (0u64, 0u64),
+                }
+                return BrainReply {
+                    text: final_text,
+                    model: model,
+                    prompt_tokens: pt,
+                    completion_tokens: ct,
+                }
+            },
+            .Transient { timeout: to, detail: d } => {
+                if attempt >= 2 {
+                    if to {
+                        fail ModelError.Timeout { role: p.name.clone() }
+                    }
+                    fail ModelError.Http { detail: d }
+                }
+                attempt = attempt + 1
+                sleep_backoff(attempt)?
+            },
+            .Permanent { err: e } => fail e,
+        }
+    }
+}
+
+// --- Discovery + capabilities (wave 3) ---
+
+/// Discovers the model ids a provider serves: `GET` the provider's models
+/// endpoint (`normalize_models_endpoint` of the endpoint base — for a resolved
+/// provider, the chat URL with `/chat/completions` stripped), parse
+/// `{"data":[{"id":...}]}` (Basalt's meta-rich entries and plain OpenAI-style
+/// lists both work). Transient failures retry like chat calls. Used by the
+/// doctor and provider-test.
+pub fn list_models(p: ResolvedProvider) -> Vec<str> needs { http.Client, std.tasks.Tasks } fails { ModelError } {
+    let .Some(base) = p.endpoint else {
+        fail ModelError.Http { detail: "provider '${p.name}' has no endpoint (built-in roles do not list models)" }
+    }
+    let url = normalize_models_endpoint(strip_chat_suffix(base))
+    let req = get_request(url, p)?
+    let attempt: u64 = 0
+    loop {
+        let outcome = send_attempt(p, req)
+        match outcome {
+            .Sent { resp: r } => {
+                let text = r.text() catch {
+                    e => fail ModelError.BadResponse { detail: e.describe() },
+                }
+                let list = std.json.decode<WireModelList>(text) catch {
+                    std.json.Bad { field: f, .. } => fail ModelError.BadResponse { detail: "models list JSON error at field '$f'" },
+                }
+                let ids: Vec<str> = Vec.new()
+                for entry in list.data {
+                    let id = entry.id ?? ""
+                    if id.len() > 0 && !ids.contains(id) {
+                        ids.push(id.clone())
+                    }
+                }
+                return ids
+            },
+            .Transient { timeout: to, detail: d } => {
+                if attempt >= 2 {
+                    if to {
+                        fail ModelError.Timeout { role: p.name.clone() }
+                    }
+                    fail ModelError.Http { detail: d }
+                }
+                attempt = attempt + 1
+                sleep_backoff(attempt)?
+            },
+            .Permanent { err: e } => fail e,
+        }
+    }
+}
+
+/// The conservative default vision hint per kind when the server exposes no
+/// modality metadata: Google's Gemini models are multimodal by default; every
+/// other kind starts vision-less until `/models` says otherwise.
+priv fn kind_suggests_vision(kind: str) -> bool {
+    kind == "gemini" || kind == "gemini-live"
+}
+
+/// The model entry's declared input modalities: Basalt puts them under
+/// `meta.input_modalities` or `architecture.input_modalities` (the live
+/// Basalt server uses the latter); both are tolerated.
+priv fn modality_input(entry: WireModelEntry) -> Option<Vec<str>> {
+    let from_meta: Option<Vec<str>> = match entry.meta {
+        .Some(m) => m.input_modalities,
+        .None => .None,
+    }
+    if from_meta is .Some(_) {
+        return from_meta
+    }
+    let from_arch: Option<Vec<str>> = match entry.architecture {
+        .Some(a) => a.input_modalities,
+        .None => .None,
+    }
+    if from_arch is .Some(_) {
+        return from_arch
+    }
+    .None
+}
+
+/// The model entry's context window: Basalt reports `meta.n_ctx` (and a
+/// top-level `context_length`); 0 when absent (the caller falls back).
+priv fn entry_context(entry: WireModelEntry) -> u64 {
+    let from_meta: u64 = match entry.meta {
+        .Some(m) => m.n_ctx ?? 0,
+        .None => 0,
+    }
+    if from_meta > 0 {
+        return from_meta
+    }
+    let top_nctx = entry.n_ctx ?? 0u64
+    if top_nctx > 0 {
+        return top_nctx
+    }
+    let top_ctxlen = entry.context_length ?? 0u64
+    if top_ctxlen > 0 {
+        return top_ctxlen
+    }
+    0
+}
+
+/// Negotiates one model's capabilities: `GET` the models endpoint, match the
+/// provider's model id, read Basalt-style meta (`input_modalities` contains
+/// "image" -> vision; `n_ctx` -> context_tokens). Any failure (no endpoint,
+/// transport error, non-2xx, bad JSON, model not listed) falls back to
+/// conservative defaults: vision from the kind hint (false for the local
+/// kinds), tools false, streaming true, context 8192. Never fails — the
+/// doctor probes best-effort.
+pub fn probe_caps(p: ResolvedProvider) -> ModelCaps needs { http.Client } {
+    let defaults = ModelCaps {
+        vision: kind_suggests_vision(p.kind),
+        tools: false,
+        streaming: true,
+        context_tokens: 8192,
+    }
+    let .Some(base) = p.endpoint else {
+        return defaults
+    }
+    let url = normalize_models_endpoint(strip_chat_suffix(base))
+    let req = get_request(url, p) catch {
+        _ => return defaults,
+    }
+    let resp = http.Client.execute(req) catch {
+        _ => return defaults,
+    }
+    if resp.status < 200 || resp.status >= 300 {
+        return defaults
+    }
+    let text = resp.text() catch {
+        _ => return defaults,
+    }
+    let list = std.json.decode<WireModelList>(text) catch {
+        _ => return defaults,
+    }
+    for entry in list.data {
+        let id = entry.id ?? ""
+        if id != p.model {
+            continue
+        }
+        let mods = modality_input(entry)
+        let vision = match mods {
+            .Some(ms) => ms.contains("image"),
+            .None => defaults.vision,
+        }
+        let ctx = entry_context(entry)
+        let context_tokens = if ctx > 0 { ctx } else { defaults.context_tokens }
+        return ModelCaps {
+            vision: vision,
+            tools: false,
+            streaming: true,
+            context_tokens: context_tokens,
+        }
+    }
+    defaults
+}
+
+/// The usable conversation-history budget for a model: a quarter of its
+/// context window, never below 2048 tokens (the Rust `BudgetGuard` idea,
+/// phase-1 sized).
+pub fn context_budget(caps: ModelCaps) -> u64 {
+    std.num.max<u64>(caps.context_tokens / 4, 2048)
+}
+
+// --- Frames (defect 13) ---
+
+/// Pure resize math for `vision_max_edge`: scales (width, height) so the
+/// longest edge is at most `max_edge`, aspect preserved (one scale factor for
+/// both edges), never upscaled (scale = min(1, max_edge / max(w, h))), each
+/// result edge rounded and clamped to at least 1. Degenerate input (a zero
+/// edge or `max_edge` 0) yields (1, 1).
+pub fn resize_max_edge(width: u32, height: u32, max_edge: u32) -> (u32, u32) {
+    let longest = std.num.max<u64>(width.to_u64(), height.to_u64())
+    if longest == 0 {
+        return (1, 1)
+    }
+    let scale = std.num.min<f64>(1.0, max_edge.to_f64() / longest.to_f64())
+    let nw = std.num.max<u64>((width.to_f64() * scale).round().to_u64(), 1).to_u32()
+    let nh = std.num.max<u64>((height.to_f64() * scale).round().to_u64(), 1).to_u32()
+    (nw, nh)
+}
+
+/// Encodes one captured frame as a PNG, optionally resizing so the longest
+/// edge is at most `max_edge` pixels before encoding (defect 13): the resize
+/// runs through `pkg/image` (`image.resize`, Lanczos) with `resize_max_edge`
+/// for the target dimensions, aspect preserved. `None` keeps the frame's own
+/// dimensions. A pixel count that does not match the bounds is a
+/// `BadResponse` detail. The session path (control) calls this with the
+/// provider's `vision_max_edge`.
+pub fn frame_to_png_resized(f: blooddrive.desktop.Frame, max_edge: Option<u32>) -> Vec<u8> fails { ModelError } {
     let expected = f.bounds.width.to_u64() * 4 * f.bounds.height.to_u64()
     if f.pixels.len() != expected {
         fail ModelError.BadResponse { detail: "frame pixel count does not match its bounds" }
     }
+    let (tw, th) = match max_edge {
+        .Some(m) => resize_max_edge(f.bounds.width, f.bounds.height, m),
+        .None => (f.bounds.width, f.bounds.height),
+    }
     let img = image.Image { w: f.bounds.width, h: f.bounds.height, pixels: f.pixels.clone() }
-    image.png_encode(img) catch { e => fail ModelError.BadResponse { detail: std.text.show(e) } }
+    let final_img = if tw != f.bounds.width || th != f.bounds.height {
+        image.resize(img, tw, th) catch {
+            e => fail ModelError.BadResponse { detail: std.text.show(e) },
+        }
+    } else {
+        img
+    }
+    image.png_encode(final_img) catch {
+        e => fail ModelError.BadResponse { detail: std.text.show(e) },
+    }
+}
+
+/// Encodes one captured frame as a PNG at its own dimensions
+/// (`pkg/image` writes RGB8 when the frame is opaque, RGBA8 otherwise);
+/// delegates to `frame_to_png_resized` with no edge limit.
+pub fn frame_to_png_bytes(f: blooddrive.desktop.Frame) -> Vec<u8> fails { ModelError } {
+    frame_to_png_resized(f, .None)?
 }

@@ -1,0 +1,274 @@
+/// blooddrive.i18n: human-facing text keys and locale handling.
+///
+/// Ported from DeskDive's `src/i18n/` (`mod.rs` + the `catalog.rs` lookup):
+/// `Locale` with tag parsing and system detection, the `MsgKey` subset the
+/// Blood port actually emits (app, run/plan/guide modes, session/HUD states,
+/// doctor checks, provider/credential/memory labels, TUI tabs, setup wizard
+/// steps and common actions), and a per-locale catalog with English fallback.
+/// Machine protocol identifiers stay locale-independent.
+namespace blooddrive.i18n
+
+// --- Locale ---
+
+/// The nine shipped locales (mirrors upstream `Locale::ALL`).
+@derive(Copy, std.Eq, std.Show)
+pub enum Locale {
+    En,
+    ZhCn,
+    Ja,
+    Ko,
+    Es,
+    PtBr,
+    Ru,
+    De,
+    Tr,
+}
+
+/// Every shipped locale, in catalog column order.
+pub fn locales_all() -> [Locale; 9] {
+    [
+        .En, .ZhCn, .Ja, .Ko, .Es, .PtBr, .Ru, .De, .Tr,
+    ]
+}
+
+/// The BCP-47 style tag written to config (`ui.locale`).
+pub fn locale_tag(l: Locale) -> str {
+    match l {
+        .En => "en",
+        .ZhCn => "zh-CN",
+        .Ja => "ja",
+        .Ko => "ko",
+        .Es => "es",
+        .PtBr => "pt-BR",
+        .Ru => "ru",
+        .De => "de",
+        .Tr => "tr",
+    }
+}
+
+/// The locale's own name for itself (used by the setup wizard list).
+pub fn locale_display_name(l: Locale) -> str {
+    match l {
+        .En => "English",
+        .ZhCn => "简体中文",
+        .Ja => "日本語",
+        .Ko => "한국어",
+        .Es => "Español",
+        .PtBr => "Português (BR)",
+        .Ru => "Русский",
+        .De => "Deutsch",
+        .Tr => "Türkçe",
+    }
+}
+
+/// Parses a locale tag: case-insensitive, region/encoding/modifier tolerant
+/// ("en", "en-US", "zh-CN", "pt_BR", "ja_JP.UTF-8" all parse). `.None` for
+/// tags with no shipped locale (callers fall back to En).
+pub fn locale_from_tag(tag: str) -> Option<Locale> {
+    let base = tag.trim()
+    let lang = base.split(".").get(0) ?? base
+    let lang = lang.split("@").get(0) ?? lang
+    let lang = lang.split("-").get(0) ?? lang
+    let lang = lang.split("_").get(0) ?? lang
+    match std.text.ascii_lower_str(lang) {
+        "en" => .Some(.En),
+        "zh" => .Some(.ZhCn),
+        "ja" => .Some(.Ja),
+        "ko" => .Some(.Ko),
+        "es" => .Some(.Es),
+        "pt" => .Some(.PtBr),
+        "ru" => .Some(.Ru),
+        "de" => .Some(.De),
+        "tr" => .Some(.Tr),
+        _ => .None,
+    }
+}
+
+/// Detects the system locale from `LC_ALL` then `LANG` (mirrors the upstream
+/// `sys_locale` probe); anything unparseable or unset falls back to En.
+pub fn detect_system() -> Locale needs { std.sys.Env } {
+    let raw = std.sys.Env.var_non_empty("LC_ALL")
+        ?? std.sys.Env.var_non_empty("LANG")
+        ?? "en"
+    locale_from_tag(raw) ?? .En
+}
+
+// --- Message keys ---
+
+/// The human-facing strings the Blood port emits. Mirrors the subset of the
+/// upstream `MsgKey` list this port covers: app identity, task modes, session
+/// and HUD states, doctor checks, provider/credential/memory labels, TUI
+/// tabs, setup wizard steps and common actions.
+@derive(Copy, std.Eq, std.Show)
+pub enum MsgKey {
+    AppName,
+    Tagline,
+    ModeRun,
+    ModePlan,
+    ModeGuide,
+    StatusReady,
+    StatusListening,
+    StatusRunning,
+    StatusPaused,
+    StatusStopped,
+    StatusThinking,
+    StatusSpeaking,
+    StatusExecuting,
+    BtnStop,
+    BtnPause,
+    BtnResume,
+    TabSession,
+    TabSettings,
+    TabMemory,
+    TabCredentials,
+    TabProviders,
+    SetupWelcome,
+    SetupProvider,
+    SetupRoles,
+    SetupVoice,
+    SetupReview,
+    SetupDone,
+    DoctorTitle,
+    DoctorCheckDesktop,
+    DoctorCheckDisplay,
+    DoctorCheckCredentials,
+    DoctorCheckEndpoint,
+    DoctorStatusOk,
+    DoctorStatusMissing,
+    ProviderEndpoint,
+    ProviderModel,
+    ProviderApiKey,
+    MemoryAdd,
+    MemoryForget,
+    MemoryReload,
+    ActionCancel,
+    ActionSave,
+    ActionRefresh,
+    ActionTest,
+    HintDoubleEsc,
+    PhaseTyping,
+    PhaseClicking,
+    CommonYes,
+    CommonNo,
+}
+
+/// Every key, for exhaustive catalog tests.
+pub fn msg_keys_all() -> [MsgKey; 49] {
+    [
+        .AppName, .Tagline, .ModeRun, .ModePlan, .ModeGuide,
+        .StatusReady, .StatusListening, .StatusRunning, .StatusPaused,
+        .StatusStopped, .StatusThinking, .StatusSpeaking, .StatusExecuting,
+        .BtnStop, .BtnPause, .BtnResume,
+        .TabSession, .TabSettings, .TabMemory, .TabCredentials, .TabProviders,
+        .SetupWelcome, .SetupProvider, .SetupRoles, .SetupVoice, .SetupReview,
+        .SetupDone,
+        .DoctorTitle, .DoctorCheckDesktop, .DoctorCheckDisplay,
+        .DoctorCheckCredentials, .DoctorCheckEndpoint, .DoctorStatusOk,
+        .DoctorStatusMissing,
+        .ProviderEndpoint, .ProviderModel, .ProviderApiKey,
+        .MemoryAdd, .MemoryForget, .MemoryReload,
+        .ActionCancel, .ActionSave, .ActionRefresh, .ActionTest,
+        .HintDoubleEsc, .PhaseTyping, .PhaseClicking, .CommonYes, .CommonNo,
+    ]
+}
+
+// --- Catalog ---
+
+/// Picks one column (by locale index) out of a nine-locale row.
+fn pick(rows: [str; 9], locale: Locale) -> str {
+    match locale {
+        .En => rows[0].clone(),
+        .ZhCn => rows[1].clone(),
+        .Ja => rows[2].clone(),
+        .Ko => rows[3].clone(),
+        .Es => rows[4].clone(),
+        .PtBr => rows[5].clone(),
+        .Ru => rows[6].clone(),
+        .De => rows[7].clone(),
+        .Tr => rows[8].clone(),
+    }
+}
+
+/// The raw catalog row for one key: nine translations in `locales_all` order.
+fn lookup(key: MsgKey) -> [str; 9] {
+    match key {
+        .AppName => ["BloodDrive", "BloodDrive", "BloodDrive", "BloodDrive", "BloodDrive", "BloodDrive", "BloodDrive", "BloodDrive", "BloodDrive"],
+        .Tagline => ["Your desktop, handled", "你的桌面，交给它", "デスクトップをまかせる", "데스크톱을 맡기세요", "Tu escritorio, en buenas manos", "Sua desktop nas boas mãos", "Ваш стол в надёжных руках", "Ihr Desktop, in besten Händen", "Masaüstünüz emanetinize"],
+        .ModeRun => ["Run", "运行", "実行", "실행", "Ejecutar", "Executar", "Запустить", "Ausführen", "Çalıştır"],
+        .ModePlan => ["Plan", "计划", "計画", "계획", "Plan", "Planejar", "План", "Planen", "Planla"],
+        .ModeGuide => ["Guide", "引导", "ガイド", "안내", "Guía", "Guia", "Гид", "Führung", "Kılavuz"],
+        .StatusReady => ["Ready", "就绪", "待機中", "준비됨", "Listo", "Pronto", "Готово", "Bereit", "Hazır"],
+        .StatusListening => ["Listening", "聆听中", "聴取中", "듣는 중", "Escuchando", "Ouvindo", "Слушаю", "Hört zu", "Dinliyor"],
+        .StatusRunning => ["Running", "运行中", "実行中", "실행 중", "En curso", "Executando", "Выполняется", "Läuft", "Çalışıyor"],
+        .StatusPaused => ["Paused", "已暂停", "一時停止", "일시 중지", "En pausa", "Pausado", "Пауза", "Pausiert", "Duraklatıldı"],
+        .StatusStopped => ["Stopped", "已停止", "停止しました", "중지됨", "Detenido", "Parado", "Остановлено", "Gestoppt", "Durduruldu"],
+        .StatusThinking => ["Thinking...", "思考中…", "考え中…", "생각 중…", "Pensando…", "Pensando…", "Думаю…", "Denkt nach…", "Düşünüyor…"],
+        .StatusSpeaking => ["Speaking", "正在说话", "発話中", "말하는 중", "Hablando", "Falando", "Говорю", "Spricht", "Konuşuyor"],
+        .StatusExecuting => ["Executing", "执行中", "実行中", "실행 중", "Ejecutando", "Executando", "Выполняю", "Führt aus", "Yürütüyor"],
+        .BtnStop => ["Stop", "停止", "停止", "중지", "Detener", "Parar", "Стоп", "Stopp", "Durdur"],
+        .BtnPause => ["Pause", "暂停", "一時停止", "일시 중지", "Pausa", "Pausar", "Пауза", "Pause", "Duraklat"],
+        .BtnResume => ["Resume", "恢复", "再開", "재개", "Reanudar", "Retomar", "Продолжить", "Fortsetzen", "Devam et"],
+        .TabSession => ["Session", "会话", "セッション", "세션", "Sesión", "Sessão", "Сеанс", "Sitzung", "Oturum"],
+        .TabSettings => ["Settings", "设置", "設定", "설정", "Ajustes", "Configurações", "Настройки", "Einstellungen", "Ayarlar"],
+        .TabMemory => ["Memory", "记忆", "メモリ", "메모리", "Memoria", "Memória", "Память", "Speicher", "Hafıza"],
+        .TabCredentials => ["Credentials", "凭据", "認証情報", "자격 증명", "Credenciales", "Credenciais", "Учётные данные", "Zugangsdaten", "Kimlik bilgileri"],
+        .TabProviders => ["Providers", "提供方", "プロバイダー", "제공자", "Proveedores", "Provedores", "Провайдеры", "Anbieter", "Sağlayıcılar"],
+        .SetupWelcome => ["Welcome to BloodDrive", "欢迎使用 BloodDrive", "BloodDrive へようこそ", "BloodDrive에 오신 것을 환영합니다", "Bienvenido a BloodDrive", "Bem-vindo ao BloodDrive", "Добро пожаловать в BloodDrive", "Willkommen bei BloodDrive", "BloodDrive'a hoş geldiniz"],
+        .SetupProvider => ["Choose a provider", "选择提供方", "プロバイダーを選択", "제공자 선택", "Elige un proveedor", "Escolha um provedor", "Выберите провайдера", "Anbieter wählen", "Sağlayıcı seçin"],
+        .SetupRoles => ["Assign roles", "分配角色", "ロール割り当て", "역할 할당", "Asigna roles", "Atribua funções", "Назначьте роли", "Rollen zuweisen", "Roller atayın"],
+        .SetupVoice => ["Voice setup", "语音设置", "音声設定", "음성 설정", "Configuración de voz", "Configuração de voz", "Настройка голоса", "Spracheinrichtung", "Ses ayarları"],
+        .SetupReview => ["Review and finish", "检查并完成", "確認して完了", "확인 후 완료", "Revisa y termina", "Revise e conclua", "Проверьте и завершите", "Prüfen und abschließen", "İnceleyip bitirin"],
+        .SetupDone => ["All set", "一切就绪", "準備完了", "모두 준비 완료", "Todo listo", "Tudo pronto", "Всё готово", "Alles bereit", "Her şey hazır"],
+        .DoctorTitle => ["System check", "系统检查", "システムチェック", "시스템 점검", "Comprobación del sistema", "Verificação do sistema", "Проверка системы", "Systemprüfung", "Sistem kontrolü"],
+        .DoctorCheckDesktop => ["Desktop access", "桌面访问", "デスクトップアクセス", "데스크톱 접근", "Acceso al escritorio", "Acesso à área de trabalho", "Доступ к рабочему столу", "Desktop-Zugriff", "Masaüstü erişimi"],
+        .DoctorCheckDisplay => ["Display", "显示器", "ディスプレイ", "디스플레이", "Pantalla", "Tela", "Дисплей", "Anzeige", "Ekran"],
+        .DoctorCheckCredentials => ["Credential store", "凭据存储", "認証情報ストア", "자격 증명 저장소", "Almacén de credenciales", "Armazenamento de credenciais", "Хранилище учётных данных", "Lager für Zugangsdaten", "Kimlik bilgileri deposu"],
+        .DoctorCheckEndpoint => ["Endpoint", "端点", "エンドポイント", "엔드포인트", "Punto final", "Ponto de acesso", "Конечная точка", "Endpunkt", "Uç nokta"],
+        .DoctorStatusOk => ["OK", "正常", "OK", "정상", "Correcto", "OK", "ОК", "OK", "Tamam"],
+        .DoctorStatusMissing => ["Missing", "缺失", "不足", "없음", "Faltante", "Ausente", "Отсутствует", "Fehlt", "Eksik"],
+        .ProviderEndpoint => ["Endpoint URL", "端点 URL", "エンドポイント URL", "엔드포인트 URL", "URL del punto final", "URL do ponto de acesso", "URL конечной точки", "Endpunkt-URL", "Uç nokta URL"],
+        .ProviderModel => ["Model", "模型", "モデル", "모델", "Modelo", "Modelo", "Модель", "Modell", "Model"],
+        .ProviderApiKey => ["API key", "API 密钥", "APIキー", "API 키", "Clave API", "Chave API", "API-ключ", "API-Schlüssel", "API anahtarı"],
+        .MemoryAdd => ["Add memory", "添加记忆", "メモリを追加", "메모리 추가", "Añadir memoria", "Adicionar memória", "Добавить в память", "Speicher hinzufügen", "Hafıza ekle"],
+        .MemoryForget => ["Forget", "遗忘", "忘れる", "잊기", "Olvidar", "Esquecer", "Забыть", "Vergessen", "Unut"],
+        .MemoryReload => ["Reload", "重载", "再読み込み", "새로 고침", "Recargar", "Recarregar", "Перезагрузить", "Neu laden", "Yeniden yükle"],
+        .ActionCancel => ["Cancel", "取消", "キャンセル", "취소", "Cancelar", "Cancelar", "Отмена", "Abbrechen", "İptal"],
+        .ActionSave => ["Save", "保存", "保存", "저장", "Guardar", "Salvar", "Сохранить", "Speichern", "Kaydet"],
+        .ActionRefresh => ["Refresh", "刷新", "更新", "새로 고침", "Actualizar", "Atualizar", "Обновить", "Aktualisieren", "Yenile"],
+        .ActionTest => ["Test", "测试", "テスト", "테스트", "Probar", "Testar", "Проверить", "Testen", "Test et"],
+        .HintDoubleEsc => ["Double-Esc to stop", "双击 Esc 停止", "Esc 2回で停止", "Esc 두 번으로 중지", "Doble Esc para parar", "Esc duplo para parar", "Двойной Esc для стопа", "Doppel-Esc stoppt", "Çift Esc durdurur"],
+        .PhaseTyping => ["Typing...", "输入中…", "入力中…", "입력 중…", "Escribiendo…", "Digitando…", "Печатаю…", "Gibt ein…", "Yazıyor…"],
+        .PhaseClicking => ["Clicking...", "点击中…", "クリック中…", "클릭 중…", "Haciendo clic…", "Clicando…", "Кликаю…", "Klickt…", "Tıklıyor…"],
+        .CommonYes => ["Yes", "是", "はい", "예", "Sí", "Sim", "Да", "Ja", "Evet"],
+        .CommonNo => ["No", "否", "いいえ", "아니요", "No", "Não", "Нет", "Nein", "Hayır"],
+    }
+}
+
+/// Catalog lookup with English fallback: an empty translation falls back to
+/// the En row (every shipped key is translated, so this is a safety net).
+pub fn text(key: MsgKey, locale: Locale) -> str {
+    let rows = lookup(key)
+    let chosen = pick(rows, locale)
+    if chosen.trim().len() == 0 { pick(rows, .En) } else { chosen }
+}
+
+/// The console/console catalog wrapper (mirrors upstream `I18nCatalog`).
+@derive(Copy, std.Eq, std.Show)
+pub struct I18nCatalog {
+    locale: Locale,
+}
+
+/// A catalog for one locale.
+pub fn I18nCatalog.new(locale: Locale) -> I18nCatalog {
+    I18nCatalog { locale }
+}
+
+/// Looks up one key in this catalog (English fallback on empty rows).
+pub fn I18nCatalog.text(c: I18nCatalog, key: MsgKey) -> str {
+    text(key, c.locale)
+}
+
+/// A catalog built from the detected system locale.
+pub fn I18nCatalog.detect() -> I18nCatalog needs { std.sys.Env } {
+    I18nCatalog.new(detect_system())
+}

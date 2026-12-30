@@ -1,0 +1,272 @@
+/// blooddrive.desktop: pure-helper tests for the Wayland backend —
+/// scale/coordinate translation (fractional scale, multi-monitor offset),
+/// capability reporting per session, layer selection, portal request
+/// builders, output parsing/placement and pixel composition. No live
+/// compositor needed (the lead does hardware verification).
+namespace blooddrive.desktop
+
+// --- helpers for Option-returning Vec access in tests ---
+
+priv fn test_mon() -> MonitorInfo {
+    MonitorInfo { id: "", bounds: Rect { x: 0, y: 0, width: 0, height: 0 }, scale_factor: 1.0, primary: false }
+}
+
+priv fn test_out() -> WaylandOutput {
+    WaylandOutput { name: "", logical: Rect { x: 0, y: 0, width: 0, height: 0 }, native: (0, 0), integer_scale: 0 }
+}
+
+// --- scale + coordinate translation ---
+
+test "effective_scale handles fractional and integer scales" {
+    let o1 = WaylandOutput { name: "a", logical: Rect { x: 0, y: 0, width: 2560, height: 1440 }, native: (3840, 2160), integer_scale: 1 }
+    assert effective_scale(o1) == 1.5
+    let o2 = WaylandOutput { name: "b", logical: Rect { x: 0, y: 0, width: 3072, height: 1728 }, native: (3840, 2160), integer_scale: 1 }
+    assert effective_scale(o2) == 1.25
+    // No logical size -> integer scale fallback.
+    let o3 = WaylandOutput { name: "c", logical: Rect { x: 0, y: 0, width: 0, height: 0 }, native: (0, 0), integer_scale: 2 }
+    assert effective_scale(o3) == 2.0
+}
+
+test "norm to pixel with multi-monitor offset" {
+    // A monitor placed to the right of the primary at (1920, 0).
+    let bounds = Rect { x: 1920, y: 0, width: 1920, height: 1080 }
+    let p = norm_to_pixel(NormPoint { x: 0.5, y: 0.5 }, bounds)
+    assert p.0 == 2880 && p.1 == 540
+    let q = norm_to_pixel(NormPoint { x: 0.0, y: 1.0 }, bounds)
+    assert q.0 == 1920 && q.1 == 1080
+}
+
+test "norm to pixel round-trips at fractional scale" {
+    // 4K native bounds (scale 1.5 reported separately in MonitorInfo).
+    let bounds = Rect { x: 0, y: 0, width: 3840, height: 2160 }
+    let p = norm_to_pixel(NormPoint { x: 1.0, y: 1.0 }, bounds)
+    assert p.0 == 3840 && p.1 == 2160
+    let np = norm_from_pixel(p.0, p.1, bounds)
+    assert np.x == 1.0 && np.y == 1.0
+    let mid = norm_from_pixel(1920, 1080, bounds)
+    assert mid.x == 0.5 && mid.y == 0.5
+}
+
+// --- output parsing + placement ---
+
+test "parse_outputs reads shim records" {
+    let text = "DP-1\x1f0\x1f0\x1f1920\x1f1080\x1f1920\x1f1080\x1f1\x1eDP-2\x1f1920\x1f0\x1f1280\x1f720\x1f2560\x1f1440\x1f2"
+    let outs = parse_outputs(text)
+    assert outs.len() == 2
+    let o0 = outs.get_cloned(0) ?? test_out()
+    assert o0.name == "DP-1"
+    assert o0.logical == Rect { x: 0, y: 0, width: 1920, height: 1080 }
+    assert o0.native == (1920, 1080)
+    assert o0.integer_scale == 1
+    let o1 = outs.get_cloned(1) ?? test_out()
+    assert o1.name == "DP-2"
+    assert o1.logical == Rect { x: 1920, y: 0, width: 1280, height: 720 }
+    assert o1.native == (2560, 1440)
+    assert o1.integer_scale == 2
+}
+
+test "parse_outputs tolerates malformed fields" {
+    let outs = parse_outputs("bad\x1fnot\x1fnumbers\x1fat\x1fall\x1ffields\x1fhere\x1fnow")
+    assert outs.len() == 1
+    let o = outs.get_cloned(0) ?? test_out()
+    assert o.name == "bad"
+    assert o.logical == Rect { x: 0, y: 0, width: 0, height: 0 }
+    assert o.integer_scale == 1
+}
+
+test "place_outputs places two side-by-side monitors" {
+    let a = WaylandOutput { name: "DP-1", logical: Rect { x: 0, y: 0, width: 1920, height: 1080 }, native: (1920, 1080), integer_scale: 1 }
+    let b = WaylandOutput { name: "DP-2", logical: Rect { x: 1920, y: 0, width: 1920, height: 1080 }, native: (1920, 1080), integer_scale: 1 }
+    let mons = place_outputs([a, b])
+    assert mons.len() == 2
+    let m0 = mons.get_cloned(0) ?? test_mon()
+    let m1 = mons.get_cloned(1) ?? test_mon()
+    assert m0.id == "DP-1" && m0.primary
+    assert m0.bounds == Rect { x: 0, y: 0, width: 1920, height: 1080 }
+    assert m0.scale_factor == 1.0
+    assert m1.id == "DP-2" && !m1.primary
+    assert m1.bounds == Rect { x: 1920, y: 0, width: 1920, height: 1080 }
+}
+
+test "place_outputs reports fractional scale and native bounds" {
+    let a = WaylandOutput { name: "DP-1", logical: Rect { x: 0, y: 0, width: 2560, height: 1440 }, native: (3840, 2160), integer_scale: 1 }
+    let mons = place_outputs([a])
+    assert mons.len() == 1
+    let m0 = mons.get_cloned(0) ?? test_mon()
+    assert m0.scale_factor == 1.5
+    assert m0.bounds == Rect { x: 0, y: 0, width: 3840, height: 2160 }
+    assert m0.primary
+}
+
+test "place_outputs handles a negative origin (monitor left of primary)" {
+    let left = WaylandOutput { name: "left", logical: Rect { x: -1920, y: 0, width: 1920, height: 1080 }, native: (1920, 1080), integer_scale: 1 }
+    let right = WaylandOutput { name: "right", logical: Rect { x: 0, y: 0, width: 1920, height: 1080 }, native: (1920, 1080), integer_scale: 1 }
+    let mons = place_outputs([left, right])
+    assert mons.len() == 2
+    let m0 = mons.get_cloned(0) ?? test_mon()
+    let m1 = mons.get_cloned(1) ?? test_mon()
+    assert m0.bounds.x == -1920
+    assert m1.bounds.x == 0
+    assert m0.bounds.width == 1920 && m1.bounds.width == 1920
+}
+
+test "rect_overlaps detects intersection" {
+    let a = Rect { x: 0, y: 0, width: 100, height: 100 }
+    let b = Rect { x: 50, y: 50, width: 100, height: 100 }
+    let c = Rect { x: 200, y: 200, width: 50, height: 50 }
+    assert rect_overlaps(a, b)
+    assert !rect_overlaps(a, c)
+    assert rect_overlaps(a, a)
+}
+
+// --- pixel composition ---
+
+test "copy_region blits at offset" {
+    // 2x2 src: red, green / blue, white.
+    let src = Vec.new<u8>()
+    src.push(255)
+    src.push(0)
+    src.push(0)
+    src.push(255)
+    src.push(0)
+    src.push(255)
+    src.push(0)
+    src.push(255)
+    src.push(0)
+    src.push(0)
+    src.push(255)
+    src.push(255)
+    src.push(255)
+    src.push(255)
+    src.push(255)
+    src.push(255)
+    // 4x4 canvas at (1, 1).
+    let canvas = Vec.filled<u8>(4 * 4 * 4, 0)
+    copy_region(mut canvas, 4, src, 2, 1, 1)
+    let i11 = (1 * 4 + 1) * 4
+    assert canvas[i11] == 255 && canvas[i11 + 1] == 0 && canvas[i11 + 2] == 0 && canvas[i11 + 3] == 255
+    let i21 = (1 * 4 + 2) * 4
+    assert canvas[i21] == 0 && canvas[i21 + 1] == 255 && canvas[i21 + 2] == 0
+    let i12 = (2 * 4 + 1) * 4
+    assert canvas[i12] == 0 && canvas[i12 + 1] == 0 && canvas[i12 + 2] == 255
+    let i22 = (2 * 4 + 2) * 4
+    assert canvas[i22] == 255 && canvas[i22 + 1] == 255 && canvas[i22 + 2] == 255
+    // (0, 0) untouched.
+    assert canvas[0] == 0
+}
+
+test "copy_region clips outside the canvas" {
+    // 2x2 src placed at (3, 3) on a 4x4 canvas: only (3, 3) fits.
+    let src = Vec.new<u8>()
+    for _ in 0..4 {
+        src.push(200)
+        src.push(200)
+        src.push(200)
+        src.push(200)
+    }
+    let canvas = Vec.filled<u8>(4 * 4 * 4, 0)
+    copy_region(mut canvas, 4, src, 2, 3, 3)
+    let i33 = (3 * 4 + 3) * 4
+    assert canvas[i33] == 200
+    // (0, 0) still untouched.
+    assert canvas[0] == 0
+}
+
+test "bgra_to_rgba swaps red and blue" {
+    // One BGRA pixel: B=255, G=0, R=0, A=128 -> RGBA R=0, G=0, B=255, A=128.
+    let bgra = Vec.new<u8>()
+    bgra.push(255)
+    bgra.push(0)
+    bgra.push(0)
+    bgra.push(128)
+    let rgba = bgra_to_rgba(bgra)
+    assert rgba.len() == 4
+    assert rgba[0] == 0
+    assert rgba[1] == 0
+    assert rgba[2] == 255
+    assert rgba[3] == 128
+}
+
+// --- capture-tool detection ---
+
+test "detect_capture_tool by compositor env" {
+    assert detect_capture_tool(.None, .None, .None, .Some("sig"), .None, .None) == .Shm
+    assert detect_capture_tool(.None, .None, .None, .None, .Some("/run/user/1000/sway.sock"), .None) == .Shm
+    assert detect_capture_tool(.Some("KDE"), .None, .None, .None, .None, .None) == .KWin
+    assert detect_capture_tool(.Some("ubuntu:GNOME"), .None, .None, .None, .None, .None) == .Portal
+    // A bus-only session (no compositor hints) assumes the portal.
+    assert detect_capture_tool(.None, .None, .None, .None, .None, .Some("unix:path=/bus")) == .Portal
+}
+
+test "from_session maps desktop strings" {
+    assert from_session(.Some("ubuntu:GNOME"), .None, .None) == .Portal
+    assert from_session(.Some("KDE"), .None, .None) == .KWin
+    assert from_session(.None, .Some("gnome"), .None) == .Portal
+    assert from_session(.None, .None, .Some("true")) == .KWin
+    assert from_session(.None, .None, .None) == .Shm
+}
+
+// --- layer selection + capabilities ---
+
+test "pick_backend maps sessions to layers" {
+    assert pick_backend(.X11) == .X11
+    assert pick_backend(.Wayland) == .Wayland
+    assert pick_backend(.Headless) == .Fake
+}
+
+test "capabilities per session type" {
+    let c1 = capabilities_for_session(.X11, false)
+    assert c1.capture && c1.input_injection && !c1.physical_input_monitoring && !c1.keyboard_confirmation
+    let c2 = capabilities_for_session(.Wayland, true)
+    assert c2.capture && c2.input_injection
+    let c3 = capabilities_for_session(.Wayland, false)
+    assert c3.capture && !c3.input_injection
+    let c4 = capabilities_for_session(.Headless, false)
+    assert c4.capture && c4.input_injection
+}
+
+test "xwayland_present needs both servers" {
+    assert xwayland_present(.Some("wayland-0"), .Some(":0"))
+    assert !xwayland_present(.Some("wayland-0"), .None)
+    assert !xwayland_present(.None, .Some(":0"))
+    assert xwayland_note().len() > 0
+}
+
+// --- portal request builders (pure, no D-Bus) ---
+
+test "portal create session json" {
+    let j = portal_create_session_json("tok1", "sess1")
+    assert j == "{\"handle_token\": \"tok1\", \"session_handle_token\": \"sess1\"}"
+}
+
+test "portal select sources and start json" {
+    assert portal_select_sources_json("tok2") == "{\"handle_token\": \"tok2\", \"types\": 1, \"multiple\": false}"
+    assert portal_start_json("tok3") == "{\"handle_token\": \"tok3\"}"
+}
+
+test "portal gvariant dict syntax" {
+    let fields: Vec<(str, str)> = [("handle_token", "tok1"), ("types", "1")]
+    let g = portal_gvariant_dict(fields)
+    assert g == "{\"handle_token\": <'tok1'>, \"types\": <'1'>}"
+}
+
+test "spectacle args mirror upstream" {
+    let args = spectacle_args("/tmp/shot.png")
+    assert args.len() == 6
+    assert (args.get_cloned(0) ?? "") == "--background"
+    assert (args.get_cloned(4) ?? "") == "--output"
+    assert (args.get_cloned(5) ?? "") == "/tmp/shot.png"
+}
+
+// --- application launching seam ---
+
+test "launch_program_for splits targets" {
+    let r1 = launch_program_for("https://example.com")
+    assert r1.0 == "xdg-open" && r1.1 == "https://example.com"
+    let r2 = launch_program_for("org.gnome.Calculator.desktop")
+    assert r2.0 == "gtk-launch" && r2.1 == "org.gnome.Calculator"
+    let r3 = launch_program_for("/usr/bin/firefox")
+    assert r3.0 == "xdg-open" && r3.1 == "/usr/bin/firefox"
+    let r4 = launch_program_for("firefox")
+    assert r4.0 == "gtk-launch" && r4.1 == "firefox"
+}

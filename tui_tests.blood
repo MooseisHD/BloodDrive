@@ -1,0 +1,203 @@
+/// Tests for `blooddrive.tui`: tab cycling, the key mapping table, exact
+/// render dimensions and truncation, the wizard flow, and every apply
+/// command family.
+namespace blooddrive.tui
+
+test "tab cycling wraps in both directions" {
+    let s = initial_state(.Session)
+    assert next_tab(s.clone()).tab == .Settings
+    let wrapped = next_tab(next_tab(next_tab(next_tab(next_tab(s.clone())))))
+    assert wrapped.tab == .Session
+    assert prev_tab(s.clone()).tab == .Providers
+    assert prev_tab(next_tab(s.clone())).tab == .Session
+    assert tab_from_str("Providers") == .Some(.Providers)
+    assert tab_from_str("memory") == .Some(.Memory)
+    assert tab_from_str("nope") == .None
+    assert tab_to_str(.Credentials) == "credentials"
+    assert tabs_all().len() == 5
+}
+
+test "key_action maps the documented key table" {
+    assert key_action("q") == .Some(.Quit)
+    assert key_action("Ctrl+C") == .Some(.Quit)
+    assert key_action("up") == .Some(.ScrollUp)
+    assert key_action("k") == .Some(.ScrollUp)
+    assert key_action("down") == .Some(.ScrollDown)
+    assert key_action("j") == .Some(.ScrollDown)
+    assert key_action("pageup") == .Some(.PageUp)
+    assert key_action("pagedown") == .Some(.PageDown)
+    assert key_action("tab") == .Some(.CycleTab)
+    assert key_action("backtab") == .Some(.PrevTab)
+    assert key_action("shift+tab") == .Some(.PrevTab)
+    assert key_action("a") == .Some(.AddMemory(""))
+    assert key_action("d") == .Some(.DeleteMemory(0))
+    assert key_action("r") == .Some(.Refresh)
+    assert key_action("s") == .Some(.StartSetup)
+    assert key_action("t") == .Some(.TestProvider(""))
+    assert key_action("m") == .Some(.ToggleSetting("mic"))
+    assert key_action("h") == .Some(.ToggleSetting("hud"))
+    assert key_action("c") == .Some(.ToggleSetting("confirm"))
+    assert key_action("?") == .Some(.ToggleSetting("help"))
+    assert key_action("v") == .Some(.StartVoice)
+    assert key_action("x") == .Some(.StopVoice)
+    assert key_action("z") == .None
+    assert key_action("") == .None
+}
+
+test "render returns exactly height lines at fixed dimensions" {
+    let s = initial_state(.Session)
+    let frame = render(s, 80, 24)
+    assert frame.len() == 24
+    assert frame[0].contains("BloodDrive")
+    assert frame[0].contains("session")
+    assert frame[1].contains("[session]")
+    assert frame[23].contains("q quit")
+    // Every line fits the width.
+    for line in frame {
+        assert line.len() <= 80
+    }
+}
+
+test "render adapts to small and tiny terminals" {
+    let s = initial_state(.Providers)
+    let tiny = render(s, 10, 4)
+    assert tiny.len() == 4
+    let one_liner = render(s, 40, 1)
+    assert one_liner.len() == 1
+    let zero = render(s, 80, 0)
+    assert zero.len() == 0
+    let each_tab = render(initial_state(.Memory), 60, 12)
+    assert each_tab.len() == 12
+}
+
+test "render truncates long lines with an ellipsis" {
+    let long = std.text.repeat("x", 200)
+    let mem: Vec<str> = Vec.new<str>()
+    mem.push(long)
+    let s = TuiState { memory: mem, ..initial_state(.Memory) }
+    let frame = render(s, 20, 8)
+    let body = frame[2]
+    let cells: u64 = 0
+    for _ in std.text.chars(body) { cells = cells + 1 }
+    assert cells <= 20
+    assert body.contains("…")
+    // truncate_line keeps short lines intact.
+    assert truncate_line("hello", 20) == "hello"
+    assert truncate_line("hello", 3) == "he…"
+    assert truncate_line("hello", 0) == ""
+}
+
+test "wizard transitions run Welcome to Done and back" {
+    assert setup_next(.Welcome) == .Provider
+    assert setup_next(.Provider) == .Roles
+    assert setup_next(.Roles) == .Voice
+    assert setup_next(.Voice) == .Review
+    assert setup_next(.Review) == .Done
+    assert setup_next(.Done) == .Done
+    assert setup_prev(.Done) == .Review
+    assert setup_prev(.Welcome) == .Welcome
+    assert setup_steps_all().len() == 6
+    let lines = setup_render(.Welcome, 60)
+    assert lines.len() == 3
+    assert lines[1].contains("Welcome to BloodDrive")
+    let done_lines = setup_render(.Done, 40)
+    assert done_lines[1].contains("All set")
+}
+
+test "apply walks the setup wizard through answers" {
+    let s = initial_state(.Session)
+    assert s.setup_step == .Welcome && !s.setup_done
+    s = apply(s, .SetupAnswer("en"))
+    assert s.setup_step == .Provider
+    s = apply(s, .SetupAnswer("basalt"))
+    assert s.setup_step == .Roles
+    s = apply(s, .SetupAnswer("default"))
+    assert s.setup_step == .Voice
+    s = apply(s, .SetupAnswer("piper"))
+    assert s.setup_step == .Review
+    s = apply(s, .SetupAnswer("save"))
+    assert s.setup_step == .Done && s.setup_done
+    assert s.setup_answers.len() == 5
+    // Done is terminal; StartSetup resets the flow.
+    s = apply(s, .SetupAnswer("again"))
+    assert s.setup_step == .Done
+    s = apply(s, .StartSetup)
+    assert s.setup_step == .Welcome && !s.setup_done && s.setup_answers.len() == 0
+}
+
+test "apply handles memory, scroll and refresh commands" {
+    let s = initial_state(.Memory)
+    s = apply(s, .AddMemory("The report lives on the desktop"))
+    assert s.memory.len() == 1
+    s = apply(s, .AddMemory("   "))
+    assert s.memory.len() == 1
+    s = apply(s, .AddMemory("Wake word is 'blooddrive'"))
+    assert s.memory.len() == 2
+    s = apply(s, .DeleteMemory(0))
+    assert s.memory.len() == 1
+    assert s.memory[0].contains("Wake word")
+    s = apply(s, .DeleteMemory(5))
+    assert s.memory.len() == 1
+    s = apply(s, .ScrollUp)
+    assert s.scroll == 0
+    s = apply(s, .ScrollDown)
+    assert s.scroll == 1
+    s = apply(s, .PageDown)
+    assert s.scroll == 11
+    s = apply(s, .PageUp)
+    assert s.scroll == 1
+    s = apply(s, .Refresh)
+    assert s.providers.len() == default_providers().len()
+}
+
+test "apply handles tabs, provider tests, settings toggles and voice" {
+    let s = initial_state(.Session)
+    s = apply(s, .CycleTab)
+    assert s.tab == .Settings
+    s = apply(s, .PrevTab)
+    assert s.tab == .Session
+    s = apply(s, .TestProvider("basalt"))
+    assert s.provider_test_results.len() == 1
+    assert s.provider_test_results[0].contains("basalt")
+    let tested = record_provider_test(s.clone(), "basalt", true)
+    assert tested.provider_test_results[0].contains("ok")
+    let failed = record_provider_test(tested, "ollama", false)
+    assert failed.provider_test_results.len() == 2
+    assert failed.provider_test_results[1].contains("failed")
+    // Toggle an existing setting and a new one.
+    let toggled = apply(s.clone(), .ToggleSetting("mic"))
+    assert toggled.settings_lines[2].contains("mic: off")
+    let added = apply(toggled.clone(), .ToggleSetting("notifications"))
+    assert added.settings_lines.len() == toggled.settings_lines.len() + 1
+    assert added.settings_lines[4].contains("notifications: on")
+    // Help overlay toggles.
+    let help = apply(added, .ToggleSetting("help"))
+    assert help.show_help
+    assert !apply(help, .ToggleSetting("help")).show_help
+    // Voice start/stop move the dashboard status.
+    let listening = apply(initial_state(.Session), .StartVoice)
+    assert listening.dashboard_status == "Listening"
+    let stopped = apply(listening, .StopVoice)
+    assert stopped.dashboard_status == "Stopped"
+    // Quit leaves the state untouched.
+    let quit = apply(stopped, .Quit)
+    assert quit.tab == .Session && quit.dashboard_status == "Stopped"
+}
+
+test "render shows dashboard, settings, memory, credentials and provider bodies" {
+    let session = render(initial_state(.Session), 80, 10)
+    assert session[2].contains("Status: Ready")
+    assert session[3].contains("Mic:")
+    assert session[4].contains("Model:")
+    let settings = render(initial_state(.Settings), 80, 10)
+    assert settings[2].contains("theme: dark")
+    let memory = render(initial_state(.Memory), 80, 10)
+    assert memory[2].contains("(no memory entries)")
+    let credentials = render(initial_state(.Credentials), 80, 10)
+    assert credentials[2].contains("(no credentials)")
+    let providers = render(initial_state(.Providers), 80, 10)
+    assert providers[2].contains("basalt")
+    // The dashboard lines expose status, mic level and model name.
+    let dash = dashboard_lines(initial_state(.Session))
+    assert dash.len() == 3
+}

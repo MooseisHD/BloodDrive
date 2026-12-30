@@ -1,0 +1,1443 @@
+/// blooddrive.voice: full local two-way voice for DeskDive — speech-to-text,
+/// text-to-speech, VAD gating, the wake-word pipeline and the half-duplex
+/// self-hearing guard. Ported from the Rust `src/models/speech/` (the
+/// openai.rs transcriber + multipart WAV upload, keyword.rs wake gating),
+/// `src/models/voice_output.rs` (streaming PCM synthesis over the existing
+/// `blooddrive.audio` playback) and the `src/audio/` capture core.
+///
+/// Everything here works with the internet disconnected after the initial
+/// model install: the default layers talk to a local voice service at
+/// http://127.0.0.1:8178 (contract below) and fall back to shelling out to
+/// locally installed binaries (whisper.cpp / faster-whisper, piper, ffmpeg
+/// flite) when present.
+///
+/// ## Local voice service contract (http://127.0.0.1:8178)
+///
+/// An external service (e.g. a small Python/whisper server) can be dropped in
+/// by implementing these two OpenAI-compatible endpoints:
+///
+/// ### POST /v1/audio/transcriptions (STT)
+/// Request: `multipart/form-data` with boundary `blooddrive-voice-7f3a9c21`
+/// and these fields (see [[transcription_multipart]]):
+/// - `model` (str): the model name the client would like (e.g. `whisper-1`;
+///   local servers may map any name onto their resident model);
+/// - `language` (str, optional, only present when a language was requested):
+///   an ISO-639 tag such as `en`;
+/// - `file` (binary, filename `audio.wav`, content type `audio/wav`): a
+///   canonical RIFF/WAVE 16-bit PCM mono file (sample rate from the frame).
+///
+/// Response: `200` with JSON `{"text": "...", "language": "en"}` — `text`
+/// required, `language` optional. Non-2xx -> [[VoiceError.Http]].
+///
+/// ### POST /v1/audio/speech (TTS)
+/// Request: `application/json` (see [[SpeechWire]]):
+/// `{"model": "tts", "input": "text to speak", "voice": "alloy" (optional),
+/// "speed": 1.0, "response_format": "pcm"}`.
+///
+/// Response: `200` with raw PCM bytes — signed 16-bit little-endian mono.
+/// The sample rate is taken from the `Content-Type` header parameter
+/// `audio/pcm;rate=NNNNN` when present, else 24000 Hz (the Rust
+/// `TAP_PLAYBACK_RATE_HZ`). An empty body decodes as an empty (silent) frame.
+/// Non-2xx -> [[VoiceError.Http]].
+///
+/// ## Offline guarantee & wake words
+/// Wake-word mode requires local transcription: [[require_local_for_wake]]
+/// rejects a non-loopback STT endpoint, so no microphone data leaves the
+/// machine unless the user explicitly configures a remote STT endpoint.
+namespace blooddrive.voice
+
+// ============================== Errors ==============================
+
+/// Voice failures. `Unavailable` covers a missing engine/service, `Device` a
+/// microphone-level problem, `BadResponse` a malformed HTTP/JSON/PCM reply,
+/// `Http` a transport failure and `Cancelled` a user interruption (the
+/// [[TextToSpeech]] layers report cancellation as successful truncation, so
+/// `Cancelled` is reserved for pipeline-level interrupts).
+@derive(std.Eq, std.Show)
+pub enum VoiceError {
+    /// The engine, binary or local service could not run or is not installed.
+    Unavailable { detail: str },
+    /// A device-level problem (microphone disconnect, non-zero engine exit).
+    Device { detail: str },
+    /// The service replied with a shape this module cannot use.
+    BadResponse { detail: str },
+    /// The HTTP transport failed (connection refused, timeout, bad status).
+    Http { detail: str },
+    /// Interrupted by the user before the operation completed.
+    Cancelled,
+}
+
+// ============================== Core types ==============================
+
+/// One transcription result. `final` separates a speculative (partial)
+/// hypothesis — [[pipeline_partial]] during VAD `EarlyAsr` — from a committed
+/// utterance. `language` is the tag the transcript was produced for (the
+/// requested language, or the server's reported one).
+@derive(std.Eq, std.Show)
+pub struct Transcript {
+    text: str,
+    final: bool,
+    language: Option<str>,
+}
+
+/// Synthesis knobs for one [[TextToSpeech]] call. `voice` is the engine voice
+/// name (TTS layer default voices documented per engine), `speed` a rate
+/// multiplier (1.0 = normal), `volume` a playback gain in [0, 1] applied
+/// before the frame reaches the speaker, and `engine` an optional explicit
+/// engine override (`local`, `piper`, `flite`, `echo`).
+@derive(std.Eq, std.Show)
+pub struct VoiceOptions {
+    voice: Option<str>,
+    speed: f64 = 1.0,
+    volume: f64 = 1.0,
+    engine: Option<str>,
+}
+
+/// The default synthesis options: engine default voice, normal speed, full
+/// volume, no engine override.
+pub fn default_voice_options() -> VoiceOptions {
+    VoiceOptions { voice: .None, speed: 1.0, volume: 1.0, engine: .None }
+}
+
+/// Bundled whisper engine selection for [[BundledWhisper]]. `engine` is
+/// `faster-whisper` (default: `python3 -c` with an inline driver, model
+/// `small.en`, CPU, INT8 compute — the CPU INT8 default keeps the whisper
+/// footprint small so it never steals VRAM Basalt needs at
+/// http://127.0.0.1:8081) or `whisper-cpp` (the `whisper-cli`/`whisper-cpp`
+/// binary; `model` is then the path to a ggml model file). `gpu` is opt-in:
+/// false runs on CPU (faster-whisper `device="cpu"`, whisper.cpp without
+/// `--gpu`). Larger models (e.g. `medium.en`, `large-v3`) and GPU inference
+/// are selected through this struct.
+@derive(std.Eq, std.Show)
+pub struct WhisperOptions {
+    engine: str = "faster-whisper",
+    model: str = "small.en",
+    language: Option<str> = .None,
+    gpu: bool = false,
+    compute_type: str = "int8",
+}
+
+/// The default bundled whisper options: faster-whisper `small.en` on CPU
+/// with INT8 compute, no forced language.
+pub fn default_whisper_options() -> WhisperOptions {
+    WhisperOptions { engine: "faster-whisper", model: "small.en", language: .None, gpu: false, compute_type: "int8" }
+}
+
+// ============================== Services ==============================
+
+/// Speech-to-text: one captured frame (or joined utterance buffer) in, one
+/// transcript out. `lang` requests a transcription language (an ISO-639
+/// tag such as `en`); `.None` lets the engine auto-detect. Implementations
+/// must keep any model resident between calls where the engine allows it
+/// (see the [[BundledWhisper]] residency note and the [[LocalService]]
+/// endpoint contract).
+pub service SpeechToText {
+    fn transcribe(frame: blooddrive.audio.AudioFrame, lang: Option<str>) -> Transcript fails { VoiceError };
+}
+
+/// Text-to-speech: synthesize a frame, speak it (blocking, interruptible via
+/// [[TextToSpeech.stop_speaking]]) and stop an in-progress utterance. The
+/// half-duplex self-hearing guard: every layer flags the shared
+/// [[PlaybackGate]] while audio plays so the microphone capture window stays
+/// closed (the assistant must not hear itself).
+pub service TextToSpeech {
+    fn synthesize(text: str, opts: VoiceOptions) -> blooddrive.audio.AudioFrame fails { VoiceError };
+    fn speak(text: str, opts: VoiceOptions) fails { VoiceError };
+    fn stop_speaking() fails { VoiceError };
+}
+
+// ============================== Endpoints & WAV helpers ==============================
+
+/// The default local STT endpoint (OpenAI-compatible `/v1/audio/transcriptions`).
+pub fn default_stt_endpoint() -> str {
+    "http://127.0.0.1:8178/v1/audio/transcriptions"
+}
+
+/// The default local TTS endpoint (OpenAI-compatible `/v1/audio/speech`).
+pub fn default_tts_endpoint() -> str {
+    "http://127.0.0.1:8178/v1/audio/speech"
+}
+
+/// The default model name sent to the local STT endpoint (the OpenAI
+/// convention; local servers may map it onto their resident model).
+pub fn default_stt_model() -> str {
+    "whisper-1"
+}
+
+/// The default model name sent to the local TTS endpoint.
+pub fn default_tts_model() -> str {
+    "tts"
+}
+
+/// Joins an audio path (`/audio/transcriptions` or `/audio/speech`) onto a
+/// provider base URL: an empty endpoint falls back to the local default
+/// host, an endpoint already carrying an `/audio/` path is returned as-is,
+/// and a trailing slash is collapsed. Pure and total.
+pub fn join_audio_path(endpoint: str, path: str) -> str {
+    let e: str = endpoint.trim()
+    if e.len() == 0 {
+        return "http://127.0.0.1:8178$path"
+    }
+    if std.text.contains(e, "/audio/") {
+        return e
+    }
+    if std.text.ends_with(e, "/") {
+        return "${e[0..e.len() - 1]}$path"
+    }
+    "$e$path"
+}
+
+/// Encodes a mono frame as a canonical 16-bit PCM WAV (pkg/audio's
+/// `encode_wav_mono_i16`), the `file` part of the transcription multipart
+/// body. A zero sample rate falls back to 16 kHz (the Rust tap rate).
+pub fn frame_to_wav_bytes(f: blooddrive.audio.AudioFrame) -> Vec<u8> fails { VoiceError } {
+    let rate = if f.sample_rate == 0 { 16000u32 } else { f.sample_rate.to_u32() }
+    let samples = Vec.new<f32>()
+    for s in f.samples {
+        let v = audio.clamp_f64(s, -1.0, 1.0)
+        samples.push(v.to_f32())
+    }
+    audio.encode_wav_mono_i16(samples.view_of(), rate) catch {
+        e => fail VoiceError.BadResponse { detail: "wav encoding failed: ${std.text.show(e)}" },
+    }
+}
+
+/// Decodes raw signed 16-bit little-endian mono PCM bytes (the local TTS
+/// response shape) into an [[blooddrive.audio.AudioFrame]]. A zero sample
+/// rate falls back to 24 kHz (the Rust `TAP_PLAYBACK_RATE_HZ`); an odd byte
+/// tail decodes as silence (see [[blooddrive.audio.pcm_to_mono]]).
+pub fn pcm_bytes_to_frame(data: Vec<u8>, sample_rate: u64) -> blooddrive.audio.AudioFrame {
+    let rate = if sample_rate == 0 { 24000u64 } else { sample_rate }
+    let n = data.len() / 2
+    blooddrive.audio.AudioFrame {
+        samples: blooddrive.audio.pcm_to_mono(data.view_of(), 1, 16, n),
+        sample_rate: rate,
+    }
+}
+
+/// Maps a decoded pkg/audio WAV clip (mono fold-down) onto a
+/// [[blooddrive.audio.AudioFrame]] at the clip's own sample rate.
+pub fn wav_clip_to_frame(clip: audio.WavClip) -> blooddrive.audio.AudioFrame {
+    let samples = Vec.filled<f64>(clip.samples.len(), 0.0)
+    for i in 0..clip.samples.len() {
+        samples[i] = clip.samples[i].to_f64()
+    }
+    blooddrive.audio.AudioFrame { samples: samples, sample_rate: clip.sample_rate.to_u64() }
+}
+
+/// Parses the sample rate out of a TTS response `Content-Type` such as
+/// `audio/pcm;rate=16000`; missing/unparseable rates fall back to 24000 Hz
+/// (the Rust `TAP_PLAYBACK_RATE_HZ`).
+pub fn pcm_rate_from_content_type(ct: Option<str>) -> u64 {
+    let default_rate: u64 = 24000
+    let .Some(s) = ct else {
+        return default_rate
+    }
+    let at = s.find("rate=") catch { _ => return default_rate }
+    let rest: str = s[(at + 5)..s.len()].clone()
+    let rate_str: str = rest.split(";").get_cloned(0) ?? ""
+    let parsed = std.num.parse_u64(rate_str) catch { _ => default_rate }
+    if parsed == 0 {
+        return default_rate
+    }
+    parsed
+}
+
+// ============================== Multipart (STT upload) ==============================
+
+/// The deterministic multipart boundary for transcription uploads (the Rust
+/// original uses a fresh UUID per request; a fixed boundary is equally valid
+/// for `multipart/form-data` and keeps the builder pure/testable).
+pub const VOICE_MULTIPART_BOUNDARY: str = "blooddrive-voice-7f3a9c21"
+
+/// Builds the `multipart/form-data` transcription body (the Rust
+/// `openai.rs::multipart` shape): a `model` field, an optional `language`
+/// field, and the `file` field carrying the 16-bit PCM WAV bytes. Pure.
+pub fn transcription_multipart(model: str, lang: Option<str>, wav: Vec<u8>) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_str("--$VOICE_MULTIPART_BOUNDARY\r\n")
+    b.push_str("Content-Disposition: form-data; name=\"model\"\r\n\r\n")
+    b.push_str(model)
+    b.push_str("\r\n")
+    if lang is .Some(l) {
+        b.push_str("Content-Disposition: form-data; name=\"language\"\r\n\r\n")
+        b.push_str(l)
+        b.push_str("\r\n")
+    }
+    b.push_str("Content-Disposition: form-data; name=\"file\"; filename=\"audio.wav\"\r\nContent-Type: audio/wav\r\n\r\n")
+    b.push_bytes(wav.view_of())
+    b.push_str("\r\n--$VOICE_MULTIPART_BOUNDARY--\r\n")
+    b.into_vec()
+}
+
+/// The `Content-Type` header value for [[transcription_multipart]].
+pub fn multipart_content_type() -> str {
+    "multipart/form-data; boundary=$VOICE_MULTIPART_BOUNDARY"
+}
+
+// ============================== LocalService (STT) ==============================
+
+@derive(std.Eq, std.Show, std.Json)
+priv struct TranscribeWire {
+    text: str,
+    language: Option<str>,
+}
+
+/// LocalService — the resident-model path: POSTs the WAV multipart body to
+/// an OpenAI-compatible `/v1/audio/transcriptions` endpoint (default
+/// http://127.0.0.1:8178/v1/audio/transcriptions; see the module contract).
+/// The external service process holds the whisper model in memory, so there
+/// is no per-call model reload. A single request transcribes the whole
+/// utterance, so the transcript is always `final`; `language` is the
+/// server-reported tag when present, else the requested one.
+pub layer LocalService(endpoint: str, model: str): SpeechToText needs { http.Client } {
+    fn transcribe(frame: blooddrive.audio.AudioFrame, lang: Option<str>) -> Transcript fails { VoiceError } {
+        local_service_transcribe(endpoint.clone(), model.clone(), frame, lang)?
+    }
+}
+
+/// The [[LocalService]] transcription core (pure of layer state so tests and
+/// other callers can drive it): encode WAV -> multipart -> POST -> parse
+/// `{"text": ..., "language": ...}`.
+pub fn local_service_transcribe(endpoint: str, model: str, frame: blooddrive.audio.AudioFrame, lang: Option<str>) -> Transcript needs { http.Client } fails { VoiceError } {
+    let wav = frame_to_wav_bytes(frame)?
+    let body = transcription_multipart(model, lang.clone(), wav)
+    let req = http.ClientRequest.post(endpoint).with_bytes_body(body).with_header("content-type", multipart_content_type()) catch {
+        _ => fail VoiceError.Http { detail: "invalid multipart content-type header" },
+    }
+    let resp = http.Client.execute(req) catch {
+        e => fail VoiceError.Http { detail: e.describe() },
+    }
+    let resp = resp.filter_status_ok() catch {
+        e => fail VoiceError.Http { detail: e.describe() },
+    }
+    let wire = resp.json<TranscribeWire>() catch {
+        e => fail VoiceError.BadResponse { detail: e.describe() },
+    }
+    let resp_lang: Option<str> = if wire.language is .Some(l) { .Some(l.clone()) } else { lang }
+    Transcript { text: wire.text, final: true, language: resp_lang }
+}
+
+// ============================== BundledWhisper (STT) ==============================
+
+/// The inline faster-whisper driver run as `python3 -c <script> <wav>
+/// <model> <compute_type> <device> <language>`: loads the model, transcribes
+/// and prints the joined segment text. `language` `auto` means detection.
+pub const FASTER_WHISPER_SCRIPT: str = "import sys\nfrom faster_whisper import WhisperModel\nwav, model, compute, device, lang = sys.argv[1:6]\nm = WhisperModel(model, device=device, compute_type=compute)\nsegments, info = m.transcribe(wav, language=None if lang == \"auto\" else lang)\nprint(\"\".join(seg.text for seg in segments).strip())"
+
+/// The candidate program names per bundled whisper engine (preference
+/// order): `whisper-cpp` accepts either `whisper-cli` or `whisper-cpp`;
+/// `faster-whisper` drives `python3`. Pure.
+pub fn whisper_candidates(engine: str) -> Vec<str> {
+    if engine == "whisper-cpp" {
+        ["whisper-cli", "whisper-cpp"]
+    } else {
+        ["python3"]
+    }
+}
+
+/// Builds the argv for one bundled whisper invocation (pure, testable):
+/// whisper.cpp engines get `-m <model> -f <wav> [-l <lang>] [--gpu]`;
+/// faster-whisper gets the inline [[FASTER_WHISPER_SCRIPT]] plus
+/// `<wav> <model> <compute_type> <device> <language>`.
+pub fn whisper_argv(program: str, opts: WhisperOptions, lang: Option<str>, wav_path: str) -> Vec<str> {
+    let argv = Vec.new<str>()
+    if program == "whisper-cli" || program == "whisper-cpp" {
+        argv.push(program.clone())
+        argv.push("-m")
+        argv.push(opts.model.clone())
+        argv.push("-f")
+        argv.push(wav_path.clone())
+        if lang is .Some(l) {
+            argv.push("-l")
+            argv.push(l.clone())
+        }
+        if opts.gpu {
+            argv.push("--gpu")
+        }
+    } else {
+        argv.push("python3")
+        argv.push("-c")
+        argv.push(FASTER_WHISPER_SCRIPT.clone())
+        argv.push(wav_path.clone())
+        argv.push(opts.model.clone())
+        argv.push(opts.compute_type.clone())
+        let device: str = if opts.gpu { "cuda" } else { "cpu" }
+        argv.push(device)
+        if lang is .Some(l) {
+            argv.push(l.clone())
+        } else if opts.language is .Some(l2) {
+            argv.push(l2.clone())
+        } else {
+            argv.push("auto")
+        }
+    }
+    argv
+}
+
+/// A fixed temp path under `$TMPDIR` (or `/tmp`) for the name — the bundled
+/// engines write/read one deterministic WAV per call (overwritten each time,
+/// so no cleanup API is needed).
+pub fn voice_temp_path(name: str) -> str needs { std.sys.Env } {
+    let dir = std.sys.Env.var("TMPDIR") ?? "/tmp"
+    std.path.join(dir, name.clone())
+}
+
+/// Runs `which <name>`: `.Some(trimmed path)` when the binary is on PATH,
+/// `.None` when `which` reports it missing (exit non-zero); a real IO failure
+/// fails [[VoiceError.Unavailable]].
+pub fn which_binary(name: str) -> Option<str> needs { std.sys.Process } fails { VoiceError } {
+    let cmd = std.sys.command("which")
+    std.sys.arg(mut cmd, name)
+    let out = std.sys.Process.run(cmd) catch {
+        std.sys.IoError { .. } => fail VoiceError.Unavailable { detail: "which $name could not run" },
+        std.sys.Nonzero { .. } => std.sys.Output { status: std.sys.Exit.Code { code: 0 }, stdout: "", stderr: "" },
+    }
+    let path: str = out.stdout.trim()
+    if path.len() == 0 {
+        return .None
+    }
+    .Some(path)
+}
+
+/// The [[BundledWhisper]] core: pick the first engine candidate on PATH,
+/// write the frame's WAV to a temp file, shell to the engine, and parse its
+/// stdout as the transcript. Residency note: this fallback shells to a fresh
+/// engine process per call; the [[LocalService]] seam is the resident-model
+/// path (the service process holds the model — no per-call reload).
+pub fn bundled_whisper_transcribe(opts: WhisperOptions, frame: blooddrive.audio.AudioFrame, lang: Option<str>) -> Transcript needs { std.sys.Process, std.sys.Fs, std.sys.Env } fails { VoiceError } {
+    let engine = if opts.engine == "whisper-cpp" { "whisper-cpp" } else { "faster-whisper" }
+    let candidates = whisper_candidates(engine)
+    let program: str = ""
+    for cand in candidates {
+        if program.len() > 0 {
+            continue
+        }
+        let found = which_binary(cand) catch { _ => .None }
+        if found is .Some(p) {
+            program = p.clone()
+        }
+    }
+    if program.len() == 0 {
+        fail VoiceError.Unavailable { detail: "no local whisper engine on PATH (install python3 + faster-whisper, or whisper-cli/whisper-cpp)" }
+    }
+    let wav_path = voice_temp_path("blooddrive-voice-whisper.wav")
+    let wav = frame_to_wav_bytes(frame)?
+    std.sys.Fs.write_atomic(wav_path.clone(), wav.view_of()) catch {
+        e => fail VoiceError.Unavailable { detail: "cannot write the temp WAV: ${std.text.show(e)}" },
+    }
+    // The call's language wins, then the engine option's.
+    let lang_tag: Option<str> = if lang is .Some(l) { .Some(l.clone()) } else { opts.language.clone() }
+    let argv = whisper_argv(program.clone(), opts, lang_tag.clone(), wav_path.clone())
+    let cmd = std.sys.command(argv.get_cloned(0) ?? "python3")
+    for i in 1..argv.len() {
+        std.sys.arg(mut cmd, argv.get_cloned(i) ?? "")
+    }
+    cmd.timeout_ns = 600 * 1000000000
+    let out = std.sys.Process.run(cmd) catch {
+        std.sys.IoError { .. } => fail VoiceError.Unavailable { detail: "$program could not run" },
+        std.sys.Nonzero { .. } => fail VoiceError.Unavailable { detail: "$program exited non-zero" },
+    }
+    let text: str = out.stdout.trim()
+    Transcript { text: text, final: true, language: lang_tag }
+}
+
+/// BundledWhisper — the zero-dependency fallback [[SpeechToText]]: shells to
+/// `whisper-cli`/`whisper-cpp` or `python3 -c` faster-whisper when the binary
+/// exists (checked via `which`). Default engine faster-whisper `small.en`
+/// CPU INT8 (never steals VRAM Basalt needs); larger models + GPU opt-in
+/// through [[WhisperOptions]]. Writes one deterministic temp WAV per call
+/// under `$TMPDIR`. For resident-model operation (no per-call reload) prefer
+/// [[LocalService]] against an external whisper server.
+pub layer BundledWhisper(opts: WhisperOptions): SpeechToText needs { std.sys.Process, std.sys.Fs, std.sys.Env } {
+    fn transcribe(frame: blooddrive.audio.AudioFrame, lang: Option<str>) -> Transcript fails { VoiceError } {
+        bundled_whisper_transcribe(opts, frame, lang)?
+    }
+}
+
+// ============================== EchoSTT (test layer) ==============================
+
+/// EchoSTT — the deterministic test layer (no audio I/O, no model): maps
+/// frame energy ([[blooddrive.audio.frame_rms]]) onto canned transcripts so
+/// pipeline tests can drive STT without a service:
+/// - rms == 0 (digital silence) -> `""`
+/// - 0 < rms < 0.02 -> `"hey dive"` (ambient speech)
+/// - 0.02 <= rms < 0.2 -> `"click save"` (normal speech)
+/// - rms >= 0.2 -> `"open the browser"` (loud speech)
+/// The transcript is always `final`; `language` echoes the request.
+pub layer EchoSTT: SpeechToText {
+    fn transcribe(frame: blooddrive.audio.AudioFrame, lang: Option<str>) -> Transcript fails { VoiceError } {
+        let rms = blooddrive.audio.frame_rms(frame)
+        let text: str = if rms == 0.0 {
+            ""
+        } else if rms < 0.02 {
+            "hey dive"
+        } else if rms < 0.2 {
+            "click save"
+        } else {
+            "open the browser"
+        }
+        Transcript { text: text, final: true, language: lang.clone() }
+    }
+}
+
+// ============================== Playback gate (self-hearing guard) ==============================
+
+/// The half-duplex self-hearing guard: a flag pair the pipeline and the TTS
+/// layers share through a `std.sync.Shared<std.sync.Mutex<...>>` handle.
+/// While TTS is playing (`playing`), the microphone capture window is closed
+/// (`gate_mic_allowed` false) so the assistant does not hear itself;
+/// `cancelled` is set by `stop_speaking` so chunked playback skips the
+/// remaining chunks (cancellation takes effect at chunk granularity, 200 ms
+/// by default) until the next `gate_begin_speech`. pkg/audio has no device
+/// stop/cancel API, hence the flag-and-chunks strategy.
+@derive(Copy, std.Eq, std.Show)
+pub struct PlaybackGate {
+    /// True while TTS audio is playing: mic capture is gated.
+    playing: bool,
+    /// True once `stop_speaking` was requested: remaining chunks are skipped.
+    cancelled: bool,
+}
+
+/// A fresh idle gate: mic open, nothing cancelled.
+pub fn new_playback_gate() -> PlaybackGate {
+    PlaybackGate { playing: false, cancelled: false }
+}
+
+/// Marks speech playback starting (resets any previous cancellation).
+pub fn gate_begin_speech(g: PlaybackGate) -> PlaybackGate {
+    PlaybackGate { playing: true, cancelled: false, ..g }
+}
+
+/// Marks playback finished (mic reopens).
+pub fn gate_end_speech(g: PlaybackGate) -> PlaybackGate {
+    PlaybackGate { playing: false, ..g }
+}
+
+/// Flags a cancellation request: chunked playback skips the remaining chunks.
+pub fn gate_cancel(g: PlaybackGate) -> PlaybackGate {
+    PlaybackGate { cancelled: true, ..g }
+}
+
+/// Half-duplex: the mic may capture only while TTS is not playing.
+pub fn gate_mic_allowed(g: PlaybackGate) -> bool {
+    !g.playing
+}
+
+/// A fresh shared gate handle for TTS layers and pipelines. Share it into
+/// both with `std.sync.Shared.share` so one flag drives mic gating and
+/// playback interruption.
+pub fn new_shared_gate() -> std.sync.Shared<std.sync.Mutex<PlaybackGate>> {
+    std.sync.Shared.new_mutex<PlaybackGate>(new_playback_gate())
+}
+
+// ============================== Frame helpers ==============================
+
+/// Splits a frame into `chunk_ms` chunks (the last chunk may be shorter) for
+/// interruptible chunked playback; a zero chunk size or an empty frame stays
+/// one chunk. Pure.
+pub fn split_audio_frame(f: blooddrive.audio.AudioFrame, chunk_ms: u64) -> Vec<blooddrive.audio.AudioFrame> {
+    let rate = if f.sample_rate == 0 { 16000u64 } else { f.sample_rate }
+    let out = Vec.new<blooddrive.audio.AudioFrame>()
+    if f.samples.len() == 0 || chunk_ms == 0 {
+        out.push(f.clone())
+        return out
+    }
+    let chunk_samples = chunk_ms * rate / 1000
+    if chunk_samples == 0 {
+        out.push(f.clone())
+        return out
+    }
+    let n_chunks = (f.samples.len() + chunk_samples - 1) / chunk_samples
+    for i in 0..n_chunks {
+        let from = i * chunk_samples
+        let to = std.num.min(from + chunk_samples, f.samples.len())
+        let piece = f.samples.slice(from, to)
+        out.push(blooddrive.audio.AudioFrame { samples: piece, sample_rate: rate })
+    }
+    out
+}
+
+/// Scales frame samples by `volume` (clamped to [0, 1]), clamping the result
+/// back to [-1, 1]. Pure.
+pub fn apply_volume(f: blooddrive.audio.AudioFrame, volume: f64) -> blooddrive.audio.AudioFrame {
+    let v = audio.clamp_f64(volume, 0.0, 1.0)
+    let samples = Vec.filled<f64>(f.samples.len(), 0.0)
+    for i in 0..f.samples.len() {
+        samples[i] = audio.clamp_f64(f.samples[i] * v, -1.0, 1.0)
+    }
+    blooddrive.audio.AudioFrame { samples: samples, sample_rate: f.sample_rate }
+}
+
+/// Concatenates frames into one frame (the STT upload joins the whole
+/// utterance); the rate is the first non-zero frame rate, else 16 kHz. Pure.
+pub fn join_audio_frames(frames: Vec<blooddrive.audio.AudioFrame>) -> blooddrive.audio.AudioFrame {
+    let rate = 0u64
+    let samples = Vec.new<f64>()
+    for f in frames {
+        if rate == 0 && f.sample_rate > 0 {
+            rate = f.sample_rate
+        }
+        for s in f.samples {
+            samples.push(s)
+        }
+    }
+    let final_rate = if rate == 0 { 16000u64 } else { rate }
+    blooddrive.audio.AudioFrame { samples: samples, sample_rate: final_rate }
+}
+
+/// Plays `frame` through the [[blooddrive.audio.Audio]] service in
+/// `chunk_ms` chunks, checking the shared [[PlaybackGate]] between chunks so
+/// [[TextToSpeech.stop_speaking]] can interrupt playback at chunk
+/// granularity (a cancelled chunk is skipped, not played).
+priv fn play_chunked(
+    gate: std.sync.Shared<std.sync.Mutex<PlaybackGate>>,
+    frame: blooddrive.audio.AudioFrame,
+    chunk_ms: u64,
+) needs { blooddrive.audio.Audio } fails { blooddrive.audio.AudioError } {
+    let fmt = blooddrive.audio.default_audio_format()
+    let chunks = split_audio_frame(frame, chunk_ms)
+    for chunk in chunks {
+        let cancelled: bool = std.sync.Shared.with_mutex<PlaybackGate, bool>(gate, |mut g: PlaybackGate| {
+            g.cancelled
+        })
+        if !cancelled {
+            blooddrive.audio.Audio.play(fmt, chunk)?
+        }
+    }
+}
+
+// ============================== LocalTts ==============================
+
+@derive(std.Eq, std.Show, std.Json)
+priv struct SpeechWire {
+    model: str,
+    input: str,
+    voice: Option<str>,
+    speed: f64,
+    response_format: str,
+}
+
+/// The [[LocalTts]] synthesis core: POST the OpenAI-compatible speech JSON
+/// (`{"model", "input", "voice", "speed", "response_format": "pcm"}`) and
+/// decode the raw PCM response (sample rate from `Content-Type`, else
+/// 24000 Hz). An empty body decodes as an empty silent frame.
+pub fn local_tts_synthesize(endpoint: str, model: str, text: str, opts: VoiceOptions) -> blooddrive.audio.AudioFrame needs { http.Client } fails { VoiceError } {
+    let body = SpeechWire {
+        model: model.clone(),
+        input: text.clone(),
+        voice: opts.voice.clone(),
+        speed: opts.speed,
+        response_format: "pcm",
+    }
+    let req = http.ClientRequest.post(endpoint).with_json(body)
+    let resp = http.Client.execute(req) catch {
+        e => fail VoiceError.Http { detail: e.describe() },
+    }
+    let resp = resp.filter_status_ok() catch {
+        e => fail VoiceError.Http { detail: e.describe() },
+    }
+    let rate = pcm_rate_from_content_type(resp.header("content-type"))
+    let pcm = Vec.new<u8>()
+    pcm.push_bytes(resp.bytes())
+    pcm_bytes_to_frame(pcm, rate)
+}
+
+/// LocalTts — the default [[TextToSpeech]]: POSTs to the OpenAI-compatible
+/// `/v1/audio/speech` endpoint (default
+/// http://127.0.0.1:8178/v1/audio/speech; see the module contract) and plays
+/// the PCM reply through [[blooddrive.audio.Audio]]. Interruptible: `speak`
+/// plays in 200 ms chunks and checks the shared [[PlaybackGate]] between
+/// chunks, so `stop_speaking` truncates playback within one chunk. While
+/// playing, the gate closes the mic window (half-duplex self-hearing guard).
+pub layer LocalTts(endpoint: str, model: str, gate: std.sync.Shared<std.sync.Mutex<PlaybackGate>>): TextToSpeech needs { http.Client, blooddrive.audio.Audio } {
+    fn synthesize(text: str, opts: VoiceOptions) -> blooddrive.audio.AudioFrame fails { VoiceError } {
+        local_tts_synthesize(endpoint.clone(), model.clone(), text, opts)?
+    }
+
+    fn speak(text: str, opts: VoiceOptions) fails { VoiceError } {
+        std.sync.Shared.with_mutex<PlaybackGate, ()>(gate, |mut g: PlaybackGate| {
+            g = gate_begin_speech(g)
+        })
+        let frame = local_tts_synthesize(endpoint.clone(), model.clone(), text, opts)?
+        let voiced = apply_volume(frame, opts.volume)
+        let _ = play_chunked(gate, voiced, 200) catch {
+            e => fail VoiceError.Unavailable { detail: "playback failed: ${std.text.show(e)}" },
+        }
+        std.sync.Shared.with_mutex<PlaybackGate, ()>(gate, |mut g: PlaybackGate| {
+            g = gate_end_speech(g)
+        })
+    }
+
+    fn stop_speaking() fails { VoiceError } {
+        std.sync.Shared.with_mutex<PlaybackGate, ()>(gate, |mut g: PlaybackGate| {
+            g = gate_cancel(g)
+        })
+    }
+}
+
+// ============================== PiperTts ==============================
+
+/// Builds the piper argv: model + output file + optional `--length-scale`
+/// (`1/speed`, piper's duration multiplier). Piper reads the text from
+/// stdin, so no text argument appears here. Pure.
+pub fn piper_argv(model: str, opts: VoiceOptions, out_path: str) -> Vec<str> {
+    let argv = Vec.new<str>()
+    argv.push("piper")
+    argv.push("--model")
+    argv.push(model.clone())
+    argv.push("--output_file")
+    argv.push(out_path.clone())
+    if opts.speed > 0.0 && opts.speed != 1.0 {
+        argv.push("--length-scale")
+        argv.push("${1.0 / opts.speed}")
+    }
+    argv
+}
+
+/// The [[PiperTts]] core: pipe the text into `piper --model <model>
+/// --output_file <wav> [--length-scale <1/speed>]`, then decode the WAV it
+/// wrote. Reports engine problems honestly (`Unavailable`/`Device`); never
+/// simulates audio.
+pub fn piper_synthesize(model: str, text: str, opts: VoiceOptions, out_path: str) -> blooddrive.audio.AudioFrame needs { std.sys.Process, std.sys.Fs } fails { VoiceError } {
+    let argv = piper_argv(model, opts, out_path)
+    let cmd = std.sys.command(argv.get_cloned(0) ?? "piper")
+    for i in 1..argv.len() {
+        std.sys.arg(mut cmd, argv.get_cloned(i) ?? "")
+    }
+    cmd.timeout_ns = 120 * 1000000000
+    let input = std.bytes.Bytes.new()
+    input.push_str(text)
+    let child = std.sys.spawn_stdin(cmd) catch {
+        e => fail VoiceError.Unavailable { detail: "piper: ${std.text.show(e)}" },
+    }
+    // The pipe child is linear: consume it on every path.
+    let write_note: str = try {
+        child.write_all(input.view_of())?
+        ""
+    } catch {
+        std.sys.IoError { .. } => "playback write failed"
+    }
+    let out = std.sys.PipeChild.close(move child) catch {
+        e => fail VoiceError.Unavailable { detail: "piper: ${std.text.show(e)}" },
+    }
+    if write_note.len() > 0 {
+        fail VoiceError.Unavailable { detail: "piper: $write_note" }
+    }
+    if out.status is .Code { code: c } {
+        if c != 0 {
+            fail VoiceError.Device { detail: "piper exited ${std.text.show(out.status)}" }
+        }
+    }
+    let wav = std.sys.Fs.read_regular_bounded(out_path, 16 * 1024 * 1024) catch {
+        e => fail VoiceError.Unavailable { detail: "cannot read the piper WAV: ${std.text.show(e)}" },
+    }
+    let clip = audio.decode_wav_mono(wav.view_of()) catch {
+        e => fail VoiceError.BadResponse { detail: "piper produced no decodable WAV: ${std.text.show(e)}" },
+    }
+    wav_clip_to_frame(clip)
+}
+
+/// PiperTts — neural TTS seam: shells to the `piper` binary when installed
+/// (model path configurable), decoding its WAV output through
+/// [[blooddrive.audio.Audio]]. Like the other TTS layers it is interruptible
+/// via the shared [[PlaybackGate]] (chunked playback).
+pub layer PiperTts(model: str, gate: std.sync.Shared<std.sync.Mutex<PlaybackGate>>): TextToSpeech needs { std.sys.Process, std.sys.Fs, std.sys.Env, blooddrive.audio.Audio } {
+    fn synthesize(text: str, opts: VoiceOptions) -> blooddrive.audio.AudioFrame fails { VoiceError } {
+        piper_synthesize(model.clone(), text, opts, voice_temp_path("blooddrive-voice-piper.wav"))?
+    }
+
+    fn speak(text: str, opts: VoiceOptions) fails { VoiceError } {
+        std.sync.Shared.with_mutex<PlaybackGate, ()>(gate, |mut g: PlaybackGate| {
+            g = gate_begin_speech(g)
+        })
+        let frame = piper_synthesize(model.clone(), text, opts, voice_temp_path("blooddrive-voice-piper.wav"))?
+        let voiced = apply_volume(frame, opts.volume)
+        let _ = play_chunked(gate, voiced, 200) catch {
+            e => fail VoiceError.Unavailable { detail: "playback failed: ${std.text.show(e)}" },
+        }
+        std.sync.Shared.with_mutex<PlaybackGate, ()>(gate, |mut g: PlaybackGate| {
+            g = gate_end_speech(g)
+        })
+    }
+
+    fn stop_speaking() fails { VoiceError } {
+        std.sync.Shared.with_mutex<PlaybackGate, ()>(gate, |mut g: PlaybackGate| {
+            g = gate_cancel(g)
+        })
+    }
+}
+
+// ============================== FliteFallback ==============================
+
+/// Escapes single quotes for a lavfi `flite=text='...'` option value
+/// (`'` -> `'\''`). Pure.
+pub fn lavfi_escape(text: str) -> str {
+    let parts = std.text.split(text, "'")
+    std.text.join(parts, "'\\''")
+}
+
+/// Builds the ffmpeg argv for the flite fallback: `ffmpeg -y -f lavfi
+/// -i flite=text='...':voice='...' [-af atempo=<speed>] -f wav <out>`. The
+/// speed is passed through ffmpeg's `atempo` when within [0.5, 2.0] (flite
+/// itself has no rate control); other speeds are documented as ignored. Pure.
+pub fn flite_argv(opts: VoiceOptions, text: str, out_path: str) -> Vec<str> {
+    let voice = opts.voice ?? "slt"
+    let escaped = lavfi_escape(text)
+    let source = "flite=text='$escaped':voice='$voice'"
+    let argv = Vec.new<str>()
+    argv.push("ffmpeg")
+    argv.push("-y")
+    argv.push("-f")
+    argv.push("lavfi")
+    argv.push("-i")
+    argv.push(source)
+    if opts.speed >= 0.5 && opts.speed <= 2.0 && opts.speed != 1.0 {
+        argv.push("-af")
+        argv.push("atempo=${opts.speed}")
+    }
+    argv.push("-f")
+    argv.push("wav")
+    argv.push(out_path.clone())
+    argv
+}
+
+/// The [[FliteFallback]] core: shell to `ffmpeg -f lavfi -i flite=...`, then
+/// decode the WAV it wrote. The fallback engine of last resort (formant
+/// synthesis quality); reports engine problems honestly.
+pub fn flite_synthesize(text: str, opts: VoiceOptions, out_path: str) -> blooddrive.audio.AudioFrame needs { std.sys.Process, std.sys.Fs } fails { VoiceError } {
+    let argv = flite_argv(opts, text, out_path)
+    let cmd = std.sys.command(argv.get_cloned(0) ?? "ffmpeg")
+    for i in 1..argv.len() {
+        std.sys.arg(mut cmd, argv.get_cloned(i) ?? "")
+    }
+    cmd.timeout_ns = 120 * 1000000000
+    let out = std.sys.Process.run(cmd) catch {
+        std.sys.IoError { .. } => fail VoiceError.Unavailable { detail: "ffmpeg (flite) could not run" },
+        std.sys.Nonzero { .. } => fail VoiceError.Unavailable { detail: "ffmpeg (flite) exited non-zero" },
+    }
+    let _ = out
+    let wav = std.sys.Fs.read_regular_bounded(out_path, 16 * 1024 * 1024) catch {
+        e => fail VoiceError.Unavailable { detail: "cannot read the flite WAV: ${std.text.show(e)}" },
+    }
+    let clip = audio.decode_wav_mono(wav.view_of()) catch {
+        e => fail VoiceError.BadResponse { detail: "ffmpeg produced no decodable WAV: ${std.text.show(e)}" },
+    }
+    wav_clip_to_frame(clip)
+}
+
+/// FliteFallback — the last-resort [[TextToSpeech]] seam: shells to
+/// `ffmpeg -f lavfi -i flite` when ffmpeg is installed (voice selectable via
+/// [[VoiceOptions.voice]], default `slt`). Interruptible via the shared
+/// [[PlaybackGate]] like the other TTS layers.
+pub layer FliteFallback(gate: std.sync.Shared<std.sync.Mutex<PlaybackGate>>): TextToSpeech needs { std.sys.Process, std.sys.Fs, std.sys.Env, blooddrive.audio.Audio } {
+    fn synthesize(text: str, opts: VoiceOptions) -> blooddrive.audio.AudioFrame fails { VoiceError } {
+        flite_synthesize(text, opts, voice_temp_path("blooddrive-voice-flite.wav"))?
+    }
+
+    fn speak(text: str, opts: VoiceOptions) fails { VoiceError } {
+        std.sync.Shared.with_mutex<PlaybackGate, ()>(gate, |mut g: PlaybackGate| {
+            g = gate_begin_speech(g)
+        })
+        let frame = flite_synthesize(text, opts, voice_temp_path("blooddrive-voice-flite.wav"))?
+        let voiced = apply_volume(frame, opts.volume)
+        let _ = play_chunked(gate, voiced, 200) catch {
+            e => fail VoiceError.Unavailable { detail: "playback failed: ${std.text.show(e)}" },
+        }
+        std.sync.Shared.with_mutex<PlaybackGate, ()>(gate, |mut g: PlaybackGate| {
+            g = gate_end_speech(g)
+        })
+    }
+
+    fn stop_speaking() fails { VoiceError } {
+        std.sync.Shared.with_mutex<PlaybackGate, ()>(gate, |mut g: PlaybackGate| {
+            g = gate_cancel(g)
+        })
+    }
+}
+
+// ============================== EchoTTS (test layer) ==============================
+
+/// A fresh shared log for [[EchoTTS]]: records what would be spoken.
+pub fn new_echo_log() -> std.sync.Shared<std.sync.Mutex<Vec<str>>> {
+    std.sync.Shared.new_mutex<Vec<str>>(Vec.new<str>())
+}
+
+/// EchoTTS — the deterministic [[TextToSpeech]] test layer: `synthesize`
+/// returns a fixed 100 ms 16 kHz placeholder frame, `speak` records the
+/// *filtered* visible text (see [[filter_internal_text]]) into the shared
+/// log and toggles the [[PlaybackGate]] (begin -> log -> end), and
+/// `stop_speaking` flags the gate cancelled. No audio I/O.
+pub layer EchoTTS(gate: std.sync.Shared<std.sync.Mutex<PlaybackGate>>, log: std.sync.Shared<std.sync.Mutex<Vec<str>>>): TextToSpeech {
+    fn synthesize(text: str, opts: VoiceOptions) -> blooddrive.audio.AudioFrame fails { VoiceError } {
+        let _ = (text.clone(), opts.clone())
+        blooddrive.audio.AudioFrame { samples: Vec.filled<f64>(1600, 0.1), sample_rate: 16000 }
+    }
+
+    fn speak(text: str, opts: VoiceOptions) fails { VoiceError } {
+        let _ = opts
+        let visible = filter_internal_text(text.clone())
+        std.sync.Shared.with_mutex<PlaybackGate, ()>(gate, |mut g: PlaybackGate| {
+            g = gate_begin_speech(g)
+        })
+        std.sync.Shared.with_mutex<Vec<str>, ()>(log, |mut l: Vec<str>| {
+            l.push(visible.clone())
+        })
+        std.sync.Shared.with_mutex<PlaybackGate, ()>(gate, |mut g: PlaybackGate| {
+            g = gate_end_speech(g)
+        })
+    }
+
+    fn stop_speaking() fails { VoiceError } {
+        std.sync.Shared.with_mutex<PlaybackGate, ()>(gate, |mut g: PlaybackGate| {
+            g = gate_cancel(g)
+        })
+    }
+}
+
+// ============================== VAD ==============================
+
+/// Energy-gate timing for [[vad_gate]]. The ratios/floors mirror the Rust
+/// `VoiceGate` (openai.rs) scaled from i16 amplitude to the [-1, 1] f64
+/// domain: onset at `onset_ratio` x the adaptive noise floor, quiet below
+/// `quiet_ratio` x the floor, floor clamped to [min_floor, max_floor]
+/// (Rust: 160..512 i16 ~ 0.005..0.016 here), adapting up fast / down slow.
+@derive(std.Eq, std.Show)
+pub struct VadSettings {
+    min_speech_ms: u64 = 100,
+    min_silence_ms: u64 = 600,
+    early_asr_ms: u64 = 250,
+    onset_ratio: f64 = 3.0,
+    quiet_ratio: f64 = 2.0,
+    min_floor: f64 = 0.005,
+    max_floor: f64 = 0.016,
+    floor_alpha_up: f64 = 0.40,
+    floor_alpha_down: f64 = 0.05,
+}
+
+/// The default VAD settings: the Rust `ControlSettings` timings (100 ms
+/// minimum speech, 600 ms minimum silence, 250 ms early ASR) with the
+/// Rust VoiceGate energy ratios.
+pub fn default_vad_settings() -> VadSettings {
+    VadSettings { min_speech_ms: 100, min_silence_ms: 600, early_asr_ms: 250, onset_ratio: 3.0, quiet_ratio: 2.0, min_floor: 0.005, max_floor: 0.016, floor_alpha_up: 0.40, floor_alpha_down: 0.05 }
+}
+
+/// Derives VAD timing from [[blooddrive.audio.WakeSettings]] (the Rust
+/// `CapturePolicy` maps `min_speech_ms`/`min_silence_ms`/`early_asr_ms`
+/// straight across); the energy ratios keep their defaults.
+pub fn vad_settings_from(w: blooddrive.audio.WakeSettings) -> VadSettings {
+    VadSettings { min_speech_ms: w.min_speech_ms, min_silence_ms: w.min_silence_ms, early_asr_ms: w.early_asr_ms, ..default_vad_settings() }
+}
+
+/// The most advanced VAD state reached over a frame run (see [[vad_gate]]).
+@derive(Copy, std.Eq, std.Show)
+pub enum VadDecision {
+    /// Only ambient energy: no speech run of at least `min_speech_ms` yet;
+    /// `noise_floor` is the adapted floor estimate.
+    Ambient { noise_floor: f64 },
+    /// A speech run of at least `min_speech_ms` is in progress and the
+    /// trailing silence is still below `early_asr_ms`.
+    SpeechStarted { speech_ms: u64 },
+    /// Mid-utterance: trailing silence reached `early_asr_ms` (the
+    /// speculative-transcription window) but not `min_silence_ms` yet.
+    EarlyAsr { speech_ms: u64, silence_ms: u64 },
+    /// A completed utterance: a speech run of at least `min_speech_ms`
+    /// ended with at least `min_silence_ms` of trailing silence.
+    UtteranceComplete { speech_ms: u64, silence_ms: u64 },
+}
+
+/// The duration of one frame in whole milliseconds (zero rate falls back to
+/// the Rust 16 kHz tap rate).
+priv fn frame_duration_ms(f: blooddrive.audio.AudioFrame) -> u64 {
+    let rate = if f.sample_rate == 0 { 16000u64 } else { f.sample_rate }
+    f.samples.len() * 1000 / rate
+}
+
+/// Pure energy VAD over a frame run, porting the Rust `VoiceGate`
+/// (models/speech/openai.rs): adapt the noise floor toward ambient levels,
+/// start speech once a loud run (`onset_ratio` x floor) accumulates
+/// `min_speech_ms`, count trailing quiet (`quiet_ratio` x floor) as silence,
+/// and declare the utterance complete at `min_silence_ms`. Energy comes from
+/// [[blooddrive.audio.frame_rms]]. The pipeline drives this incrementally
+/// (one decision per captured batch); `EarlyAsr` marks the speculative
+/// transcription window (see [[pipeline_partial]]).
+pub fn vad_gate(frames: Vec<blooddrive.audio.AudioFrame>, settings: VadSettings) -> VadDecision {
+    let floor = settings.min_floor
+    let in_speech = false
+    let speech_ms = 0u64
+    let silence_ms = 0u64
+    let pending_ms = 0u64
+    for f in frames {
+        let ms = frame_duration_ms(f)
+        let level = blooddrive.audio.frame_rms(f)
+        // Adapt the noise floor toward ambient energy (Rust VoiceGate.starts):
+        // fast upward, slow downward, clamped to the ambient range.
+        if level <= settings.max_floor {
+            let alpha = if level > floor { settings.floor_alpha_up } else { settings.floor_alpha_down }
+            floor = audio.clamp_f64(floor + alpha * (level - floor), settings.min_floor, settings.max_floor)
+        }
+        if !in_speech {
+            let loud = level >= settings.onset_ratio * floor
+            if loud {
+                pending_ms = pending_ms + ms
+                if pending_ms >= settings.min_speech_ms {
+                    in_speech = true
+                    speech_ms = pending_ms
+                    pending_ms = 0
+                    silence_ms = 0
+                }
+            } else {
+                pending_ms = 0
+            }
+        } else {
+            let quiet = level < settings.quiet_ratio * floor
+            if quiet {
+                silence_ms = silence_ms + ms
+            } else {
+                speech_ms = speech_ms + ms
+                silence_ms = 0
+            }
+        }
+    }
+    if in_speech {
+        if silence_ms >= settings.min_silence_ms && speech_ms >= settings.min_speech_ms {
+            return VadDecision.UtteranceComplete { speech_ms: speech_ms, silence_ms: silence_ms }
+        }
+        if silence_ms >= settings.early_asr_ms {
+            return VadDecision.EarlyAsr { speech_ms: speech_ms, silence_ms: silence_ms }
+        }
+        return VadDecision.SpeechStarted { speech_ms: speech_ms }
+    }
+    VadDecision.Ambient { noise_floor: floor }
+}
+
+// ============================== Gating helpers ==============================
+
+/// The spoken emergency-stop phrases (case-insensitive substring match).
+pub fn emergency_stop_phrases() -> Vec<str> {
+    ["stop", "quiet", "cancel", "be quiet", "halt"]
+}
+
+/// True when `text` contains an emergency stop phrase (`stop`, `quiet`,
+/// `cancel`, `be quiet`, `halt`) case-insensitively — the spoken interrupt
+/// the pipeline listens for while an assistant turn is in flight.
+pub fn is_emergency_stop_phrase(text: str) -> bool {
+    let hay: str = std.text.ascii_lower_str(text)
+    for phrase in emergency_stop_phrases() {
+        if hay.contains(phrase) {
+            return true
+        }
+    }
+    false
+}
+
+/// Strips internal reasoning/tool payloads from a reply so only finalized
+/// visible responses are spoken. Convention (documented seam): a line whose
+/// trimmed form starts with `TOOL:` is dropped; a `<internal>` ...
+/// `</internal>` wrapped block is dropped (the markers may share a line with
+/// the content; an unclosed block swallows the following lines). Everything
+/// else is kept verbatim, lines re-joined with newlines. Pure.
+pub fn filter_internal_text(text: str) -> str {
+    let out = Vec.new<str>()
+    let in_internal = false
+    for line in text.lines() {
+        let t: str = line.trim()
+        if in_internal {
+            if t.contains("</internal>") {
+                in_internal = false
+            }
+            continue
+        }
+        if t.starts_with("<internal>") {
+            if !t.contains("</internal>") {
+                in_internal = true
+            }
+            continue
+        }
+        if t.starts_with("TOOL:") {
+            continue
+        }
+        out.push(line.clone())
+    }
+    std.text.join(out, "\n")
+}
+
+/// Trims the common separators left at the wake-word/command boundary
+/// (whitespace plus `,` `.` `!` `?` `:` `;`), a few passes so joined
+/// separators collapse. Pure.
+priv fn trim_separators(s: str) -> str {
+    let out: str = s.clone()
+    for sep in [",", ".", "!", "?", ":", ";"] {
+        if out.len() > 0 && out.starts_with(sep) {
+            out = out[sep.len()..out.len()].trim().clone()
+        }
+        if out.len() > 0 && std.text.ends_with(out, sep) {
+            out = out[0..out.len() - sep.len()].trim().clone()
+        }
+    }
+    out.trim().clone()
+}
+
+/// Removes the matched wake word from the transcript (a simplified port of
+/// the Rust `strip_wake_word`: case-insensitive removal of the first
+/// occurrence — exact-case match preferred — plus boundary trimming).
+/// Returns `text` unchanged when the word is absent/empty. Pure.
+pub fn strip_wake_word(text: str, matched: str) -> str {
+    if matched.len() == 0 {
+        return text.clone()
+    }
+    let exact = text.find(matched) catch { _ => std.u64.MAX }
+    let start = if exact != std.u64.MAX {
+        exact
+    } else {
+        let hay: str = std.text.ascii_lower_str(text)
+        let needle: str = std.text.ascii_lower_str(matched)
+        hay.find(needle) catch { _ => std.u64.MAX }
+    }
+    if start == std.u64.MAX {
+        return text.clone()
+    }
+    let head: str = text[0..start].clone()
+    let tail: str = text[start + matched.len()..text.len()].clone()
+    let merged: str = "${head} ${tail}"
+    trim_separators(merged.trim())
+}
+
+/// True when an endpoint stays on this machine (loopback host). Wake-word
+/// mode requires local transcription, so this is the privacy boundary.
+pub fn is_loopback_endpoint(endpoint: str) -> bool {
+    let e: str = std.text.ascii_lower_str(endpoint.trim())
+    std.text.contains(e, "127.0.0.1") || std.text.contains(e, "localhost") || std.text.contains(e, "[::1]")
+}
+
+/// Enforces the wake-word privacy rule: wake-word mode requires local
+/// transcription, so a non-loopback STT endpoint fails (no microphone data
+/// may leave the machine unless the user explicitly configures a remote
+/// endpoint and disables wake words). Pure of services; fails
+/// [[VoiceError.Unavailable]] for a remote endpoint.
+pub fn require_local_for_wake(endpoint: str) -> bool fails { VoiceError } {
+    if is_loopback_endpoint(endpoint) {
+        true
+    } else {
+        fail VoiceError.Unavailable { detail: "wake words require local transcription: configure a loopback STT endpoint (no microphone data may leave the machine)" }
+    }
+}
+
+// ============================== Settings ==============================
+
+/// The full voice configuration the pipeline consumes. Phase-1 `config`
+/// exposes the wake fields (`ControlSettings.wake_enabled/wake_words/
+/// early_asr_ms/min_silence_ms/min_speech_ms`), the speech provider route
+/// (endpoint/model) and `UiSettings.locale`; the remaining fields (engine
+/// selection, TTS voice/speed/volume, push-to-talk, echo suppression) have
+/// safe defaults here until `config` grows them (reported to the lead).
+@derive(std.Eq, std.Show)
+pub struct VoiceSettings {
+    /// STT engine: `local` ([[LocalService]]), `bundled` ([[BundledWhisper]]) or `echo` ([[EchoSTT]]).
+    stt_engine: str = "local",
+    /// OpenAI-compatible transcription endpoint (default the local service).
+    stt_endpoint: str = "http://127.0.0.1:8178/v1/audio/transcriptions",
+    /// Model name sent in the multipart `model` field.
+    stt_model: str = "whisper-1",
+    /// Default transcription language (ISO-639 tag); `.None` auto-detects.
+    stt_language: Option<str> = .None,
+    /// TTS engine: `local` ([[LocalTts]]), `piper` ([[PiperTts]]), `flite`
+    /// ([[FliteFallback]]) or `echo` ([[EchoTTS]]).
+    tts_engine: str = "local",
+    /// OpenAI-compatible speech endpoint (default the local service).
+    tts_endpoint: str = "http://127.0.0.1:8178/v1/audio/speech",
+    /// TTS voice name (engine default when `.None`).
+    tts_voice: Option<str> = .None,
+    /// Speech rate multiplier (1.0 = normal).
+    tts_speed: f64 = 1.0,
+    /// Playback gain in [0, 1].
+    tts_volume: f64 = 1.0,
+    /// Wake-word gating settings (from `config` when available).
+    wake: blooddrive.audio.WakeSettings = blooddrive.audio.WakeSettings { enabled: false, words: [], early_asr_ms: 250, min_silence_ms: 600, min_speech_ms: 100 },
+    /// VAD timing/energy settings (derived from `wake`).
+    vad: VadSettings = VadSettings { min_speech_ms: 100, min_silence_ms: 600, early_asr_ms: 250, onset_ratio: 3.0, quiet_ratio: 2.0, min_floor: 0.005, max_floor: 0.016, floor_alpha_up: 0.40, floor_alpha_down: 0.05 },
+    /// Push-to-talk: capture only while [[set_push_to_talk]] is active.
+    push_to_talk: bool = false,
+    /// Half-duplex echo suppression: gate mic capture while TTS plays.
+    echo_suppression: bool = true,
+}
+
+/// The default voice settings: local engines on the 8178 service, Rust wake
+/// defaults, push-to-talk off, echo suppression on.
+pub fn default_voice_settings() -> VoiceSettings {
+    VoiceSettings {
+        stt_engine: "local",
+        stt_endpoint: default_stt_endpoint(),
+        stt_model: default_stt_model(),
+        stt_language: .None,
+        tts_engine: "local",
+        tts_endpoint: default_tts_endpoint(),
+        tts_voice: .None,
+        tts_speed: 1.0,
+        tts_volume: 1.0,
+        wake: blooddrive.audio.default_wake_settings(),
+        vad: default_vad_settings(),
+        push_to_talk: false,
+        echo_suppression: true,
+    }
+}
+
+/// Builds voice settings from the phase-1 [[blooddrive.config.AppConfig]]:
+/// the wake fields come from `ControlSettings` (they already exist there),
+/// the STT endpoint/model from the speech provider route (`[routing] speech`
+/// -> provider endpoint/model, joined onto the `/v1/audio/*` paths by
+/// [[join_audio_path]]), and the default language from `UiSettings.locale`.
+/// Fields `config` does not expose yet (engine selection, TTS voice/speed/
+/// volume, push-to-talk, echo suppression) keep [[default_voice_settings]]
+/// values. Pure.
+pub fn voice_settings_from(cfg: blooddrive.config.AppConfig) -> VoiceSettings {
+    let s = default_voice_settings()
+    s.wake = blooddrive.audio.wake_settings_from(
+        cfg.control.wake_enabled,
+        cfg.control.wake_words.clone(),
+        cfg.control.early_asr_ms,
+        cfg.control.min_silence_ms,
+        cfg.control.min_speech_ms,
+    )
+    s.vad = vad_settings_from(s.wake.clone())
+    let route: str = cfg.routing.speech.provider.clone()
+    if route != "disabled" {
+        for (name, p) in cfg.providers {
+            if name == route {
+                if p.model is .Some(m) {
+                    s.stt_model = m.clone()
+                }
+                if p.endpoint is .Some(e) {
+                    s.stt_endpoint = join_audio_path(e.clone(), "/audio/transcriptions")
+                    s.tts_endpoint = join_audio_path(e.clone(), "/audio/speech")
+                }
+            }
+        }
+    }
+    // The speech route's model wins over the provider's (the models.blood
+    // resolution order: route model, then provider model, then the default).
+    if cfg.routing.speech.model is .Some(m) {
+        s.stt_model = m.clone()
+    }
+    if cfg.ui.locale is .Some(l) {
+        s.stt_language = .Some(l.clone())
+    }
+    s
+}
+
+/// Builds [[VoiceOptions]] from voice settings (TTS voice/speed/volume +
+/// engine override). Pure.
+pub fn voice_options_from(s: VoiceSettings) -> VoiceOptions {
+    VoiceOptions { voice: s.tts_voice.clone(), speed: s.tts_speed, volume: s.tts_volume, engine: .Some(s.tts_engine.clone()) }
+}
+
+// ============================== Pipeline ==============================
+
+/// The voice pipeline: mic -> VAD -> STT -> (wake/gating) -> final
+/// transcript, plus TTS feedback. Holds the settings, the accumulated VAD
+/// buffer and the pipeline's [[PlaybackGate]] (the half-duplex self-hearing
+/// guard: while TTS plays the mic capture window is closed). The TTS layers
+/// take their own shared `std.sync.Shared<std.sync.Mutex<PlaybackGate>>`
+/// gate handles for `stop_speaking` interruption; [[speak_response]] mirrors
+/// the playback state into the pipeline gate so [[listen_cycle]] gates the
+/// mic during feedback.
+@derive(std.Eq, std.Show)
+pub struct VoicePipeline {
+    settings: VoiceSettings,
+    gate: PlaybackGate,
+    buffer: Vec<blooddrive.audio.AudioFrame>,
+    ptt_active: bool,
+}
+
+/// A new pipeline with its own fresh playback gate.
+pub fn new_voice_pipeline(settings: VoiceSettings) -> VoicePipeline {
+    new_voice_pipeline_with_gate(settings, new_playback_gate())
+}
+
+/// A new pipeline starting from the given playback gate state.
+pub fn new_voice_pipeline_with_gate(settings: VoiceSettings, gate: PlaybackGate) -> VoicePipeline {
+    VoicePipeline {
+        settings: settings.clone(),
+        gate: gate,
+        buffer: Vec.new<blooddrive.audio.AudioFrame>(),
+        ptt_active: false,
+    }
+}
+
+/// The pipeline's current playback gate state (a pure copy).
+pub fn pipeline_gate(p: VoicePipeline) -> PlaybackGate {
+    p.gate
+}
+
+/// The pipeline's wake settings.
+pub fn pipeline_wake(p: VoicePipeline) -> blooddrive.audio.WakeSettings {
+    p.settings.wake.clone()
+}
+
+/// Half-duplex: true when the mic may capture (TTS not playing). The
+/// pipeline checks this in [[listen_cycle]] when echo suppression is on.
+pub fn mic_allowed(p: VoicePipeline) -> bool {
+    gate_mic_allowed(p.gate)
+}
+
+/// Flags TTS playback starting in the pipeline gate (mic closes).
+pub fn mark_speaking(mut p: VoicePipeline) {
+    p.gate = gate_begin_speech(p.gate)
+}
+
+/// Flags playback finished (mic reopens).
+pub fn mark_idle(mut p: VoicePipeline) {
+    p.gate = gate_end_speech(p.gate)
+}
+
+/// Requests cancellation of the in-progress speech (chunked playback skips
+/// the remaining chunks).
+pub fn cancel_speech(mut p: VoicePipeline) {
+    p.gate = gate_cancel(p.gate)
+}
+
+/// Sets the push-to-talk flag ([[VoiceSettings.push_to_talk]]): while true
+/// the integration captures only on this flag (e.g. from a global hotkey);
+/// [[listen_cycle]] returns an empty transcript otherwise.
+pub fn set_push_to_talk(mut p: VoicePipeline, active: bool) {
+    p.ptt_active = active
+}
+
+/// Microphone disconnect/recovery: captures `ms` of audio, retrying on
+/// [[blooddrive.audio.AudioError.Unavailable]] / `.Device` with exponential
+/// backoff (up to `attempts` total tries, delay doubling from `backoff_ms`
+/// each time). Format/Busy errors propagate immediately. When every attempt
+/// fails the microphone error is reported honestly (never simulated).
+pub fn capture_with_recovery(
+    fmt: blooddrive.audio.AudioFormat,
+    ms: u64,
+    attempts: u64,
+    backoff_ms: u64,
+) -> blooddrive.audio.AudioFrame needs { blooddrive.audio.Audio, std.sys.Clock } fails { blooddrive.audio.AudioError } {
+    let tries = if attempts == 0 { 1u64 } else { attempts }
+    let delay = backoff_ms
+    let frame: Option<blooddrive.audio.AudioFrame> = .None
+    let failure: Option<blooddrive.audio.AudioError> = .None
+    for i in 0..tries {
+        if i > 0 {
+            std.time.sleep(std.time.millis(delay.to_i64()))
+            delay = delay * 2
+        }
+        let attempt: Option<blooddrive.audio.AudioFrame> = try {
+            .Some(blooddrive.audio.Audio.capture_ms(fmt, ms)?)
+        } catch {
+            blooddrive.audio.AudioError.Unavailable { detail: d } => {
+                failure = .Some(blooddrive.audio.AudioError.Unavailable { detail: d })
+                .None
+            },
+            blooddrive.audio.AudioError.Device { detail: d } => {
+                failure = .Some(blooddrive.audio.AudioError.Device { detail: d })
+                .None
+            },
+            blooddrive.audio.AudioError.Format { detail: d } => fail blooddrive.audio.AudioError.Format { detail: d },
+            blooddrive.audio.AudioError.Busy { detail: d } => fail blooddrive.audio.AudioError.Busy { detail: d },
+        }
+        if attempt is .Some(f) {
+            frame = .Some(f)
+        }
+    }
+    let .Some(got) = frame else {
+        let detail: str = if failure is .Some(e) {
+            std.text.show(e)
+        } else {
+            "microphone capture failed"
+        }
+        fail blooddrive.audio.AudioError.Unavailable { detail: detail }
+    }
+    got
+}
+
+/// One hands-free listen cycle: mic -> VAD -> STT -> wake gating -> final
+/// transcript. Captures 200 ms frames (through [[capture_with_recovery]]
+/// for disconnect resilience) until the VAD declares an utterance complete
+/// or `max_frames` frames are collected, transcribes the joined buffer via
+/// [[SpeechToText]], and applies gating:
+/// - wake words enabled: the transcript must contain a wake word
+///   ([[blooddrive.audio.detect_wake]]); the matched word is stripped
+///   ([[strip_wake_word]]) and the remainder is the command, else the
+///   transcript is empty (utterance not addressed to the assistant);
+/// - wake words enabled also requires a loopback STT endpoint
+///   ([[require_local_for_wake]]): no microphone data leaves the machine.
+/// Push-to-talk mode captures only while [[set_push_to_talk]] is set.
+/// Echo suppression (default on) skips capture while TTS plays
+/// ([[mic_allowed]]) — the half-duplex self-hearing guard.
+pub fn listen_cycle(
+    mut p: VoicePipeline,
+    max_frames: u64,
+) -> Transcript needs { blooddrive.audio.Audio, SpeechToText, std.sys.Clock } fails { VoiceError, blooddrive.audio.AudioError } {
+    if p.settings.wake.enabled {
+        let _ = require_local_for_wake(p.settings.stt_endpoint.clone())?
+    }
+    // A fresh buffer for this cycle.
+    p.buffer = Vec.new<blooddrive.audio.AudioFrame>()
+    // Push-to-talk: capture only while the PTT flag is set.
+    if p.settings.push_to_talk && !p.ptt_active {
+        return Transcript { text: "", final: true, language: p.settings.stt_language.clone() }
+    }
+    let fmt = blooddrive.audio.default_audio_format()
+    let frame_ms: u64 = 200
+    let collected = 0u64
+    loop (i: u64 = 0) {
+        let decision = vad_gate(p.buffer.clone(), vad_settings_from(p.settings.wake.clone()))
+        if decision is .UtteranceComplete {
+            break ()
+        }
+        if collected >= max_frames {
+            break ()
+        }
+        if p.settings.echo_suppression && !gate_mic_allowed(p.gate) {
+            // Half-duplex: TTS is speaking — skip capture this tick but keep
+            // the frame budget moving so the cycle always terminates.
+            collected = collected + 1
+            continue(i + 1)
+        }
+        let frame = capture_with_recovery(fmt, frame_ms, 3, 100)?
+        p.buffer.push(frame)
+        collected = collected + 1
+        continue(i + 1)
+    }
+    let joined = join_audio_frames(p.buffer.clone())
+    if joined.samples.len() == 0 {
+        return Transcript { text: "", final: true, language: p.settings.stt_language.clone() }
+    }
+    let t = SpeechToText.transcribe(joined, p.settings.stt_language.clone())?
+    // Wake gating: only an utterance containing a configured wake word is
+    // accepted; the matched word is stripped from the command text.
+    if p.settings.wake.enabled {
+        let .Some(word) = blooddrive.audio.detect_wake(t.text.clone(), p.settings.wake.clone()) else {
+            return Transcript { text: "", final: true, language: t.language.clone() }
+        }
+        let command = strip_wake_word(t.text, word)
+        return Transcript { text: command, final: true, language: t.language }
+    }
+    Transcript { text: t.text, final: t.final, language: t.language }
+}
+
+/// Speculative (partial) transcription of the pipeline buffer while the VAD
+/// sits in `EarlyAsr`: transcribes what is accumulated so far, marked
+/// non-final ([[Transcript.final]] false). The committed utterance follows
+/// at `UtteranceComplete` via [[listen_cycle]].
+pub fn pipeline_partial(p: VoicePipeline) -> Transcript needs { SpeechToText } fails { VoiceError } {
+    let joined = join_audio_frames(p.buffer.clone())
+    let t = SpeechToText.transcribe(joined, p.settings.stt_language.clone())?
+    Transcript { text: t.text, final: false, language: t.language }
+}
+
+/// TTS feedback for a finalized visible response: only the filtered text
+/// ([[filter_internal_text]]) is spoken — internal reasoning and tool
+/// payloads never reach the ear. The playback state is mirrored into the
+/// pipeline gate (the TTS layer sets the shared gate too; both writes are
+/// idempotent) so concurrent mic gating sees the speech window.
+pub fn speak_response(mut p: VoicePipeline, text: str) needs { TextToSpeech } fails { VoiceError } {
+    let visible = filter_internal_text(text.clone())
+    if visible.trim().len() > 0 {
+        p.gate = gate_begin_speech(p.gate)
+        TextToSpeech.speak(visible, voice_options_from(p.settings.clone()))?
+        p.gate = gate_end_speech(p.gate)
+    }
+}

@@ -1,0 +1,515 @@
+/// Tests for `blooddrive.engine`: the shared control engine's ownership,
+/// policy, confirmation, hold, motion, validation, lineage and bounded
+/// execution seams. Runs on `blooddrive.desktop.Fake` plus engine-local
+/// test layers (`ShortLease`, `RecordingFake`).
+namespace blooddrive.engine
+
+// --- Test layers ---
+
+/// A `blooddrive.desktop.Fake` whose second button press fails (an
+/// injected mid-workflow interruption) and whose `release_all_inputs`
+/// records itself on stderr so tests can observe the recovery path.
+pub layer RecordingFake: blooddrive.desktop.Backend needs { std.sys.Stdio } {
+    let button_calls: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+
+    fn name() -> str { "recording-fake" }
+
+    fn capabilities() -> blooddrive.desktop.Capabilities {
+        blooddrive.desktop.Capabilities { capture: true, input_injection: true, physical_input_monitoring: false, keyboard_confirmation: false }
+    }
+
+    fn monitors() -> Vec<blooddrive.desktop.MonitorInfo> fails { blooddrive.desktop.DesktopError } {
+        [blooddrive.desktop.MonitorInfo { id: "primary", bounds: blooddrive.desktop.default_headless_rect(), scale_factor: 1.0, primary: true }]
+    }
+
+    fn capture(bounds: blooddrive.desktop.Rect) -> blooddrive.desktop.Frame fails { blooddrive.desktop.DesktopError } {
+        blooddrive.desktop.Frame { bounds, pixels: Vec.filled<u8>(bounds.width.to_u64() * 4 * bounds.height.to_u64(), 0x80) }
+    }
+
+    fn move_to(x: i32, y: i32) fails { blooddrive.desktop.DesktopError } { let _ = (x, y) }
+
+    fn button(button: blooddrive.desktop.MouseButton, pressed: bool) fails { blooddrive.desktop.DesktopError } {
+        let n = button_calls.fetch_add(1u64, std.sync.Ordering.SeqCst)
+        if n >= 1 { fail blooddrive.desktop.DesktopError.Backend { detail: "injected button failure" } }
+        let _ = (button, pressed)
+    }
+
+    fn key(key: str, pressed: bool) fails { blooddrive.desktop.DesktopError } { let _ = (key.clone(), pressed) }
+
+    fn type_text(text: str) fails { blooddrive.desktop.DesktopError } { let _ = text }
+
+    fn wheel(delta: i32) fails { blooddrive.desktop.DesktopError } { let _ = delta }
+
+    fn release_all_inputs() fails { blooddrive.desktop.DesktopError } {
+        std.sys.Stdio.eprintln("release_all_inputs")
+    }
+
+    fn pointer() -> Option<blooddrive.desktop.PointerState> fails { blooddrive.desktop.DesktopError } { .None }
+
+    fn foreground_window() -> Option<blooddrive.desktop.WindowInfo> fails { blooddrive.desktop.DesktopError } {
+        .Some(blooddrive.desktop.WindowInfo { id: "rec-1", title: "Recording", app: .Some("rec"), bounds: .None })
+    }
+}
+
+/// A minimal `Engine` layer with a 2 ms claim lease, so the expiry path is
+/// testable without waiting minutes (the real `Standard` claims live 30
+/// minutes by default).
+pub layer ShortLease: Engine needs { blooddrive.desktop.Backend } {
+    let core: std.sync.Mutex<EngineCore> = std.sync.Mutex.new<EngineCore>(engine_core_empty())
+
+    fn claim(holder: str) -> Result<Claim, Refusal> {
+        let now = std.perf.now_ns()
+        std.sync.Mutex.with(core, |c| {
+            let free_now = match c.active {
+                .None => true,
+                .Some(_) => now >= c.deadline_ns,
+            }
+            if free_now {
+                let tok = c.next_token
+                c.next_token = tok + 1
+                c.active = .Some(Claim { token: tok, holder: holder.clone() })
+                c.deadline_ns = now + 2_000_000
+                c.allowed = all_classes()
+                .Ok { value: Claim { token: tok, holder: holder.clone() } }
+            } else {
+                .Err { error: Refusal.Busy }
+            }
+        })
+    }
+
+    fn release(claim: Claim) {
+        let _ = std.sync.Mutex.with(core, |c| {
+            let matches = match c.active {
+                .None => false,
+                .Some(a) => a.token == claim.token,
+            }
+            if matches {
+                c.active = .None
+                c.holds = HoldRegistry.new()
+            }
+        })
+    }
+
+    fn permit(class: ActionClass) -> Result<(), Refusal> {
+        let _ = class
+        .Ok { value: () }
+    }
+
+    fn execute(prims: Vec<blooddrive.desktop.Primitive>, bounds: blooddrive.desktop.Rect, claim: Claim)
+        -> Result<Vec<blooddrive.desktop.Primitive>, Refusal> fails { blooddrive.desktop.DesktopError } {
+        let now = std.perf.now_ns()
+        let verdict = std.sync.Mutex.with(core, |c| {
+            match c.active {
+                .None => "unclaimed",
+                .Some(a) if a.token == claim.token => if now >= c.deadline_ns { "expired" } else { "active" },
+                .Some(_) => "other",
+            }
+        })
+        if verdict == "unclaimed" || verdict == "other" {
+            return .Err { error: Refusal.NotOwner }
+        }
+        if verdict == "expired" {
+            return .Err { error: Refusal.Expired }
+        }
+        let applied = Vec.new<blooddrive.desktop.Primitive>()
+        for p in prims {
+            blooddrive.control.apply_primitive(p, bounds)?
+            applied.push(p.clone())
+        }
+        .Ok { value: applied }
+    }
+}
+
+// --- Helpers ---
+
+/// Extracts the claim from a `claim` result (a failed claim becomes a
+/// zero-token claim the tests can still pass around).
+priv fn claim_of(move r: Result<Claim, Refusal>) -> Claim {
+    match r {
+        .Ok { value: c } => c,
+        .Err { .. } => Claim { token: 0, holder: "none" },
+    }
+}
+
+// --- Ownership ---
+
+test "exclusive ownership: second claim refuses" {
+    provide { blooddrive.desktop.Fake, AutoConfirm, Standard } {
+        // No grant yet: nothing is permitted.
+        assert Engine.permit(ActionClass.Mouse) is .Err { error: Refusal.NoPermission { class: ActionClass.Mouse } }
+        let first = Engine.claim("cli")?
+        assert first is .Ok { .. }
+        // A second client cannot take exclusive execution ownership.
+        let second = Engine.claim("mcp")?
+        assert second is .Err { error: Refusal.Busy }
+        // Permit works under the live grant.
+        assert Engine.permit(ActionClass.Keyboard) is .Ok { .. }
+        // Release frees the engine for the next client.
+        let claim = claim_of(first)
+        Engine.release(claim)?
+        let third = Engine.claim("mcp")?
+        assert third is .Ok { .. }
+        // The released claim is no longer the owner.
+        let out = try { Engine.execute([blooddrive.desktop.Primitive.Move { point: blooddrive.desktop.NormPoint { x: 0.5, y: 0.5 } }], blooddrive.desktop.default_headless_rect(), claim)? } catch {
+            blooddrive.desktop.DesktopError.Unavailable { .. } => .Err { error: Refusal.Busy },
+            blooddrive.desktop.DesktopError.StaleObservation { .. } => .Err { error: Refusal.Busy },
+            blooddrive.desktop.DesktopError.InvalidInput { .. } => .Err { error: Refusal.Busy },
+            blooddrive.desktop.DesktopError.Cancelled => .Err { error: Refusal.Busy },
+            blooddrive.desktop.DesktopError.Backend { .. } => .Err { error: Refusal.Busy },
+        }
+        assert out is .Err { error: Refusal.NotOwner }
+    }
+}
+
+test "expired claim refuses" {
+    provide { blooddrive.desktop.Fake, ShortLease, std.sys.Clock.Live } {
+        let claim = claim_of(Engine.claim("cli")?)
+        assert claim.token > 0
+        // The 2 ms lease expires while the test sleeps 10 ms.
+        std.time.sleep(std.time.millis(10))
+        let out = try { Engine.execute([blooddrive.desktop.Primitive.Move { point: blooddrive.desktop.NormPoint { x: 0.5, y: 0.5 } }], blooddrive.desktop.default_headless_rect(), claim)? } catch {
+            blooddrive.desktop.DesktopError.Unavailable { .. } => .Err { error: Refusal.Busy },
+            blooddrive.desktop.DesktopError.StaleObservation { .. } => .Err { error: Refusal.Busy },
+            blooddrive.desktop.DesktopError.InvalidInput { .. } => .Err { error: Refusal.Busy },
+            blooddrive.desktop.DesktopError.Cancelled => .Err { error: Refusal.Busy },
+            blooddrive.desktop.DesktopError.Backend { .. } => .Err { error: Refusal.Busy },
+        }
+        assert out is .Err { error: Refusal.Expired }
+    }
+}
+
+test "claim expiry helper and grants" {
+    assert claim_is_expired(100, 50, 150)
+    assert !claim_is_expired(100, 50, 149)
+    let grant = OwnerGrant { client: "cli", session: 1, allowed: [ActionClass.Mouse, ActionClass.Text], expires_ns: 1_000 }
+    assert grant_permits(grant.clone(), ActionClass.Mouse, 999)
+    assert !grant_permits(grant.clone(), ActionClass.Mouse, 1_000)
+    assert !grant_permits(grant, ActionClass.Audio, 500)
+    assert refusal_for_grant(OwnerGrant { client: "x", session: 1, allowed: all_classes(), expires_ns: 10 }, ActionClass.Mouse, 20) is .Some(Refusal.Expired)
+    assert refusal_for_grant(OwnerGrant { client: "x", session: 1, allowed: [ActionClass.Mouse], expires_ns: 10 }, ActionClass.Keyboard, 5) is .Some(Refusal.NoPermission { class: ActionClass.Keyboard })
+    assert refusal_for_grant(OwnerGrant { client: "x", session: 1, allowed: all_classes(), expires_ns: 10 }, ActionClass.Mouse, 5) is .None
+}
+
+// --- Policy integration ---
+
+test "blocked app refuses with reason" {
+    let cfg = blooddrive.config.default_config()
+    let cfg2 = blooddrive.config.AppConfig {
+        blocked_apps: ["code"],
+        blocked_regions: [blooddrive.config.BlockedRegion { display: "*", x: 100, y: 100, width: 200, height: 100 }],
+        ..cfg
+    }
+    let bounds = blooddrive.desktop.Rect { x: 0, y: 0, width: 800, height: 600 }
+    // Blocked foreground app.
+    let win = blooddrive.desktop.WindowInfo { id: "w1", title: "Editor", app: .Some("code"), bounds: .None }
+    let prims: Vec<blooddrive.desktop.Primitive> = [blooddrive.desktop.Primitive.Move { point: blooddrive.desktop.NormPoint { x: 0.5, y: 0.5 } }]
+    let r = check_execution_policy(cfg2, .Some(win), prims, bounds)
+    assert r is .Some(Refusal.BlockedApp { app: "code" })
+    // Allowed app, but the point lands in a blocked region: (0.2, 0.2) of
+    // 800x600 -> (160, 120), inside the region (100,100)-(300,200).
+    let win2 = blooddrive.desktop.WindowInfo { id: "w2", title: "Notes", app: .Some("gedit"), bounds: .None }
+    let prims2: Vec<blooddrive.desktop.Primitive> = [blooddrive.desktop.Primitive.Move { point: blooddrive.desktop.NormPoint { x: 0.2, y: 0.2 } }]
+    let r2 = check_execution_policy(cfg2, .Some(win2.clone()), prims2, bounds)
+    assert r2 is .Some(Refusal.BlockedRegion { .. })
+    // All clear: (0.8, 0.8) -> (640, 480), outside the region.
+    let prims3: Vec<blooddrive.desktop.Primitive> = [blooddrive.desktop.Primitive.Move { point: blooddrive.desktop.NormPoint { x: 0.8, y: 0.8 } }]
+    assert check_execution_policy(cfg2, .Some(win2), prims3, bounds) is .None
+    // The refusal carries a detailed reason.
+    if r2 is .Some(ref) {
+        assert refusal_to_str(ref).contains("blocked")
+    }
+}
+
+test "permissive engine still enforces policy refusals" {
+    provide { blooddrive.desktop.Fake, Permissive } {
+        // Grants everything: any holder, every class.
+        let c1 = Engine.claim("cli")?
+        assert c1 is .Ok { .. }
+        let c2 = Engine.claim("mcp")?
+        assert c2 is .Ok { .. }
+        assert Engine.permit(ActionClass.Record) is .Ok { .. }
+        // Execute applies through the backend and returns the applied prims.
+        let claim = claim_of(c1)
+        let prims: Vec<blooddrive.desktop.Primitive> = [blooddrive.desktop.Primitive.Click { point: blooddrive.desktop.NormPoint { x: 0.5, y: 0.5 }, button: blooddrive.desktop.MouseButton.Left, count: 1 }]
+        let out = Engine.execute(prims, blooddrive.desktop.default_headless_rect(), claim)?
+        let applied_len = match out {
+            .Ok { value: a } => a.len(),
+            .Err { .. } => 0,
+        }
+        assert applied_len == 1
+    }
+}
+
+// --- Hold registry ---
+
+test "hold registry tracks presses and releases" {
+    let reg = HoldRegistry.new()
+    assert reg.is_empty()
+    let reg2 = reg
+    reg2.press_key("ctrl")
+    reg2.press_key("ctrl")
+    reg2.press_key("s")
+    reg2.press_button(blooddrive.desktop.MouseButton.Left)
+    assert reg2.held_keys() == ["ctrl", "s"]
+    assert reg2.held_buttons() == [blooddrive.desktop.MouseButton.Left]
+    reg2.release_key("ctrl")
+    reg2.release_key("ctrl")
+    assert reg2.held_keys() == ["s"]
+    reg2.release_button(blooddrive.desktop.MouseButton.Left)
+    assert reg2.held_buttons().len() == 0
+    let snap = reg2.release_all()
+    assert snap.keys == ["s"]
+    assert reg2.is_empty()
+}
+
+test "held inputs released on interruption" {
+    provide { RecordingFake, std.sys.Stdio.Capture, AutoConfirm, Standard } {
+        let claim = claim_of(Engine.claim("cli")?)
+        let prims: Vec<blooddrive.desktop.Primitive> = [
+            blooddrive.desktop.Primitive.Press { button: blooddrive.desktop.MouseButton.Left },
+            blooddrive.desktop.Primitive.Click { point: blooddrive.desktop.NormPoint { x: 0.5, y: 0.5 }, button: blooddrive.desktop.MouseButton.Left, count: 1 },
+        ]
+        // Press applies (button call 0); Click fails on its press edge
+        // (button call 1). The engine must release the held input.
+        let _ = try { Engine.execute(prims, blooddrive.desktop.default_headless_rect(), claim)? } catch {
+            blooddrive.desktop.DesktopError.Unavailable { .. } => .Err { error: Refusal.Busy },
+            blooddrive.desktop.DesktopError.StaleObservation { .. } => .Err { error: Refusal.Busy },
+            blooddrive.desktop.DesktopError.InvalidInput { .. } => .Err { error: Refusal.Busy },
+            blooddrive.desktop.DesktopError.Cancelled => .Err { error: Refusal.Busy },
+            blooddrive.desktop.DesktopError.Backend { .. } => .Err { error: Refusal.Busy },
+        }
+        let stderr = std.sys.Stdio.Capture.stderr_text() catch { std.Malformed { .. } => "" }
+        assert stderr.contains("release_all_inputs")
+    }
+}
+
+test "bounded workflow releases held inputs on backend failure" {
+    provide { RecordingFake, std.sys.Stdio.Capture, AutoConfirm } {
+        let bounds = blooddrive.desktop.default_headless_rect()
+        let ledger = ObservationLedger.new()
+        ledger.issue_at(1, bounds, 60_000_000_000, std.perf.now_ns(), .None)
+        let target = WorkflowTarget { observation_id: 1, bounds: bounds, expected_window: .None }
+        let prims: Vec<blooddrive.desktop.Primitive> = [
+            blooddrive.desktop.Primitive.Press { button: blooddrive.desktop.MouseButton.Left },
+            blooddrive.desktop.Primitive.Click { point: blooddrive.desktop.NormPoint { x: 0.5, y: 0.5 }, button: blooddrive.desktop.MouseButton.Left, count: 1 },
+        ]
+        let holds = HoldRegistry.new()
+        let outcome = execute_bounded(prims, blooddrive.config.default_config(), mut ledger, target, Claim { token: 7, holder: "test" }, mut holds, default_knobs(), 1, "reply", { (p, id) -> () => { let _ = (describe_prim(p), id) } })?
+        // The injected failure stopped the workflow after the Press.
+        assert outcome.refusal is .Some(Refusal.Backend { .. })
+        assert outcome.applied.len() == 1
+        assert !outcome.completed
+        // Recovery released the held button and cleared the registry.
+        assert holds.is_empty()
+        let stderr = std.sys.Stdio.Capture.stderr_text() catch { std.Malformed { .. } => "" }
+        assert stderr.contains("release_all_inputs")
+    }
+}
+
+// --- Motion ---
+
+test "ease_motion endpoints exact and monotonic" {
+    let from = blooddrive.desktop.NormPoint { x: 0.1, y: 0.2 }
+    let to = blooddrive.desktop.NormPoint { x: 0.9, y: 0.7 }
+    let path = ease_motion(from, to, 5)
+    assert path.len() == 5
+    assert path[0] == from
+    assert path[4] == to
+    // Monotonic in both coordinates (from < to on each axis).
+    let prev_x = path[0].x
+    let prev_y = path[0].y
+    for i in 1..path.len() {
+        assert path[i].x >= prev_x && path[i].y >= prev_y
+        prev_x = path[i].x
+        prev_y = path[i].y
+    }
+    // Reversed direction: monotonic decreasing, endpoints exact.
+    let rev = ease_motion(to, from, 4)
+    assert rev[0] == to
+    assert rev[3] == from
+    let prev_rx = rev[0].x
+    for i in 1..rev.len() {
+        assert rev[i].x <= prev_rx
+        prev_rx = rev[i].x
+    }
+    // Speed knob: denser path, endpoints still exact.
+    let fast = ease_motion_speed(from, to, 5, 2.0)
+    assert fast.len() == 10
+    assert fast[0] == from
+    assert fast[fast.len() - 1] == to
+    // Degenerate step counts still produce an exact two-point path.
+    let tiny = ease_motion(from, to, 1)
+    assert tiny.len() == 2 && tiny[0] == from && tiny[1] == to
+    // Pacing: speed 2.0 halves the frame period.
+    assert motion_step_delay_ns(1.0) == DEFAULT_MOTION_FRAME_NS
+    assert motion_step_delay_ns(2.0) == DEFAULT_MOTION_FRAME_NS / 2u64
+}
+
+test "monitor coordinates honor fractional scale" {
+    // A 1920x1080 panel at 1.5x reports 1280x720 logical pixels.
+    let m = blooddrive.desktop.MonitorInfo { id: "DP-1", bounds: blooddrive.desktop.Rect { x: 0, y: 0, width: 1920, height: 1080 }, scale_factor: 1.5, primary: true }
+    let (lw, lh) = monitor_logical_size(m)
+    assert lw == 1280 && lh == 720
+    // Normalized (0.5, 0.5) spans the logical size -> physical (960, 540).
+    let mid = blooddrive.desktop.NormPoint { x: 0.5, y: 0.5 }
+    let (x, y) = norm_to_pixel_on_monitor(mid, m)
+    assert x == 960 && y == 540
+    // Round-trip back to normalized.
+    let back = pixel_to_norm_on_monitor(x, y, m)
+    assert back.x == 0.5 && back.y == 0.5
+    // Corners are exact.
+    let (cx, cy) = norm_to_pixel_on_monitor(blooddrive.desktop.NormPoint { x: 1.0, y: 1.0 }, m)
+    assert cx == 1920 && cy == 1080
+    // A second monitor with a negative origin translates correctly.
+    let m2 = blooddrive.desktop.MonitorInfo { id: "HDMI-1", bounds: blooddrive.desktop.Rect { x: -1920, y: 0, width: 1280, height: 720 }, scale_factor: 1.0, primary: false }
+    let (px, py) = norm_to_pixel_on_monitor(blooddrive.desktop.NormPoint { x: 0.0, y: 1.0 }, m2)
+    assert px == -1920 && py == 720
+}
+
+// --- Validation ---
+
+test "stale observation rejected" {
+    let bounds = blooddrive.desktop.default_headless_rect()
+    let ledger = ObservationLedger.new()
+    // Issued at t=1s with a 1s TTL: fresh at 1.5s, stale at 2s.
+    ledger.issue_at(1, bounds, 1_000_000_000, 1_000_000_000, .None)
+    assert ledger.check(1, 1_500_000_000) is .Fresh
+    assert ledger.check(1, 2_000_000_000) is .Stale
+    assert ledger.check(2, 1_500_000_000) is .Unknown
+    // Re-issuing replaces the entry.
+    ledger.issue_at(1, bounds, 5_000_000_000, 3_000_000_000, .None)
+    assert ledger.check(1, 3_500_000_000) is .Fresh
+    provide { blooddrive.desktop.Fake } {
+        // A stale entry refuses the target.
+        let v = validate_action_target(ledger, 1, 10_000_000_000, FocusPolicy.Refuse)?
+        assert v is .Err { error: Refusal.StaleObservation { id: 1 } }
+        // Focus mismatch: the expected window is not the Fake's foreground.
+        let ledger2 = ObservationLedger.new()
+        let win = blooddrive.desktop.WindowInfo { id: "obs-1", title: "Expected", app: .None, bounds: .None }
+        ledger2.issue_at(1, bounds, 60_000_000_000, std.perf.now_ns(), .Some(win))
+        let v2 = validate_action_target(ledger2, 1, std.perf.now_ns(), FocusPolicy.Refuse)?
+        assert v2 is .Err { error: Refusal.StaleObservation { id: 1 } }
+        // Under Warn the mismatch only warns: the target is accepted.
+        let v3 = validate_action_target(ledger2, 1, std.perf.now_ns(), FocusPolicy.Warn)?
+        assert v3 is .Ok { .. }
+        // A fresh entry with no expected window skips the focus check.
+        let ledger3 = ObservationLedger.new()
+        ledger3.issue_at(1, bounds, 60_000_000_000, std.perf.now_ns(), .None)
+        assert validate_action_target(ledger3, 1, std.perf.now_ns(), FocusPolicy.Refuse)? is .Ok { .. }
+    }
+}
+
+// --- Lineage + bounded execution ---
+
+test "bounded workflow stops at limit with partial lineage" {
+    provide { blooddrive.desktop.Fake, AutoConfirm } {
+        let cfg = blooddrive.config.default_config()
+        let bounds = blooddrive.desktop.default_headless_rect()
+        let ledger = ObservationLedger.new()
+        ledger.issue_at(1, bounds, 60_000_000_000, std.perf.now_ns(), .None)
+        let target = WorkflowTarget { observation_id: 1, bounds: bounds, expected_window: .None }
+        let prims: Vec<blooddrive.desktop.Primitive> = [
+            blooddrive.desktop.Primitive.Move { point: blooddrive.desktop.NormPoint { x: 0.5, y: 0.5 } },
+            blooddrive.desktop.Primitive.Click { point: blooddrive.desktop.NormPoint { x: 0.2, y: 0.3 }, button: blooddrive.desktop.MouseButton.Left, count: 1 },
+            blooddrive.desktop.Primitive.Press { button: blooddrive.desktop.MouseButton.Left },
+            blooddrive.desktop.Primitive.Release { button: blooddrive.desktop.MouseButton.Left },
+            blooddrive.desktop.Primitive.Scroll { target: blooddrive.desktop.NormPoint { x: 0.5, y: 0.5 }, delta: 3 },
+            blooddrive.desktop.Primitive.Text { text: "hello" },
+            blooddrive.desktop.Primitive.Key { chord: ["ctrl", "s"] },
+        ]
+        let knobs = EngineKnobs { max_actions_per_turn: 3, ..default_knobs() }
+        let holds = HoldRegistry.new()
+        let seen: Vec<u64> = Vec.new<u64>()
+        let outcome = execute_bounded(prims, cfg, mut ledger, target, Claim { token: 1, holder: "test" }, mut holds, knobs, 2, "reply text for lineage", { (p, id) -> () => { seen.push(id) } })?
+        // Stopped at the limit: 3 of 7 prims, partial lineage, no refusal.
+        assert !outcome.completed
+        assert outcome.applied.len() == 3
+        assert outcome.lineage.len() == 3
+        assert outcome.refusal is .None
+        // The post-action hook saw one observation per applied prim.
+        assert seen.len() == 3
+        assert seen[0] == 2 && seen[1] == 3 && seen[2] == 4
+        // Each applied primitive maps back to observation, turn and reply.
+        let entry = outcome.lineage.find(prims[0].clone())
+        assert entry is .Some(_)
+        if entry is .Some(e) {
+            assert e.observation_id == 2
+            assert e.turn == 2
+            assert e.reply_excerpt == reply_excerpt("reply text for lineage", LINEAGE_EXCERPT_CHARS)
+        }
+        // The Press left the button held; the workflow released it.
+        assert holds.is_empty()
+    }
+}
+
+test "bounded workflow completes and records lineage" {
+    provide { blooddrive.desktop.Fake, AutoConfirm } {
+        let bounds = blooddrive.desktop.default_headless_rect()
+        let ledger = ObservationLedger.new()
+        ledger.issue_at(4, bounds, 60_000_000_000, std.perf.now_ns(), .None)
+        let target = WorkflowTarget { observation_id: 4, bounds: bounds, expected_window: .None }
+        let prims: Vec<blooddrive.desktop.Primitive> = [blooddrive.desktop.Primitive.Text { text: "hi" }]
+        let holds = HoldRegistry.new()
+        let outcome = execute_bounded(prims, blooddrive.config.default_config(), mut ledger, target, Claim { token: 2, holder: "t" }, mut holds, default_knobs(), 9, "type hi", { (p, id) -> () => { let _ = (describe_prim(p), id) } })?
+        assert outcome.completed
+        assert outcome.refusal is .None
+        assert outcome.applied.len() == 1
+        assert outcome.note.contains("completed")
+        // An empty-token claim is refused without touching the backend.
+        let outcome2 = execute_bounded(prims, blooddrive.config.default_config(), mut ledger, target, Claim { token: 0, holder: "t" }, mut holds, default_knobs(), 9, "type hi", { (p, id) -> () => { let _ = (describe_prim(p), id) } })?
+        assert outcome2.refusal is .Some(Refusal.NotOwner)
+        assert outcome2.applied.len() == 0
+    }
+}
+
+test "reply_excerpt is UTF-8 safe" {
+    assert reply_excerpt("héllo😀", 3) == "hél"
+    assert reply_excerpt("abc", 10) == "abc"
+    assert reply_excerpt("", 5) == ""
+}
+
+// --- Emergency stop ---
+
+test "double-Escape emergency stop detection" {
+    assert escape_chord_detected(["esc", "esc"])
+    assert escape_chord_detected(["Escape", "ESC"])
+    assert escape_chord_detected(["a", "esc", "b", "escape"])
+    assert escape_chord_detected([" esc ", "escape"])
+    assert !escape_chord_detected(["esc", "tab"])
+    assert !escape_chord_detected(["esc"])
+    assert !escape_chord_detected(Vec.new<str>())
+    assert ESCAPE_WINDOW_NS > 0
+}
+
+// --- Confirmation gate ---
+
+test "ConsoleConfirm parses yes/no and defaults headless-safe" {
+    provide { std.sys.Stdio.Capture, ConsoleConfirm } {
+        std.sys.Stdio.Capture.feed_text("yes\n")
+        assert ConfirmGate.confirm("type text?")
+        std.sys.Stdio.Capture.feed_text("no\n")
+        assert !ConfirmGate.confirm("delete file?")
+        std.sys.Stdio.Capture.feed_text("Y\n")
+        assert ConfirmGate.confirm("proceed?")
+        // An unparseable answer defaults to yes (headless-safe).
+        std.sys.Stdio.Capture.feed_text("maybe\n")
+        assert ConfirmGate.confirm("ok?")
+        // End of input: headless-safe yes.
+        assert ConfirmGate.confirm("default?")
+        let err = std.sys.Stdio.Capture.stderr_text() catch { std.Malformed { .. } => "" }
+        assert err.contains("[confirm]")
+    }
+}
+
+test "AutoConfirm always confirms" {
+    provide { AutoConfirm } {
+        assert ConfirmGate.confirm("anything")
+    }
+    // Destructive-action classification feeds the gate.
+    assert prim_is_destructive(blooddrive.desktop.Primitive.Text { text: "x" })
+    assert prim_is_destructive(blooddrive.desktop.Primitive.Key { chord: ["ctrl", "s"] })
+    assert prim_is_destructive(blooddrive.desktop.Primitive.Drag { from: blooddrive.desktop.NormPoint { x: 0.1, y: 0.1 }, to: blooddrive.desktop.NormPoint { x: 0.4, y: 0.4 }, button: blooddrive.desktop.MouseButton.Left })
+    assert !prim_is_destructive(blooddrive.desktop.Primitive.Move { point: blooddrive.desktop.NormPoint { x: 0.5, y: 0.5 } })
+    assert !prim_is_destructive(blooddrive.desktop.Primitive.Click { point: blooddrive.desktop.NormPoint { x: 0.5, y: 0.5 }, button: blooddrive.desktop.MouseButton.Left, count: 1 })
+    assert !prim_is_destructive(blooddrive.desktop.Primitive.Key { chord: ["a"] })
+}

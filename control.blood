@@ -325,11 +325,19 @@ pub struct SessionResult {
     stopped_by_user: bool,
     prompt_tokens: u64 = 0,
     completion_tokens: u64 = 0,
+    /// Why the loop ended (defect 12: accurate limit/timeout reporting):
+    /// "model_finished", "model_blocked", "max_task_responses",
+    /// "max_task_secs", "stop_command", "user_pointer", "user_quit",
+    /// "stdin_closed" or "blocked_app".
+    stop_reason: str = "",
 }
 
 /// How the caller drives a session. `prompt` `.None` means an interactive
 /// stdin loop; `headless` and `config_path` are carried for the CLI wiring
 /// (phase 1 has no HUD, and `run_session` uses the `cfg` it is given).
+/// `control_path` is the session control-plane file the loop polls for
+/// stop/pause/resume/reset (defect 4); `state_path` is the live state file
+/// written on pause/stop transitions so `session status` stays truthful.
 @derive(std.Eq, std.Show)
 pub struct SessionOptions {
     prompt: Option<str>,
@@ -339,6 +347,8 @@ pub struct SessionOptions {
     task_kind: Option<TaskKind>,
     config_path: Option<str>,
     wake: blooddrive.audio.WakeSettings = blooddrive.audio.default_wake_settings(),
+    control_path: Option<str> = .None,
+    state_path: Option<str> = .None,
 }
 
 // --- The session loop ---
@@ -385,46 +395,211 @@ priv fn build_system_prompt(kind: TaskKind, memory: Vec<str>, cfg: blooddrive.co
     out.to_str() ?? ""
 }
 
-/// Reads the next prompt line from stdin, buffering extra lines from a
-/// multi-line chunk (pipes and feeds deliver whole chunks at once). `.None`
-/// only at true end of input; an empty line ends an interactive session.
-priv fn read_prompt_lines(mut leftover: Vec<str>) -> Option<str> needs { std.sys.Stdio } {
+// --- Session control state (defect 4: functional stop/pause/resume/reset) ---
+
+/// The lifecycle state of a running session as seen by the control plane.
+@derive(Copy, std.Eq, std.Show)
+pub enum ControlState {
+    /// Acting on the desktop.
+    Running,
+    /// Suspended at a boundary; waiting for resume or stop.
+    Paused,
+    /// Finished by an explicit stop command.
+    Stopped,
+}
+
+/// The pure transition table for the control plane: what a session becomes
+/// when a control command arrives. A `Reset` clears the conversation
+/// history but keeps the lifecycle state (pausing does not reset).
+pub fn control_transition(state: ControlState, cmd: blooddrive.policy.ControlCommand) -> ControlState {
+    match state {
+        .Running => match cmd {
+            .Stop => ControlState.Stopped,
+            .Pause => ControlState.Paused,
+            .Resume => ControlState.Running,
+            .Reset => ControlState.Running,
+        },
+        .Paused => match cmd {
+            .Stop => ControlState.Stopped,
+            .Pause => ControlState.Paused,
+            .Resume => ControlState.Running,
+            .Reset => ControlState.Paused,
+        },
+        .Stopped => match cmd {
+            .Stop => ControlState.Stopped,
+            .Pause => ControlState.Paused,
+            .Resume => ControlState.Running,
+            .Reset => ControlState.Running,
+        },
+    }
+}
+
+/// The state-file snapshot shape (mirrors main.blood's `RunState` JSON so
+/// `blooddrive session status` decodes it while the session runs).
+@derive(std.Json)
+priv struct StateSnapshot {
+    status: str,
+    started_ns: u64,
+    turns: u64,
+    summary: str,
+}
+
+/// Writes the live session state (defect 4: pause/stop are observable via
+/// `session status` while the session runs). Failures are swallowed: a
+/// broken state file must never kill the session.
+priv fn write_state_snapshot(path: Option<str>, status: str, turns: u64, summary: str) needs { std.sys.Fs, std.sys.Stdio } {
+    if path is .Some(p) {
+        let parent = std.path.parent(p) catch { std.NotFound { .. } => "." }
+        if parent.len() > 0 {
+            std.sys.Fs.make_dir_all(parent) catch { std.sys.IoError { .. } => std.sys.Stdio.eprintln("warning: cannot create the session state directory") }
+        }
+        let text = std.json.encode(StateSnapshot { status: status.clone(), started_ns: std.perf.now_ns(), turns: turns, summary: summary.clone() })
+        std.sys.write_text(p, text) catch { std.sys.IoError { .. } => std.sys.Stdio.eprintln("warning: cannot write the session state file") }
+    }
+}
+
+/// Waits while the session is paused: writes the paused state, then polls
+/// the control file every 200 ms until a resume (true) or stop (false)
+/// arrives. Poll failures are swallowed and retried.
+priv fn wait_while_paused(control_path: Option<str>, state_path: Option<str>, turn: u64, summary: str) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    write_state_snapshot(state_path, "paused", turn, summary)
+    let outcome = false
+    loop {
+        std.time.sleep(std.time.millis(200))
+        let cmd = blooddrive.policy.poll_control_command(control_path) catch {
+            std.sys.IoError { .. } => .None,
+        }
+        match cmd {
+            .Some(c) => {
+                if c is .Stop {
+                    outcome = false
+                    break
+                }
+                if c is .Resume {
+                    write_state_snapshot(state_path, "running", turn, summary)
+                    outcome = true
+                    break
+                }
+                // Pause again / Reset while paused: keep waiting.
+            },
+            .None => (),
+        }
+    }
+    outcome
+}
+
+// --- Prompt reading (defect 11) ---
+
+/// Pure half of the interactive prompt reader: splits one stdin chunk into
+/// the next prompt line and the buffered remainder. A `.None` chunk (end of
+/// input) yields `.None`; a chunk with no non-empty lines yields the empty
+/// prompt (the loop ends the session on it).
+pub fn split_prompt_chunk(chunk: Option<str>, leftover: Vec<str>) -> (Option<str>, Vec<str>) {
     if leftover.len() > 0 {
-        return .Some(leftover[0].trim())
+        let head = leftover[0].trim()
+        return (.Some(head), leftover.slice(1, leftover.len()))
+    }
+    match chunk {
+        .None => (.None, Vec.new<str>()),
+        .Some(s) => {
+            let lines = s.split("\n")
+            let trimmed = Vec.new<str>()
+            for l in lines {
+                let t = l.trim()
+                if t.len() > 0 {
+                    trimmed.push(t)
+                }
+            }
+            if trimmed.len() == 0 {
+                (.Some(""), Vec.new<str>())
+            } else {
+                (.Some(trimmed[0].clone()), trimmed.slice(1, trimmed.len()))
+            }
+        },
+    }
+}
+
+/// Reads the next prompt line from stdin, buffering extra lines from a
+/// multi-line chunk (defect 11: the buffer is carried across prompts, so a
+/// chunk delivering several lines yields one prompt per line instead of
+/// repeating or dropping lines). `.None` only at true end of input.
+priv fn next_prompt(leftover: Vec<str>) -> (Option<str>, Vec<str>) needs { std.sys.Stdio } {
+    if leftover.len() > 0 {
+        return split_prompt_chunk(.None, leftover)
     }
     let buf = std.bytes.Bytes.new()
     let n = std.sys.Stdio.read_in(mut buf) catch { std.sys.IoError { .. } => 0 }
-    if n == 0 { return .None }
-    let s = buf.to_str() ?? ""
-    let lines = s.split("\n")
-    if lines.len() > 0 {
-        let first = lines[0].trim()
-        if lines.len() > 1 {
-            leftover = lines.slice(1, lines.len())
-        } else {
-            leftover = Vec.new<str>()
-        }
-        return .Some(first)
+    if n == 0 {
+        return (.None, Vec.new<str>())
     }
-    .None
+    let s = buf.to_str() ?? ""
+    split_prompt_chunk(.Some(s), Vec.new<str>())
 }
 
-/// Runs the whole phase-1 task loop and returns the result plus one
-/// `TurnRecord` per turn.
+// --- Descriptions (defect 3: guide annotations) ---
+
+/// The display name of a mouse button.
+pub fn describe_button(b: blooddrive.desktop.MouseButton) -> str {
+    match b {
+        .Left => "left button",
+        .Right => "right button",
+        .Middle => "middle button",
+    }
+}
+
+/// A one-line human description of a primitive — Guide-mode annotations and
+/// turn notes use it.
+pub fn describe_primitive(p: blooddrive.desktop.Primitive) -> str {
+    match p {
+        .Move { point } => "move to (${point.x}, ${point.y})",
+        .Click { point, button, count } => "click ${describe_button(button)} at (${point.x}, ${point.y}) x$count",
+        .Press { button } => "press ${describe_button(button)}",
+        .Release { button } => "release ${describe_button(button)}",
+        .Drag { from, to, button } => "drag ${describe_button(button)} from (${from.x}, ${from.y}) to (${to.x}, ${to.y})",
+        .Scroll { target, delta } => "scroll $delta at (${target.x}, ${target.y})",
+        .Key { chord } => "press chord ${std.text.join(chord, "+")}",
+        .Text { text } => "type \"$text\"",
+    }
+}
+
+// --- The session loop ---
+
+/// Runs the whole task loop and returns the result plus one `TurnRecord`
+/// per turn.
 ///
 /// The loop (mirroring the Rust owner/work pair) is: capture the desktop ->
 /// ask the brain -> parse the reply -> apply or record the actions, repeating
 /// until one of:
-/// - the model answers `blocked` (the result status is `Blocked`);
-/// - the model answers `completed` with no actions left (a `completed` reply
-///   that still carries actions means "keep working", so the loop continues);
-/// - `max_task_responses` turns have run;
-/// - `max_task_secs` elapsed;
-/// - the pointer moved since the previous turn (the user took over;
-///   `stopped_by_user` is set);
+/// - the model answers `blocked` (its attached actions are recorded but
+///   never executed — defect 7);
+/// - the model answers `completed` with no actions left;
+/// - `max_task_responses` turns have run (defect 12);
+/// - `max_task_secs` elapsed (defect 12);
+/// - the control file carries `stop` (defects 4/5: held inputs are released
+///   via `defer`, waits poll the control file between sleep chunks, and an
+///   in-flight model request is discarded when it lands);
+/// - the control file carries `pause` (the session waits for `resume` or
+///   `stop`) or `reset` (the conversation history is cleared);
+/// - the pointer moved since the previous turn (the user took over);
 /// - an interactive session (no `opts.prompt`) gets an empty line, "quit",
 ///   "exit" or end of stdin.
-pub fn run_session_with_records(opts: SessionOptions, cfg: blooddrive.config.AppConfig, bundle: blooddrive.models.ModelBundle, memory: Vec<str>) -> (SessionResult, Vec<TurnRecord>) needs { blooddrive.desktop.Backend, http.Client, std.sys.Stdio, std.sys.Clock } fails { ControlError, blooddrive.models.ModelError, blooddrive.desktop.DesktopError } {
+///
+/// Policy (defect 8): before each capture the foreground window is checked
+/// against the blocked app list (a refusal ends a one-shot session with
+/// status Blocked, or skips the turn in interactive mode); captured frames
+/// are masked for blocked regions and private apps before the model sees
+/// them; and every point-bearing action is checked against blocked regions
+/// before it is applied.
+///
+/// Defect 6: `defer` guarantees `Backend.release_all_inputs()` on every exit
+/// path — success, failure and interruption alike.
+pub fn run_session_with_records(opts: SessionOptions, cfg: blooddrive.config.AppConfig, bundle: blooddrive.models.ModelBundle, memory: Vec<str>) -> (SessionResult, Vec<TurnRecord>) needs { blooddrive.desktop.Backend, http.Client, std.sys.Stdio, std.sys.Clock, std.sys.Fs, std.tasks.Tasks } fails { ControlError, blooddrive.models.ModelError, blooddrive.desktop.DesktopError } {
+    // Defect 6: release every input the automation holds on ALL exit paths
+    // (fallthrough, `?` failures and interruption alike). Cleanup is
+    // best-effort: a release failure is reported but never masks the
+    // session outcome.
+    defer blooddrive.desktop.Backend.release_all_inputs() catch { e => std.sys.Stdio.eprintln("warning: input release failed: ${std.text.show(e)}") }
+
     let kind = match opts.task_kind {
         .Some(k) => k,
         .None => task_kind_from_str(cfg.control.task_kind) ?? TaskKind.Run,
@@ -437,53 +612,150 @@ pub fn run_session_with_records(opts: SessionOptions, cfg: blooddrive.config.App
     let history: Vec<blooddrive.models.BrainMessage> = Vec.new<blooddrive.models.BrainMessage>()
     let applied_all: Vec<blooddrive.desktop.Primitive> = Vec.new<blooddrive.desktop.Primitive>()
     let records: Vec<TurnRecord> = Vec.new<TurnRecord>()
-    let last_pointer: Option<blooddrive.desktop.PointerState> = .None
+    let last_observed_pointer: Option<(i32, i32)> = .None
     let stopped_by_user = false
     let finished_by_model = false
     let stdin_lines: Vec<str> = Vec.new<str>()
     let status = FinishDisposition.Completed
     let summary = ""
     let ended_note = "the model finished"
+    let stop_reason = ""
     let usage_prompt: u64 = 0
     let usage_completion: u64 = 0
+    // Defect 4: the session lifecycle state (the control plane's view).
+    let state = ControlState.Running
 
     loop {
+        // Defect 12: limits are checked at every turn boundary.
         if cfg.control.max_task_responses is .Some(limit) && turn >= limit {
             ended_note = "stopped: max_task_responses reached"
+            stop_reason = "max_task_responses"
             break
         }
         if cfg.control.max_task_secs is .Some(secs) && std.perf.now_ns() - started_ns >= secs * 1_000_000_000 {
             ended_note = "stopped: max_task_secs reached"
+            stop_reason = "max_task_secs"
             break
         }
 
-        // The prompt: fixed for one-shot runs, read from stdin when interactive.
+        // Defect 4: the control plane (stop/pause/resume/reset written by
+        // `blooddrive stop` / `blooddrive session ...`).
+        let cmd = blooddrive.policy.poll_control_command(opts.control_path) catch {
+            std.sys.IoError { .. } => .None,
+        }
+        match cmd {
+            .Some(c) => {
+                state = control_transition(state, c)
+                if c is .Stop {
+                    stopped_by_user = true
+                    stop_reason = "stop_command"
+                    ended_note = "stopped by the stop command"
+                    write_state_snapshot(opts.state_path, "stopped", turn, summary)
+                    break
+                }
+                if c is .Reset {
+                    history = Vec.new<blooddrive.models.BrainMessage>()
+                }
+                // Pause sets the state to Paused (handled below); Resume
+                // while running keeps it Running.
+            },
+            .None => (),
+        }
+        if state is .Paused {
+            let resumed = wait_while_paused(opts.control_path, opts.state_path, turn, summary)
+            state = ControlState.Running
+            if !resumed {
+                stopped_by_user = true
+                stop_reason = "stop_command"
+                ended_note = "stopped by the stop command"
+                write_state_snapshot(opts.state_path, "stopped", turn, summary)
+                break
+            }
+        }
+
+        // User takeover (bug fix HANDOFF #2): between turns the agent is
+        // idle, so ANY pointer movement since the last observation is the
+        // user. Checking here — not after applying actions — means the
+        // agent's own move_to/click no longer triggers a false takeover.
+        let ptr = blooddrive.desktop.Backend.pointer()?
+        if ptr is .Some(p) {
+            let moved = match last_observed_pointer {
+                .None => false,
+                .Some((ox, oy)) => p.x != ox || p.y != oy,
+            }
+            last_observed_pointer = .Some((p.x, p.y))
+            if moved {
+                stopped_by_user = true
+                ended_note = "stopped: the user took over the pointer"
+                stop_reason = "user_pointer"
+                break
+            }
+        }
+
+        // The prompt: fixed for one-shot runs, read from stdin when
+        // interactive. Defect 11: the line buffer is carried across prompts.
         let prompt = match opts.prompt {
             .Some(p) => p.clone(),
-            .None => match read_prompt_lines(mut stdin_lines) {
-                .Some(line) => {
-                    if line.len() == 0 || line == "quit" || line == "exit" {
-                        ended_note = "stopped: the user ended the session"
-                        break
-                    }
-                    if opts.wake.enabled {
-                        if blooddrive.audio.detect_wake(line, opts.wake) is .Some(word) {
-                            dbg("wake word '$word' heard")
+            .None => {
+                let (line, rest) = next_prompt(stdin_lines)
+                stdin_lines = rest
+                match line {
+                    .Some(l) => {
+                        if l.len() == 0 || l == "quit" || l == "exit" {
+                            ended_note = "stopped: the user ended the session"
+                            stop_reason = "user_quit"
+                            break
                         }
-                    }
-                    line
-                }
-                .None => {
-                    ended_note = "stopped: stdin closed"
-                    break
+                        if opts.wake.enabled {
+                            if blooddrive.audio.detect_wake(l, opts.wake) is .Some(word) {
+                                dbg("wake word '$word' heard")
+                            }
+                        }
+                        l
+                    },
+                    .None => {
+                        ended_note = "stopped: stdin closed"
+                        stop_reason = "stdin_closed"
+                        break
+                    },
                 }
             },
         }
 
         turn = turn + 1
 
-        // Observe: one capture per turn, ids from 1.
+        // Defect 8: the foreground window is policy-checked BEFORE any
+        // capture or action.
+        let window = blooddrive.desktop.Backend.foreground_window()?
+        let app_decision = blooddrive.policy.check_app(cfg, window)
+        if app_decision is .Refuse { reason: refusal } {
+            records.push(TurnRecord {
+                turn: turn,
+                observation_id: observations,
+                actions: Vec.new<blooddrive.desktop.Primitive>(),
+                reply: "",
+                applied: false,
+                note: "refused: $refusal",
+            })
+            if opts.prompt is .Some(_) {
+                // One-shot: a blocked foreground app ends the session.
+                status = FinishDisposition.Blocked
+                summary = refusal.clone()
+                ended_note = "refused: $refusal"
+                stop_reason = "blocked_app"
+                break
+            }
+            // Interactive: skip this turn and wait for the next prompt.
+            continue
+        }
+
+        // Observe: one capture per turn, ids from 1. Mask blocked regions
+        // and private apps before the model sees the frame (defect 8).
         let monitors = blooddrive.desktop.Backend.monitors()?
+        let display: Option<str> = match cfg.control.monitor_id {
+            .Some(mid) => .Some(mid.clone()),
+            .None => .Some(if monitors.len() > 0 { monitors[0].id.clone() } else { "" }),
+        }
         let req = blooddrive.desktop.CaptureRequest {
             monitor_id: cfg.control.monitor_id.clone(),
             max_size: .None,
@@ -491,6 +763,7 @@ pub fn run_session_with_records(opts: SessionOptions, cfg: blooddrive.config.App
         }
         let bounds = blooddrive.desktop.capture_bounds(req, monitors)
         let frame = blooddrive.desktop.Backend.capture(bounds)?
+        let frame = blooddrive.policy.apply_capture_policy(cfg, frame, bounds, display, window)
         observations = observations + 1
 
         // Ask the brain: system prompt, kept history, then this turn's user
@@ -508,38 +781,121 @@ pub fn run_session_with_records(opts: SessionOptions, cfg: blooddrive.config.App
         }
         messages.push(blooddrive.models.BrainMessage { role: "user", content: content })
         let reply = blooddrive.models.brain_chat(bundle.brain, messages)?
-        usage_prompt += reply.prompt_tokens
-        usage_completion += reply.completion_tokens
+        usage_prompt = usage_prompt + reply.prompt_tokens
+        usage_completion = usage_completion + reply.completion_tokens
         let parsed = parse_model_reply(reply.text)?
 
-        // Act or record: Run applies each action; Plan and Guide only record.
+        // Act or record. Defect 7: a `blocked` verdict records its actions
+        // but never executes them.
+        let execute_actions = match parsed.finish.status {
+            .Blocked => false,
+            .Completed => true,
+        }
         let turn_prims = Vec.new<blooddrive.desktop.Primitive>()
         let waits: u64 = 0
+        let refusals: Vec<str> = Vec.new<str>()
+        let stop_during_wait = false
         for a in parsed.actions {
-            match a {
-                .Move { point } => dispatch_prim(blooddrive.desktop.Primitive.Move { point: point }, bounds, is_run, mut turn_prims)?,
-                .Click { point, button, count } => dispatch_prim(blooddrive.desktop.Primitive.Click { point: point, button: button, count: count }, bounds, is_run, mut turn_prims)?,
-                .Press { button } => dispatch_prim(blooddrive.desktop.Primitive.Press { button: button }, bounds, is_run, mut turn_prims)?,
-                .Release { button } => dispatch_prim(blooddrive.desktop.Primitive.Release { button: button }, bounds, is_run, mut turn_prims)?,
-                .Drag { from, to, button } => dispatch_prim(blooddrive.desktop.Primitive.Drag { from: from, to: to, button: button }, bounds, is_run, mut turn_prims)?,
-                .Scroll { target, delta } => dispatch_prim(blooddrive.desktop.Primitive.Scroll { target: target, delta: delta }, bounds, is_run, mut turn_prims)?,
-                .Key { chord } => dispatch_prim(blooddrive.desktop.Primitive.Key { chord: chord.clone() }, bounds, is_run, mut turn_prims)?,
-                .Text { text } => dispatch_prim(blooddrive.desktop.Primitive.Text { text: text.clone() }, bounds, is_run, mut turn_prims)?,
-                .Wait { secs } => {
-                    if is_run && secs > 0.0 {
-                        std.time.sleep(std.time.millis((secs * 1000.0).to_i64()))
-                    }
-                    waits = waits + 1
+            // Point-bearing actions get a blocked-region check first
+            // (defect 8). A drag checks its start point.
+            let point: Option<blooddrive.desktop.NormPoint> = match a {
+                .Move { point: pt } => .Some(pt),
+                .Click { point: pt, .. } => .Some(pt),
+                .Drag { from: pt, .. } => .Some(pt),
+                .Scroll { target: pt, .. } => .Some(pt),
+                .Press { .. } => .None,
+                .Release { .. } => .None,
+                .Key { .. } => .None,
+                .Text { .. } => .None,
+                .Wait { .. } => .None,
+            }
+            let allowed = match point {
+                .None => true,
+                .Some(pt) => match blooddrive.policy.check_point(cfg, pt, bounds, display) {
+                    .Allow => true,
+                    .Refuse { reason: why } => {
+                        refusals.push(why.clone())
+                        false
+                    },
+                },
+            }
+            if allowed {
+                match a {
+                    .Move { point: pt } => dispatch_prim(blooddrive.desktop.Primitive.Move { point: pt }, bounds, is_run && execute_actions, mut turn_prims)?,
+                    .Click { point: pt, button: btn, count: ct } => dispatch_prim(blooddrive.desktop.Primitive.Click { point: pt, button: btn, count: ct }, bounds, is_run && execute_actions, mut turn_prims)?,
+                    .Press { button: btn } => dispatch_prim(blooddrive.desktop.Primitive.Press { button: btn }, bounds, is_run && execute_actions, mut turn_prims)?,
+                    .Release { button: btn } => dispatch_prim(blooddrive.desktop.Primitive.Release { button: btn }, bounds, is_run && execute_actions, mut turn_prims)?,
+                    .Drag { from: f, to: t, button: btn } => dispatch_prim(blooddrive.desktop.Primitive.Drag { from: f, to: t, button: btn }, bounds, is_run && execute_actions, mut turn_prims)?,
+                    .Scroll { target: pt, delta: dl } => dispatch_prim(blooddrive.desktop.Primitive.Scroll { target: pt, delta: dl }, bounds, is_run && execute_actions, mut turn_prims)?,
+                    .Key { chord: ch } => dispatch_prim(blooddrive.desktop.Primitive.Key { chord: ch.clone() }, bounds, is_run && execute_actions, mut turn_prims)?,
+                    .Text { text: tx } => dispatch_prim(blooddrive.desktop.Primitive.Text { text: tx.clone() }, bounds, is_run && execute_actions, mut turn_prims)?,
+                    .Wait { secs } => {
+                        if is_run && secs > 0.0 {
+                            // Defect 5: waits are interruptible — sleep in
+                            // small increments, polling the control plane
+                            // and the task time limit between chunks.
+                            let total_ms = (secs * 1000.0).to_i64()
+                            let slept_ms: i64 = 0
+                            let chunk_ms: i64 = 200
+                            while slept_ms < total_ms {
+                                let step = std.num.min<i64>(chunk_ms, total_ms - slept_ms)
+                                std.time.sleep(std.time.millis(step))
+                                slept_ms = slept_ms + step
+                                let wctl = blooddrive.policy.poll_control_command(opts.control_path) catch {
+                                    std.sys.IoError { .. } => .None,
+                                }
+                                if wctl is .Some(blooddrive.policy.ControlCommand.Stop) {
+                                    stop_during_wait = true
+                                    break
+                                }
+                                if cfg.control.max_task_secs is .Some(secs_limit) && std.perf.now_ns() - started_ns >= secs_limit * 1_000_000_000 {
+                                    stop_during_wait = true
+                                    break
+                                }
+                            }
+                        }
+                        waits = waits + 1
+                    },
                 }
             }
         }
+        // A stop command or the time limit hit during a wait ends the session.
+        if stop_during_wait {
+            if cfg.control.max_task_secs is .Some(secs_limit) && std.perf.now_ns() - started_ns >= secs_limit * 1_000_000_000 {
+                ended_note = "stopped: max_task_secs reached"
+                stop_reason = "max_task_secs"
+            } else {
+                stopped_by_user = true
+                stop_reason = "stop_command"
+                ended_note = "stopped by the stop command"
+            }
+            write_state_snapshot(opts.state_path, "stopped", turn, summary)
+            break
+        }
 
-        let note = if is_run {
+        let base_note = if is_run && execute_actions {
             "applied ${turn_prims.len()} desktop primitive(s), waited ${waits}x"
+        } else if is_run {
+            "recorded ${turn_prims.len()} action(s) without executing (blocked verdict)"
         } else if kind is .Plan {
             "recorded ${turn_prims.len()} action(s) without side effects (plan mode)"
         } else {
             "recorded ${turn_prims.len()} action(s) without side effects (guide mode)"
+        }
+        let note = if refusals.len() > 0 {
+            "$base_note; ${refusals.len()} policy refusal(s): ${std.text.join(refusals, "; ")}"
+        } else {
+            base_note
+        }
+
+        // Defect 3: Guide mode annotates — the recorded suggestions are
+        // printed for the user (observe + annotate, no side effects).
+        if kind is .Guide {
+            for i in 0..turn_prims.len() {
+                if i < turn_prims.len() {
+                    std.sys.Stdio.write_out("[guide] ${describe_primitive(turn_prims[i].clone())}\n") catch { std.sys.IoError { .. } => std.sys.Stdio.eprintln("warning: guide annotation not written") }
+                }
+            }
         }
         if opts.transcript {
             std.sys.Stdio.eprintln("[turn $turn] observation $observations: $note")
@@ -549,10 +905,10 @@ pub fn run_session_with_records(opts: SessionOptions, cfg: blooddrive.config.App
             observation_id: observations,
             actions: turn_prims.clone(),
             reply: reply.text.clone(),
-            applied: is_run,
+            applied: is_run && execute_actions,
             note: note,
         })
-        if is_run {
+        if is_run && execute_actions {
             for p in turn_prims {
                 applied_all.push(p.clone())
             }
@@ -565,24 +921,6 @@ pub fn run_session_with_records(opts: SessionOptions, cfg: blooddrive.config.App
             history = history.slice(history.len() - 16, history.len())
         }
 
-        // User interrupt: the pointer moving since the last turn means the
-        // user took over; stop without waiting for the model to finish.
-        let ptr = blooddrive.desktop.Backend.pointer()?
-        if ptr is .Some(p) {
-            let moved = match last_pointer {
-                .None => false,
-                .Some(q) => q.x != p.x || q.y != p.y,
-            }
-            last_pointer = .Some(p)
-            if moved {
-                stopped_by_user = true
-                ended_note = "stopped: the user took over the pointer"
-            }
-        }
-        if stopped_by_user {
-            break
-        }
-
         // Finish: blocked ends now; completed ends when no work is left.
         if parsed.finish.summary.len() > 0 {
             summary = parsed.finish.summary.clone()
@@ -590,10 +928,12 @@ pub fn run_session_with_records(opts: SessionOptions, cfg: blooddrive.config.App
         if parsed.finish.status is .Blocked {
             status = FinishDisposition.Blocked
             finished_by_model = true
+            stop_reason = "model_blocked"
             break
         }
         if parsed.finish.status is .Completed && parsed.actions.len() == 0 {
             finished_by_model = true
+            stop_reason = "model_finished"
             break
         }
     }
@@ -607,12 +947,13 @@ pub fn run_session_with_records(opts: SessionOptions, cfg: blooddrive.config.App
         stopped_by_user: stopped_by_user,
         prompt_tokens: usage_prompt,
         completion_tokens: usage_completion,
+        stop_reason: stop_reason,
     }, records)
 }
 
 /// Runs one session and reports its `SessionResult`; see
 /// `run_session_with_records` for the loop and its stop conditions.
-pub fn run_session(opts: SessionOptions, cfg: blooddrive.config.AppConfig, bundle: blooddrive.models.ModelBundle, memory: Vec<str>) -> SessionResult needs { blooddrive.desktop.Backend, http.Client, std.sys.Stdio, std.sys.Clock } fails { ControlError, blooddrive.models.ModelError, blooddrive.desktop.DesktopError } {
+pub fn run_session(opts: SessionOptions, cfg: blooddrive.config.AppConfig, bundle: blooddrive.models.ModelBundle, memory: Vec<str>) -> SessionResult needs { blooddrive.desktop.Backend, http.Client, std.sys.Stdio, std.sys.Clock, std.sys.Fs, std.tasks.Tasks } fails { ControlError, blooddrive.models.ModelError, blooddrive.desktop.DesktopError } {
     let outcome = run_session_with_records(opts, cfg, bundle, memory)?
     outcome.0
 }

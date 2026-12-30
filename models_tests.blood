@@ -1,5 +1,7 @@
 /// Tests for blooddrive.models (same namespace, so the `priv` helpers and wire
-/// types of models.blood are visible here).
+/// types of models.blood are visible here). HTTP behavior runs against
+/// `http.Client.Stub` (no network); the retry layer below is a small stateful
+/// test client.
 namespace blooddrive.models
 
 // --- Test helpers ---
@@ -49,6 +51,111 @@ priv fn test_cfg(providers: Vec<(str, blooddrive.config.ProviderConfig)>, routes
         blocked_apps: [],
         private_apps: [],
         blocked_regions: [],
+    }
+}
+
+/// A basalt-style `/v1/models` body with the meta fields the live Basalt
+/// server sends (plus extra fields a strict decoder might choke on).
+priv fn basalt_models_json() -> str {
+    "{\"object\":\"list\",\"data\":[{\"id\":\"Qwen4-35B-A3B Heretic\",\"object\":\"model\",\"created\":1798605461,\"owned_by\":\"basalt\",\"source\":\"preset\",\"meta\":{\"n_ctx\":1048576},\"architecture\":{\"input_modalities\":[\"text\",\"image\",\"video\"],\"output_modalities\":[\"text\"]},\"reasoning\":{\"supported_efforts\":[\"xhigh\",\"high\",\"low\",\"none\"],\"default_effort\":\"high\"},\"kv\":{\"supported\":[\"fp16\",\"int8\"],\"default\":\"fp16\"},\"context_length\":1048576}],\"models\":[{\"id\":\"Qwen4-35B-A3B Heretic\",\"object\":\"model\"}]}"
+}
+
+/// A keyless local basalt provider for the http tests.
+priv fn test_basalt_provider() -> ResolvedProvider {
+    ResolvedProvider {
+        name: "basalt-local",
+        kind: "basalt",
+        endpoint: .Some("http://127.0.0.1:8081/v1/chat/completions"),
+        model: "Qwen4-35B-A3B Heretic",
+        api_key: .None,
+        thinking: false,
+        timeout_secs: .None,
+        vision_max_edge: .Some(1280),
+    }
+}
+
+// --- Flaky test client (retry tests without a live server) ---
+
+/// State for the flaky test client layer below.
+@derive(std.Eq)
+priv struct FlakyTestState {
+    priv calls: u64,
+    priv cap: http.BodyMintCap,
+    priv body: Vec<u8>,
+    priv cursor: u64,
+}
+
+/// Builds the state for the flaky test client layer (a layer `let` step must
+/// be a closed value or one direct fn call).
+priv fn flaky_test_state(body: str) -> std.sync.Shared<std.sync.Mutex<FlakyTestState>> {
+    std.sync.Shared.new_mutex(FlakyTestState {
+        calls: 0,
+        cap: http.next_client_issuer(),
+        body: std.bytes.of_str(body),
+        cursor: 0,
+    })
+}
+
+/// A test `http.Client` that answers its first `fail_times` opens with
+/// `fail_status` and every later open with `200` plus the canned body — so a
+/// retry test can see a transient failure followed by success in ONE call.
+pub layer FlakyRecover(move fail_status: u16, move fail_times: u64, move body: str): http.Client {
+    let state: std.sync.Shared<std.sync.Mutex<FlakyTestState>> = flaky_test_state(body)
+
+    fn open(req: http.ClientRequest) -> http.OpenedResponse fails { http.ClientError } {
+        let _ = req
+        let (status, handle) = std.sync.Shared.with_mutex<FlakyTestState, (u16, http.BodyHandle)>(state, |mut s: FlakyTestState| {
+            s.calls = s.calls + 1
+            s.cursor = 0
+            let st = if s.calls <= fail_times { fail_status } else { 200u16 }
+            (st, http.BodyHandle.mint(s.cap, 0u32, s.calls.to_u32()))
+        })
+        http.OpenedResponse.new(status, http.ClientHeaders.new(), handle)
+    }
+
+    fn read_body(mut handle: http.BodyHandle, max_bytes: u64) -> http.ClientBodyChunk fails { http.ClientError } {
+        let _ = handle
+        std.sync.Shared.with_mutex<FlakyTestState, http.ClientBodyChunk>(state, |mut s: FlakyTestState| {
+            let start = s.cursor
+            let room = std.num.min<u64>(max_bytes, s.body.len() - start)
+            s.cursor = start + room
+            let data: Vec<u8> = Vec.new()
+            for i in start..(start + room) {
+                data.push(s.body[i])
+            }
+            http.ClientBodyChunk { data: data, done: s.cursor >= s.body.len() }
+        })
+    }
+
+    fn close_body(move handle: http.BodyHandle) fails { http.ClientError } {
+        let _ = http.BodyHandle.unpack(http.next_client_issuer(), move handle)
+    }
+
+    fn execute_all(reqs: [http.ClientRequest], max_in_flight: u64) -> Vec<Result<http.ClientResponse, http.ClientError>> {
+        let _ = max_in_flight
+        let out: Vec<Result<http.ClientResponse, http.ClientError>> = Vec.new()
+        for req in reqs {
+            let (status, handle) = std.sync.Shared.with_mutex<FlakyTestState, (u16, http.BodyHandle)>(state, |mut s: FlakyTestState| {
+                s.calls = s.calls + 1
+                s.cursor = 0
+                let st = if s.calls <= fail_times { fail_status } else { 200u16 }
+                (st, http.BodyHandle.mint(s.cap, 0u32, s.calls.to_u32()))
+            })
+            let chunk = std.sync.Shared.with_mutex<FlakyTestState, http.ClientBodyChunk>(state, |mut s: FlakyTestState| {
+                let start = s.cursor
+                let room = s.body.len() - start
+                s.cursor = start + room
+                let data: Vec<u8> = Vec.new()
+                for i in start..(start + room) {
+                    data.push(s.body[i])
+                }
+                http.ClientBodyChunk { data: data, done: s.cursor >= s.body.len() }
+            })
+            let bytes = chunk.data
+            let _ = http.BodyHandle.unpack(http.next_client_issuer(), move handle)
+            out.push(Result.Ok(http.ClientResponse { status: status, headers: http.ClientHeaders.new(), body: bytes, method: req.method, url: req.url.clone() }))
+        }
+        out
     }
 }
 
@@ -150,6 +257,147 @@ test "gemini and unknown kinds are Unsupported without an endpoint" {
     }
 }
 
+// --- Wave 3: local kinds + defect 14 (normalization, keyless loopback) ---
+
+test "basalt, llama.cpp and lmstudio resolve keyless local defaults" {
+    provide { std.sys.Env.Test, std.sys.MemFs } {
+        let cfg = test_cfg(
+            [
+                ("b", blooddrive.config.ProviderConfig { kind: "basalt", endpoint: .None, model: .Some("Qwen4-35B-A3B Heretic"), api_key_env: .None, credential_name: .None, thinking: .None, timeout_secs: .None, vision_max_edge: .Some(1280) }),
+                ("l", blooddrive.config.ProviderConfig { kind: "llama.cpp", endpoint: .None, model: .Some("llama3"), api_key_env: .None, credential_name: .None, thinking: .None, timeout_secs: .None, vision_max_edge: .None }),
+                ("m", blooddrive.config.ProviderConfig { kind: "lmstudio", endpoint: .None, model: .Some("qwen2"), api_key_env: .None, credential_name: .None, thinking: .None, timeout_secs: .None, vision_max_edge: .None }),
+            ],
+            test_routes("b"),
+        )
+        // Basalt's default endpoint ends in /v1: the chat path must NOT double it.
+        let b = resolve_role("brain", blooddrive.config.RoleRoute { provider: "b", model: .None }, cfg, .None)?
+        assert b.kind == "basalt"
+        assert b.endpoint == .Some("http://127.0.0.1:8081/v1/chat/completions")
+        assert b.model == "Qwen4-35B-A3B Heretic"
+        assert b.api_key == .None // keyless local kind
+        assert b.vision_max_edge == .Some(1280)
+        // llama.cpp (and its aliases) default to :8080/v1, keyless.
+        let l = resolve_role("decide", blooddrive.config.RoleRoute { provider: "l", model: .None }, cfg, .None)?
+        assert l.endpoint == .Some("http://127.0.0.1:8080/v1/chat/completions")
+        assert l.api_key == .None
+        // lmstudio defaults to :1234/v1, keyless.
+        let m = resolve_role("verify", blooddrive.config.RoleRoute { provider: "m", model: .None }, cfg, .None)?
+        assert m.endpoint == .Some("http://127.0.0.1:1234/v1/chat/completions")
+        assert m.api_key == .None
+        // A local kind without a model is Unsupported (no universal default).
+        let cfg2 = test_cfg(
+            [("n", blooddrive.config.ProviderConfig { kind: "basalt", endpoint: .Some("http://127.0.0.1:8081/v1"), model: .None, api_key_env: .None, credential_name: .None, thinking: .None, timeout_secs: .None, vision_max_edge: .None })],
+            test_routes("n"),
+        )
+        let err = try {
+            let _p = resolve_role("brain", cfg2.routing.brain, cfg2, .None)?
+            "ok"
+        } catch {
+            ModelError.Unsupported { kind: k } => k,
+            e => std.text.show(e),
+        }
+        assert err == "basalt"
+    }
+}
+
+test "loopback openai-compatible works keyless; a custom /v1 endpoint is normalized" {
+    provide { std.sys.Env.Test, std.sys.MemFs } {
+        // Loopback host: no key required (defect 14).
+        let lo = test_cfg(
+            [("oc", blooddrive.config.ProviderConfig { kind: "openai-compatible", endpoint: .Some("http://localhost:9000"), model: .Some("x"), api_key_env: .None, credential_name: .None, thinking: .None, timeout_secs: .None, vision_max_edge: .None })],
+            test_routes("oc"),
+        )
+        let p = resolve_role("brain", lo.routing.brain, lo, .None)?
+        assert p.api_key == .None
+        assert p.endpoint == .Some("http://localhost:9000/v1/chat/completions")
+        // ::1 loopback with an explicit /v1 path: no doubled /v1.
+        let v6 = test_cfg(
+            [("oc2", blooddrive.config.ProviderConfig { kind: "openai-compatible", endpoint: .Some("http://[::1]:8081/v1"), model: .Some("x"), api_key_env: .None, credential_name: .None, thinking: .None, timeout_secs: .None, vision_max_edge: .None })],
+            test_routes("oc2"),
+        )
+        let p2 = resolve_role("brain", v6.routing.brain, v6, .None)?
+        assert p2.endpoint == .Some("http://[::1]:8081/v1/chat/completions")
+        // A non-loopback openai-compatible provider still requires a key.
+        let cloud = test_cfg(
+            [("oc3", blooddrive.config.ProviderConfig { kind: "openai-compatible", endpoint: .Some("https://cloud.example.com"), model: .Some("x"), api_key_env: .None, credential_name: .None, thinking: .None, timeout_secs: .None, vision_max_edge: .None })],
+            test_routes("oc3"),
+        )
+        let err = try {
+            let _p = resolve_role("brain", cloud.routing.brain, cloud, .None)?
+            "ok"
+        } catch {
+            ModelError.MissingCredential { provider: n } => n,
+            e => std.text.show(e),
+        }
+        assert err == "oc3"
+    }
+}
+
+test "endpoint normalization covers /v1, empty, full-path and trailing-slash shapes" {
+    // An endpoint whose path ends in /v1 gets only the suffix (never /v1/v1).
+    assert normalize_chat_endpoint("http://127.0.0.1:8081/v1") == "http://127.0.0.1:8081/v1/chat/completions"
+    assert normalize_models_endpoint("http://127.0.0.1:8081/v1") == "http://127.0.0.1:8081/v1/models"
+    // Trailing slash behaves like the bare form.
+    assert normalize_chat_endpoint("http://127.0.0.1:8081/v1/") == "http://127.0.0.1:8081/v1/chat/completions"
+    assert normalize_models_endpoint("http://127.0.0.1:8081/v1/") == "http://127.0.0.1:8081/v1/models"
+    // Empty / root-only path gets /v1 + suffix.
+    assert normalize_chat_endpoint("https://api.example.com") == "https://api.example.com/v1/chat/completions"
+    assert normalize_chat_endpoint("https://api.example.com/") == "https://api.example.com/v1/chat/completions"
+    assert normalize_models_endpoint("https://api.example.com") == "https://api.example.com/v1/models"
+    // Any other path is used as-is.
+    assert normalize_chat_endpoint("https://api.example.com/api/openai") == "https://api.example.com/api/openai"
+    assert normalize_models_endpoint("https://api.example.com/api/openai") == "https://api.example.com/api/openai"
+    // A full chat path is already the chat URL.
+    assert normalize_chat_endpoint("https://api.example.com/gateway/v1/chat/completions") == "https://api.example.com/gateway/v1/chat/completions"
+    // A prefixed /v1 gets the suffix.
+    assert normalize_chat_endpoint("https://api.example.com/gw/v1") == "https://api.example.com/gw/v1/chat/completions"
+    assert normalize_models_endpoint("https://api.example.com/gw/v1") == "https://api.example.com/gw/v1/models"
+}
+
+test "keyless loopback providers emit no Authorization header" {
+    provide { http.Client.Stub(.empty()), std.tasks.Tasks.Deterministic } {
+        http.ClientStubCtrl.on_post("/v1/chat/completions", 200, "{\"choices\":[{\"message\":{\"content\":\"hi\"}}]}")
+        let msgs: Vec<BrainMessage> = [BrainMessage { role: "user", content: [BrainContent.Text { text: "hi" }] }]
+        // A keyless basalt provider: no Authorization header at all.
+        let reply = brain_chat(test_basalt_provider(), msgs)?
+        assert reply.text == "hi"
+        let reqs = http.ClientStubCtrl.requests()
+        assert reqs.len() == 1
+        assert reqs[0].headers.get("Authorization") == .None
+        // An empty/whitespace-only key counts as missing (defect 14).
+        http.ClientStubCtrl.clear_requests()
+        let blank = ResolvedProvider {
+            name: "blank-key",
+            kind: "openai-compatible",
+            endpoint: .Some("http://127.0.0.1:9000/v1/chat/completions"),
+            model: "m",
+            api_key: .Some("   "),
+            thinking: false,
+            timeout_secs: .None,
+            vision_max_edge: .None,
+        }
+        let _r2 = brain_chat(blank, msgs)?
+        let reqs2 = http.ClientStubCtrl.requests()
+        assert reqs2.len() == 1
+        assert reqs2[0].headers.get("Authorization") == .None
+        // A keyed provider still sends Bearer.
+        http.ClientStubCtrl.clear_requests()
+        let keyed = ResolvedProvider {
+            name: "keyed",
+            kind: "openai-compatible",
+            endpoint: .Some("https://api.example.com/v1/chat/completions"),
+            model: "m",
+            api_key: .Some("sk-test-123"),
+            thinking: false,
+            timeout_secs: .None,
+            vision_max_edge: .None,
+        }
+        let _r3 = brain_chat(keyed, msgs)?
+        let reqs3 = http.ClientStubCtrl.requests()
+        assert reqs3[0].headers.get("Authorization") == .Some("Bearer sk-test-123")
+    }
+}
+
 // --- build_models ---
 
 test "build_models resolves a sample config with a disabled role and a per-role model" {
@@ -240,10 +488,32 @@ test "a disabled role resolves to a synthetic provider" {
     }
 }
 
+test "one provider can serve several roles (brain + verify sharing)" {
+    provide { std.sys.Env.Test, std.sys.MemFs } {
+        let cfg = test_cfg(
+            [("shared", blooddrive.config.ProviderConfig { kind: "basalt", endpoint: .None, model: .Some("Qwen4-35B-A3B Heretic"), api_key_env: .None, credential_name: .None, thinking: .None, timeout_secs: .Some(120), vision_max_edge: .Some(1024) })],
+            blooddrive.config.RoleRoutes {
+                prompt_target: "local_brain",
+                speech: blooddrive.config.RoleRoute { provider: "passthrough", model: .None },
+                brain: blooddrive.config.RoleRoute { provider: "shared", model: .None },
+                decide: blooddrive.config.RoleRoute { provider: "local", model: .None },
+                motor: blooddrive.config.RoleRoute { provider: "direct", model: .None },
+                verify: blooddrive.config.RoleRoute { provider: "shared", model: .None },
+            },
+        )
+        let bundle = build_models(cfg, .None)?
+        assert bundle.brain.name == "shared"
+        assert bundle.verify.name == "shared"
+        assert bundle.brain.model == bundle.verify.model
+        assert bundle.brain.endpoint == bundle.verify.endpoint
+        assert bundle.brain.api_key == bundle.verify.api_key
+    }
+}
+
 // --- brain_chat against the http stub ---
 
 test "brain_chat parses a canned OpenAI-style reply" {
-    provide { http.Client.Stub(.empty()) } {
+    provide { http.Client.Stub(.empty()), std.tasks.Tasks.Deterministic } {
         http.ClientStubCtrl.on_post("/v1/chat/completions", 200, "{\"choices\":[{\"message\":{\"content\":\"hello from the stub\"}}],\"usage\":{\"prompt_tokens\":11,\"completion_tokens\":7},\"model\":\"deepseek-chat\"}")
         let p = ResolvedProvider {
             name: "main",
@@ -268,7 +538,7 @@ test "brain_chat parses a canned OpenAI-style reply" {
 }
 
 test "brain_chat tolerates a missing usage block and falls back to the provider model" {
-    provide { http.Client.Stub(.empty()) } {
+    provide { http.Client.Stub(.empty()), std.tasks.Tasks.Deterministic } {
         http.ClientStubCtrl.on_post("/v1/chat/completions", 200, "{\"choices\":[{\"message\":{\"content\":\"ok\"}}]}")
         let p = ResolvedProvider {
             name: "local-ollama",
@@ -289,7 +559,7 @@ test "brain_chat tolerates a missing usage block and falls back to the provider 
 }
 
 test "a transport timeout maps to ModelError.Timeout" {
-    provide { http.Client.Stub(.empty()) } {
+    provide { http.Client.Stub(.empty()), std.tasks.Tasks.Deterministic } {
         http.ClientStubCtrl.on_error(http.Method.Post, http.StubMatch.Any, http.RequestError.Timeout { phase: http.TimeoutPhase.Total })
         let p = ResolvedProvider {
             name: "main",
@@ -310,6 +580,62 @@ test "a transport timeout maps to ModelError.Timeout" {
             e => std.text.show(e),
         }
         assert err == "main"
+        // The timeout is transient: the call retried (max 2) before surfacing.
+        assert http.ClientStubCtrl.request_count() == 3
+    }
+}
+
+test "brain_chat retries a transient 500 and succeeds on the next attempt" {
+    provide { FlakyRecover(500, 1, "{\"choices\":[{\"message\":{\"content\":\"recovered\"}}]}"), std.tasks.Tasks.Deterministic } {
+        let p = test_basalt_provider()
+        let msgs: Vec<BrainMessage> = [BrainMessage { role: "user", content: [BrainContent.Text { text: "hi" }] }]
+        let reply = brain_chat(p, msgs)?
+        assert reply.text == "recovered"
+    }
+}
+
+test "brain_chat fails fast on 401 without retrying" {
+    provide { http.Client.Stub(.empty()), std.tasks.Tasks.Deterministic } {
+        http.ClientStubCtrl.on_post("/v1/chat/completions", 401, "{\"error\":\"bad key\"}")
+        let p = ResolvedProvider {
+            name: "cloud",
+            kind: "openai-compatible",
+            endpoint: .Some("https://api.example.com/v1/chat/completions"),
+            model: "gpt-test",
+            api_key: .Some("sk-bad"),
+            thinking: false,
+            timeout_secs: .None,
+            vision_max_edge: .None,
+        }
+        let msgs: Vec<BrainMessage> = [BrainMessage { role: "user", content: [BrainContent.Text { text: "hi" }] }]
+        let err = try {
+            let _r = brain_chat(p, msgs)?
+            "ok"
+        } catch {
+            ModelError.Http { detail: d } => d,
+            e => std.text.show(e),
+        }
+        assert err.contains("401")
+        // Non-transient: exactly one attempt, no retries.
+        assert http.ClientStubCtrl.request_count() == 1
+    }
+}
+
+test "brain_chat gives up after two retries on persistent 5xx" {
+    provide { http.Client.Stub(.empty()), std.tasks.Tasks.Deterministic } {
+        http.ClientStubCtrl.on_post("/v1/chat/completions", 503, "busy")
+        let p = test_basalt_provider()
+        let msgs: Vec<BrainMessage> = [BrainMessage { role: "user", content: [BrainContent.Text { text: "hi" }] }]
+        let err = try {
+            let _r = brain_chat(p, msgs)?
+            "ok"
+        } catch {
+            ModelError.Http { detail: d } => d,
+            e => std.text.show(e),
+        }
+        assert err.contains("503")
+        // 1 initial + 2 retries = 3 attempts.
+        assert http.ClientStubCtrl.request_count() == 3
     }
 }
 
@@ -346,9 +672,229 @@ test "chat_request sets bearer auth, the url, the timeout and the image data URL
     let second = wire.messages[0].content[1]
     assert second.type == "image_url"
     assert second.image_url == .Some(WireImageUrl { url: "data:image/png;base64,iVBORw==" })
+    // Wave-3 body fields: non-streaming chat, cache key on a caching kind.
+    assert wire.stream == false
+    assert wire.prompt_cache_key is .Some(_)
 }
 
-// --- frame_to_png_bytes ---
+test "prompt_cache_key rides only on caching kinds" {
+    let msgs: Vec<BrainMessage> = [BrainMessage { role: "system", content: [BrainContent.Text { text: "you are an agent" }] }]
+    let basalt_p = ResolvedProvider {
+        name: "basalt-local",
+        kind: "basalt",
+        endpoint: .Some("http://127.0.0.1:8081/v1/chat/completions"),
+        model: "m",
+        api_key: .None,
+        thinking: false,
+        timeout_secs: .None,
+        vision_max_edge: .None,
+    }
+    let req = chat_request(basalt_p, msgs)?
+    let body_text = match req.body {
+        http.ClientBody.Json { data: d } => d,
+        _ => "",
+    }
+    let wire = std.json.decode<WireRequest>(body_text)?
+    // The key is byte-stable: "$provider-name-$fnv1a64(system prompt)".
+    let h = std.text.show(fnv1a64("you are an agent"))
+    let expected_key = "basalt-local-$h"
+    assert wire.prompt_cache_key == .Some(expected_key)
+    // A kind without prompt caching sends no key.
+    let ds_p = ResolvedProvider {
+        name: "ds",
+        kind: "deepseek-chat",
+        endpoint: .Some("https://api.deepseek.com/v1/chat/completions"),
+        model: "deepseek-chat",
+        api_key: .Some("sk-test-123"),
+        thinking: false,
+        timeout_secs: .None,
+        vision_max_edge: .None,
+    }
+    let req2 = chat_request(ds_p, msgs)?
+    let body2 = match req2.body {
+        http.ClientBody.Json { data: d } => d,
+        _ => "",
+    }
+    let wire2 = std.json.decode<WireRequest>(body2)?
+    assert wire2.prompt_cache_key == .None
+}
+
+test "fnv1a64 hashes stably and distinguishes strings" {
+    let basis: u64 = 0xcbf2_9ce4_8422_2325
+    assert fnv1a64("") == basis
+    assert fnv1a64("basalt") == fnv1a64("basalt")
+    assert fnv1a64("basalt") != fnv1a64("basalt2")
+    assert fnv1a64("Qwen4-35B-A3B Heretic") != fnv1a64("Qwen4-35B-A3B Heretic ")
+}
+
+// --- Streaming (SSE) ---
+
+test "brain_chat_stream parses SSE deltas and final-chunk usage" {
+    provide { http.Client.Stub(.empty()), std.tasks.Tasks.Deterministic } {
+        let sse = "data: {\"choices\":[{\"delta\":{\"content\":\"Hello\"}}]}\n\ndata: {\"choices\":[{\"delta\":{\"content\":\" world\"}}],\"usage\":{\"prompt_tokens\":5,\"completion_tokens\":2}}\n\ndata: [DONE]\n\n"
+        http.ClientStubCtrl.on_post("/v1/chat/completions", 200, sse)
+        let p = test_basalt_provider()
+        let msgs: Vec<BrainMessage> = [BrainMessage { role: "user", content: [BrainContent.Text { text: "hi" }] }]
+        let seen: Vec<str> = Vec.new()
+        let reply = brain_chat_stream(p, msgs, |d: str| -> bool {
+            seen.push(d.clone())
+            true
+        })?
+        assert reply.text == "Hello world"
+        assert reply.prompt_tokens == 5
+        assert reply.completion_tokens == 2
+        // No model in the chunks: the provider's model is the reply's.
+        assert reply.model == p.model
+        assert seen.len() == 2
+        assert seen[0] == "Hello"
+        assert seen[1] == " world"
+        // The request asked for streaming.
+        let reqs = http.ClientStubCtrl.requests()
+        let body_text = match reqs[0].body {
+            http.ClientBody.Json { data: d } => d,
+            _ => "",
+        }
+        let wire = std.json.decode<WireRequest>(body_text)?
+        assert wire.stream == true
+        assert reqs[0].headers.get("Accept") == .Some("text/event-stream")
+    }
+}
+
+test "brain_chat_stream honors an early on_delta stop" {
+    provide { http.Client.Stub(.empty()), std.tasks.Tasks.Deterministic } {
+        let sse = "data: {\"choices\":[{\"delta\":{\"content\":\"one\"}}]}\n\ndata: {\"choices\":[{\"delta\":{\"content\":\"two\"}}]}\n\n"
+        http.ClientStubCtrl.on_post("/v1/chat/completions", 200, sse)
+        let p = test_basalt_provider()
+        let msgs: Vec<BrainMessage> = [BrainMessage { role: "user", content: [BrainContent.Text { text: "hi" }] }]
+        let seen: Vec<str> = Vec.new()
+        let reply = brain_chat_stream(p, msgs, |d: str| -> bool {
+            seen.push(d.clone())
+            seen.len() < 2
+        })?
+        assert seen.len() == 2
+        assert reply.text == "onetwo"
+    }
+}
+
+// --- Discovery + capabilities ---
+
+test "list_models parses the Basalt meta shape and plain lists" {
+    provide { http.Client.Stub(.empty()), std.tasks.Tasks.Deterministic } {
+        http.ClientStubCtrl.on_get("/v1/models", 200, basalt_models_json())
+        let p = test_basalt_provider()
+        let ids = list_models(p)?
+        assert ids.len() == 1
+        assert ids[0] == "Qwen4-35B-A3B Heretic"
+        // The models endpoint is normalized: /v1/chat/completions -> /v1/models.
+        let reqs = http.ClientStubCtrl.requests()
+        assert reqs[0].url == "http://127.0.0.1:8081/v1/models"
+        assert reqs[0].method == http.Method.Get
+        // Plain OpenAI shape decodes too.
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.on_get("/v1/models", 200, "{\"data\":[{\"id\":\"m1\"},{\"id\":\"m2\"}]}")
+        http.ClientStubCtrl.clear_requests()
+        let ids2 = list_models(p)?
+        assert ids2.len() == 2
+        assert ids2[0] == "m1"
+        assert ids2[1] == "m2"
+        // A built-in role without an endpoint fails Http.
+        http.ClientStubCtrl.clear_routes()
+        let built_in = ResolvedProvider {
+            name: "direct",
+            kind: "direct",
+            endpoint: .None,
+            model: "",
+            api_key: .None,
+            thinking: false,
+            timeout_secs: .None,
+            vision_max_edge: .None,
+        }
+        let err = try {
+            let _ids = list_models(built_in)?
+            "ok"
+        } catch {
+            ModelError.Http { detail: d } => d,
+            e => std.text.show(e),
+        }
+        assert err.contains("no endpoint")
+    }
+}
+
+test "probe_caps reads vision and context from Basalt meta" {
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_get("/v1/models", 200, basalt_models_json())
+        let p = test_basalt_provider()
+        let caps = probe_caps(p)
+        // architecture.input_modalities contains "image" -> vision.
+        assert caps.vision == true
+        // meta.n_ctx -> context_tokens.
+        assert caps.context_tokens == 1048576
+        assert caps.streaming == true
+        assert caps.tools == false
+        // The history budget quarters the context (floor 2048).
+        assert context_budget(caps) == 262144
+        // Any failure falls back to conservative defaults.
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.on_error(http.Method.Get, http.StubMatch.Any, http.RequestError.Transport { detail: "down" })
+        let caps2 = probe_caps(p)
+        assert caps2.vision == false
+        assert caps2.context_tokens == 8192
+        assert caps2.streaming == true
+        assert context_budget(caps2) == 2048
+        // A model not listed in /models keeps the defaults.
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.on_get("/v1/models", 200, "{\"data\":[{\"id\":\"other-model\"}]}")
+        let caps3 = probe_caps(p)
+        assert caps3.vision == false
+        assert caps3.context_tokens == 8192
+    }
+}
+
+// --- Frames (defect 13) ---
+
+test "resize_max_edge keeps aspect, never upscales, clamps to 1" {
+    let (w, h) = resize_max_edge(1920, 1080, 1280)
+    assert w == 1280 && h == 720
+    // Smaller than the limit: unchanged (no upscale).
+    let (w2, h2) = resize_max_edge(800, 600, 1280)
+    assert w2 == 800 && h2 == 600
+    // Square frame.
+    let (w3, h3) = resize_max_edge(1000, 1000, 333)
+    assert w3 == 333 && h3 == 333
+    // Rounding lands exactly on the limit.
+    let (w4, h4) = resize_max_edge(101, 101, 100)
+    assert w4 == 100 && h4 == 100
+    // Tiny frame: the short edge clamps to 1.
+    let (w5, h5) = resize_max_edge(3, 7, 2)
+    assert w5 == 1 && h5 == 2
+    // Degenerate inputs.
+    let (w6, h6) = resize_max_edge(0, 0, 100)
+    assert w6 == 1 && h6 == 1
+    let (w7, h7) = resize_max_edge(1920, 1080, 0)
+    assert w7 == 1 && h7 == 1
+}
+
+test "frame_to_png_resized resizes before encoding" {
+    let f = blooddrive.desktop.Frame {
+        bounds: blooddrive.desktop.Rect { x: 0, y: 0, width: 4, height: 2 },
+        pixels: [
+            0xffu8, 0x00, 0x00, 0xff, 0x00, 0xff, 0x00, 0xff, 0x00, 0x00, 0xff, 0xff, 0xff, 0xff, 0x00, 0xff,
+            0xffu8, 0x00, 0x00, 0xff, 0x00, 0xff, 0x00, 0xff, 0x00, 0x00, 0xff, 0xff, 0xff, 0xff, 0x00, 0xff,
+        ],
+    }
+    // max_edge 2: 4x2 -> 2x1 (longest edge 4 scaled by 0.5).
+    let png = frame_to_png_resized(f, .Some(2))?
+    let back = image.decode(png, image.Caps.default())?
+    assert back.w == 2 && back.h == 1
+    // None keeps the frame's own dimensions.
+    let png_none = frame_to_png_resized(f, .None)?
+    let back2 = image.decode(png_none, image.Caps.default())?
+    assert back2.w == 4 && back2.h == 2
+    // frame_to_png_bytes delegates with no limit.
+    let png_bytes = frame_to_png_bytes(f)?
+    let back3 = image.decode(png_bytes, image.Caps.default())?
+    assert back3.w == 4 && back3.h == 2
+}
 
 test "frame_to_png_bytes encodes a small frame to PNG" {
     let f = blooddrive.desktop.Frame {
@@ -377,4 +923,13 @@ test "a frame whose pixels do not match its bounds fails BadResponse" {
         e => std.text.show(e),
     }
     assert err == "frame pixel count does not match its bounds"
+    // The resized entry point validates too.
+    let err2 = try {
+        let _png = frame_to_png_resized(f, .Some(512))?
+        "ok"
+    } catch {
+        ModelError.BadResponse { detail: d } => d,
+        e => std.text.show(e),
+    }
+    assert err2 == "frame pixel count does not match its bounds"
 }

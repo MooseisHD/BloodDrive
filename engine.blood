@@ -1,0 +1,1181 @@
+/// blooddrive.engine: the authoritative desktop control engine that every
+/// action path (CLI, MCP, voice, daemon, agents, UI) routes through. Mirrors
+/// the upstream `src/control/` modules: `owner`/`owner::authority` (ownership
+/// and session-scoped permissions), `claim` (exclusive execution ownership
+/// with expiry), `hold` (held-input registry released on interruption,
+/// failure and exit), `gate` (local confirmation seam), `motion` (smooth
+/// eased pointer paths and scale-aware coordinate translation), `validation`
+/// (observation IDs with expiration, stale-target and window-focus
+/// rejection), `lineage` (which observation/turn/reply produced which
+/// primitive), `execution` (bounded multi-action workflows with recovery)
+/// and `policy` (consumes `blooddrive.policy` for app/region refusals).
+namespace blooddrive.engine
+
+// ---------------------------------------------------------------------------
+// 1. Ownership + permissions
+// ---------------------------------------------------------------------------
+
+/// The action classes a grant can permit (mirrors the Rust `ActionClass`
+/// policy vocabulary, phase-1 subset).
+@derive(Copy, std.Eq, std.Show)
+pub enum ActionClass {
+    /// Pointer motion, clicks, drags and scrolls.
+    Mouse,
+    /// Key chords.
+    Keyboard,
+    /// Text entry.
+    Text,
+    /// Screen capture.
+    Capture,
+    /// Audio capture and playback.
+    Audio,
+    /// Overlay/HUD drawing.
+    Overlay,
+    /// Recording (screen or audio).
+    Record,
+}
+
+/// Every action class (the default grant allows all of them).
+pub fn all_classes() -> Vec<ActionClass> {
+    [ActionClass.Mouse, ActionClass.Keyboard, ActionClass.Text, ActionClass.Capture, ActionClass.Audio, ActionClass.Overlay, ActionClass.Record]
+}
+
+/// The permission bitmask of one action class (engine-internal encoding).
+pub fn class_mask(class: ActionClass) -> u32 {
+    match class {
+        .Mouse => 1,
+        .Keyboard => 2,
+        .Text => 4,
+        .Capture => 8,
+        .Audio => 16,
+        .Overlay => 32,
+        .Record => 64,
+    }
+}
+
+/// The bitmask allowing every action class.
+pub fn all_class_mask() -> u32 {
+    127
+}
+
+/// True when `mask` permits `class`.
+pub fn mask_allows(mask: u32, class: ActionClass) -> bool {
+    mask & class_mask(class) != 0
+}
+
+/// Why an action was refused (mirrors the Rust refusal codes with detailed
+/// reasons). Two variants go beyond the phase-2 sketch: `Backend` carries a
+/// mid-workflow backend failure, `NotConfirmed` the confirmation gate
+/// declined — both are needed by `execute_bounded`'s recovery contract.
+@derive(std.Eq, std.Show)
+pub enum Refusal {
+    /// The caller does not hold execution ownership.
+    NotOwner,
+    /// The claim (or grant) expired.
+    Expired,
+    /// The foreground app is on the blocked list.
+    BlockedApp { app: str },
+    /// An action point falls in a blocked screen region.
+    BlockedRegion { reason: str },
+    /// The action class is not permitted under the current grant.
+    NoPermission { class: ActionClass },
+    /// The observation the action targets is stale (expired, or the window
+    /// focus changed since the observation — the stale-target rejection).
+    StaleObservation { id: u64 },
+    /// Another client already holds execution.
+    Busy,
+    /// A backend call failed mid-workflow (recovery released held inputs).
+    Backend { detail: str },
+    /// The confirmation gate declined the action.
+    NotConfirmed { prompt: str },
+}
+
+/// The human-readable reason of a refusal (for reports and stderr notes).
+pub fn refusal_to_str(r: Refusal) -> str {
+    match r {
+        .NotOwner => "not the execution owner",
+        .Expired => "the claim expired",
+        .Busy => "another client already holds execution",
+        .BlockedApp { app } => "the foreground app '$app' is on the blocked list",
+        .BlockedRegion { reason } => reason.clone(),
+        .NoPermission { class } => "the '$class' action class is not permitted",
+        .StaleObservation { id } => "observation $id is stale",
+        .Backend { detail } => "backend failure: $detail",
+        .NotConfirmed { prompt } => "confirmation declined: $prompt",
+    }
+}
+
+/// A session-scoped permission grant (mirrors `owner::authority`'s
+/// `GrantOwner` leases): `client` names the path (cli/mcp/voice/...),
+/// `session` the owning session, `allowed` the action classes, and
+/// `expires_ns` the wall-clock instant (`std.perf.now_ns`) the grant dies.
+@derive(std.Eq, std.Show)
+pub struct OwnerGrant {
+    client: str,
+    session: u64,
+    allowed: Vec<ActionClass>,
+    expires_ns: u64,
+}
+
+/// True when `grant` still permits `class` at `now_ns`.
+pub fn grant_permits(grant: OwnerGrant, class: ActionClass, now_ns: u64) -> bool {
+    now_ns < grant.expires_ns && grant.allowed.contains(class)
+}
+
+/// The refusal for `class` under `grant` at `now_ns` (`.None` when allowed).
+pub fn refusal_for_grant(grant: OwnerGrant, class: ActionClass, now_ns: u64) -> Option<Refusal> {
+    if now_ns >= grant.expires_ns { .Some(Refusal.Expired) }
+    else if !grant.allowed.contains(class) { .Some(Refusal.NoPermission { class: class }) }
+    else { .None }
+}
+
+/// Exclusive execution ownership handle: exactly one live `Claim` at a time
+/// (mirrors `claim.rs`'s process-level claim and `authority.rs`'s grant).
+@derive(std.Eq, std.Show)
+pub struct Claim {
+    /// Monotonic engine-issued token (0 means "no claim").
+    token: u64,
+    /// Who holds it (cli, mcp, voice, a session id, ...).
+    holder: str,
+}
+
+/// True when a claim issued at `issued_ns` with lifetime `ttl_ns` has
+/// expired at `now_ns` (expiry is inclusive: `now >= issued + ttl`).
+pub fn claim_is_expired(issued_ns: u64, ttl_ns: u64, now_ns: u64) -> bool {
+    now_ns >= issued_ns + ttl_ns
+}
+
+// ---------------------------------------------------------------------------
+// 4. Hold registry (held inputs)
+// ---------------------------------------------------------------------------
+
+/// What automation currently holds, snapshotted.
+@derive(std.Eq, std.Show)
+pub struct HeldSnapshot {
+    keys: Vec<str>,
+    buttons: Vec<blooddrive.desktop.MouseButton>,
+}
+
+/// Tracks the keys and buttons automation currently holds (mirrors Rust
+/// `hold.rs`): every press is recorded, every release removes it, and
+/// `release_all` hands back what was held so the caller can drive
+/// `blooddrive.desktop.Backend.release_all_inputs()` on interruption,
+/// failure or exit.
+@derive(std.Eq, std.Show)
+pub struct HoldRegistry {
+    keys: Vec<str>,
+    buttons: Vec<blooddrive.desktop.MouseButton>,
+}
+
+/// An empty registry (nothing held).
+pub fn HoldRegistry.new() -> HoldRegistry {
+    HoldRegistry { keys: Vec.new<str>(), buttons: Vec.new<blooddrive.desktop.MouseButton>() }
+}
+
+/// Records a key press (idempotent: pressing an already-held key is a
+/// no-op). Key names are compared exactly; callers normalize first.
+pub fn HoldRegistry.press_key(mut reg: HoldRegistry, move name: str) {
+    if !reg.keys.contains(name) {
+        reg.keys.push(name)
+    }
+}
+
+/// Records a key release (idempotent: releasing a key that is not held is
+/// a no-op).
+pub fn HoldRegistry.release_key(mut reg: HoldRegistry, move name: str) {
+    let kept = Vec.new<str>()
+    for k in reg.keys {
+        if k != name {
+            kept.push(k.clone())
+        }
+    }
+    reg.keys = kept
+}
+
+/// Records a button press (idempotent).
+pub fn HoldRegistry.press_button(mut reg: HoldRegistry, move button: blooddrive.desktop.MouseButton) {
+    if !reg.buttons.contains(button) {
+        reg.buttons.push(button)
+    }
+}
+
+/// Records a button release (idempotent).
+pub fn HoldRegistry.release_button(mut reg: HoldRegistry, move button: blooddrive.desktop.MouseButton) {
+    let kept = Vec.new<blooddrive.desktop.MouseButton>()
+    for b in reg.buttons {
+        if b != button {
+            kept.push(b)
+        }
+    }
+    reg.buttons = kept
+}
+
+/// The keys currently held (snapshot copy).
+pub fn HoldRegistry.held_keys(reg: HoldRegistry) -> Vec<str> {
+    reg.keys.clone()
+}
+
+/// The buttons currently held (snapshot copy).
+pub fn HoldRegistry.held_buttons(reg: HoldRegistry) -> Vec<blooddrive.desktop.MouseButton> {
+    reg.buttons.clone()
+}
+
+/// True when automation holds nothing.
+pub fn HoldRegistry.is_empty(reg: HoldRegistry) -> bool {
+    reg.keys.len() == 0 && reg.buttons.len() == 0
+}
+
+/// Snapshot of what is held right now.
+pub fn HoldRegistry.snapshot(reg: HoldRegistry) -> HeldSnapshot {
+    HeldSnapshot { keys: reg.keys.clone(), buttons: reg.buttons.clone() }
+}
+
+/// Clears the registry and returns everything it held (the backend inputs
+/// themselves are released by `hold_release_all` or the caller).
+pub fn HoldRegistry.release_all(mut reg: HoldRegistry) -> HeldSnapshot {
+    let snap = HoldRegistry.snapshot(reg)
+    reg.keys = Vec.new<str>()
+    reg.buttons = Vec.new<blooddrive.desktop.MouseButton>()
+    snap
+}
+
+/// The interruption/failure/exit path (mirrors Rust `hold.rs` + the owner's
+/// release-all): releases every input automation holds on the backend and
+/// clears the registry.
+pub fn hold_release_all(mut reg: HoldRegistry) -> HeldSnapshot needs { blooddrive.desktop.Backend } fails { blooddrive.desktop.DesktopError } {
+    blooddrive.desktop.Backend.release_all_inputs()?
+    reg.release_all()
+}
+
+// ---------------------------------------------------------------------------
+// 3. Confirmation gate
+// ---------------------------------------------------------------------------
+
+/// Local confirmation dialogs for destructive actions (mirrors Rust
+/// `gate.rs`): the engine asks before acting; `true` proceeds. The layers
+/// handle IO internally (a confirmation must never fail a workflow).
+pub service ConfirmGate {
+    /// Asks the user to confirm; `true` means proceed.
+    fn confirm(prompt: str) -> bool;
+}
+
+/// Tests/headless seam: every confirmation is auto-accepted.
+pub layer AutoConfirm: ConfirmGate {
+    fn confirm(prompt: str) -> bool {
+        let _ = prompt
+        true
+    }
+}
+
+/// Asks on stderr and reads one line from stdin (yes/no, y/n, case-
+/// insensitive). Headless-safe: end of input or an unparseable answer
+/// defaults to yes with a printed note — a headless run must never hang on
+/// a dialog nobody can answer. IO errors also default to yes.
+pub layer ConsoleConfirm: ConfirmGate needs { std.sys.Stdio } {
+    fn confirm(prompt: str) -> bool {
+        std.sys.Stdio.eprintln("[confirm] ${prompt} (yes/no)")
+        let buf = std.bytes.Bytes.new()
+        let n = std.sys.Stdio.read_in(mut buf) catch { std.sys.IoError { .. } => 0 }
+        if n == 0 {
+            std.sys.Stdio.eprintln("[confirm] no answer (headless-safe default): yes")
+            return true
+        }
+        let text = buf.to_str() ?? ""
+        let lines = text.split("\n")
+        let first = if lines.len() > 0 { lines[0] } else { "" }
+        let answer = std.text.ascii_lower_str(first.trim())
+        if answer == "y" || answer == "yes" { return true }
+        if answer == "n" || answer == "no" { return false }
+        std.sys.Stdio.eprintln("[confirm] unrecognized answer '$answer' (headless-safe default): yes")
+        true
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 5. Motion (eased paths + scale-aware coordinate translation)
+// ---------------------------------------------------------------------------
+
+/// The default motion frame period: mirrors Rust `motion.rs` FRAME_PERIOD
+/// (30 fps) — one eased sample every ~33.3 ms at speed 1.0.
+pub const DEFAULT_MOTION_FRAME_NS: u64 = 33_333_333
+
+/// The default motion speed knob (1.0 = the default frame period).
+pub const DEFAULT_MOTION_SPEED: f64 = 1.0
+
+/// Smoothstep eased pointer path (mirrors Rust `motion.rs`): exactly
+/// `steps` points (minimum 2), endpoints exact, each coordinate monotonic
+/// from `from` to `to` (smoothstep `3t^2 - 2t^3`).
+pub fn ease_motion(from: blooddrive.desktop.NormPoint, to: blooddrive.desktop.NormPoint, steps: u64) -> Vec<blooddrive.desktop.NormPoint> {
+    ease_motion_speed(from, to, steps, DEFAULT_MOTION_SPEED)
+}
+
+/// `ease_motion` with the configurable speed knob: `speed` scales the
+/// sample density (speed 2.0 doubles the samples for the same path — a
+/// denser, smoother motion; `motion_step_delay_ns` paces it in time).
+/// Endpoints stay exact and the path stays monotonic at any speed.
+pub fn ease_motion_speed(from: blooddrive.desktop.NormPoint, to: blooddrive.desktop.NormPoint, steps: u64, speed: f64) -> Vec<blooddrive.desktop.NormPoint> {
+    let base = if steps < 2 { 2 } else { steps }
+    let n = if speed <= 0.0 { base } else { std.num.max<u64>(2, (steps.to_f64() * speed).to_u64()) }
+    let out = Vec.new<blooddrive.desktop.NormPoint>()
+    let i: u64 = 0
+    while i < n {
+        // Endpoints exact regardless of float rounding; intermediates eased.
+        let point = if i == 0 {
+            from
+        } else if i == n - 1 {
+            to
+        } else {
+            let t = i.to_f64() / (n - 1).to_f64()
+            let eased = t * t * (3.0 - 2.0 * t)
+            blooddrive.desktop.NormPoint {
+                x: from.x + (to.x - from.x) * eased,
+                y: from.y + (to.y - from.y) * eased,
+            }
+        }
+        out.push(point)
+        i = i + 1
+    }
+    out
+}
+
+/// The pacing delay between two samples of an eased path at `speed`
+/// (speed 1.0 = the default 30 fps frame period; the engine sleeps this
+/// between backend moves when playback drives the path).
+pub fn motion_step_delay_ns(speed: f64) -> u64 {
+    if speed <= 0.0 { DEFAULT_MOTION_FRAME_NS } else { (DEFAULT_MOTION_FRAME_NS.to_f64() / speed).to_u64() }
+}
+
+/// The monitor's logical (scale-adjusted) size: physical bounds divided by
+/// the scale factor, rounded. Fractional scaling aware (a 1920x1080 panel
+/// at 1.5x reports 1280x720 logical).
+pub fn monitor_logical_size(m: blooddrive.desktop.MonitorInfo) -> (u32, u32) {
+    let scale = if m.scale_factor <= 0.0 { 1.0 } else { m.scale_factor }
+    let w = (m.bounds.width.to_f64() / scale + 0.5).to_u32()
+    let h = (m.bounds.height.to_f64() / scale + 0.5).to_u32()
+    (w, h)
+}
+
+/// Normalized point to physical pixel inside the monitor, honoring the
+/// scale factor (fractional aware): the normalized coordinate spans the
+/// monitor's LOGICAL size, physical = logical * scale.
+pub fn norm_to_pixel_on_monitor(p: blooddrive.desktop.NormPoint, m: blooddrive.desktop.MonitorInfo) -> (i32, i32) {
+    let scale = if m.scale_factor <= 0.0 { 1.0 } else { m.scale_factor }
+    let (lw, lh) = monitor_logical_size(m)
+    let x = m.bounds.x + (p.x * lw.to_f64() * scale).to_i32()
+    let y = m.bounds.y + (p.y * lh.to_f64() * scale).to_i32()
+    (x, y)
+}
+
+/// Physical pixel to normalized point on the monitor (logical-relative):
+/// the inverse of `norm_to_pixel_on_monitor`, fractional-scale aware.
+pub fn pixel_to_norm_on_monitor(x: i32, y: i32, m: blooddrive.desktop.MonitorInfo) -> blooddrive.desktop.NormPoint {
+    let scale = if m.scale_factor <= 0.0 { 1.0 } else { m.scale_factor }
+    let (lw, lh) = monitor_logical_size(m)
+    blooddrive.desktop.NormPoint {
+        x: ((x - m.bounds.x).to_f64() / scale) / lw.to_f64(),
+        y: ((y - m.bounds.y).to_f64() / scale) / lh.to_f64(),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 6. Validation (observations, staleness, window focus)
+// ---------------------------------------------------------------------------
+
+/// The freshness verdict of an observation ID.
+@derive(Copy, std.Eq, std.Show)
+pub enum ObservationVerdict {
+    /// Issued and still within its TTL.
+    Fresh,
+    /// Issued but past `issued_ns + ttl_ns`.
+    Stale,
+    /// Never issued — callers treat this as stale (reject the target).
+    Unknown,
+}
+
+/// One ledgered observation: ID, bounds, issue instant, TTL and the window
+/// focus the observation expected (for focus validation before acting).
+@derive(std.Eq, std.Show)
+pub struct ObservationEntry {
+    id: u64,
+    bounds: blooddrive.desktop.Rect,
+    issued_ns: u64,
+    ttl_ns: u64,
+    expected_window: Option<blooddrive.desktop.WindowInfo>,
+}
+
+/// How a window-focus mismatch is treated (config knob `focus_mismatch`).
+@derive(Copy, std.Eq, std.Show)
+pub enum FocusPolicy {
+    /// A mismatch refuses the action (stale target).
+    Refuse,
+    /// A mismatch only warns (the engine proceeds).
+    Warn,
+}
+
+/// The observation ledger: issues observation IDs with expirations (mirrors
+/// Rust `validation.rs` stale-target rejection). Re-issuing an ID replaces
+/// the older entry.
+@derive(std.Eq, std.Show)
+pub struct ObservationLedger {
+    entries: Vec<ObservationEntry>,
+}
+
+/// An empty ledger.
+pub fn ObservationLedger.new() -> ObservationLedger {
+    ObservationLedger { entries: Vec.new<ObservationEntry>() }
+}
+
+/// Issues (or re-issues) an observation at an explicit instant — the pure,
+/// test-driven seam. `expected_window` is the focus the observation saw.
+pub fn ObservationLedger.issue_at(mut reg: ObservationLedger, id: u64, bounds: blooddrive.desktop.Rect, ttl_ns: u64, now_ns: u64, move expected_window: Option<blooddrive.desktop.WindowInfo>) -> ObservationEntry {
+    let entry = ObservationEntry { id: id, bounds: bounds, issued_ns: now_ns, ttl_ns: ttl_ns, expected_window: expected_window }
+    let kept = Vec.new<ObservationEntry>()
+    for e in reg.entries {
+        if e.id != id {
+            kept.push(e.clone())
+        }
+    }
+    kept.push(entry.clone())
+    reg.entries = kept
+    entry
+}
+
+/// Issues (or re-issues) an observation on the wall clock (`std.perf.now_ns`),
+/// with no expected window recorded (focus validation then skips it).
+pub fn ObservationLedger.issue(mut reg: ObservationLedger, id: u64, bounds: blooddrive.desktop.Rect, ttl_ns: u64) -> ObservationEntry {
+    ObservationLedger.issue_at(mut reg, id, bounds, ttl_ns, std.perf.now_ns(), .None)
+}
+
+/// The freshness verdict of `id` at `now_ns` (`.Unknown` when never issued).
+pub fn ObservationLedger.check(reg: ObservationLedger, id: u64, now_ns: u64) -> ObservationVerdict {
+    for e in reg.entries {
+        if e.id == id {
+            if now_ns >= e.issued_ns + e.ttl_ns { return ObservationVerdict.Stale } else { return ObservationVerdict.Fresh }
+        }
+    }
+    ObservationVerdict.Unknown
+}
+
+/// The window focus the observation `id` expected (`.None` when unknown).
+pub fn ObservationLedger.expected_window(reg: ObservationLedger, id: u64) -> Option<blooddrive.desktop.WindowInfo> {
+    for e in reg.entries {
+        if e.id == id {
+            return e.expected_window.clone()
+        }
+    }
+    .None
+}
+
+/// Pre-action validation of one observation target (mirrors Rust
+/// `validation.rs`): the ledger entry must be fresh, and the current
+/// foreground window must match the window the observation expected. A
+/// stale entry — or, under `FocusPolicy.Refuse`, a focus mismatch — fails
+/// with `Refusal.StaleObservation` (the stale-target rejection).
+pub fn validate_action_target(reg: ObservationLedger, id: u64, now_ns: u64, focus: FocusPolicy) -> Result<(), Refusal> needs { blooddrive.desktop.Backend } fails { blooddrive.desktop.DesktopError } {
+    let verdict = reg.check(id, now_ns)
+    if verdict is .Stale || verdict is .Unknown {
+        return .Err { error: Refusal.StaleObservation { id: id } }
+    }
+    if ObservationLedger.expected_window(reg, id) is .Some(w) {
+        let current = blooddrive.desktop.Backend.foreground_window()?
+        let matched = match current {
+            .None => false,
+            .Some(c) => c.id == w.id,
+        }
+        if !matched && focus is .Refuse {
+            return .Err { error: Refusal.StaleObservation { id: id } }
+        }
+    }
+    .Ok { value: () }
+}
+
+// ---------------------------------------------------------------------------
+// 7. Lineage (action receipts)
+// ---------------------------------------------------------------------------
+
+/// How many characters of the model reply a lineage entry keeps.
+pub const LINEAGE_EXCERPT_CHARS: u64 = 120
+
+/// One primitive's provenance: which observation, which turn and which
+/// model reply (excerpt) produced it (mirrors Rust `lineage.rs` receipts).
+@derive(std.Eq, std.Show)
+pub struct LineageEntry {
+    prim: blooddrive.desktop.Primitive,
+    observation_id: u64,
+    turn: u64,
+    reply_excerpt: str,
+}
+
+/// The action lineage of one workflow: every applied primitive mapped back
+/// to its observation, turn and reply excerpt.
+@derive(std.Eq, std.Show)
+pub struct ActionLineage {
+    entries: Vec<LineageEntry>,
+}
+
+/// An empty lineage.
+pub fn ActionLineage.new() -> ActionLineage {
+    ActionLineage { entries: Vec.new<LineageEntry>() }
+}
+
+/// Records one lineage entry (receipt).
+pub fn ActionLineage.record(mut lin: ActionLineage, move entry: LineageEntry) {
+    lin.entries.push(entry)
+}
+
+/// The lineage entry for `prim` (`.None` when it was never recorded).
+pub fn ActionLineage.find(lin: ActionLineage, prim: blooddrive.desktop.Primitive) -> Option<LineageEntry> {
+    for e in lin.entries {
+        if e.prim == prim {
+            return .Some(e.clone())
+        }
+    }
+    .None
+}
+
+/// How many entries the lineage holds.
+pub fn ActionLineage.len(lin: ActionLineage) -> u64 {
+    lin.entries.len()
+}
+
+/// All lineage entries (snapshot copy).
+pub fn ActionLineage.entries(lin: ActionLineage) -> Vec<LineageEntry> {
+    lin.entries.clone()
+}
+
+/// Truncates a model reply to `max_chars` characters (UTF-8 safe: never
+/// splits a multi-byte scalar) for a lineage receipt excerpt.
+pub fn reply_excerpt(text: str, max_chars: u64) -> str {
+    let bytes: u64 = 0
+    let seen: u64 = 0
+    let n = text.len()
+    while bytes < n {
+        if seen >= max_chars { break }
+        let b = text.byte(bytes)
+        let width = if b >= 0xF0 { 4u64 } else if b >= 0xE0 { 3u64 } else if b >= 0xC0 { 2u64 } else { 1u64 }
+        bytes = bytes + width
+        seen = seen + 1
+    }
+    text[0..bytes].clone()
+}
+
+// ---------------------------------------------------------------------------
+// 8. Execution (bounded workflows, emergency stop, text entry)
+// ---------------------------------------------------------------------------
+
+/// Engine-side configuration. The lead must add these fields to
+/// `blooddrive.config.ControlSettings` (then `knobs_from_config` reads
+/// them); until then the engine-side defaults apply:
+/// - `execution_speed: Option<f64>`       -> `motion_speed`
+/// - `max_actions_per_turn: Option<u64>`  -> `max_actions_per_turn`
+/// - `confirm_destructive: Option<bool>`  -> `confirm_destructive`
+/// - `observation_ttl_ns: Option<u64>`    -> `observation_ttl_ns`
+/// - `claim_ttl_ns: Option<u64>`          -> `claim_ttl_ns`
+/// - `focus_mismatch: Option<str>`        -> `focus_policy` ("refuse"|"warn")
+@derive(Copy, std.Eq, std.Show)
+pub struct EngineKnobs {
+    /// Eased-motion speed knob (1.0 = 30 fps sampling).
+    motion_speed: f64,
+    /// Bounded workflows stop after this many primitives per turn.
+    max_actions_per_turn: u64,
+    /// Ask the ConfirmGate for destructive actions.
+    confirm_destructive: bool,
+    /// How long an observation stays fresh.
+    observation_ttl_ns: u64,
+    /// How long an execution claim stays valid.
+    claim_ttl_ns: u64,
+    /// Window-focus mismatch handling.
+    focus_policy: FocusPolicy,
+}
+
+/// The engine-side defaults (see `EngineKnobs` for the config fields the
+/// lead must add to make them configurable).
+pub fn default_knobs() -> EngineKnobs {
+    EngineKnobs {
+        motion_speed: DEFAULT_MOTION_SPEED,
+        max_actions_per_turn: 12,
+        confirm_destructive: true,
+        observation_ttl_ns: 30_000_000_000,
+        claim_ttl_ns: 1_800_000_000_000,
+        focus_policy: FocusPolicy.Refuse,
+    }
+}
+
+/// Builds the engine knobs from `blooddrive.config.ControlSettings`. Reads
+/// what exists today (no engine knob maps cleanly onto an existing field
+/// yet); every knob is an engine-side default until the lead adds the
+/// fields listed on `EngineKnobs` — then read them here.
+pub fn knobs_from_config(cfg: blooddrive.config.ControlSettings) -> EngineKnobs {
+    let _ = cfg
+    default_knobs()
+}
+
+/// The target one bounded workflow acts against: the observation ID to
+/// validate (from the ledger), the capture bounds, and the window focus
+/// the observation expected (`.None` skips the focus check).
+@derive(std.Eq, std.Show)
+pub struct WorkflowTarget {
+    observation_id: u64,
+    bounds: blooddrive.desktop.Rect,
+    expected_window: Option<blooddrive.desktop.WindowInfo>,
+}
+
+/// The outcome of a bounded workflow (mirrors Rust `execution.rs`: bounded
+/// multi-action workflows with post-action observation and recovery from
+/// failed/interrupted actions). On a mid-workflow failure the engine
+/// releases every held input and returns the partial lineage with the
+/// refusal reason.
+@derive(std.Eq, std.Show)
+pub struct BoundedOutcome {
+    /// The primitives applied before the stop (partial on failure).
+    applied: Vec<blooddrive.desktop.Primitive>,
+    /// The partial lineage of the applied primitives.
+    lineage: ActionLineage,
+    /// Why the workflow stopped early (`.None` when it ran to completion).
+    refusal: Option<Refusal>,
+    /// A non-fatal warning (e.g. a focus mismatch under `FocusPolicy.Warn`).
+    warning: Option<str>,
+    /// Human-readable stop reason.
+    note: str,
+    /// True when every primitive was applied (no early stop).
+    completed: bool,
+}
+
+/// The double-Escape emergency-stop window: two Escape presses within this
+/// many ns count as the emergency chord.
+pub const ESCAPE_WINDOW_NS: u64 = 800_000_000
+
+/// True when `chord` is the double-Escape emergency stop: two Escape-family
+/// keys ("esc"/"escape", case-insensitive). Pure helper — the caller feeds
+/// the chord observed within `ESCAPE_WINDOW_NS` (the physical input
+/// monitor lands in a later phase; until then callers detect the pair from
+/// key events themselves).
+pub fn escape_chord_detected(chord: Vec<str>) -> bool {
+    let escapes: u64 = 0
+    for k in chord {
+        let low = std.text.ascii_lower_str(k.trim())
+        if low == "esc" || low == "escape" {
+            escapes = escapes + 1
+        }
+    }
+    escapes >= 2
+}
+
+/// True when a primitive warrants a confirmation dialog (the Rust `gate.rs`
+/// protected-entry spirit): text entry, modifier chords and drags change
+/// focused-app state in ways a plain move/click/scroll does not.
+pub fn prim_is_destructive(p: blooddrive.desktop.Primitive) -> bool {
+    match p {
+        .Text { .. } => true,
+        .Key { chord } => chord.len() > 1,
+        .Drag { .. } => true,
+        .Move { .. } | .Click { .. } | .Press { .. } | .Release { .. } | .Scroll { .. } => false,
+    }
+}
+
+/// The normalized points a primitive acts on (empty for keyboard/text prims).
+pub fn prim_points(p: blooddrive.desktop.Primitive) -> Vec<blooddrive.desktop.NormPoint> {
+    let out = Vec.new<blooddrive.desktop.NormPoint>()
+    match p {
+        .Move { point } => out.push(point),
+        .Click { point, .. } => out.push(point),
+        .Drag { from, to, .. } => {
+            out.push(from)
+            out.push(to)
+        }
+        .Scroll { target, .. } => out.push(target),
+        .Press { .. } | .Release { .. } | .Key { .. } | .Text { .. } => { () }
+    }
+    out
+}
+
+/// The action class a primitive exercises (for permission checks).
+pub fn class_of_prim(p: blooddrive.desktop.Primitive) -> ActionClass {
+    match p {
+        .Move { .. } | .Click { .. } | .Press { .. } | .Release { .. } | .Drag { .. } | .Scroll { .. } => ActionClass.Mouse,
+        .Key { .. } => ActionClass.Keyboard,
+        .Text { .. } => ActionClass.Text,
+    }
+}
+
+/// The app label of a window (app id, falling back to the title) for
+/// refusal reasons.
+pub fn app_label(window: Option<blooddrive.desktop.WindowInfo>) -> str {
+    match window {
+        .None => "unknown",
+        .Some(w) => match w.app {
+            .Some(a) => a.clone(),
+            .None => w.title.clone(),
+        },
+    }
+}
+
+/// A short human-readable description of a primitive (confirm prompts,
+/// notes and receipts).
+pub fn describe_prim(p: blooddrive.desktop.Primitive) -> str {
+    match p {
+        .Move { point } => "move to (${point.x}, ${point.y})",
+        .Click { point, button, count } => "click ${describe_button(button)} x$count at (${point.x}, ${point.y})",
+        .Press { button } => "press ${describe_button(button)}",
+        .Release { button } => "release ${describe_button(button)}",
+        .Drag { from, to, button } => "drag from (${from.x}, ${from.y}) to (${to.x}, ${to.y}) with the ${describe_button(button)}",
+        .Scroll { target, delta } => "scroll by $delta at (${target.x}, ${target.y})",
+        .Key { chord } => "press chord ${std.text.join(chord, "+")}",
+        .Text { text } => "type '$text'",
+    }
+}
+
+/// The wire name of a mouse button for descriptions.
+pub fn describe_button(b: blooddrive.desktop.MouseButton) -> str {
+    match b {
+        .Left => "left button",
+        .Right => "right button",
+        .Middle => "middle button",
+    }
+}
+
+/// Unicode-safe text entry (mirrors the Rust text-entry path): delegates
+/// to `Backend.type_text`, which types the string character by character.
+/// Clipboard strategy: the clipboard is deliberately NOT used — pasting
+/// through it would clobber whatever the focused app already held, so the
+/// engine types directly; Unicode (including emoji) goes through the
+/// backend's key mapping (see `desktop_x11.blood`).
+pub fn type_text_safe(text: str) needs { blooddrive.desktop.Backend } fails { blooddrive.desktop.DesktopError } {
+    blooddrive.desktop.Backend.type_text(text)?
+}
+
+/// Captures `bounds` and applies the capture policy (blocked regions and
+/// private apps are masked before the frame leaves the engine — the
+/// engine-side seam over `blooddrive.policy.apply_capture_policy`).
+pub fn capture_masked(
+    cfg: blooddrive.config.AppConfig,
+    bounds: blooddrive.desktop.Rect,
+    display: Option<str>,
+    window: Option<blooddrive.desktop.WindowInfo>,
+) -> blooddrive.desktop.Frame needs { blooddrive.desktop.Backend } fails { blooddrive.desktop.DesktopError } {
+    let frame = blooddrive.desktop.Backend.capture(bounds)?
+    blooddrive.policy.apply_capture_policy(cfg, frame, bounds, display, window)
+}
+
+/// Runs a bounded multi-action workflow (mirrors Rust `execution.rs`):
+/// - rejects a stale target (ledger) and a window-focus mismatch (per
+///   `knobs.focus_policy`) before acting;
+/// - stops after `knobs.max_actions_per_turn` primitives (partial lineage);
+/// - asks the ConfirmGate for destructive primitives when
+///   `knobs.confirm_destructive` is on;
+/// - enforces the app and region policy per primitive (the foreground app
+///   may change mid-workflow);
+/// - issues one post-action observation per applied primitive into
+///   `ledger` and calls the `on_action(prim, observation_id)` hook;
+/// - tracks held inputs in `holds` (press/release bookkeeping);
+/// - on a mid-workflow failure (backend error, declined confirmation,
+///   policy refusal) releases every held input and returns the partial
+///   lineage with the refusal reason; on a normal stop it also releases
+///   whatever is still held, so nothing stays down after a turn.
+pub fn execute_bounded(
+    prims: Vec<blooddrive.desktop.Primitive>,
+    cfg: blooddrive.config.AppConfig,
+    mut ledger: ObservationLedger,
+    target: WorkflowTarget,
+    claim: Claim,
+    mut holds: HoldRegistry,
+    knobs: EngineKnobs,
+    turn: u64,
+    reply_text: str,
+    on_action: (blooddrive.desktop.Primitive, u64) -> (),
+) -> BoundedOutcome needs { blooddrive.desktop.Backend, ConfirmGate } fails { blooddrive.desktop.DesktopError } {
+    if claim.token == 0 {
+        return BoundedOutcome {
+            applied: Vec.new<blooddrive.desktop.Primitive>(),
+            lineage: ActionLineage.new(),
+            refusal: .Some(Refusal.NotOwner),
+            warning: .None,
+            note: "stopped: the claim token is empty (no engine grant)",
+            completed: false,
+        }
+    }
+    let now = std.perf.now_ns()
+    // Stale-target rejection: the observation must still be fresh.
+    let verdict = ledger.check(target.observation_id, now)
+    if verdict is .Stale || verdict is .Unknown {
+        return BoundedOutcome {
+            applied: Vec.new<blooddrive.desktop.Primitive>(),
+            lineage: ActionLineage.new(),
+            refusal: .Some(Refusal.StaleObservation { id: target.observation_id }),
+            warning: .None,
+            note: "stopped: observation ${target.observation_id} is stale",
+            completed: false,
+        }
+    }
+    // Window focus validation before acting.
+    let current = blooddrive.desktop.Backend.foreground_window()?
+    let warning: Option<str> = .None
+    if target.expected_window is .Some(expected) {
+        let matched = match current {
+            .None => false,
+            .Some(c) => c.id == expected.id,
+        }
+        if !matched {
+            match knobs.focus_policy {
+                .Refuse => return BoundedOutcome {
+                    applied: Vec.new<blooddrive.desktop.Primitive>(),
+                    lineage: ActionLineage.new(),
+                    refusal: .Some(Refusal.StaleObservation { id: target.observation_id }),
+                    warning: .None,
+                    note: "stopped: the window focus changed since the observation",
+                    completed: false,
+                },
+                .Warn => warning = .Some("window focus changed since the observation (warn mode)"),
+            }
+        }
+    }
+    let excerpt = reply_excerpt(reply_text, LINEAGE_EXCERPT_CHARS)
+    let applied = Vec.new<blooddrive.desktop.Primitive>()
+    let lineage = ActionLineage.new()
+    let stopped_early = false
+    let refusal: Option<Refusal> = .None
+    let note = ""
+    for p in prims {
+        // Bounded: at most `max_actions_per_turn` primitives per turn.
+        if applied.len() >= knobs.max_actions_per_turn {
+            stopped_early = true
+            note = "stopped: max ${knobs.max_actions_per_turn} actions per turn reached"
+            break
+        }
+        // Per-primitive policy: the foreground app and the action points.
+        let window = blooddrive.desktop.Backend.foreground_window()?
+        let prim_refusal = check_execution_policy(cfg, window, [p.clone()], target.bounds)
+        if prim_refusal is .Some(r) {
+            release_holds(mut holds)?
+            refusal = .Some(r.clone())
+            note = "stopped: ${refusal_to_str(r)}"
+            stopped_early = true
+            break
+        }
+        // Confirmation seam for destructive actions.
+        if knobs.confirm_destructive && prim_is_destructive(p) {
+            let prompt = "Apply ${describe_prim(p)}?"
+            if !ConfirmGate.confirm(prompt) {
+                release_holds(mut holds)?
+                refusal = .Some(Refusal.NotConfirmed { prompt: prompt.clone() })
+                note = "stopped: confirmation declined"
+                stopped_early = true
+                break
+            }
+        }
+        // Apply, tracking held inputs; a backend failure recovers the same
+        // way: release everything held, keep the partial lineage.
+        let outcome: Result<blooddrive.desktop.Primitive, Refusal> = try {
+            blooddrive.control.apply_primitive(p, target.bounds)?
+            .Ok { value: p.clone() }
+        } catch {
+            blooddrive.desktop.DesktopError.Unavailable { detail } => .Err { error: Refusal.Backend { detail: detail.clone() } },
+            blooddrive.desktop.DesktopError.InvalidInput { detail } => .Err { error: Refusal.Backend { detail: detail.clone() } },
+            blooddrive.desktop.DesktopError.Backend { detail } => .Err { error: Refusal.Backend { detail: detail.clone() } },
+            blooddrive.desktop.DesktopError.StaleObservation { observation_id } => .Err { error: Refusal.StaleObservation { id: observation_id } },
+            blooddrive.desktop.DesktopError.Cancelled => .Err { error: Refusal.Busy },
+        }
+        match outcome {
+            .Ok { value: applied_prim } => {
+                // Hold bookkeeping: record the edges this primitive leaves held.
+                match applied_prim {
+                    .Press { button } => holds.press_button(button),
+                    .Release { button } => holds.release_button(button),
+                    _ => { () }
+                }
+                applied.push(applied_prim.clone())
+                let obs_id = target.observation_id + applied.len()
+                lineage.record(LineageEntry {
+                    prim: applied_prim.clone(),
+                    observation_id: obs_id,
+                    turn: turn,
+                    reply_excerpt: excerpt.clone(),
+                })
+                // Post-action observation: a fresh ledger entry capturing the
+                // focus after the action, then the caller's hook.
+                let post_window = blooddrive.desktop.Backend.foreground_window()?
+                let _ = ledger.issue_at(obs_id, target.bounds, knobs.observation_ttl_ns, std.perf.now_ns(), post_window)
+                on_action(applied_prim, obs_id)
+            }
+            .Err { error: r } => {
+                release_holds(mut holds)?
+                refusal = .Some(r.clone())
+                note = "stopped: ${refusal_to_str(r)}"
+                stopped_early = true
+                break
+            }
+        }
+    }
+    // Nothing stays held after a bounded workflow: release leftovers.
+    if !holds.is_empty() {
+        release_holds(mut holds)?
+    }
+    if !stopped_early {
+        note = "completed: ${applied.len()} action(s) applied"
+    }
+    BoundedOutcome {
+        applied: applied,
+        lineage: lineage,
+        refusal: refusal,
+        warning: warning,
+        note: note,
+        completed: !stopped_early,
+    }
+}
+
+/// Releases every input automation holds on the backend and clears the
+/// registry (the bounded workflow's recovery path).
+priv fn release_holds(mut holds: HoldRegistry) needs { blooddrive.desktop.Backend } fails { blooddrive.desktop.DesktopError } {
+    blooddrive.desktop.Backend.release_all_inputs()?
+    let _ = holds.release_all()
+}
+
+// ---------------------------------------------------------------------------
+// 9. Policy integration (consumes blooddrive.policy)
+// ---------------------------------------------------------------------------
+
+/// The app-level policy screen: the foreground window against the blocked
+/// app list (`blooddrive.policy.check_app`). `.None` when allowed.
+pub fn check_app_policy(cfg: blooddrive.config.AppConfig, window: Option<blooddrive.desktop.WindowInfo>) -> Option<Refusal> {
+    match blooddrive.policy.check_app(cfg, window) {
+        .Refuse { .. } => .Some(Refusal.BlockedApp { app: app_label(window) }),
+        .Allow => .None,
+    }
+}
+
+/// The region-level policy screen: every normalized point of every
+/// primitive against the blocked regions (`blooddrive.policy.check_point`).
+/// `.None` when all points pass.
+pub fn check_region_policy(cfg: blooddrive.config.AppConfig, prims: Vec<blooddrive.desktop.Primitive>, bounds: blooddrive.desktop.Rect) -> Option<Refusal> {
+    for p in prims {
+        for pt in prim_points(p) {
+            match blooddrive.policy.check_point(cfg, pt, bounds, .None) {
+                .Refuse { reason } => return .Some(Refusal.BlockedRegion { reason: reason.clone() }),
+                .Allow => { () }
+            }
+        }
+    }
+    .None
+}
+
+/// The shared policy screen for one action batch: app check against the
+/// foreground window, then the blocked-region point check. `.None` when
+/// everything passes — this is the refusal source every action path
+/// (CLI, MCP, voice, daemon, agents, UI) routes through.
+pub fn check_execution_policy(
+    cfg: blooddrive.config.AppConfig,
+    window: Option<blooddrive.desktop.WindowInfo>,
+    prims: Vec<blooddrive.desktop.Primitive>,
+    bounds: blooddrive.desktop.Rect,
+) -> Option<Refusal> {
+    let app = check_app_policy(cfg, window)
+    if app is .Some(r) {
+        return .Some(r)
+    }
+    check_region_policy(cfg, prims, bounds)
+}
+
+// ---------------------------------------------------------------------------
+// 2. The engine service
+// ---------------------------------------------------------------------------
+
+/// The authoritative desktop control engine: ownership (claim/release),
+/// permissions (permit) and policy-checked execution. All action paths
+/// route through it; `Standard` is the real layer over
+/// `blooddrive.desktop.Backend`, `Permissive` the test/headless seam.
+pub service Engine {
+    /// Takes exclusive execution ownership for `holder` (`.Err(Busy)` when
+    /// another live claim exists; an expired claim is stealable).
+    fn claim(holder: str) -> Result<Claim, Refusal> fails { blooddrive.desktop.DesktopError };
+    /// Gives up the claim (releases whatever inputs it still holds).
+    fn release(claim: Claim) fails { blooddrive.desktop.DesktopError };
+    /// True when `class` is permitted under the current grant.
+    fn permit(class: ActionClass) -> Result<(), Refusal>;
+    /// Validates claim, policy and permission, applies `prims` within
+    /// `bounds`, and returns the applied list (or the refusal).
+    fn execute(prims: Vec<blooddrive.desktop.Primitive>, bounds: blooddrive.desktop.Rect, claim: Claim)
+        -> Result<Vec<blooddrive.desktop.Primitive>, Refusal> fails { blooddrive.desktop.DesktopError };
+}
+
+/// The live engine state held inside a layer (private).
+@derive(std.Eq, std.Show)
+priv struct EngineCore {
+    active: Option<Claim>,
+    deadline_ns: u64,
+    next_token: u64,
+    allowed: Vec<ActionClass>,
+    holds: HoldRegistry,
+}
+
+/// The empty engine state.
+priv fn engine_core_empty() -> EngineCore {
+    EngineCore { active: .None, deadline_ns: 0, next_token: 1, allowed: Vec.new<ActionClass>(), holds: HoldRegistry.new() }
+}
+
+/// The real engine over `blooddrive.desktop.Backend`: exclusive claims with
+/// expiry, class permissions, `blooddrive.policy` refusals, the confirmation
+/// gate for destructive actions, and held-input bookkeeping that releases
+/// everything on failure or release. Policy lists come from
+/// `blooddrive.config.default_config()` (the layer cannot take parameters);
+/// callers enforcing a custom config use the pure `check_execution_policy`
+/// seam or wrap the engine.
+pub layer Standard: Engine needs { blooddrive.desktop.Backend, ConfirmGate } {
+    let core: std.sync.Mutex<EngineCore> = std.sync.Mutex.new<EngineCore>(engine_core_empty())
+    let knobs: EngineKnobs = default_knobs()
+    let policy_cfg: blooddrive.config.AppConfig = blooddrive.config.default_config()
+
+    fn claim(holder: str) -> Result<Claim, Refusal> fails { blooddrive.desktop.DesktopError } {
+        let now = std.perf.now_ns()
+        std.sync.Mutex.with(core, |c| {
+            let free_now = match c.active {
+                .None => true,
+                .Some(_) => now >= c.deadline_ns,
+            }
+            if free_now {
+                let tok = c.next_token
+                c.next_token = tok + 1
+                c.active = .Some(Claim { token: tok, holder: holder.clone() })
+                c.deadline_ns = now + knobs.claim_ttl_ns
+                c.allowed = all_classes()
+                c.holds = HoldRegistry.new()
+                .Ok { value: Claim { token: tok, holder: holder.clone() } }
+            } else {
+                .Err { error: Refusal.Busy }
+            }
+        })
+    }
+
+    fn release(claim: Claim) fails { blooddrive.desktop.DesktopError } {
+        let had_holds = std.sync.Mutex.with(core, |c| {
+            let matches = match c.active {
+                .None => false,
+                .Some(a) => a.token == claim.token,
+            }
+            if matches {
+                c.active = .None
+                c.deadline_ns = 0
+                c.allowed = Vec.new<ActionClass>()
+                !c.holds.is_empty()
+            } else {
+                false
+            }
+        })
+        if had_holds {
+            blooddrive.desktop.Backend.release_all_inputs()?
+            let _ = std.sync.Mutex.with(core, |c| {
+                c.holds = HoldRegistry.new()
+            })
+        }
+    }
+
+    fn permit(class: ActionClass) -> Result<(), Refusal> {
+        let now = std.perf.now_ns()
+        let ok = std.sync.Mutex.with(core, |c| {
+            match c.active {
+                .None => false,
+                .Some(_) => now < c.deadline_ns && c.allowed.contains(class),
+            }
+        })
+        if ok { .Ok { value: () } } else { .Err { error: Refusal.NoPermission { class: class } } }
+    }
+
+    fn execute(prims: Vec<blooddrive.desktop.Primitive>, bounds: blooddrive.desktop.Rect, claim: Claim)
+        -> Result<Vec<blooddrive.desktop.Primitive>, Refusal> fails { blooddrive.desktop.DesktopError } {
+        let now = std.perf.now_ns()
+        let verdict = std.sync.Mutex.with(core, |c| {
+            match c.active {
+                .None => "unclaimed",
+                .Some(a) if a.token == claim.token => if now >= c.deadline_ns { "expired" } else { "active" },
+                .Some(_) => "other",
+            }
+        })
+        if verdict == "unclaimed" || verdict == "other" {
+            return .Err { error: Refusal.NotOwner }
+        }
+        if verdict == "expired" {
+            return .Err { error: Refusal.Expired }
+        }
+        // Policy: blocked apps (foreground) and blocked regions (points).
+        let window = blooddrive.desktop.Backend.foreground_window()?
+        let refusal = check_execution_policy(policy_cfg, window, prims, bounds)
+        if refusal is .Some(r) {
+            return .Err { error: r.clone() }
+        }
+        // Permission: every primitive's action class must be in the grant.
+        let allowed = std.sync.Mutex.with(core, |c| c.allowed.clone())
+        for p in prims {
+            let class = class_of_prim(p)
+            if !allowed.contains(class) {
+                return .Err { error: Refusal.NoPermission { class: class } }
+            }
+        }
+        // Confirmation seam: destructive actions ask the gate first.
+        if knobs.confirm_destructive {
+            for p in prims {
+                if prim_is_destructive(p) {
+                    let prompt = "Apply ${describe_prim(p)}?"
+                    if !ConfirmGate.confirm(prompt) {
+                        return .Err { error: Refusal.NotConfirmed { prompt: prompt.clone() } }
+                    }
+                }
+            }
+        }
+        // Apply, tracking held inputs; a failure releases everything held.
+        let applied = Vec.new<blooddrive.desktop.Primitive>()
+        errdefer {
+            let _ = blooddrive.desktop.Backend.release_all_inputs() catch { _ => () }
+            let _ = std.sync.Mutex.with(core, |c| {
+                c.holds = HoldRegistry.new()
+            })
+        }
+        for p in prims {
+            blooddrive.control.apply_primitive(p, bounds)?
+            let _ = std.sync.Mutex.with(core, |c| {
+                match p {
+                    .Press { button } => c.holds.press_button(button),
+                    .Release { button } => c.holds.release_button(button),
+                    _ => { () }
+                }
+            })
+            applied.push(p.clone())
+        }
+        .Ok { value: applied }
+    }
+}
+
+/// The test/headless seam: grants everything (any claim, every action
+/// class, no confirmation friction) but still enforces the policy
+/// refusals — blocked apps and blocked regions via
+/// `blooddrive.policy` — and still applies through the backend.
+pub layer Permissive: Engine needs { blooddrive.desktop.Backend } {
+    let policy_cfg: blooddrive.config.AppConfig = blooddrive.config.default_config()
+
+    fn claim(holder: str) -> Result<Claim, Refusal> {
+        .Ok { value: Claim { token: 1, holder: holder.clone() } }
+    }
+
+    fn release(claim: Claim) {
+        let _ = claim
+    }
+
+    fn permit(class: ActionClass) -> Result<(), Refusal> {
+        let _ = class
+        .Ok { value: () }
+    }
+
+    fn execute(prims: Vec<blooddrive.desktop.Primitive>, bounds: blooddrive.desktop.Rect, claim: Claim)
+        -> Result<Vec<blooddrive.desktop.Primitive>, Refusal> fails { blooddrive.desktop.DesktopError } {
+        let _ = claim
+        let window = blooddrive.desktop.Backend.foreground_window()?
+        let refusal = check_execution_policy(policy_cfg, window, prims, bounds)
+        if refusal is .Some(r) {
+            return .Err { error: r.clone() }
+        }
+        let applied = Vec.new<blooddrive.desktop.Primitive>()
+        for p in prims {
+            blooddrive.control.apply_primitive(p, bounds)?
+            applied.push(p.clone())
+        }
+        .Ok { value: applied }
+    }
+}

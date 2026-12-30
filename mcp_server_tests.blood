@@ -77,23 +77,61 @@ test "move_cursor and type_text dispatch to the backend" {
         let cfg = blooddrive.config.default_config()
         let moved = move_cursor(PointArgs { x: 0.0, y: 1.0 }, cfg)?
         assert !mcp.Tool.Result.is_error(moved)
-        let typed = type_text("hello")?
+        let typed = type_text("hello", cfg)?
         assert !mcp.Tool.Result.is_error(typed)
-        let empty = type_text("")?
+        let empty = type_text("", cfg)?
         assert mcp.Tool.Result.is_error(empty)
     }
 }
 
 test "press_chord accepts keys or chord and rejects empty" {
     provide { blooddrive.desktop.Fake } {
-        let with_keys = press_chord(PressKeyArgs { keys: .Some(["ctrl", "s"]), chord: .None })?
+        let cfg = blooddrive.config.default_config()
+        let with_keys = press_chord(PressKeyArgs { keys: .Some(["ctrl", "s"]), chord: .None }, cfg)?
         assert !mcp.Tool.Result.is_error(with_keys)
-        let with_chord = press_chord(PressKeyArgs { keys: .None, chord: .Some(["Enter"]) })?
+        let with_chord = press_chord(PressKeyArgs { keys: .None, chord: .Some(["Enter"]) }, cfg)?
         assert !mcp.Tool.Result.is_error(with_chord)
-        let missing = press_chord(PressKeyArgs { keys: .None, chord: .None })?
+        let missing = press_chord(PressKeyArgs { keys: .None, chord: .None }, cfg)?
         assert mcp.Tool.Result.is_error(missing)
-        let empty = press_chord(PressKeyArgs { keys: .Some(Vec.new<str>()), chord: .None })?
+        let empty = press_chord(PressKeyArgs { keys: .Some(Vec.new<str>()), chord: .None }, cfg)?
         assert mcp.Tool.Result.is_error(empty)
+    }
+}
+
+// Defect 9 regressions: the MCP tools enforce the SAME policy as the
+// session loop — blocked apps, blocked regions, no bypass.
+
+test "mcp tools refuse actions inside blocked screen regions" {
+    provide { blooddrive.desktop.Fake } {
+        let cfg = blooddrive.config.default_config()
+        let regions = Vec.new<blooddrive.config.BlockedRegion>()
+        regions.push(blooddrive.config.BlockedRegion { display: "*", x: 0, y: 0, width: 400, height: 300 })
+        let cfg2 = blooddrive.config.AppConfig { blocked_regions: regions, ..cfg }
+        // (0.1, 0.1) of the fake 1920x1080-ish bounds lands inside the region.
+        let refused_click = click_point(ClickArgs { x: 0.1, y: 0.1, button: "left", count: 1 }, cfg2)?
+        assert mcp.Tool.Result.is_error(refused_click)
+        let refused_move = move_cursor(PointArgs { x: 0.1, y: 0.1 }, cfg2)?
+        assert mcp.Tool.Result.is_error(refused_move)
+        let refused_scroll = scroll_point(ScrollArgs { x: 0.1, y: 0.1, delta: -3 }, cfg2)?
+        assert mcp.Tool.Result.is_error(refused_scroll)
+        // A point outside the region still passes.
+        let ok = click_point(ClickArgs { x: 0.9, y: 0.9, button: "left", count: 1 }, cfg2)?
+        assert !mcp.Tool.Result.is_error(ok)
+    }
+}
+
+test "mcp tools refuse input when the foreground app is blocked" {
+    provide { blooddrive.desktop.Fake } {
+        // The Fake backend reports the foreground app as "fake".
+        let cfg = blooddrive.config.default_config()
+        let cfg2 = blooddrive.config.AppConfig { blocked_apps: ["fake"], ..cfg }
+        let refused_type = type_text("hello", cfg2)?
+        assert mcp.Tool.Result.is_error(refused_type)
+        let refused_key = press_chord(PressKeyArgs { keys: .Some(["ctrl", "s"]), chord: .None }, cfg2)?
+        assert mcp.Tool.Result.is_error(refused_key)
+        // Capture still works (it is masked, not refused).
+        let cap = capture_screen(false, cfg2)?
+        assert !mcp.Tool.Result.is_error(cap)
     }
 }
 

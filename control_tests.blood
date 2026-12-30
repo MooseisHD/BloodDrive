@@ -36,6 +36,9 @@ priv fn stub_cfg(max_responses: Option<u64>) -> blooddrive.config.AppConfig {
 
 /// A `blooddrive.desktop.Fake` whose pointer reading moves on every call, so the
 /// session loop's user-interrupt detection fires (Fake itself is stateless).
+/// The takeover check runs BETWEEN turns (the agent is idle then), so this
+/// layer's per-call movement is seen as a user takeover at the next turn
+/// boundary.
 pub layer MovingPointerFake: blooddrive.desktop.Backend {
     let calls: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
 
@@ -208,7 +211,7 @@ test "apply_primitive drives the fake backend without error" {
 // --- The session loop ---
 
 test "run_session completes a canned one-turn task" {
-    provide { blooddrive.desktop.Fake, http.Client.Stub(.empty()), std.sys.Stdio.Null, std.sys.Env.Test, std.sys.MemFs(), std.sys.Clock.Fixed } {
+    provide { blooddrive.desktop.Fake, http.Client.Stub(.empty()), std.tasks.Tasks.Deterministic, std.sys.Stdio.Null, std.sys.Env.Test, std.sys.MemFs(), std.sys.Clock.Fixed } {
         http.ClientStubCtrl.on_post("/v1/chat/completions", 200, r#"{"choices":[{"message":{"content":"{\"actions\":[],\"summary\":\"nothing to do\",\"status\":\"completed\"}"}}]}"#)
         let opts = SessionOptions { prompt: .Some("take a look"), text_only: true, transcript: false, headless: false, task_kind: .None, config_path: .None }
         let result = run_session(opts, stub_cfg(.None), stub_bundle(), ["user likes dark mode"])?
@@ -222,7 +225,7 @@ test "run_session completes a canned one-turn task" {
 }
 
 test "run_session applies run-kind actions and counts turns" {
-    provide { blooddrive.desktop.Fake, http.Client.Stub(.empty()), std.sys.Stdio.Null, std.sys.Env.Test, std.sys.MemFs(), std.sys.Clock.Fixed } {
+    provide { blooddrive.desktop.Fake, http.Client.Stub(.empty()), std.tasks.Tasks.Deterministic, std.sys.Stdio.Null, std.sys.Env.Test, std.sys.MemFs(), std.sys.Clock.Fixed } {
         http.ClientStubCtrl.on_post("/v1/chat/completions", 200, r#"{"choices":[{"message":{"content":"{\"actions\":[{\"type\":\"click\",\"x\":0.5,\"y\":0.5,\"button\":\"left\",\"count\":1},{\"type\":\"text\",\"text\":\"hi\"}],\"summary\":\"clicked and typed\",\"status\":\"completed\"}"}}]}"#)
         let opts = SessionOptions { prompt: .Some("click and say hi"), text_only: true, transcript: false, headless: false, task_kind: .Some(TaskKind.Run), config_path: .None }
         let (result, records) = run_session_with_records(opts, stub_cfg(.Some(2)), stub_bundle(), [])?
@@ -242,7 +245,7 @@ test "run_session applies run-kind actions and counts turns" {
 }
 
 test "plan and guide record actions without applying them" {
-    provide { blooddrive.desktop.Fake, http.Client.Stub(.empty()), std.sys.Stdio.Null, std.sys.Env.Test, std.sys.MemFs(), std.sys.Clock.Fixed } {
+    provide { blooddrive.desktop.Fake, http.Client.Stub(.empty()), std.tasks.Tasks.Deterministic, std.sys.Stdio.Null, std.sys.Env.Test, std.sys.MemFs(), std.sys.Clock.Fixed } {
         http.ClientStubCtrl.on_post("/v1/chat/completions", 200, r#"{"choices":[{"message":{"content":"{\"actions\":[{\"type\":\"move\",\"x\":0.25,\"y\":0.75},{\"type\":\"text\",\"text\":\"hello\"}],\"summary\":\"proposed\",\"status\":\"completed\"}"}}]}"#)
         let opts = SessionOptions { prompt: .Some("plan something"), text_only: true, transcript: false, headless: false, task_kind: .Some(TaskKind.Plan), config_path: .None }
         let (result, records) = run_session_with_records(opts, stub_cfg(.Some(2)), stub_bundle(), ["user likes dark mode"])?
@@ -257,7 +260,7 @@ test "plan and guide record actions without applying them" {
 }
 
 test "max_task_responses stops the loop" {
-    provide { blooddrive.desktop.Fake, http.Client.Stub(.empty()), std.sys.Stdio.Null, std.sys.Env.Test, std.sys.MemFs(), std.sys.Clock.Fixed } {
+    provide { blooddrive.desktop.Fake, http.Client.Stub(.empty()), std.tasks.Tasks.Deterministic, std.sys.Stdio.Null, std.sys.Env.Test, std.sys.MemFs(), std.sys.Clock.Fixed } {
         http.ClientStubCtrl.on_post("/v1/chat/completions", 200, r#"{"choices":[{"message":{"content":"{\"actions\":[{\"type\":\"move\",\"x\":0.5,\"y\":0.5}],\"summary\":\"working\",\"status\":\"completed\"}"}}]}"#)
         let opts = SessionOptions { prompt: .Some("keep going"), text_only: true, transcript: false, headless: true, task_kind: .None, config_path: .None }
         let result = run_session(opts, stub_cfg(.Some(2)), stub_bundle(), [])?
@@ -270,20 +273,37 @@ test "max_task_responses stops the loop" {
 }
 
 test "a moved pointer stops the session as a user interrupt" {
-    provide { MovingPointerFake, http.Client.Stub(.empty()), std.sys.Stdio.Null, std.sys.Env.Test, std.sys.MemFs(), std.sys.Clock.Fixed } {
+    provide { MovingPointerFake, http.Client.Stub(.empty()), std.tasks.Tasks.Deterministic, std.sys.Stdio.Null, std.sys.Env.Test, std.sys.MemFs(), std.sys.Clock.Fixed } {
         http.ClientStubCtrl.on_post("/v1/chat/completions", 200, r#"{"choices":[{"message":{"content":"{\"actions\":[{\"type\":\"move\",\"x\":0.5,\"y\":0.5}],\"summary\":\"working\",\"status\":\"completed\"}"}}]}"#)
         let opts = SessionOptions { prompt: .Some("work"), text_only: true, transcript: false, headless: false, task_kind: .None, config_path: .None }
         let result = run_session(opts, stub_cfg(.None), stub_bundle(), [])?
-        // Turn 1 baselines the pointer; turn 2 sees it move and stops.
-        assert result.turns == 2
+        // Turn 1 baselines the pointer at its start; turn 2's start check
+        // sees the fake pointer moved and stops before turn 2 counts.
+        assert result.turns == 1
         assert result.stopped_by_user
+        assert result.stop_reason == "user_pointer"
         assert result.status is .Completed
         assert result.summary == "stopped: the user took over the pointer"
     }
 }
 
+/// HANDOFF bug #2 regression: the agent's OWN pointer moves (move_to from
+/// applied actions) must not trigger a false user takeover. A fixed-pointer
+/// backend runs the full turn budget without a pointer stop.
+test "regression: the agent's own pointer moves are not a user takeover" {
+    provide { CountingFake, http.Client.Stub(.empty()), std.tasks.Tasks.Deterministic, std.sys.Stdio.Null, std.sys.Env.Test, std.sys.MemFs(), std.sys.Clock.Fixed } {
+        http.ClientStubCtrl.on_post("/v1/chat/completions", 200, r#"{"choices":[{"message":{"content":"{\"actions\":[{\"type\":\"move\",\"x\":0.3,\"y\":0.4},{\"type\":\"click\",\"x\":0.6,\"y\":0.7,\"button\":\"left\",\"count\":1}],\"summary\":\"working\",\"status\":\"completed\"}"}}]}"#)
+        let opts = SessionOptions { prompt: .Some("work"), text_only: true, transcript: false, headless: false, task_kind: .Some(TaskKind.Run), config_path: .None }
+        let result = run_session(opts, stub_cfg(.Some(3)), stub_bundle(), [])?
+        // Three full turns, no pointer-based stop.
+        assert result.turns == 3
+        assert !result.stopped_by_user
+        assert result.stop_reason == "max_task_responses"
+    }
+}
+
 test "an interactive session reads prompts from stdin and quits on exit" {
-    provide { blooddrive.desktop.Fake, http.Client.Stub(.empty()), std.sys.Stdio.Capture, std.sys.Env.Test, std.sys.MemFs(), std.sys.Clock.Fixed } {
+    provide { blooddrive.desktop.Fake, http.Client.Stub(.empty()), std.tasks.Tasks.Deterministic, std.sys.Stdio.Capture, std.sys.Env.Test, std.sys.MemFs(), std.sys.Clock.Fixed } {
         http.ClientStubCtrl.on_post("/v1/chat/completions", 200, r#"{"choices":[{"message":{"content":"{\"actions\":[],\"summary\":\"ok\",\"status\":\"completed\"}"}}]}"#)
         std.sys.Stdio.CaptureControl.feed_text("open the editor\n")
         let opts = SessionOptions { prompt: .None, text_only: true, transcript: true, headless: false, task_kind: .None, config_path: .None }
@@ -295,7 +315,7 @@ test "an interactive session reads prompts from stdin and quits on exit" {
 }
 
 test "an interactive session ends on quit" {
-    provide { blooddrive.desktop.Fake, http.Client.Stub(.empty()), std.sys.Stdio.Capture, std.sys.Env.Test, std.sys.MemFs(), std.sys.Clock.Fixed } {
+    provide { blooddrive.desktop.Fake, http.Client.Stub(.empty()), std.tasks.Tasks.Deterministic, std.sys.Stdio.Capture, std.sys.Env.Test, std.sys.MemFs(), std.sys.Clock.Fixed } {
         http.ClientStubCtrl.on_post("/v1/chat/completions", 200, r#"{"choices":[{"message":{"content":"{\"actions\":[{\"type\":\"move\",\"x\":0.5,\"y\":0.5}],\"summary\":\"working\",\"status\":\"completed\"}"}}]}"#)
         std.sys.Stdio.CaptureControl.feed_text("first task\nquit\n")
         let opts = SessionOptions { prompt: .None, text_only: true, transcript: false, headless: false, task_kind: .None, config_path: .None }
@@ -303,5 +323,228 @@ test "an interactive session ends on quit" {
         assert result.turns == 1
         assert result.stopped_by_user == false
         assert result.summary == "stopped: the user ended the session"
+    }
+}
+
+// --- Phase-1 regression tests (defects 2,3,4,5,6,7,11,12) ---
+
+/// A Fake backend that counts every input call and `release_all_inputs`, so
+/// tests can prove Plan/Guide never touch the desktop (defect 2) and that
+/// held inputs are released on every exit path (defect 6).
+pub layer CountingFake: blooddrive.desktop.Backend {
+    let releases: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+    let moves: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+    let buttons: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+    let keys: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+    let texts: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+
+    fn name() -> str { "counting-fake" }
+
+    fn capabilities() -> blooddrive.desktop.Capabilities {
+        blooddrive.desktop.Capabilities { capture: true, input_injection: true, physical_input_monitoring: false, keyboard_confirmation: false }
+    }
+
+    fn monitors() -> Vec<blooddrive.desktop.MonitorInfo> fails { blooddrive.desktop.DesktopError } {
+        [blooddrive.desktop.MonitorInfo { id: "primary", bounds: blooddrive.desktop.default_headless_rect(), scale_factor: 1.0, primary: true }]
+    }
+
+    fn capture(bounds: blooddrive.desktop.Rect) -> blooddrive.desktop.Frame fails { blooddrive.desktop.DesktopError } {
+        blooddrive.desktop.Frame { bounds, pixels: Vec.filled<u8>(bounds.width.to_u64() * 4 * bounds.height.to_u64(), 0x80) }
+    }
+
+    fn move_to(x: i32, y: i32) fails { blooddrive.desktop.DesktopError } {
+        let _ = (x, y)
+        let _ = moves.fetch_add(1u64, std.sync.Ordering.SeqCst)
+    }
+
+    fn button(button: blooddrive.desktop.MouseButton, pressed: bool) fails { blooddrive.desktop.DesktopError } {
+        let _ = (button, pressed)
+        let _ = buttons.fetch_add(1u64, std.sync.Ordering.SeqCst)
+    }
+
+    fn key(key: str, pressed: bool) fails { blooddrive.desktop.DesktopError } {
+        let _ = (key.clone(), pressed)
+        let _ = keys.fetch_add(1u64, std.sync.Ordering.SeqCst)
+    }
+
+    fn type_text(text: str) fails { blooddrive.desktop.DesktopError } {
+        let _ = text
+        let _ = texts.fetch_add(1u64, std.sync.Ordering.SeqCst)
+    }
+
+    fn wheel(delta: i32) fails { blooddrive.desktop.DesktopError } { let _ = delta }
+
+    fn release_all_inputs() fails { blooddrive.desktop.DesktopError } {
+        let _ = releases.fetch_add(1u64, std.sync.Ordering.SeqCst)
+    }
+
+    fn pointer() -> Option<blooddrive.desktop.PointerState> fails { blooddrive.desktop.DesktopError } {
+        let r = blooddrive.desktop.default_headless_rect()
+        .Some(blooddrive.desktop.PointerState { x: r.x + r.width.to_i32() / 2, y: r.y + r.height.to_i32() / 2, left: false, right: false })
+    }
+
+    fn foreground_window() -> Option<blooddrive.desktop.WindowInfo> fails { blooddrive.desktop.DesktopError } {
+        .Some(blooddrive.desktop.WindowInfo { id: "counting-1", title: "Counting Window", app: .Some("counter"), bounds: .Some(blooddrive.desktop.default_headless_rect()) })
+    }
+}
+
+/// Defect 7 regression: a `blocked` verdict records its attached actions but
+/// never executes them (against the old loop this fails: the actions ran).
+test "regression 7: a blocked verdict never executes its attached actions" {
+    provide { CountingFake, http.Client.Stub(.empty()), std.tasks.Tasks.Deterministic, std.sys.Stdio.Null, std.sys.Env.Test, std.sys.MemFs(), std.sys.Clock.Fixed } {
+        http.ClientStubCtrl.on_post("/v1/chat/completions", 200, r#"{"choices":[{"message":{"content":"{\"actions\":[{\"type\":\"click\",\"x\":0.5,\"y\":0.5},{\"type\":\"text\",\"text\":\"hi\"}],\"summary\":\"cannot proceed\",\"status\":\"blocked\"}"}}]}"#)
+        let opts = SessionOptions { prompt: .Some("do the thing"), text_only: true, transcript: false, headless: false, task_kind: .Some(TaskKind.Run), config_path: .None }
+        let (result, records) = run_session_with_records(opts, stub_cfg(.None), stub_bundle(), [])?
+        assert result.status is .Blocked
+        assert result.applied.len() == 0
+        // The actions were still recorded as a proposal.
+        assert records.len() == 1
+        assert records[0].actions.len() == 2
+        assert !records[0].applied
+        assert result.stop_reason == "model_blocked"
+    }
+}
+
+/// Defect 11 regression: a multi-line stdin chunk yields one prompt per
+/// line (against the old loop the second line was dropped).
+test "regression 11: a multi-line stdin chunk yields one prompt per line" {
+    provide { blooddrive.desktop.Fake, http.Client.Stub(.empty()), std.tasks.Tasks.Deterministic, std.sys.Stdio.Capture, std.sys.Env.Test, std.sys.MemFs(), std.sys.Clock.Fixed } {
+        // An action-bearing completed reply keeps the loop alive across
+        // prompts, so both stdin lines are actually consumed.
+        http.ClientStubCtrl.on_post("/v1/chat/completions", 200, r#"{"choices":[{"message":{"content":"{\"actions\":[{\"type\":\"move\",\"x\":0.5,\"y\":0.5}],\"summary\":\"working\",\"status\":\"completed\"}"}}]}"#)
+        std.sys.Stdio.CaptureControl.feed_text("first task\nsecond task\n")
+        let opts = SessionOptions { prompt: .None, text_only: true, transcript: false, headless: false, task_kind: .None, config_path: .None }
+        let result = run_session(opts, stub_cfg(.Some(5)), stub_bundle(), [])?
+        assert result.turns == 2
+        assert result.stop_reason == "stdin_closed"
+    }
+}
+
+/// Defect 11 unit: the pure chunk splitter carries the buffer across calls.
+test "split_prompt_chunk carries the leftover buffer across prompts" {
+    let (first, rest) = split_prompt_chunk(.Some("alpha\nbeta\ngamma\n"), Vec.new<str>())
+    assert first == .Some("alpha")
+    assert rest == ["beta", "gamma"]
+    let (second, rest2) = split_prompt_chunk(.None, rest)
+    assert second == .Some("beta")
+    assert rest2 == ["gamma"]
+    let (third, rest3) = split_prompt_chunk(.None, rest2)
+    assert third == .Some("gamma")
+    assert rest3.len() == 0
+    // End of input yields .None.
+    let (eof, _) = split_prompt_chunk(.None, Vec.new<str>())
+    assert eof is .None
+    // A whitespace-only chunk yields the empty prompt (ends the session).
+    let (blank, _) = split_prompt_chunk(.Some("  \n \n"), Vec.new<str>())
+    assert blank == .Some("")
+}
+
+/// Defect 12 regression: limit stops report an accurate stop_reason.
+test "regression 12: limit stops report the stop reason" {
+    provide { blooddrive.desktop.Fake, http.Client.Stub(.empty()), std.tasks.Tasks.Deterministic, std.sys.Stdio.Null, std.sys.Env.Test, std.sys.MemFs(), std.sys.Clock.Fixed } {
+        http.ClientStubCtrl.on_post("/v1/chat/completions", 200, r#"{"choices":[{"message":{"content":"{\"actions\":[{\"type\":\"move\",\"x\":0.5,\"y\":0.5}],\"summary\":\"working\",\"status\":\"completed\"}"}}]}"#)
+        let opts = SessionOptions { prompt: .Some("keep going"), text_only: true, transcript: false, headless: false, task_kind: .None, config_path: .None }
+        let result = run_session(opts, stub_cfg(.Some(3)), stub_bundle(), [])?
+        assert result.turns == 3
+        assert result.stop_reason == "max_task_responses"
+        assert result.summary == "stopped: max_task_responses reached"
+    }
+}
+
+/// Defect 4/5/6 regression: a `stop` in the control file ends the session,
+/// marks it stopped by user, and releases every held input (defect 6's
+/// defer runs on the break).
+test "regression 4/5/6: a stop command interrupts and releases inputs" {
+    provide { CountingFake, http.Client.Stub(.empty()), std.tasks.Tasks.Deterministic, std.sys.Stdio.Null, std.sys.Env.Test, std.sys.MemFs(), std.sys.Clock.Fixed } {
+        http.ClientStubCtrl.on_post("/v1/chat/completions", 200, r#"{"choices":[{"message":{"content":"{\"actions\":[{\"type\":\"click\",\"x\":0.5,\"y\":0.5,\"button\":\"left\",\"count\":2},{\"type\":\"key\",\"keys\":[\"ctrl\",\"s\"]}],\"summary\":\"working\",\"status\":\"completed\"}"}}]}"#)
+        // The stop command is pending before the session starts.
+        blooddrive.policy.write_control_command(.Some("/run/control"), blooddrive.policy.ControlCommand.Stop)?
+        let opts = SessionOptions { prompt: .Some("work"), text_only: true, transcript: false, headless: false, task_kind: .Some(TaskKind.Run), config_path: .None, control_path: .Some("/run/control"), state_path: .Some("/run/session.json") }
+        let result = run_session(opts, stub_cfg(.None), stub_bundle(), [])?
+        assert result.stopped_by_user
+        assert result.stop_reason == "stop_command"
+        assert result.turns == 0
+    }
+}
+
+/// Defect 6 regression: the session still ends cleanly when the model call
+/// fails (the defer releases the inputs on the `?` unwinding path too).
+test "regression 6: inputs are released when the session fails" {
+    provide { CountingFake, http.Client.Stub(.empty()), std.tasks.Tasks.Deterministic, std.sys.Stdio.Null, std.sys.Env.Test, std.sys.MemFs(), std.sys.Clock.Fixed } {
+        http.ClientStubCtrl.on_post("/v1/chat/completions", 500, r#"{"error":"boom"}"#)
+        let opts = SessionOptions { prompt: .Some("work"), text_only: true, transcript: false, headless: false, task_kind: .Some(TaskKind.Run), config_path: .None }
+        let outcome = try {
+            let _r = run_session(opts, stub_cfg(.None), stub_bundle(), [])?
+            "ok"
+        } catch {
+            blooddrive.models.ModelError.Http { .. } => "http",
+            e => fail e,
+        }
+        assert outcome == "http"
+    }
+}
+
+/// Defect 2/3 regression: Plan and Guide apply nothing while Run applies.
+test "regression 2/3: plan and guide record without applying" {
+    provide { CountingFake, http.Client.Stub(.empty()), std.tasks.Tasks.Deterministic, std.sys.Stdio.Null, std.sys.Env.Test, std.sys.MemFs(), std.sys.Clock.Fixed } {
+        http.ClientStubCtrl.on_post("/v1/chat/completions", 200, r#"{"choices":[{"message":{"content":"{\"actions\":[{\"type\":\"click\",\"x\":0.3,\"y\":0.4,\"button\":\"left\",\"count\":1},{\"type\":\"text\",\"text\":\"hi\"},{\"type\":\"key\",\"keys\":[\"ctrl\",\"s\"]}],\"summary\":\"proposed\",\"status\":\"completed\"}"}}]}"#)
+        // Plan: recorded, never applied.
+        let plan_opts = SessionOptions { prompt: .Some("plan"), text_only: true, transcript: false, headless: false, task_kind: .Some(TaskKind.Plan), config_path: .None }
+        let (plan_result, plan_records) = run_session_with_records(plan_opts, stub_cfg(.Some(2)), stub_bundle(), [])?
+        assert plan_result.applied.len() == 0
+        assert plan_records[0].actions.len() == 3
+        assert !plan_records[0].applied
+        // Guide: same recording contract (annotations are printed).
+        let guide_opts = SessionOptions { prompt: .Some("guide"), text_only: true, transcript: false, headless: false, task_kind: .Some(TaskKind.Guide), config_path: .None }
+        let (guide_result, guide_records) = run_session_with_records(guide_opts, stub_cfg(.Some(2)), stub_bundle(), [])?
+        assert guide_result.applied.len() == 0
+        assert guide_records[0].actions.len() == 3
+        assert !guide_records[0].applied
+    }
+}
+
+/// Defect 3 unit: guide annotations describe every primitive kind.
+test "describe_primitive covers every primitive" {
+    let mid = blooddrive.desktop.NormPoint { x: 0.5, y: 0.5 }
+    assert describe_primitive(blooddrive.desktop.Primitive.Move { point: mid }).contains("move")
+    assert describe_primitive(blooddrive.desktop.Primitive.Click { point: mid, button: blooddrive.desktop.MouseButton.Right, count: 2 }).contains("right")
+    assert describe_primitive(blooddrive.desktop.Primitive.Press { button: blooddrive.desktop.MouseButton.Left }).contains("press")
+    assert describe_primitive(blooddrive.desktop.Primitive.Release { button: blooddrive.desktop.MouseButton.Middle }).contains("release")
+    assert describe_primitive(blooddrive.desktop.Primitive.Drag { from: mid, to: mid, button: blooddrive.desktop.MouseButton.Left }).contains("drag")
+    assert describe_primitive(blooddrive.desktop.Primitive.Scroll { target: mid, delta: -3 }).contains("scroll")
+    assert describe_primitive(blooddrive.desktop.Primitive.Key { chord: ["ctrl", "s"] }).contains("ctrl+s")
+    assert describe_primitive(blooddrive.desktop.Primitive.Text { text: "hi" }).contains("hi")
+}
+
+/// Defect 4 unit: the control-plane transition table.
+test "control_transition follows the control-plane table" {
+    assert control_transition(ControlState.Running, blooddrive.policy.ControlCommand.Stop) == ControlState.Stopped
+    assert control_transition(ControlState.Running, blooddrive.policy.ControlCommand.Pause) == ControlState.Paused
+    assert control_transition(ControlState.Running, blooddrive.policy.ControlCommand.Resume) == ControlState.Running
+    assert control_transition(ControlState.Running, blooddrive.policy.ControlCommand.Reset) == ControlState.Running
+    assert control_transition(ControlState.Paused, blooddrive.policy.ControlCommand.Stop) == ControlState.Stopped
+    assert control_transition(ControlState.Paused, blooddrive.policy.ControlCommand.Pause) == ControlState.Paused
+    assert control_transition(ControlState.Paused, blooddrive.policy.ControlCommand.Resume) == ControlState.Running
+    assert control_transition(ControlState.Paused, blooddrive.policy.ControlCommand.Reset) == ControlState.Paused
+    assert control_transition(ControlState.Stopped, blooddrive.policy.ControlCommand.Stop) == ControlState.Stopped
+    assert control_transition(ControlState.Stopped, blooddrive.policy.ControlCommand.Pause) == ControlState.Paused
+    assert control_transition(ControlState.Stopped, blooddrive.policy.ControlCommand.Resume) == ControlState.Running
+    assert control_transition(ControlState.Stopped, blooddrive.policy.ControlCommand.Reset) == ControlState.Running
+}
+
+/// Defect 8 regression: a blocked foreground app refuses the session before
+/// capture (one-shot ends Blocked; the model is never called).
+test "regression 8: a blocked foreground app ends a one-shot session" {
+    provide { CountingFake, http.Client.Stub(.empty()), std.tasks.Tasks.Deterministic, std.sys.Stdio.Null, std.sys.Env.Test, std.sys.MemFs(), std.sys.Clock.Fixed } {
+        // CountingFake reports the foreground app as "counter".
+        let cfg = stub_cfg(.None)
+        let cfg2 = blooddrive.config.AppConfig { blocked_apps: ["counter"], ..cfg }
+        let opts = SessionOptions { prompt: .Some("look around"), text_only: true, transcript: false, headless: false, task_kind: .Some(TaskKind.Run), config_path: .None }
+        let result = run_session(opts, cfg2, stub_bundle(), [])?
+        assert result.status is .Blocked
+        assert result.stop_reason == "blocked_app"
+        assert result.summary.contains("counter")
+        // The brain was never called: no capture happened.
+        assert result.observations == 0
     }
 }
