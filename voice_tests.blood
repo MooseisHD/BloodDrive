@@ -470,7 +470,8 @@ test "voice settings come from the phase-1 config" {
     assert s.stt_endpoint == default_stt_endpoint()
     assert s.tts_endpoint == default_tts_endpoint()
     assert s.push_to_talk == false
-    assert s.echo_suppression
+    // Echo suppression follows ControlSettings.echo_suppression (default off).
+    assert !s.echo_suppression
     // A configured speech provider maps onto the /v1/audio/* paths.
     let cfg2 = blooddrive.config.AppConfig {
         providers: [("speech1", blooddrive.config.ProviderConfig { kind: "openai-compatible", endpoint: .Some("http://127.0.0.1:9000/v1"), model: .Some("whisper-large"), api_key_env: .None, credential_name: .None, thinking: .None, timeout_secs: .None, vision_max_edge: .None })],
@@ -483,6 +484,66 @@ test "voice settings come from the phase-1 config" {
     assert s2.tts_endpoint == "http://127.0.0.1:9000/v1/audio/speech"
     let opts = voice_options_from(s2)
     assert opts.speed == 1.0 && opts.volume == 1.0
+}
+
+test "voice settings consume the ControlSettings voice fields" {
+    let cfg = blooddrive.config.default_config()
+    cfg.control.stt_engine = "bundled"
+    cfg.control.stt_model = .Some("medium.en")
+    cfg.control.stt_language = .Some("fr")
+    cfg.control.tts_engine = "piper"
+    cfg.control.tts_voice = .Some("rms")
+    cfg.control.tts_speed = .Some(1.2)
+    cfg.control.tts_volume = .Some(0.8)
+    cfg.control.push_to_talk = true
+    cfg.control.echo_suppression = true
+    let s = voice_settings_from(cfg)
+    // Engine choice + TTS knobs map onto the settings and VoiceOptions.
+    assert s.stt_engine == "bundled"
+    assert s.tts_engine == "piper"
+    assert s.stt_model == "medium.en"
+    assert s.stt_language == .Some("fr")
+    // stt_model/stt_language also feed the bundled whisper engine option.
+    assert s.whisper.model == "medium.en"
+    assert s.whisper.language == .Some("fr")
+    assert s.tts_voice == .Some("rms")
+    assert s.tts_speed == 1.2
+    assert s.tts_volume == 0.8
+    let opts = voice_options_from(s)
+    assert opts.engine == .Some("piper")
+    assert opts.voice == .Some("rms")
+    assert opts.speed == 1.2 && opts.volume == 0.8
+    // push_to_talk gates the pipeline; echo_suppression the mic gate.
+    assert s.push_to_talk
+    assert s.echo_suppression
+    // Absent knobs keep the defaults (route disabled, no locale).
+    let s2 = voice_settings_from(blooddrive.config.default_config())
+    assert s2.stt_engine == "local"
+    assert s2.tts_engine == "local"
+    assert s2.stt_model == default_stt_model()
+    assert s2.stt_language == .None
+    assert s2.whisper.model == "small.en"
+    assert s2.whisper.language == .None
+    assert s2.tts_voice == .None
+    assert s2.tts_speed == 1.0
+    assert s2.tts_volume == 1.0
+    assert !s2.push_to_talk
+    assert !s2.echo_suppression
+}
+
+test "voice_services_for composes the pipeline from the config" {
+    let cfg = blooddrive.config.default_config()
+    cfg.control.stt_engine = "echo"
+    cfg.control.tts_engine = "echo"
+    cfg.control.push_to_talk = true
+    let p = voice_services_for(cfg)
+    // The factory is the config -> settings -> pipeline composition seam:
+    // the pipeline carries the mapped settings and an open (idle) gate.
+    assert p.settings.stt_engine == "echo"
+    assert p.settings.tts_engine == "echo"
+    assert p.settings.push_to_talk
+    assert mic_allowed(p)
+    assert !pipeline_gate(p).cancelled
 }
 
 // --- Microphone disconnect/recovery ---

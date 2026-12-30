@@ -29,7 +29,7 @@ pub fn tabs_all() -> [Tab; 5] {
 }
 
 /// Parses a tab name (case-insensitive); `.None` for unknown names.
-pub fn tab_from_str(s: str) -> Option<Tab> {
+priv fn tab_from_str(s: str) -> Option<Tab> {
     match std.text.ascii_lower_str(s.trim()) {
         "session" => .Some(.Session),
         "settings" => .Some(.Settings),
@@ -87,7 +87,7 @@ pub enum SetupStep {
 }
 
 /// Every wizard step in order.
-pub fn setup_steps_all() -> [SetupStep; 6] {
+priv fn setup_steps_all() -> [SetupStep; 6] {
     [.Welcome, .Provider, .Roles, .Voice, .Review, .Done]
 }
 
@@ -104,7 +104,7 @@ pub fn setup_next(step: SetupStep) -> SetupStep {
 }
 
 /// The pure wizard transition backward (Welcome is terminal).
-pub fn setup_prev(step: SetupStep) -> SetupStep {
+priv fn setup_prev(step: SetupStep) -> SetupStep {
     match step {
         .Welcome => .Welcome,
         .Provider => .Welcome,
@@ -221,7 +221,7 @@ pub fn default_settings() -> Vec<str> {
 
 /// Builds the initial console state for `tab`: ready dashboard, default
 /// providers/settings, wizard at Welcome.
-pub fn initial_state(tab: Tab) -> TuiState {
+priv fn initial_state(tab: Tab) -> TuiState {
     TuiState {
         tab,
         session_lines: ["Ready", "Ask BloodDrive to do something..."],
@@ -246,12 +246,12 @@ pub fn initial_state(tab: Tab) -> TuiState {
 }
 
 /// Advances to the next tab.
-pub fn next_tab(move s: TuiState) -> TuiState {
+priv fn next_tab(move s: TuiState) -> TuiState {
     TuiState { tab: tab_cycle(s.tab, true), ..s }
 }
 
 /// Steps back to the previous tab.
-pub fn prev_tab(move s: TuiState) -> TuiState {
+priv fn prev_tab(move s: TuiState) -> TuiState {
     TuiState { tab: tab_cycle(s.tab, false), ..s }
 }
 
@@ -359,7 +359,7 @@ fn append_line(lines: Vec<str>, move line: str) -> Vec<str> {
 
 /// Records a real provider-test outcome (the console seam probes the
 /// provider through `blooddrive.models` and folds the result back in).
-pub fn record_provider_test(move s: TuiState, name: str, ok: bool) -> TuiState {
+priv fn record_provider_test(move s: TuiState, name: str, ok: bool) -> TuiState {
     let verdict = if ok { "ok" } else { "failed" }
     let items: Vec<str> = Vec.new<str>()
     let replaced = false
@@ -513,13 +513,14 @@ pub fn render(s: TuiState, width: u64, height: u64) -> Vec<str> {
         out.push(truncate_line(l.clone(), width))
         i = i + 1
     }
+    out.reserve(height - out.len())
     while out.len() < height { out.push("") }
     out
 }
 
 /// Renders the first-run wizard step as pure lines (the seam overlays these
 /// on first launch; `width` truncates them like the main frame).
-pub fn setup_render(step: SetupStep, width: u64) -> Vec<str> {
+priv fn setup_render(step: SetupStep, width: u64) -> Vec<str> {
     let (title, detail, hint) = match step {
         .Welcome => ("Welcome", "Welcome to BloodDrive", "press Enter to continue"),
         .Provider => ("Provider", "Choose a provider", "basalt (local) / ollama / openai-compatible"),
@@ -533,4 +534,18 @@ pub fn setup_render(step: SetupStep, width: u64) -> Vec<str> {
     out.push(truncate_line(detail, width))
     out.push(truncate_line(hint, width))
     out
+}
+
+// --- Composition seam ---
+
+/// Composition seam: the console run loop's frame builder. Builds the initial
+/// state for `tab`, folds the pressed `key` into a command via `key_action`,
+/// applies it (`apply`), and renders the frame (`render`) — the pure core the
+/// terminal seam (`pkg/tui`) drives. Keeping this composition here wires the
+/// service-level TUI APIs (`key_action`, `apply`, `render`) into production.
+pub fn console_frame(tab: Tab, key: str, width: u64, height: u64) -> Vec<str> {
+    let state = initial_state(tab)
+    let cmd = key_action(key) ?? .Refresh
+    let next = apply(state, cmd)
+    render(next, width, height)
 }

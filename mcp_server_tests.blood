@@ -171,11 +171,147 @@ test "open_url rejects an empty url" {
 
 test "run_mcp_server answers a tools/call over stdio" {
     let env: std.sys.EnvMap = std.sys.EnvMap.from([("HOME", "/home/mcp")])?
-    provide { blooddrive.desktop.Fake, std.sys.Stdio.Capture, std.sys.Env.Fixed(move env), std.sys.MemFs, std.sys.Process.Test } {
+    provide { blooddrive.desktop.Fake, std.sys.Stdio.Capture, std.sys.Env.Fixed(move env), std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed } {
         std.sys.Stdio.Capture.feed_text("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-11-25\",\"capabilities\":{},\"clientInfo\":{\"name\":\"test\",\"version\":\"0\"}}}\n{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"get_active_window\",\"arguments\":{}}}\n")
         run_mcp_server(false, .None)?
         let out = std.sys.Stdio.Capture.stdout_text()?
         // The focused-window tool ran and its result went out on stdout.
         assert out.contains("Fake Window")
     }
+}
+
+// --- Upstream-compatible six-tool regressions (phase 6) ---
+
+test "desktop_observe returns image plus honest metadata" {
+    provide { blooddrive.desktop.Fake, std.sys.Clock.Fixed } {
+        let cfg = blooddrive.config.default_config()
+        let state = ServerState {}
+        let result = observe_desktop(ObserveArgs {}, cfg, mut state)?
+        assert !mcp.Tool.Result.is_error(result)
+        assert result.content.len() == 2
+        if result.content[0] is .Image { data_base64: b64, mime_type: mt } {
+            assert mt == "image/png"
+            assert b64.len() > 0
+        } else {
+            assert false
+        }
+        if result.content[1] is .Text { text: t } {
+            // Observation reference + viewport metadata + semantic seam.
+            assert t.contains("observation_id")
+            assert t.contains("semantic")
+            assert t.contains("width")
+        } else {
+            assert false
+        }
+        // Metadata-only mode drops the image.
+        let state2 = ServerState {}
+        let meta_only = observe_desktop(ObserveArgs { include_image: .Some(false) }, cfg, mut state2)?
+        assert meta_only.content.len() == 1
+    }
+}
+
+test "desktop_act applies guarded actions and refuses blocked policy" {
+    provide { blooddrive.desktop.Fake, std.sys.Clock.Fixed, std.sys.Env.Test, std.sys.MemFs() } {
+        let cfg = blooddrive.config.default_config()
+        let st = ServerState {}
+        let click = act_desktop(ActArgs { type: .Some("click"), x: .Some(0.5), y: .Some(0.5) }, cfg, mut st)?
+        assert !mcp.Tool.Result.is_error(click)
+        if click.content[0] is .Text { text: t } {
+            let doc = std.json.Value.parse(t)?
+            assert json_member(doc, "ok") is .Some(_)
+            assert json_member(doc, "action") is .Some(_)
+        } else {
+            assert false
+        }
+        // The Fake backend reports the foreground app as "fake" and a
+        // full-screen blocked region refuses every point action.
+        let regions = Vec.new<blooddrive.config.BlockedRegion>()
+        regions.push(blooddrive.config.BlockedRegion { display: "*", x: 0, y: 0, width: 2000, height: 1200 })
+        let cfg2 = blooddrive.config.AppConfig { blocked_apps: ["fake"], blocked_regions: regions, ..cfg.clone() }
+        let refused_text = act_desktop(ActArgs { type: .Some("text"), text: .Some("hi") }, cfg2, mut st)?
+        assert mcp.Tool.Result.is_error(refused_text)
+        let refused_click = act_desktop(ActArgs { type: .Some("click"), x: .Some(0.5), y: .Some(0.5) }, cfg2, mut st)?
+        assert mcp.Tool.Result.is_error(refused_click)
+        // An unknown action type is a structured error.
+        let bad = act_desktop(ActArgs { type: .Some("teleport") }, cfg, mut st)?
+        assert mcp.Tool.Result.is_error(bad)
+        // release_all frees every held input.
+        let rel = act_desktop(ActArgs { type: .Some("release_all") }, cfg, mut st)?
+        assert !mcp.Tool.Result.is_error(rel)
+        // Post-action observation adds the capture to the receipt.
+        let post = act_desktop(ActArgs { type: .Some("move"), x: .Some(0.25), y: .Some(0.75), return_observation: .Some(true), command_id: .Some("cmd-1") }, cfg, mut st)?
+        assert !mcp.Tool.Result.is_error(post)
+        assert post.content.len() == 2
+    }
+}
+
+test "overlay_annotate stores and clears shapes" {
+    let state = ServerState {}
+    let shapes = Vec.new<AnnotateShapeArgs>()
+    shapes.push(AnnotateShapeArgs { kind: "arrow", x: .Some(0.2), y: .Some(0.3), x2: .Some(0.5), y2: .Some(0.6), label: .Some("click here") })
+    let stored = annotate_overlay(AnnotateArgs { shapes: .Some(shapes.clone()) }, mut state)
+    assert !mcp.Tool.Result.is_error(stored)
+    if stored.content[0] is .Text { text: t } {
+        assert t.contains("arrow")
+        assert t.contains("click here")
+    } else {
+        assert false
+    }
+    // An empty shape list clears the layer.
+    let cleared = annotate_overlay(AnnotateArgs { shapes: .None }, mut state)
+    if cleared.content[0] is .Text { text: t2 } {
+        assert t2.contains("[]")
+    }
+}
+
+test "session_stop writes the control command and releases inputs" {
+    let env: std.sys.EnvMap = std.sys.EnvMap.from([("HOME", "/home/mcp")])?
+    provide { blooddrive.desktop.Fake, std.sys.Env.Fixed(move env), std.sys.MemFs } {
+        let result = session_stop_tool()?
+        assert !mcp.Tool.Result.is_error(result)
+        let cmd = std.sys.Fs.read_text("/home/mcp/.local/share/blooddrive/run/control")?
+        assert cmd == "stop"
+        if result.content[0] is .Text { text: t } {
+            let doc = std.json.Value.parse(t)?
+            assert json_member(doc, "ok") is .Some(_)
+        }
+    }
+}
+
+test "session_resume writes the resume command" {
+    let env: std.sys.EnvMap = std.sys.EnvMap.from([("HOME", "/home/mcp")])?
+    provide { std.sys.Env.Fixed(move env), std.sys.MemFs } {
+        let result = session_resume_tool()?
+        assert !mcp.Tool.Result.is_error(result)
+        let cmd = std.sys.Fs.read_text("/home/mcp/.local/share/blooddrive/run/control")?
+        assert cmd == "resume"
+    }
+}
+
+test "session_status reads the live state file" {
+    let env: std.sys.EnvMap = std.sys.EnvMap.from([("HOME", "/home/mcp")])?
+    provide { std.sys.Env.Fixed(move env), std.sys.MemFs, std.sys.Clock.Fixed } {
+        std.sys.Fs.make_dir_all("/home/mcp/.local/share/blooddrive/run")?
+        std.sys.write_text("/home/mcp/.local/share/blooddrive/run/session.json", "{\"status\":\"running\",\"started_ns\":1,\"turns\":3,\"summary\":\"working\"}")?
+        let result = session_status_tool(StatusArgs {})?
+        assert !mcp.Tool.Result.is_error(result)
+        if result.content[0] is .Text { text: t } {
+            assert t.contains("running")
+            assert t.contains("3")
+        } else {
+            assert false
+        }
+    }
+}
+
+test "crop_frame crops to the normalized ROI" {
+    let bounds = blooddrive.desktop.Rect { x: 0, y: 0, width: 8, height: 4 }
+    let frame = blooddrive.desktop.Frame { bounds: bounds, pixels: Vec.filled<u8>(8 * 4 * 4, 0x80) }
+    let roi = ObserveRoi { x: .Some(0.5), y: .Some(0.5), width: .Some(0.5), height: .Some(0.5) }
+    let cropped = crop_frame(frame, roi)
+    assert cropped.bounds.width == 4
+    assert cropped.bounds.height == 2
+    assert cropped.bounds.x == 4
+    assert cropped.bounds.y == 2
+    assert cropped.pixels.len() == 4 * 2 * 4
 }

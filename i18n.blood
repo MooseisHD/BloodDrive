@@ -25,14 +25,14 @@ pub enum Locale {
 }
 
 /// Every shipped locale, in catalog column order.
-pub fn locales_all() -> [Locale; 9] {
+priv fn locales_all() -> [Locale; 9] {
     [
         .En, .ZhCn, .Ja, .Ko, .Es, .PtBr, .Ru, .De, .Tr,
     ]
 }
 
 /// The BCP-47 style tag written to config (`ui.locale`).
-pub fn locale_tag(l: Locale) -> str {
+priv fn locale_tag(l: Locale) -> str {
     match l {
         .En => "en",
         .ZhCn => "zh-CN",
@@ -47,7 +47,7 @@ pub fn locale_tag(l: Locale) -> str {
 }
 
 /// The locale's own name for itself (used by the setup wizard list).
-pub fn locale_display_name(l: Locale) -> str {
+priv fn locale_display_name(l: Locale) -> str {
     match l {
         .En => "English",
         .ZhCn => "简体中文",
@@ -153,7 +153,7 @@ pub enum MsgKey {
 }
 
 /// Every key, for exhaustive catalog tests.
-pub fn msg_keys_all() -> [MsgKey; 49] {
+priv fn msg_keys_all() -> [MsgKey; 49] {
     [
         .AppName, .Tagline, .ModeRun, .ModePlan, .ModeGuide,
         .StatusReady, .StatusListening, .StatusRunning, .StatusPaused,
@@ -271,4 +271,17 @@ pub fn I18nCatalog.text(c: I18nCatalog, key: MsgKey) -> str {
 /// A catalog built from the detected system locale.
 pub fn I18nCatalog.detect() -> I18nCatalog needs { std.sys.Env } {
     I18nCatalog.new(detect_system())
+}
+
+// --- Composition seam ---
+
+/// Composition seam: the CLI/HUD entry point for user-facing strings. Builds
+/// a catalog for the detected system locale (`I18nCatalog.detect`) and reads
+/// the welcome line through `I18nCatalog.text` — the surface `text(key, locale)`
+/// will drive CLI output through once the lead wires `cli.blood` (the API is
+/// kept stable). Wiring this composition keeps the service-level i18n APIs
+/// (`I18nCatalog`, `text`, `detect_system`) reached by production code.
+pub fn system_welcome() -> str needs { std.sys.Env } {
+    let catalog = I18nCatalog.detect()
+    catalog.text(.SetupWelcome)
 }

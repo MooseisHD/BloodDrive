@@ -333,6 +333,33 @@ test "loopback openai-compatible works keyless; a custom /v1 endpoint is normali
     }
 }
 
+test "a non-loopback provider is keyless only when flagged keyless = true" {
+    provide { std.sys.Env.Test, std.sys.MemFs } {
+        // keyless = true marks a NON-loopback openai-compatible provider
+        // keyless: no api_key_env, no credential name -> api_key stays None.
+        let flagged = test_cfg(
+            [("cloud", blooddrive.config.ProviderConfig { kind: "openai-compatible", endpoint: .Some("https://keyless.example.com"), model: .Some("x"), api_key_env: .None, credential_name: .None, thinking: .None, timeout_secs: .None, vision_max_edge: .None, keyless: .Some(true) })],
+            test_routes("cloud"),
+        )
+        let p = resolve_role("brain", flagged.routing.brain, flagged, .None)?
+        assert p.api_key == .None
+        assert p.endpoint == .Some("https://keyless.example.com/v1/chat/completions")
+        // keyless = false on the same host still requires a credential.
+        let unflagged = test_cfg(
+            [("cloud2", blooddrive.config.ProviderConfig { kind: "openai-compatible", endpoint: .Some("https://keyless.example.com"), model: .Some("x"), api_key_env: .None, credential_name: .None, thinking: .None, timeout_secs: .None, vision_max_edge: .None, keyless: .Some(false) })],
+            test_routes("cloud2"),
+        )
+        let err = try {
+            let _p = resolve_role("brain", unflagged.routing.brain, unflagged, .None)?
+            "ok"
+        } catch {
+            ModelError.MissingCredential { provider: n } => n,
+            e => std.text.show(e),
+        }
+        assert err == "cloud2"
+    }
+}
+
 test "endpoint normalization covers /v1, empty, full-path and trailing-slash shapes" {
     // An endpoint whose path ends in /v1 gets only the suffix (never /v1/v1).
     assert normalize_chat_endpoint("http://127.0.0.1:8081/v1") == "http://127.0.0.1:8081/v1/chat/completions"

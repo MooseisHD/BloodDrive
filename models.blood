@@ -243,7 +243,7 @@ priv fn normalize_endpoint(endpoint: str, suffix: str) -> str {
     } else {
         stripped.clone()
     }
-    let slash = rest.find("/") catch { _ => std.u64.MAX }
+    let slash = rest.find("/") catch { std.NotFound {} => std.u64.MAX }
     if slash == std.u64.MAX {
         "$stripped/v1$suffix"
     } else {
@@ -282,13 +282,13 @@ priv fn endpoint_host(endpoint: str) -> str {
     } else {
         endpoint.clone()
     }
-    let slash = rest.find("/") catch { _ => std.u64.MAX }
+    let slash = rest.find("/") catch { std.NotFound {} => std.u64.MAX }
     let hostport = if slash == std.u64.MAX { rest.clone() } else { rest[0..slash].clone() }
     let host = if hostport.starts_with("[") {
-        let close = hostport.find("]") catch { _ => std.u64.MAX }
+        let close = hostport.find("]") catch { std.NotFound {} => std.u64.MAX }
         if close == std.u64.MAX { hostport.clone() } else { hostport[1..close].clone() }
     } else {
-        let colon = hostport.find(":") catch { _ => std.u64.MAX }
+        let colon = hostport.find(":") catch { std.NotFound {} => std.u64.MAX }
         if colon == std.u64.MAX { hostport.clone() } else { hostport[0..colon].clone() }
     }
     std.text.ascii_lower_str(host)
@@ -368,9 +368,10 @@ priv fn find_provider(providers: Vec<(str, blooddrive.config.ProviderConfig)>, n
 /// built-in routes (`passthrough`, `local`, `direct`, `os`) resolve without
 /// credentials; a named provider resolves kind -> endpoint/model and the API
 /// key via `blooddrive.config.resolve_provider_key` (env var, then env file,
-/// then credentials file). Keyless local kinds and loopback-host endpoints
-/// need no key; every other kind fails `MissingCredential` when no key
-/// resolves. An empty or whitespace-only key counts as missing (defect 14).
+/// then credentials file). Keyless local kinds, loopback-host endpoints and
+/// providers flagged `keyless = true` need no key; every other kind fails
+/// `MissingCredential` when no key resolves. An empty or whitespace-only key
+/// counts as missing (defect 14).
 priv fn resolve_role(
     role: str,
     route: blooddrive.config.RoleRoute,
@@ -424,13 +425,14 @@ priv fn resolve_role(
         fail ModelError.Unsupported { kind: kind }
     }
     // API key: env var, then the env file, then the credentials file. Keyless
-    // local kinds and loopback hosts work without one (defect 14); every
+    // local kinds and loopback hosts work without one (defect 14); a
+    // non-loopback provider flagged `keyless = true` is keyless too; every
     // other kind requires a key.
     let key = blooddrive.config.resolve_provider_key("$kind/$model", provider.api_key_env, provider.credential_name, dir) catch {
         _ => fail ModelError.Http { detail: "credential lookup failed" },
     }
     let host = endpoint_host(base)
-    if key is .None && !keyless_kind(kind) && !is_loopback_host(host) {
+    if key is .None && !keyless_kind(kind) && !is_loopback_host(host) && provider.keyless != .Some(true) {
         fail ModelError.MissingCredential { provider: name }
     }
     // An empty or whitespace-only key counts as missing: no Authorization header.
@@ -968,19 +970,20 @@ pub fn probe_caps(p: ResolvedProvider) -> ModelCaps needs { http.Client } {
     }
     let url = normalize_models_endpoint(strip_chat_suffix(base))
     let req = get_request(url, p) catch {
-        _ => return defaults,
+        ModelError.NoProvider { .. } | ModelError.MissingCredential { .. } | ModelError.Http { .. }
+            | ModelError.BadResponse { .. } | ModelError.Timeout { .. } | ModelError.Unsupported { .. } => return defaults,
     }
     let resp = http.Client.execute(req) catch {
-        _ => return defaults,
+        http.ClientError.Request { .. } | http.ClientError.Response { .. } => return defaults,
     }
     if resp.status < 200 || resp.status >= 300 {
         return defaults
     }
     let text = resp.text() catch {
-        _ => return defaults,
+        http.ClientError.Request { .. } | http.ClientError.Response { .. } => return defaults,
     }
     let list = std.json.decode<WireModelList>(text) catch {
-        _ => return defaults,
+        std.json.Bad { .. } => return defaults,
     }
     for entry in list.data {
         let id = entry.id ?? ""
@@ -1006,8 +1009,9 @@ pub fn probe_caps(p: ResolvedProvider) -> ModelCaps needs { http.Client } {
 
 /// The usable conversation-history budget for a model: a quarter of its
 /// context window, never below 2048 tokens (the Rust `BudgetGuard` idea,
-/// phase-1 sized).
-pub fn context_budget(caps: ModelCaps) -> u64 {
+/// phase-1 sized). Pure helper, consumed by the tests today; flip back to
+/// `pub` when the control loop wires history sizing with it.
+priv fn context_budget(caps: ModelCaps) -> u64 {
     std.num.max<u64>(caps.context_tokens / 4, 2048)
 }
 

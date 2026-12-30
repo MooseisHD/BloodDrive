@@ -185,9 +185,40 @@ fn parse_schema(raw: str) -> mcp.Schema fails { McpError } {
 
 // --- Tool catalog ---
 
-/// Builds the eight BloodDrive desktop tools with their input schemas.
+/// Builds the BloodDrive desktop tools with their input schemas: the six
+/// upstream-compatible tools first, then the eight wave-1 extension tools.
 pub fn tool_catalog() -> Vec<mcp.Tool> fails { McpError } {
     [
+        mcp.Tool.new(
+            "desktop_observe",
+            "Observe the desktop: a policy-masked PNG capture plus honest metadata (observation_id, bounds, monitor, foreground app, pointer, semantic seam). Optional monitor_id, full_desktop, max_size, normalized ROI crop and include_image=false for metadata only.",
+            parse_schema("{\"type\":\"object\",\"properties\":{\"monitor_id\":{\"type\":\"string\"},\"include_image\":{\"type\":\"boolean\"},\"full_desktop\":{\"type\":\"boolean\"},\"max_size\":{\"type\":\"integer\",\"minimum\":1},\"roi\":{\"type\":\"object\",\"properties\":{\"x\":{\"type\":\"number\",\"minimum\":0,\"maximum\":1},\"y\":{\"type\":\"number\",\"minimum\":0,\"maximum\":1},\"width\":{\"type\":\"number\",\"minimum\":0,\"maximum\":1},\"height\":{\"type\":\"number\",\"minimum\":0,\"maximum\":1}},\"additionalProperties\":false}},\"additionalProperties\":false}")?,
+        ),
+        mcp.Tool.new(
+            "desktop_act",
+            "Perform one guarded desktop action. type: text, key, click, move, drag, scroll, wait, hold, release, release_all, annotate, begin_turn or finish. Point actions carry normalized x/y (0..1); key carries a keys array; drag carries from/to points; hold/release carry a button. The receipt echoes command_id (idempotency); return_observation adds a post-action capture.",
+            parse_schema("{\"type\":\"object\",\"required\":[\"type\"],\"properties\":{\"type\":{\"type\":\"string\",\"enum\":[\"text\",\"key\",\"click\",\"move\",\"drag\",\"scroll\",\"wait\",\"hold\",\"release\",\"release_all\",\"annotate\",\"begin_turn\",\"finish\"]},\"text\":{\"type\":\"string\"},\"keys\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"x\":{\"type\":\"number\",\"minimum\":0,\"maximum\":1},\"y\":{\"type\":\"number\",\"minimum\":0,\"maximum\":1},\"button\":{\"type\":\"string\",\"enum\":[\"left\",\"right\",\"middle\"]},\"count\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":3},\"delta\":{\"type\":\"integer\"},\"secs\":{\"type\":\"number\",\"minimum\":0,\"maximum\":60},\"from\":{\"type\":\"object\",\"properties\":{\"x\":{\"type\":\"number\",\"minimum\":0,\"maximum\":1},\"y\":{\"type\":\"number\",\"minimum\":0,\"maximum\":1}},\"additionalProperties\":false},\"to\":{\"type\":\"object\",\"properties\":{\"x\":{\"type\":\"number\",\"minimum\":0,\"maximum\":1},\"y\":{\"type\":\"number\",\"minimum\":0,\"maximum\":1}},\"additionalProperties\":false},\"shapes\":{\"type\":\"array\",\"items\":{\"type\":\"object\",\"required\":[\"kind\"],\"properties\":{\"kind\":{\"type\":\"string\",\"enum\":[\"circle\",\"box\",\"normalized_rect\",\"arrow\",\"label\"]},\"x\":{\"type\":\"number\"},\"y\":{\"type\":\"number\"},\"width\":{\"type\":\"number\"},\"height\":{\"type\":\"number\"},\"x2\":{\"type\":\"number\"},\"y2\":{\"type\":\"number\"},\"label\":{\"type\":\"string\"},\"color\":{\"type\":\"string\"}},\"additionalProperties\":false}},\"command_id\":{\"type\":\"string\"},\"return_observation\":{\"type\":\"boolean\"}},\"additionalProperties\":false}")?,
+        ),
+        mcp.Tool.new(
+            "overlay_annotate",
+            "Store annotation shapes for the floating HUD (circle, box, normalized_rect, arrow, label); an absent or empty shape list clears them. The native overlay layer is a documented seam (overlay.blood).",
+            parse_schema("{\"type\":\"object\",\"properties\":{\"shapes\":{\"type\":\"array\",\"items\":{\"type\":\"object\",\"required\":[\"kind\"],\"properties\":{\"kind\":{\"type\":\"string\",\"enum\":[\"circle\",\"box\",\"normalized_rect\",\"arrow\",\"label\"]},\"x\":{\"type\":\"number\"},\"y\":{\"type\":\"number\"},\"width\":{\"type\":\"number\"},\"height\":{\"type\":\"number\"},\"x2\":{\"type\":\"number\"},\"y2\":{\"type\":\"number\"},\"label\":{\"type\":\"string\"},\"color\":{\"type\":\"string\"}},\"additionalProperties\":false}}},\"additionalProperties\":false}")?,
+        ),
+        mcp.Tool.new(
+            "session_status",
+            "Read the active session state (status, turns, summary) and any pending control command; wait_ms (capped at 10000) polls until a non-running status arrives.",
+            parse_schema("{\"type\":\"object\",\"properties\":{\"get_result\":{\"type\":\"boolean\"},\"wait_ms\":{\"type\":\"integer\",\"minimum\":0,\"maximum\":10000}},\"additionalProperties\":false}")?,
+        ),
+        mcp.Tool.new(
+            "session_resume",
+            "Resume a paused session: write the resume control command (the session applies it at the next poll boundary; it cannot clear a pause, stop or edit by itself).",
+            parse_schema("{\"type\":\"object\",\"properties\":{},\"additionalProperties\":false}")?,
+        ),
+        mcp.Tool.new(
+            "session_stop",
+            "Stop automation immediately: write the stop control command, release every held input and report the receipt (audio flush is the voice-pipeline seam).",
+            parse_schema("{\"type\":\"object\",\"properties\":{},\"additionalProperties\":false}")?,
+        ),
         mcp.Tool.new(
             "screen_capture",
             "Capture the desktop as a PNG image, returned as base64 image content. full_desktop unions every monitor; otherwise the configured monitor is used.",
@@ -400,14 +431,527 @@ pub fn open_url(url: str) -> mcp.Tool.Result needs { std.sys.Process } {
     outcome
 }
 
+// --- Upstream-compatible tools (phase 6) ---
+//
+// The six DeskDive MCP tools (`desktop_observe`, `desktop_act`,
+// `overlay_annotate`, `session_status`, `session_resume`, `session_stop`)
+// converge the flat wave-1 catalog with the upstream contract; the original
+// eight tools stay as compatible extensions. All of them enforce the same
+// `blooddrive.policy` decisions as the session loop, and the server stays
+// dormant until a host calls a tool (no HUD/mic activation on connect).
+
+/// The per-call observation counter and overlay annotation buffer.
+pub struct ServerState {
+    observations: u64 = 0,
+    annotations: Vec<AnnotateShapeArgs> = Vec.new<AnnotateShapeArgs>(),
+}
+
+/// Honest observation metadata for `desktop_observe` (viewport metadata,
+/// observation reference and the semantic seam).
+@derive(std.Json)
+pub struct ObservationMeta {
+    observation_id: u64,
+    captured_at_ns: u64,
+    width: u32,
+    height: u32,
+    monitor: Option<str>,
+    foreground_app: Option<str>,
+    pointer_x: Option<i32>,
+    pointer_y: Option<i32>,
+    semantic: Option<str>,
+}
+
+/// A normalized ROI rectangle for `desktop_observe`.
+@derive(std.Json)
+pub struct ObserveRoi {
+    x: Option<f64> = .None,
+    y: Option<f64> = .None,
+    width: Option<f64> = .None,
+    height: Option<f64> = .None,
+}
+
+/// `desktop_observe` arguments.
+@derive(std.Json)
+pub struct ObserveArgs {
+    monitor_id: Option<str> = .None,
+    include_image: Option<bool> = .Some(true),
+    full_desktop: Option<bool> = .Some(false),
+    max_size: Option<u32> = .None,
+    roi: Option<ObserveRoi> = .None,
+}
+
+/// A normalized point in an `desktop_act` argument.
+@derive(std.Json)
+pub struct ActPoint {
+    x: Option<f64> = .None,
+    y: Option<f64> = .None,
+}
+
+/// One overlay annotation shape (the `overlay.blood` seam renders them).
+@derive(std.Json)
+pub struct AnnotateShapeArgs {
+    kind: str,
+    x: Option<f64> = .None,
+    y: Option<f64> = .None,
+    width: Option<f64> = .None,
+    height: Option<f64> = .None,
+    x2: Option<f64> = .None,
+    y2: Option<f64> = .None,
+    label: Option<str> = .None,
+    color: Option<str> = .None,
+}
+
+/// `overlay_annotate` arguments: the shape list (absent or empty clears).
+@derive(std.Json)
+pub struct AnnotateArgs {
+    shapes: Option<Vec<AnnotateShapeArgs>> = .None,
+}
+
+/// `desktop_act` arguments: a flattened action union (upstream's
+/// one-of action/update/workflow collapsed to one flat schema).
+@derive(std.Json)
+pub struct ActArgs {
+    type: Option<str>,
+    text: Option<str> = .None,
+    keys: Option<Vec<str>> = .None,
+    x: Option<f64> = .None,
+    y: Option<f64> = .None,
+    button: Option<str> = .None,
+    count: Option<u8> = .None,
+    delta: Option<i32> = .None,
+    secs: Option<f64> = .None,
+    from: Option<ActPoint> = .None,
+    to: Option<ActPoint> = .None,
+    shapes: Option<Vec<AnnotateShapeArgs>> = .None,
+    command_id: Option<str> = .None,
+    return_observation: Option<bool> = .None,
+}
+
+/// `session_status` arguments (`wait_ms` is capped at 10000 upstream).
+@derive(std.Json)
+pub struct StatusArgs {
+    get_result: Option<bool> = .None,
+    wait_ms: Option<u64> = .None,
+}
+
+/// The session state file shape (mirrors main.blood's RunState).
+@derive(std.Json)
+priv struct StateFile {
+    status: str,
+    started_ns: u64,
+    turns: u64,
+    summary: str,
+    pid: Option<u64> = .None,
+}
+
+/// An execution receipt echoed back to the client (idempotency: the
+/// `command_id` is echoed unchanged).
+@derive(std.Json)
+pub struct ActReceipt {
+    ok: bool,
+    action: str,
+    command_id: Option<str>,
+    detail: Option<str>,
+}
+
+/// `overlay_annotate` result: the stored annotation list + the HUD seam note.
+@derive(std.Json)
+pub struct AnnotateReceipt {
+    annotations: Vec<AnnotateShapeArgs>,
+    note: str,
+}
+
+/// `session_status` result.
+@derive(std.Json)
+pub struct SessionStatusJson {
+    status: str,
+    turns: u64,
+    summary: str,
+    pending_control: Option<str>,
+}
+
+/// Clamps a normalized fraction into [0, 1].
+priv fn clamp01(v: f64) -> f64 {
+    if v < 0.0 { 0.0 } else if v > 1.0 { 1.0 } else { v }
+}
+
+/// A normalized point from optional act coordinates (default center).
+priv fn act_point(x: Option<f64>, y: Option<f64>) -> blooddrive.desktop.NormPoint {
+    blooddrive.desktop.NormPoint { x: x ?? 0.5, y: y ?? 0.5 }
+}
+
+/// Crops an RGBA8 frame to a normalized ROI; the returned frame keeps
+/// absolute bounds in the original coordinate space.
+pub fn crop_frame(f: blooddrive.desktop.Frame, roi: ObserveRoi) -> blooddrive.desktop.Frame {
+    let w = f.bounds.width.to_i32()
+    let h = f.bounds.height.to_i32()
+    let fx = clamp01(roi.x ?? 0.0)
+    let fy = clamp01(roi.y ?? 0.0)
+    let fw = clamp01(roi.width ?? 1.0)
+    let fh = clamp01(roi.height ?? 1.0)
+    let cx0 = std.num.max<i32>(0, std.num.min<i32>(w - 1, (fx * w.to_f64()).to_i32()))
+    let cy0 = std.num.max<i32>(0, std.num.min<i32>(h - 1, (fy * h.to_f64()).to_i32()))
+    let cx1 = std.num.max<i32>(cx0 + 1, std.num.min<i32>(w, (clamp01(fx + fw) * w.to_f64()).to_i32()))
+    let cy1 = std.num.max<i32>(cy0 + 1, std.num.min<i32>(h, (clamp01(fy + fh) * h.to_f64()).to_i32()))
+    let out = Vec.new<u8>()
+    let y = cy0
+    while y < cy1 {
+        let x = cx0
+        while x < cx1 {
+            let idx = (y.to_u64() * w.to_u64() + x.to_u64()) * 4
+            if idx + 3 < f.pixels.len() {
+                out.push(f.pixels[idx])
+                out.push(f.pixels[idx + 1])
+                out.push(f.pixels[idx + 2])
+                out.push(f.pixels[idx + 3])
+            } else {
+                out.push(0)
+                out.push(0)
+                out.push(0)
+                out.push(255)
+            }
+            x = x + 1
+        }
+        y = y + 1
+    }
+    blooddrive.desktop.Frame { bounds: blooddrive.desktop.Rect { x: f.bounds.x + cx0, y: f.bounds.y + cy0, width: (cx1 - cx0).to_u32(), height: (cy1 - cy0).to_u32() }, pixels: out }
+}
+
+/// Reads the session state file (`.None` when absent/empty/unreadable).
+priv fn read_status_file(path: str) -> Option<StateFile> needs { std.sys.Fs } fails { McpError } {
+    if path.len() == 0 { return .None }
+    let exists = std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => false }
+    if !exists { return .None }
+    let text = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } => return .None,
+        std.Malformed { .. } => return .None,
+    }
+    if text.len() == 0 { return .None }
+    .Some(std.json.decode<StateFile>(text) catch { e => fail McpError.BadArguments { detail: "session state file: ${std.text.show(e)}" } })
+}
+
+/// The runtime control-file path (`.None` when HOME is unset).
+priv fn runtime_control_path() -> Option<str> needs { std.sys.Env } {
+    match blooddrive.telemetry.runtime_dir() {
+        .Some(d) => .Some("$d/run/control"),
+        .None => .None,
+    }
+}
+
+/// desktop_observe: one observation — a policy-masked capture (optionally
+/// ROI-cropped and max-edge resized) plus honest metadata: observation id,
+/// bounds, monitor, foreground app, pointer and the semantic seam.
+pub fn observe_desktop(args: ObserveArgs, cfg: blooddrive.config.AppConfig, mut state: ServerState) -> mcp.Tool.Result needs { blooddrive.desktop.Backend, std.sys.Clock } fails { McpError } {
+    let monitors = blooddrive.desktop.Backend.monitors() catch { e => fail McpError.Backend { detail: desktop_detail(e) } }
+    let monitor_id: Option<str> = match args.monitor_id { .Some(m) => .Some(m.clone()), .None => cfg.control.monitor_id.clone() }
+    let max_size: Option<(u32, u32)> = match args.max_size { .Some(n) => .Some((n, n)), .None => .None }
+    let req = blooddrive.desktop.CaptureRequest { monitor_id: monitor_id, max_size: max_size, full_desktop: args.full_desktop ?? false }
+    let bounds = blooddrive.desktop.capture_bounds(req, monitors)
+    let frame = blooddrive.desktop.Backend.capture(bounds) catch { e => fail McpError.Backend { detail: desktop_detail(e) } }
+    let window = blooddrive.desktop.Backend.foreground_window() catch { e => fail McpError.Backend { detail: desktop_detail(e) } }
+    let display = display_for(cfg, monitors)
+    let masked = blooddrive.policy.apply_capture_policy(cfg, frame, bounds, .Some(display.clone()), window)
+    let observed = match args.roi {
+        .Some(roi) => crop_frame(masked, roi),
+        .None => masked,
+    }
+    let png = blooddrive.models.frame_to_png_resized(observed, args.max_size) catch { e => fail McpError.Backend { detail: std.text.show(e) } }
+    state.observations = state.observations + 1
+    let ptr = blooddrive.desktop.Backend.pointer() catch { blooddrive.desktop.DesktopError.Unavailable { .. } | blooddrive.desktop.DesktopError.StaleObservation { .. } | blooddrive.desktop.DesktopError.InvalidInput { .. } | blooddrive.desktop.DesktopError.Cancelled | blooddrive.desktop.DesktopError.Backend { .. } => .None }
+    let meta = ObservationMeta {
+        observation_id: state.observations,
+        captured_at_ns: std.perf.now_ns(),
+        width: observed.bounds.width,
+        height: observed.bounds.height,
+        monitor: .Some(display),
+        foreground_app: match window {
+            .Some(w) => .Some(match w.app { .Some(a) => a.clone(), .None => w.title.clone() }),
+            .None => .None,
+        },
+        pointer_x: match ptr { .Some(p) => .Some(p.x), .None => .None },
+        pointer_y: match ptr { .Some(p) => .Some(p.y), .None => .None },
+        semantic: .Some("unavailable: the AT-SPI tree walk is a documented seam this wave"),
+    }
+    let meta_json = std.json.encode(meta)
+    if args.include_image ?? true {
+        let b64 = std.enc.base64_str(png.view_of(), std.enc.Base64.Standard)
+        mcp.Tool.Result { content: [.Image { data_base64: b64, mime_type: "image/png" }, .Text { text: meta_json }] }
+    } else {
+        mcp.Tool.Result { content: [.Text { text: meta_json }] }
+    }
+}
+
+/// desktop_act: one guarded desktop action (or annotation / lifecycle
+/// step). Point-bearing actions pass the same blocked-region check as the
+/// session loop; keyboard/text actions check the blocked-app policy first;
+/// `release_all` frees every held input; `hold`/`release` manage held
+/// buttons; the receipt echoes the client's `command_id` (idempotency).
+pub fn act_desktop(args: ActArgs, cfg: blooddrive.config.AppConfig, mut state: ServerState) -> mcp.Tool.Result needs { blooddrive.desktop.Backend, std.sys.Clock, std.sys.Fs, std.sys.Env } fails { McpError } {
+    let act = match args.type {
+        .Some(s) => s.clone(),
+        .None => return mcp.Tool.Result.error("desktop_act requires a 'type'"),
+    }
+    let monitors = blooddrive.desktop.Backend.monitors() catch { e => fail McpError.Backend { detail: desktop_detail(e) } }
+    let bounds = blooddrive.desktop.capture_bounds(blooddrive.desktop.CaptureRequest { monitor_id: cfg.control.monitor_id.clone(), max_size: .None, full_desktop: false }, monitors)
+    let display = display_for(cfg, monitors)
+    let app_ok: fn(blooddrive.policy.Decision) -> Option<mcp.Tool.Result> = { decision => match decision {
+        .Allow => .None,
+        .Refuse { reason } => .Some(mcp.Tool.Result.error("refused: $reason")),
+    } }
+    match act {
+        "text" => {
+            let refusal = app_ok(blooddrive.policy.check_app(cfg, blooddrive.desktop.Backend.foreground_window() catch { e => fail McpError.Backend { detail: desktop_detail(e) } }))
+            if refusal is .Some(refused) {
+                return mcp.Tool.Result.error("refused: $refused")
+            }
+            let txt = args.text ?? ""
+            if txt.len() == 0 { return mcp.Tool.Result.error("text action needs 'text'") }
+            blooddrive.desktop.Backend.type_text(txt) catch { e => fail McpError.Backend { detail: desktop_detail(e) } }
+        }
+        "key" => {
+            let refusal = app_ok(blooddrive.policy.check_app(cfg, blooddrive.desktop.Backend.foreground_window() catch { e => fail McpError.Backend { detail: desktop_detail(e) } }))
+            if refusal is .Some(refused) {
+                return mcp.Tool.Result.error("refused: $refused")
+            }
+            let keys = args.keys ?? Vec.new<str>()
+            if keys.len() == 0 { return mcp.Tool.Result.error("key action needs a non-empty 'keys' array") }
+            for k in keys.view_of() {
+                blooddrive.desktop.Backend.key(k, true) catch { e => fail McpError.Backend { detail: desktop_detail(e) } }
+            }
+            let n = keys.len()
+            let i: u64 = 0
+            while i < n {
+                if keys.get_cloned(n - 1 - i) is .Some(k) {
+                    blooddrive.desktop.Backend.key(k, false) catch { e => fail McpError.Backend { detail: desktop_detail(e) } }
+                }
+                i = i + 1
+            }
+        }
+        "click" => {
+            let p = act_point(args.x, args.y)
+            let refusal = app_ok(blooddrive.policy.check_point(cfg, p, bounds, .Some(display.clone())))
+            if refusal is .Some(refused) {
+                return mcp.Tool.Result.error("refused: $refused")
+            }
+            let button = match args.button {
+                .None => blooddrive.desktop.MouseButton.Left,
+                .Some(b) => match parse_mouse_button(b) {
+                    .Some(mb) => mb,
+                    .None => return mcp.Tool.Result.error("button must be left, right or middle"),
+                },
+            }
+            let (px, py) = blooddrive.desktop.norm_to_pixel(p, bounds)
+            blooddrive.desktop.Backend.move_to(px, py) catch { e => fail McpError.Backend { detail: desktop_detail(e) } }
+            let count = args.count ?? 1
+            let c: u64 = 0
+            while c < count.to_u64() {
+                blooddrive.desktop.Backend.button(button, true) catch { e => fail McpError.Backend { detail: desktop_detail(e) } }
+                blooddrive.desktop.Backend.button(button, false) catch { e => fail McpError.Backend { detail: desktop_detail(e) } }
+                c = c + 1
+            }
+        }
+        "move" => {
+            let p = act_point(args.x, args.y)
+            let refusal = app_ok(blooddrive.policy.check_point(cfg, p, bounds, .Some(display.clone())))
+            if refusal is .Some(refused) {
+                return mcp.Tool.Result.error("refused: $refused")
+            }
+            let (px, py) = blooddrive.desktop.norm_to_pixel(p, bounds)
+            blooddrive.desktop.Backend.move_to(px, py) catch { e => fail McpError.Backend { detail: desktop_detail(e) } }
+        }
+        "drag" => {
+            let from_pt = match args.from { .Some(fp) => act_point(fp.x, fp.y), .None => act_point(.None, .None) }
+            let to_pt = match args.to { .Some(tp) => act_point(tp.x, tp.y), .None => act_point(.None, .None) }
+            let refusal = app_ok(blooddrive.policy.check_point(cfg, from_pt, bounds, .Some(display.clone())))
+            if refusal is .Some(refused) {
+                return mcp.Tool.Result.error("refused: $refused")
+            }
+            let button = match args.button {
+                .None => blooddrive.desktop.MouseButton.Left,
+                .Some(b) => match parse_mouse_button(b) {
+                    .Some(mb) => mb,
+                    .None => return mcp.Tool.Result.error("button must be left, right or middle"),
+                },
+            }
+            let (fx, fy) = blooddrive.desktop.norm_to_pixel(from_pt, bounds)
+            blooddrive.desktop.Backend.move_to(fx, fy) catch { e => fail McpError.Backend { detail: desktop_detail(e) } }
+            blooddrive.desktop.Backend.button(button, true) catch { e => fail McpError.Backend { detail: desktop_detail(e) } }
+            let (tx, ty) = blooddrive.desktop.norm_to_pixel(to_pt, bounds)
+            blooddrive.desktop.Backend.move_to(tx, ty) catch { e => fail McpError.Backend { detail: desktop_detail(e) } }
+            blooddrive.desktop.Backend.button(button, false) catch { e => fail McpError.Backend { detail: desktop_detail(e) } }
+        }
+        "scroll" => {
+            let p = act_point(args.x, args.y)
+            let refusal = app_ok(blooddrive.policy.check_point(cfg, p, bounds, .Some(display.clone())))
+            if refusal is .Some(refused) {
+                return mcp.Tool.Result.error("refused: $refused")
+            }
+            let (px, py) = blooddrive.desktop.norm_to_pixel(p, bounds)
+            blooddrive.desktop.Backend.move_to(px, py) catch { e => fail McpError.Backend { detail: desktop_detail(e) } }
+            blooddrive.desktop.Backend.wheel(args.delta ?? 3) catch { e => fail McpError.Backend { detail: desktop_detail(e) } }
+        }
+        "wait" => {
+            let secs = std.num.min<f64>(args.secs ?? 1.0, 60.0)
+            if secs > 0.0 {
+                std.time.sleep(std.time.millis((secs * 1000.0).to_i64()))
+            }
+        }
+        "hold" => {
+            let button = match args.button {
+                .None => blooddrive.desktop.MouseButton.Left,
+                .Some(b) => match parse_mouse_button(b) {
+                    .Some(mb) => mb,
+                    .None => return mcp.Tool.Result.error("button must be left, right or middle"),
+                },
+            }
+            blooddrive.desktop.Backend.button(button, true) catch { e => fail McpError.Backend { detail: desktop_detail(e) } }
+        }
+        "release" => {
+            let button = match args.button {
+                .None => blooddrive.desktop.MouseButton.Left,
+                .Some(b) => match parse_mouse_button(b) {
+                    .Some(mb) => mb,
+                    .None => return mcp.Tool.Result.error("button must be left, right or middle"),
+                },
+            }
+            blooddrive.desktop.Backend.button(button, false) catch { e => fail McpError.Backend { detail: desktop_detail(e) } }
+        }
+        "release_all" => {
+            blooddrive.desktop.Backend.release_all_inputs() catch { e => fail McpError.Backend { detail: desktop_detail(e) } }
+        }
+        "annotate" => {
+            let shapes = args.shapes ?? Vec.new<AnnotateShapeArgs>()
+            state.annotations = shapes.clone()
+            return mcp.Tool.Result.text(std.json.encode(AnnotateReceipt { annotations: state.annotations.clone(), note: "annotations stored for the overlay seam (overlay.blood Hud service)" }))
+        }
+        "begin_turn" => {
+            // Lifecycle seam: the resident daemon (phase 7) owns turn state;
+            // standalone the receipt is the honest report.
+        }
+        "finish" => {
+            if blooddrive.telemetry.runtime_dir() is .Some(d) {
+                let path = "$d/run/session.json"
+                let text = std.json.encode(StateFile { status: "completed", started_ns: std.perf.now_ns(), turns: 0, summary: "finished via MCP", pid: .None })
+                std.sys.write_text(path, text) catch { std.sys.IoError { .. } => fail McpError.Config { detail: "cannot write the MCP finish state" } }
+            }
+        }
+        other => return mcp.Tool.Result.error("unknown act type '$other'; use text, key, click, move, drag, scroll, wait, hold, release, release_all, annotate, begin_turn or finish"),
+    }
+    let receipt_json = std.json.encode(ActReceipt { ok: true, action: act.clone(), command_id: args.command_id.clone(), detail: .None })
+    if args.return_observation ?? false {
+        // Post-action observation: a fresh masked capture after the action.
+        let post_frame = blooddrive.desktop.Backend.capture(bounds) catch { e => fail McpError.Backend { detail: desktop_detail(e) } }
+        let post_window = blooddrive.desktop.Backend.foreground_window() catch { e => fail McpError.Backend { detail: desktop_detail(e) } }
+        let post_masked = blooddrive.policy.apply_capture_policy(cfg, post_frame, bounds, .Some(display), post_window)
+        let post_png = blooddrive.models.frame_to_png_resized(post_masked, .None) catch { e => fail McpError.Backend { detail: std.text.show(e) } }
+        let b64 = std.enc.base64_str(post_png.view_of(), std.enc.Base64.Standard)
+        return mcp.Tool.Result { content: [.Image { data_base64: b64, mime_type: "image/png" }, .Text { text: receipt_json }] }
+    }
+    mcp.Tool.Result.text(receipt_json)
+}
+
+/// overlay_annotate: store (or clear, when the shape list is absent/empty)
+/// the annotation shapes for the HUD seam.
+pub fn annotate_overlay(args: AnnotateArgs, mut state: ServerState) -> mcp.Tool.Result needs { } fails { } {
+    match args.shapes {
+        .Some(shapes) => state.annotations = shapes.clone(),
+        .None => state.annotations = Vec.new<AnnotateShapeArgs>(),
+    }
+    let out = std.json.encode(AnnotateReceipt { annotations: state.annotations.clone(), note: "HUD seam: the native overlay layer (overlay.blood Hud service) renders these shapes; BloodDrive's own UI is excluded from captures" })
+    mcp.Tool.Result.text(out)
+}
+
+/// session_status: the live session state (optionally waiting up to 10 s for
+/// a non-running status) plus any pending control command.
+pub fn session_status_tool(args: StatusArgs) -> mcp.Tool.Result needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { McpError } {
+    let dir = blooddrive.telemetry.runtime_dir()
+    let state_path = match dir { .Some(d) => "$d/run/session.json", .None => "" }
+    let wait_budget = std.num.min<u64>(args.wait_ms ?? 0, 10000)
+    let polls = wait_budget / 200
+    let last = read_status_file(state_path)?
+    let n: u64 = 0
+    while n < polls {
+        let done = match last {
+            .Some(s) => s.status != "running",
+            .None => true,
+        }
+        if done { break }
+        std.time.sleep(std.time.millis(200))
+        last = read_status_file(state_path)?
+        n = n + 1
+    }
+    let pending: Option<str> = match runtime_control_path() {
+        .Some(p) => {
+            let exists = std.sys.Fs.exists(p) catch { std.sys.IoError { .. } => false }
+            if !exists { .None } else {
+                let txt = std.sys.Fs.read_text(p) catch {
+                    std.sys.IoError { .. } => "",
+                    std.Malformed { .. } => "",
+                }
+                if txt.trim().len() > 0 { .Some(txt.trim()) } else { .None }
+            }
+        },
+        .None => .None,
+    }
+    let (st_text, turns, summary) = match last {
+        .Some(s) => (s.status.clone(), s.turns, s.summary.clone()),
+        .None => ("none", 0u64, ""),
+    }
+    mcp.Tool.Result.text(std.json.encode(SessionStatusJson { status: st_text, turns: turns, summary: summary, pending_control: pending }))
+}
+
+/// session_resume: write the resume control command (read-only semantics:
+/// it cannot clear a pause by itself — the session applies it at the next
+/// poll boundary).
+pub fn session_resume_tool() -> mcp.Tool.Result needs { std.sys.Env, std.sys.Fs } fails { McpError } {
+    let path = match runtime_control_path() {
+        .Some(p) => p,
+        .None => return mcp.Tool.Result.error("no runtime directory (HOME unset)"),
+    }
+    blooddrive.policy.write_control_command(.Some(path), blooddrive.policy.ControlCommand.Resume) catch { e => fail McpError.Backend { detail: std.text.show(e) } }
+    mcp.Tool.Result.text(std.json.encode(ActReceipt { ok: true, action: "resume", command_id: .None, detail: .None }))
+}
+
+/// session_stop: stop automation immediately — write the stop control
+/// command and release every held input (audio flush is the voice-pipeline
+/// seam).
+pub fn session_stop_tool() -> mcp.Tool.Result needs { std.sys.Env, std.sys.Fs, blooddrive.desktop.Backend } fails { McpError } {
+    let path = match runtime_control_path() {
+        .Some(p) => p,
+        .None => return mcp.Tool.Result.error("no runtime directory (HOME unset)"),
+    }
+    blooddrive.policy.write_control_command(.Some(path), blooddrive.policy.ControlCommand.Stop) catch { e => fail McpError.Backend { detail: std.text.show(e) } }
+    blooddrive.desktop.Backend.release_all_inputs() catch { e => fail McpError.Backend { detail: desktop_detail(e) } }
+    mcp.Tool.Result.text(std.json.encode(ActReceipt { ok: true, action: "stop", command_id: .None, detail: .Some("held inputs released; audio flush is the voice-pipeline seam") }))
+}
+
 // --- Dispatch ---
 
 /// Decodes a `tools/call` and runs the matching tool. Tool-level failures
 /// become `isError` results; only schema/argument problems and backend
-/// refusals raise `McpError`.
-pub fn handle_tool_call(call: mcp.Tool.Call, cfg: blooddrive.config.AppConfig) -> mcp.Tool.Result needs { blooddrive.desktop.Backend, std.sys.Process } fails { McpError } {
+/// refusals raise `McpError`. The server state (observation counter,
+/// annotation buffer) threads through the upstream-compatible tools.
+pub fn handle_tool_call(call: mcp.Tool.Call, cfg: blooddrive.config.AppConfig, mut state: ServerState) -> mcp.Tool.Result needs { blooddrive.desktop.Backend, std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock } fails { McpError } {
     let name = call.name.clone()
     match name {
+        "desktop_observe" => {
+            let args: ObserveArgs = call.decode() catch { bad => fail McpError.BadArguments { detail: bad.format() } }
+            observe_desktop(args, cfg, mut state)?
+        }
+        "desktop_act" => {
+            let args: ActArgs = call.decode() catch { bad => fail McpError.BadArguments { detail: bad.format() } }
+            act_desktop(args, cfg, mut state)?
+        }
+        "overlay_annotate" => {
+            let args: AnnotateArgs = call.decode() catch { bad => fail McpError.BadArguments { detail: bad.format() } }
+            annotate_overlay(args, mut state)
+        }
+        "session_status" => {
+            let args: StatusArgs = call.decode() catch { bad => fail McpError.BadArguments { detail: bad.format() } }
+            session_status_tool(args)?
+        }
+        "session_resume" => session_resume_tool()?,
+        "session_stop" => session_stop_tool()?,
         "screen_capture" => {
             let args: CaptureArgs = call.decode() catch { bad => fail McpError.BadArguments { detail: bad.format() } }
             capture_screen(args.full_desktop, cfg)?
@@ -459,12 +1003,12 @@ pub fn print_server_config(binary: str) -> str {
 /// frames to stdout. Returns false when the transport broke (broken pipe), so
 /// the caller stops. Tool and handler failures are handled here (an `isError`
 /// result), so this helper is total.
-fn serve_line(mut session: mcp.Session, line: [u8], cfg: blooddrive.config.AppConfig, mut wire: std.bytes.Bytes) -> bool needs { std.sys.Stdio, blooddrive.desktop.Backend, std.sys.Process } {
+fn serve_line(mut session: mcp.Session, line: [u8], cfg: blooddrive.config.AppConfig, mut state: ServerState, mut wire: std.bytes.Bytes) -> bool needs { std.sys.Stdio, blooddrive.desktop.Backend, std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock } {
     let event = session.feed(line)
     if event is .Some(ev) {
         match move ev {
             .CallTool(call) => {
-                let result = handle_tool_call(call, cfg) catch { e => mcp.Tool.Result.error(mcp_detail(e)) }
+                let result = handle_tool_call(call, cfg, mut state) catch { e => mcp.Tool.Result.error(mcp_detail(e)) }
                 let _ = session.reply_tool(call.id, result)
             }
             _ => ()
@@ -491,13 +1035,14 @@ fn serve_line(mut session: mcp.Session, line: [u8], cfg: blooddrive.config.AppCo
 /// the dependency note). The `headless` flag only matters for the phase-2
 /// HUD; the desktop tools are the same either way, and the backend is
 /// supplied by the caller.
-pub fn run_mcp_server(headless: bool, cfg_path: Option<str>) needs { std.sys.Stdio, blooddrive.desktop.Backend, std.sys.Fs, std.sys.Env, std.sys.Process } fails { McpError } {
+pub fn run_mcp_server(headless: bool, cfg_path: Option<str>) needs { std.sys.Stdio, blooddrive.desktop.Backend, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } fails { McpError } {
     let _ = headless
     let cfg = blooddrive.config.load_config(cfg_path) catch { e => fail McpError.Config { detail: std.text.show(e) } }
     let tools = tool_catalog()?
     let catalog = mcp.Catalog.new(mcp.Catalog.Spec { tools }) catch { e => fail McpError.Transport { detail: e.message } }
     let session = mcp.Session.new(mcp.Session.Config.new("blooddrive", "0.1.0"), catalog) catch { e => fail McpError.Transport { detail: e.message } }
     let framer = mcp.LineFramer.new(session.max_message_bytes()) catch { e => fail McpError.Transport { detail: e.message } }
+    let state = ServerState {}
     let read_buf = std.bytes.Bytes.new()
     let line_buf = std.bytes.Bytes.new()
     let wire = std.bytes.Bytes.new()
@@ -507,7 +1052,7 @@ pub fn run_mcp_server(headless: bool, cfg_path: Option<str>) needs { std.sys.Std
             if n == 0 {
                 // EOF: flush a trailing line without a newline, then stop.
                 if framer.finish_into(mut line_buf) is .Line {
-                    let _ = serve_line(mut session, line_buf.view_of(), cfg, mut wire)
+                    let _ = serve_line(mut session, line_buf.view_of(), cfg, mut state, mut wire)
                 }
                 break
             }
@@ -515,7 +1060,7 @@ pub fn run_mcp_server(headless: bool, cfg_path: Option<str>) needs { std.sys.Std
         let chunk = read_buf.view_range(0, read_buf.len())
         match framer.feed(chunk, mut line_buf) {
             .Line(consumed) => {
-                let ok = serve_line(mut session, line_buf.view_of(), cfg, mut wire)
+                let ok = serve_line(mut session, line_buf.view_of(), cfg, mut state, mut wire)
                 read_buf.consume(consumed)
                 if !ok {
                     break

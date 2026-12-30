@@ -94,8 +94,9 @@ pub struct VoiceOptions {
 }
 
 /// The default synthesis options: engine default voice, normal speed, full
-/// volume, no engine override.
-pub fn default_voice_options() -> VoiceOptions {
+/// volume, no engine override. Test-only helper (the production path builds
+/// options through [[voice_options_from]]), so it is private.
+priv fn default_voice_options() -> VoiceOptions {
     VoiceOptions { voice: .None, speed: 1.0, volume: 1.0, engine: .None }
 }
 
@@ -118,8 +119,10 @@ pub struct WhisperOptions {
 }
 
 /// The default bundled whisper options: faster-whisper `small.en` on CPU
-/// with INT8 compute, no forced language.
-pub fn default_whisper_options() -> WhisperOptions {
+/// with INT8 compute, no forced language. Test-only helper (the production
+/// path builds whisper options inside [[voice_settings_from]]), so it is
+/// private.
+priv fn default_whisper_options() -> WhisperOptions {
     WhisperOptions { engine: "faster-whisper", model: "small.en", language: .None, gpu: false, compute_type: "int8" }
 }
 
@@ -233,10 +236,13 @@ pub fn pcm_rate_from_content_type(ct: Option<str>) -> u64 {
     let .Some(s) = ct else {
         return default_rate
     }
-    let at = s.find("rate=") catch { _ => return default_rate }
+    let at = s.find("rate=") catch { std.NotFound { .. } => return default_rate }
     let rest: str = s[(at + 5)..s.len()].clone()
     let rate_str: str = rest.split(";").get_cloned(0) ?? ""
-    let parsed = std.num.parse_u64(rate_str) catch { _ => default_rate }
+    let parsed = std.num.parse_u64(rate_str) catch {
+        std.Malformed { .. } => default_rate,
+        std.Overflow { .. } => default_rate,
+    }
     if parsed == 0 {
         return default_rate
     }
@@ -292,7 +298,7 @@ priv struct TranscribeWire {
 /// server-reported tag when present, else the requested one.
 pub layer LocalService(endpoint: str, model: str): SpeechToText needs { http.Client } {
     fn transcribe(frame: blooddrive.audio.AudioFrame, lang: Option<str>) -> Transcript fails { VoiceError } {
-        local_service_transcribe(endpoint.clone(), model.clone(), frame, lang)?
+        local_service_transcribe(endpoint, model, frame, lang)?
     }
 }
 
@@ -301,7 +307,7 @@ pub layer LocalService(endpoint: str, model: str): SpeechToText needs { http.Cli
 /// `{"text": ..., "language": ...}`.
 pub fn local_service_transcribe(endpoint: str, model: str, frame: blooddrive.audio.AudioFrame, lang: Option<str>) -> Transcript needs { http.Client } fails { VoiceError } {
     let wav = frame_to_wav_bytes(frame)?
-    let body = transcription_multipart(model, lang.clone(), wav)
+    let body = transcription_multipart(model, lang, wav)
     let req = http.ClientRequest.post(endpoint).with_bytes_body(body).with_header("content-type", multipart_content_type()) catch {
         _ => fail VoiceError.Http { detail: "invalid multipart content-type header" },
     }
@@ -380,7 +386,7 @@ pub fn whisper_argv(program: str, opts: WhisperOptions, lang: Option<str>, wav_p
 /// so no cleanup API is needed).
 pub fn voice_temp_path(name: str) -> str needs { std.sys.Env } {
     let dir = std.sys.Env.var("TMPDIR") ?? "/tmp"
-    std.path.join(dir, name.clone())
+    std.path.join(dir, name)
 }
 
 /// Runs `which <name>`: `.Some(trimmed path)` when the binary is on PATH,
@@ -413,7 +419,13 @@ pub fn bundled_whisper_transcribe(opts: WhisperOptions, frame: blooddrive.audio.
         if program.len() > 0 {
             continue
         }
-        let found = which_binary(cand) catch { _ => .None }
+        // A candidate that cannot be probed (`which` failed) counts as
+        // missing: [[which_binary]] fails Unavailable for that; the rest
+        // propagate (this function fails VoiceError too).
+        let found = which_binary(cand) catch {
+            VoiceError.Unavailable { .. } => .None,
+            _ => ?,
+        }
         if found is .Some(p) {
             program = p.clone()
         }
@@ -423,12 +435,12 @@ pub fn bundled_whisper_transcribe(opts: WhisperOptions, frame: blooddrive.audio.
     }
     let wav_path = voice_temp_path("blooddrive-voice-whisper.wav")
     let wav = frame_to_wav_bytes(frame)?
-    std.sys.Fs.write_atomic(wav_path.clone(), wav.view_of()) catch {
+    std.sys.Fs.write_atomic(wav_path, wav.view_of()) catch {
         e => fail VoiceError.Unavailable { detail: "cannot write the temp WAV: ${std.text.show(e)}" },
     }
     // The call's language wins, then the engine option's.
     let lang_tag: Option<str> = if lang is .Some(l) { .Some(l.clone()) } else { opts.language.clone() }
-    let argv = whisper_argv(program.clone(), opts, lang_tag.clone(), wav_path.clone())
+    let argv = whisper_argv(program, opts, lang_tag, wav_path)
     let cmd = std.sys.command(argv.get_cloned(0) ?? "python3")
     for i in 1..argv.len() {
         std.sys.arg(mut cmd, argv.get_cloned(i) ?? "")
@@ -535,8 +547,9 @@ pub fn new_shared_gate() -> std.sync.Shared<std.sync.Mutex<PlaybackGate>> {
 
 /// Splits a frame into `chunk_ms` chunks (the last chunk may be shorter) for
 /// interruptible chunked playback; a zero chunk size or an empty frame stays
-/// one chunk. Pure.
-pub fn split_audio_frame(f: blooddrive.audio.AudioFrame, chunk_ms: u64) -> Vec<blooddrive.audio.AudioFrame> {
+/// one chunk. Pure. Package-local helper (driven by [[play_chunked]] and
+/// tests), so it is private.
+priv fn split_audio_frame(f: blooddrive.audio.AudioFrame, chunk_ms: u64) -> Vec<blooddrive.audio.AudioFrame> {
     let rate = if f.sample_rate == 0 { 16000u64 } else { f.sample_rate }
     let out = Vec.new<blooddrive.audio.AudioFrame>()
     if f.samples.len() == 0 || chunk_ms == 0 {
@@ -559,8 +572,9 @@ pub fn split_audio_frame(f: blooddrive.audio.AudioFrame, chunk_ms: u64) -> Vec<b
 }
 
 /// Scales frame samples by `volume` (clamped to [0, 1]), clamping the result
-/// back to [-1, 1]. Pure.
-pub fn apply_volume(f: blooddrive.audio.AudioFrame, volume: f64) -> blooddrive.audio.AudioFrame {
+/// back to [-1, 1]. Pure. Package-local helper (the TTS layers apply it
+/// before playback), so it is private.
+priv fn apply_volume(f: blooddrive.audio.AudioFrame, volume: f64) -> blooddrive.audio.AudioFrame {
     let v = audio.clamp_f64(volume, 0.0, 1.0)
     let samples = Vec.filled<f64>(f.samples.len(), 0.0)
     for i in 0..f.samples.len() {
@@ -652,7 +666,7 @@ pub fn local_tts_synthesize(endpoint: str, model: str, text: str, opts: VoiceOpt
 /// playing, the gate closes the mic window (half-duplex self-hearing guard).
 pub layer LocalTts(endpoint: str, model: str, gate: std.sync.Shared<std.sync.Mutex<PlaybackGate>>): TextToSpeech needs { http.Client, blooddrive.audio.Audio } {
     fn synthesize(text: str, opts: VoiceOptions) -> blooddrive.audio.AudioFrame fails { VoiceError } {
-        local_tts_synthesize(endpoint.clone(), model.clone(), text, opts)?
+        local_tts_synthesize(endpoint, model, text, opts)?
     }
 
     fn speak(text: str, opts: VoiceOptions) fails { VoiceError } {
@@ -680,8 +694,9 @@ pub layer LocalTts(endpoint: str, model: str, gate: std.sync.Shared<std.sync.Mut
 
 /// Builds the piper argv: model + output file + optional `--length-scale`
 /// (`1/speed`, piper's duration multiplier). Piper reads the text from
-/// stdin, so no text argument appears here. Pure.
-pub fn piper_argv(model: str, opts: VoiceOptions, out_path: str) -> Vec<str> {
+/// stdin, so no text argument appears here. Pure. Package-local helper
+/// (driven by [[piper_synthesize]] and tests), so it is private.
+priv fn piper_argv(model: str, opts: VoiceOptions, out_path: str) -> Vec<str> {
     let argv = Vec.new<str>()
     argv.push("piper")
     argv.push("--model")
@@ -744,14 +759,14 @@ pub fn piper_synthesize(model: str, text: str, opts: VoiceOptions, out_path: str
 /// via the shared [[PlaybackGate]] (chunked playback).
 pub layer PiperTts(model: str, gate: std.sync.Shared<std.sync.Mutex<PlaybackGate>>): TextToSpeech needs { std.sys.Process, std.sys.Fs, std.sys.Env, blooddrive.audio.Audio } {
     fn synthesize(text: str, opts: VoiceOptions) -> blooddrive.audio.AudioFrame fails { VoiceError } {
-        piper_synthesize(model.clone(), text, opts, voice_temp_path("blooddrive-voice-piper.wav"))?
+        piper_synthesize(model, text, opts, voice_temp_path("blooddrive-voice-piper.wav"))?
     }
 
     fn speak(text: str, opts: VoiceOptions) fails { VoiceError } {
         std.sync.Shared.with_mutex<PlaybackGate, ()>(gate, |mut g: PlaybackGate| {
             g = gate_begin_speech(g)
         })
-        let frame = piper_synthesize(model.clone(), text, opts, voice_temp_path("blooddrive-voice-piper.wav"))?
+        let frame = piper_synthesize(model, text, opts, voice_temp_path("blooddrive-voice-piper.wav"))?
         let voiced = apply_volume(frame, opts.volume)
         let _ = play_chunked(gate, voiced, 200) catch {
             e => fail VoiceError.Unavailable { detail: "playback failed: ${std.text.show(e)}" },
@@ -781,7 +796,9 @@ pub fn lavfi_escape(text: str) -> str {
 /// -i flite=text='...':voice='...' [-af atempo=<speed>] -f wav <out>`. The
 /// speed is passed through ffmpeg's `atempo` when within [0.5, 2.0] (flite
 /// itself has no rate control); other speeds are documented as ignored. Pure.
-pub fn flite_argv(opts: VoiceOptions, text: str, out_path: str) -> Vec<str> {
+/// Package-local helper (driven by [[flite_synthesize]] and tests), so it is
+/// private.
+priv fn flite_argv(opts: VoiceOptions, text: str, out_path: str) -> Vec<str> {
     let voice = opts.voice ?? "slt"
     let escaped = lavfi_escape(text)
     let source = "flite=text='$escaped':voice='$voice'"
@@ -859,7 +876,8 @@ pub layer FliteFallback(gate: std.sync.Shared<std.sync.Mutex<PlaybackGate>>): Te
 // ============================== EchoTTS (test layer) ==============================
 
 /// A fresh shared log for [[EchoTTS]]: records what would be spoken.
-pub fn new_echo_log() -> std.sync.Shared<std.sync.Mutex<Vec<str>>> {
+/// Test-layer helper, so it is private.
+priv fn new_echo_log() -> std.sync.Shared<std.sync.Mutex<Vec<str>>> {
     std.sync.Shared.new_mutex<Vec<str>>(Vec.new<str>())
 }
 
@@ -876,7 +894,7 @@ pub layer EchoTTS(gate: std.sync.Shared<std.sync.Mutex<PlaybackGate>>, log: std.
 
     fn speak(text: str, opts: VoiceOptions) fails { VoiceError } {
         let _ = opts
-        let visible = filter_internal_text(text.clone())
+        let visible = filter_internal_text(text)
         std.sync.Shared.with_mutex<PlaybackGate, ()>(gate, |mut g: PlaybackGate| {
             g = gate_begin_speech(g)
         })
@@ -1014,14 +1032,16 @@ pub fn vad_gate(frames: Vec<blooddrive.audio.AudioFrame>, settings: VadSettings)
 // ============================== Gating helpers ==============================
 
 /// The spoken emergency-stop phrases (case-insensitive substring match).
-pub fn emergency_stop_phrases() -> Vec<str> {
+/// Package-local helpers (the pipeline integration promotes them when the
+/// daemon wires emergency-stop listening), so they are private.
+priv fn emergency_stop_phrases() -> Vec<str> {
     ["stop", "quiet", "cancel", "be quiet", "halt"]
 }
 
 /// True when `text` contains an emergency stop phrase (`stop`, `quiet`,
 /// `cancel`, `be quiet`, `halt`) case-insensitively — the spoken interrupt
 /// the pipeline listens for while an assistant turn is in flight.
-pub fn is_emergency_stop_phrase(text: str) -> bool {
+priv fn is_emergency_stop_phrase(text: str) -> bool {
     let hay: str = std.text.ascii_lower_str(text)
     for phrase in emergency_stop_phrases() {
         if hay.contains(phrase) {
@@ -1086,13 +1106,13 @@ pub fn strip_wake_word(text: str, matched: str) -> str {
     if matched.len() == 0 {
         return text.clone()
     }
-    let exact = text.find(matched) catch { _ => std.u64.MAX }
+    let exact = text.find(matched) catch { std.NotFound { .. } => std.u64.MAX }
     let start = if exact != std.u64.MAX {
         exact
     } else {
         let hay: str = std.text.ascii_lower_str(text)
         let needle: str = std.text.ascii_lower_str(matched)
-        hay.find(needle) catch { _ => std.u64.MAX }
+        hay.find(needle) catch { std.NotFound { .. } => std.u64.MAX }
     }
     if start == std.u64.MAX {
         return text.clone()
@@ -1125,12 +1145,15 @@ pub fn require_local_for_wake(endpoint: str) -> bool fails { VoiceError } {
 
 // ============================== Settings ==============================
 
-/// The full voice configuration the pipeline consumes. Phase-1 `config`
-/// exposes the wake fields (`ControlSettings.wake_enabled/wake_words/
-/// early_asr_ms/min_silence_ms/min_speech_ms`), the speech provider route
-/// (endpoint/model) and `UiSettings.locale`; the remaining fields (engine
-/// selection, TTS voice/speed/volume, push-to-talk, echo suppression) have
-/// safe defaults here until `config` grows them (reported to the lead).
+/// The full voice configuration the pipeline consumes, mapped from the
+/// phase-1 `config` ([[voice_settings_from]]): `ControlSettings` supplies
+/// the wake fields (`wake_enabled/wake_words/early_asr_ms/min_silence_ms/
+/// min_speech_ms`) and the voice knobs (`stt_engine`, `stt_model`,
+/// `stt_language`, `tts_engine`, `tts_voice`, `tts_speed`, `tts_volume`,
+/// `push_to_talk`, `echo_suppression`); the speech provider route
+/// (`[routing] speech`) supplies the endpoints and the default STT model;
+/// `UiSettings.locale` supplies the default language. Absent knobs keep
+/// the [[default_voice_settings]] values.
 @derive(std.Eq, std.Show)
 pub struct VoiceSettings {
     /// STT engine: `local` ([[LocalService]]), `bundled` ([[BundledWhisper]]) or `echo` ([[EchoSTT]]).
@@ -1141,6 +1164,11 @@ pub struct VoiceSettings {
     stt_model: str = "whisper-1",
     /// Default transcription language (ISO-639 tag); `.None` auto-detects.
     stt_language: Option<str> = .None,
+    /// Bundled whisper engine options (faster-whisper, CPU INT8): `model`
+    /// and `language` follow the `stt_model`/`stt_language` knobs when the
+    /// config sets them ([[voice_settings_from]]). Consumed when the STT
+    /// engine is `bundled` ([[BundledWhisper]]).
+    whisper: WhisperOptions = WhisperOptions { engine: "faster-whisper", model: "small.en", language: .None, gpu: false, compute_type: "int8" },
     /// TTS engine: `local` ([[LocalTts]]), `piper` ([[PiperTts]]), `flite`
     /// ([[FliteFallback]]) or `echo` ([[EchoTTS]]).
     tts_engine: str = "local",
@@ -1170,6 +1198,7 @@ pub fn default_voice_settings() -> VoiceSettings {
         stt_endpoint: default_stt_endpoint(),
         stt_model: default_stt_model(),
         stt_language: .None,
+        whisper: default_whisper_options(),
         tts_engine: "local",
         tts_endpoint: default_tts_endpoint(),
         tts_voice: .None,
@@ -1183,23 +1212,38 @@ pub fn default_voice_settings() -> VoiceSettings {
 }
 
 /// Builds voice settings from the phase-1 [[blooddrive.config.AppConfig]]:
-/// the wake fields come from `ControlSettings` (they already exist there),
-/// the STT endpoint/model from the speech provider route (`[routing] speech`
-/// -> provider endpoint/model, joined onto the `/v1/audio/*` paths by
-/// [[join_audio_path]]), and the default language from `UiSettings.locale`.
-/// Fields `config` does not expose yet (engine selection, TTS voice/speed/
-/// volume, push-to-talk, echo suppression) keep [[default_voice_settings]]
-/// values. Pure.
+/// the engine choice, model, language, TTS voice/speed/volume, push-to-talk
+/// and echo suppression come from `ControlSettings` (`stt_engine`,
+/// `stt_model`, `stt_language`, `tts_engine`, `tts_voice`, `tts_speed`,
+/// `tts_volume`, `push_to_talk`, `echo_suppression`); the wake fields come
+/// from `ControlSettings` too (they already exist there); the STT/TTS
+/// endpoints and the default STT model come from the speech provider route
+/// (`[routing] speech` -> provider endpoint/model, joined onto the
+/// `/v1/audio/*` paths by [[join_audio_path]]); and the default language
+/// comes from `UiSettings.locale`. Precedence: an explicit `ControlSettings`
+/// voice knob wins over the route/locale-derived value; an absent knob
+/// (`.None`) keeps it. `stt_model`/`stt_language` also feed the bundled
+/// whisper engine option ([[VoiceSettings.whisper]]). Pure.
 pub fn voice_settings_from(cfg: blooddrive.config.AppConfig) -> VoiceSettings {
     let s = default_voice_settings()
+    // Engine choice + runtime knobs from ControlSettings (the config
+    // validates stt_engine against local/bundled/echo and tts_engine
+    // against local/piper/flite/echo).
+    s.stt_engine = cfg.control.stt_engine.clone()
+    s.tts_engine = cfg.control.tts_engine.clone()
+    s.push_to_talk = cfg.control.push_to_talk
+    s.echo_suppression = cfg.control.echo_suppression
+    // Wake/VAD timing (already in ControlSettings).
     s.wake = blooddrive.audio.wake_settings_from(
         cfg.control.wake_enabled,
-        cfg.control.wake_words.clone(),
+        cfg.control.wake_words,
         cfg.control.early_asr_ms,
         cfg.control.min_silence_ms,
         cfg.control.min_speech_ms,
     )
-    s.vad = vad_settings_from(s.wake.clone())
+    s.vad = vad_settings_from(s.wake)
+    // The speech provider route supplies the endpoints and the default
+    // model (joined onto the /v1/audio/* paths).
     let route: str = cfg.routing.speech.provider.clone()
     if route != "disabled" {
         for (name, p) in cfg.providers {
@@ -1208,8 +1252,8 @@ pub fn voice_settings_from(cfg: blooddrive.config.AppConfig) -> VoiceSettings {
                     s.stt_model = m.clone()
                 }
                 if p.endpoint is .Some(e) {
-                    s.stt_endpoint = join_audio_path(e.clone(), "/audio/transcriptions")
-                    s.tts_endpoint = join_audio_path(e.clone(), "/audio/speech")
+                    s.stt_endpoint = join_audio_path(e, "/audio/transcriptions")
+                    s.tts_endpoint = join_audio_path(e, "/audio/speech")
                 }
             }
         }
@@ -1219,8 +1263,30 @@ pub fn voice_settings_from(cfg: blooddrive.config.AppConfig) -> VoiceSettings {
     if cfg.routing.speech.model is .Some(m) {
         s.stt_model = m.clone()
     }
+    // The default language from UiSettings.locale.
     if cfg.ui.locale is .Some(l) {
         s.stt_language = .Some(l.clone())
+    }
+    // Explicit ControlSettings voice knobs win over the route/locale
+    // defaults above; absent knobs (.None) keep them. stt_model/stt_language
+    // also feed the bundled whisper engine option (the bundled engine keeps
+    // its own defaults when no knob is set).
+    if cfg.control.stt_model is .Some(m) {
+        s.stt_model = m.clone()
+        s.whisper.model = m.clone()
+    }
+    if cfg.control.stt_language is .Some(l) {
+        s.stt_language = .Some(l.clone())
+        s.whisper.language = .Some(l.clone())
+    }
+    if cfg.control.tts_voice is .Some(v) {
+        s.tts_voice = .Some(v.clone())
+    }
+    if cfg.control.tts_speed is .Some(v) {
+        s.tts_speed = v
+    }
+    if cfg.control.tts_volume is .Some(v) {
+        s.tts_volume = v
     }
     s
 }
@@ -1229,6 +1295,25 @@ pub fn voice_settings_from(cfg: blooddrive.config.AppConfig) -> VoiceSettings {
 /// engine override). Pure.
 pub fn voice_options_from(s: VoiceSettings) -> VoiceOptions {
     VoiceOptions { voice: s.tts_voice.clone(), speed: s.tts_speed, volume: s.tts_volume, engine: .Some(s.tts_engine.clone()) }
+}
+
+// ============================== Production composition ==============================
+
+/// The production composition seam: the daemon (`blooddrive.main`) calls
+/// this to wire the voice workstream from a [[blooddrive.config.AppConfig]]
+/// — config -> [[VoiceSettings]] (engine choice, endpoints, model, language,
+/// whisper options, TTS voice/speed/volume, wake/VAD, push-to-talk, echo
+/// suppression) -> a ready-to-drive [[VoicePipeline]].
+///
+/// The speech services themselves are the [[SpeechToText]] / [[TextToSpeech]]
+/// layers, provided per the settings' engine names: `stt_engine`
+/// `local`/`bundled`/`echo` -> [[LocalService]] / [[BundledWhisper]] /
+/// [[EchoSTT]]; `tts_engine` `local`/`piper`/`flite`/`echo` -> [[LocalTts]] /
+/// [[PiperTts]] / [[FliteFallback]] / [[EchoTTS]]. The TTS layers and the
+/// pipeline share one half-duplex gate ([[new_shared_gate]] shared with the
+/// pipeline's [[PlaybackGate]]) so mic capture stays closed while TTS plays.
+pub fn voice_services_for(cfg: blooddrive.config.AppConfig) -> VoicePipeline {
+    new_voice_pipeline(voice_settings_from(cfg))
 }
 
 // ============================== Pipeline ==============================
@@ -1371,7 +1456,7 @@ pub fn listen_cycle(
     max_frames: u64,
 ) -> Transcript needs { blooddrive.audio.Audio, SpeechToText, std.sys.Clock } fails { VoiceError, blooddrive.audio.AudioError } {
     if p.settings.wake.enabled {
-        let _ = require_local_for_wake(p.settings.stt_endpoint.clone())?
+        let _ = require_local_for_wake(p.settings.stt_endpoint)?
     }
     // A fresh buffer for this cycle.
     p.buffer = Vec.new<blooddrive.audio.AudioFrame>()
@@ -1383,7 +1468,7 @@ pub fn listen_cycle(
     let frame_ms: u64 = 200
     let collected = 0u64
     loop (i: u64 = 0) {
-        let decision = vad_gate(p.buffer.clone(), vad_settings_from(p.settings.wake.clone()))
+        let decision = vad_gate(p.buffer, vad_settings_from(p.settings.wake))
         if decision is .UtteranceComplete {
             break ()
         }
@@ -1401,15 +1486,15 @@ pub fn listen_cycle(
         collected = collected + 1
         continue(i + 1)
     }
-    let joined = join_audio_frames(p.buffer.clone())
+    let joined = join_audio_frames(p.buffer)
     if joined.samples.len() == 0 {
         return Transcript { text: "", final: true, language: p.settings.stt_language.clone() }
     }
-    let t = SpeechToText.transcribe(joined, p.settings.stt_language.clone())?
+    let t = SpeechToText.transcribe(joined, p.settings.stt_language)?
     // Wake gating: only an utterance containing a configured wake word is
     // accepted; the matched word is stripped from the command text.
     if p.settings.wake.enabled {
-        let .Some(word) = blooddrive.audio.detect_wake(t.text.clone(), p.settings.wake.clone()) else {
+        let .Some(word) = blooddrive.audio.detect_wake(t.text, p.settings.wake) else {
             return Transcript { text: "", final: true, language: t.language.clone() }
         }
         let command = strip_wake_word(t.text, word)
@@ -1423,8 +1508,8 @@ pub fn listen_cycle(
 /// non-final ([[Transcript.final]] false). The committed utterance follows
 /// at `UtteranceComplete` via [[listen_cycle]].
 pub fn pipeline_partial(p: VoicePipeline) -> Transcript needs { SpeechToText } fails { VoiceError } {
-    let joined = join_audio_frames(p.buffer.clone())
-    let t = SpeechToText.transcribe(joined, p.settings.stt_language.clone())?
+    let joined = join_audio_frames(p.buffer)
+    let t = SpeechToText.transcribe(joined, p.settings.stt_language)?
     Transcript { text: t.text, final: false, language: t.language }
 }
 
@@ -1434,10 +1519,10 @@ pub fn pipeline_partial(p: VoicePipeline) -> Transcript needs { SpeechToText } f
 /// pipeline gate (the TTS layer sets the shared gate too; both writes are
 /// idempotent) so concurrent mic gating sees the speech window.
 pub fn speak_response(mut p: VoicePipeline, text: str) needs { TextToSpeech } fails { VoiceError } {
-    let visible = filter_internal_text(text.clone())
+    let visible = filter_internal_text(text)
     if visible.trim().len() > 0 {
         p.gate = gate_begin_speech(p.gate)
-        TextToSpeech.speak(visible, voice_options_from(p.settings.clone()))?
+        TextToSpeech.speak(visible, voice_options_from(p.settings))?
         p.gate = gate_end_speech(p.gate)
     }
 }

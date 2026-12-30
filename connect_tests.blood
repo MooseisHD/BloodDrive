@@ -30,6 +30,8 @@ test "host_from_str accepts cli spellings and aliases" {
         ("claude-code", HostKind.ClaudeCode),
         ("claude", HostKind.ClaudeCode),
         ("codex", HostKind.Codex),
+        ("gemini-cli", HostKind.GeminiCli),
+        ("gemini", HostKind.GeminiCli),
         ("opencode", HostKind.Opencode),
         ("open-code", HostKind.Opencode),
         ("cursor", HostKind.Cursor),
@@ -47,12 +49,50 @@ test "host_from_str accepts cli spellings and aliases" {
 }
 
 test "host_to_str round-trips the canonical spellings" {
-    let hosts: Vec<HostKind> = [HostKind.ClaudeCode, HostKind.Codex, HostKind.Opencode, HostKind.Cursor, HostKind.Antigravity, HostKind.GithubCopilot]
+    let hosts: Vec<HostKind> = [HostKind.ClaudeCode, HostKind.Codex, HostKind.GeminiCli, HostKind.Opencode, HostKind.Cursor, HostKind.Antigravity, HostKind.GithubCopilot]
     for h in hosts {
         let s = host_to_str(h)
         assert host_from_str(s) == .Some(h)
     }
     assert host_to_str(HostKind.GithubCopilot) == "github-copilot"
+    assert host_to_str(HostKind.GeminiCli) == "gemini-cli"
+}
+
+test "gemini-cli connects to its standard json settings without clobbering" {
+    let env: std.sys.EnvMap = std.sys.EnvMap.from([("HOME", "/home/dev")])?
+    provide { std.sys.Env.Fixed(move env), std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/home/dev/.gemini")?
+        std.sys.write_text("/home/dev/.gemini/settings.json", "{\"theme\":\"light\",\"mcpServers\":{\"existing\":{\"command\":\"y\"}}}")?
+        let out = connect(HostKind.GeminiCli, "/usr/local/bin/blooddrive", .None)?
+        match out {
+            .Registered { path: p, changed: c } => {
+                assert p == "/home/dev/.gemini/settings.json"
+                assert c
+            }
+            .Removed { .. } => assert false,
+        }
+        let text = std.sys.Fs.read_text("/home/dev/.gemini/settings.json")?
+        let doc = std.json.Value.parse(text)?
+        assert member(doc, "theme") is .Some(_)
+        let servers = member(doc, "mcpServers")
+        assert servers is .Some(_)
+        if servers is .Some(s) {
+            assert member(s, "blooddrive") is .Some(_)
+            assert member(s, "existing") is .Some(_)
+        }
+        let gone = disconnect(HostKind.GeminiCli, .None)?
+        match gone {
+            .Removed { changed: c } => assert c,
+            .Registered { .. } => assert false,
+        }
+        let text2 = std.sys.Fs.read_text("/home/dev/.gemini/settings.json")?
+        let doc2 = std.json.Value.parse(text2)?
+        let servers2 = member(doc2, "mcpServers")
+        if servers2 is .Some(s) {
+            assert member(s, "blooddrive") is .None
+            assert member(s, "existing") is .Some(_)
+        }
+    }
 }
 
 test "connect merges a standard json host without clobbering keys" {

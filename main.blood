@@ -547,7 +547,7 @@ priv fn doctor_command(json: bool, cfg: config.AppConfig, detected: session.Sess
 
 // --- MCP server ---
 
-priv fn mcp_command(detected: session.Session, print_config: bool, headless: bool, config_path: Option<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Process, desktop.Backend } fails { mcp_server.McpError, std.sys.IoError } {
+priv fn mcp_command(detected: session.Session, print_config: bool, headless: bool, config_path: Option<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, desktop.Backend } fails { mcp_server.McpError, std.sys.IoError } {
     if print_config {
         let binary = std.sys.Process.self_path() catch { std.sys.IoError { .. } => "blooddrive" }
         print_line(mcp_server.print_server_config(binary))?
@@ -1043,7 +1043,7 @@ pub fn stop_command(dir: Option<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs } 
 pub fn connect_command(host: str, host_config: Option<str>, connecting: bool) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Process } fails { connect.ConnectError, std.sys.IoError } {
     let kind = connect.host_from_str(host)
     let .Some(k) = kind else {
-        std.sys.Stdio.eprintln("error: unknown host '$host'; use claude-code, codex, opencode, cursor, antigravity or github-copilot")
+        std.sys.Stdio.eprintln("error: unknown host '$host'; use claude-code, codex, gemini-cli, opencode, cursor, antigravity or github-copilot")
         return EXIT_USAGE
     }
     let binary = std.sys.Process.self_path() catch { std.sys.IoError { .. } => "blooddrive" }
