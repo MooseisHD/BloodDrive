@@ -60,6 +60,8 @@ static int hud_xft_ready = 0;
 static int hud_xft_attempted = 0;
 static void *hud_xft_library = NULL;
 static void *hud_xft_font = NULL;
+static void *hud_xft_small_font = NULL;
+static void *hud_xft_draw_font = NULL;
 static void *hud_xft_draw = NULL;
 static uint64_t hud_xft_color[4] = {0};
 static XImage *hud_image = NULL;
@@ -576,8 +578,11 @@ static void hud_cleanup(void) {
         if (hud_xft_ready) {
             if (hud_xft_draw != NULL) bd_xft_draw_destroy_fn(hud_xft_draw);
             if (hud_xft_font != NULL) bd_xft_font_destroy_fn(hud_xft_font);
+            if (hud_xft_small_font != NULL) bd_xft_font_destroy_fn(hud_xft_small_font);
             hud_xft_draw = NULL;
             hud_xft_font = NULL;
+            hud_xft_small_font = NULL;
+            hud_xft_draw_font = NULL;
             hud_xft_ready = 0;
         }
         if (hud_xft_library != NULL) {
@@ -781,6 +786,16 @@ static int hud_xft_load(void) {
         hud_xft_font = NULL;
         return 0;
     }
+    hud_xft_small_font = bd_xft_font_open_name_fn(hud_display, DefaultScreen(hud_display),
+                                                   "DejaVu Sans:style=Bold:size=8");
+    if (hud_xft_small_font == NULL) {
+        bd_xft_font_destroy_fn(hud_xft_font);
+        bd_xft_draw_destroy_fn(hud_xft_draw);
+        hud_xft_font = NULL;
+        hud_xft_draw = NULL;
+        return 0;
+    }
+    hud_xft_draw_font = hud_xft_font;
     hud_xft_ready = 1;
     return 1;
 }
@@ -871,7 +886,7 @@ static int hud_text_width_n(const char *text, size_t length) {
         buffer[length] = '\0';
         BdGlyphInfo info;
         memset(&info, 0, sizeof(info));
-        bd_xft_text_extents_utf8_fn(hud_display, hud_xft_font, buffer, (int)length, &info);
+        bd_xft_text_extents_utf8_fn(hud_display, hud_xft_draw_font != NULL ? hud_xft_draw_font : hud_xft_font, buffer, (int)length, &info);
         return info.width;
     }
     int fallback = hud_font != NULL && hud_font->max_bounds.width > 0 ? hud_font->max_bounds.width : 6;
@@ -912,7 +927,8 @@ static void hud_draw_text(int x, int y, const char *text, uint32_t argb) {
                                     DefaultVisual(hud_display, DefaultScreen(hud_display)),
                                     DefaultColormap(hud_display, DefaultScreen(hud_display)),
                                     color_name, hud_xft_color)) {
-            bd_xft_draw_string_utf8_fn(hud_xft_draw, hud_xft_color, hud_xft_font,
+            bd_xft_draw_string_utf8_fn(hud_xft_draw, hud_xft_color,
+                                       hud_xft_draw_font != NULL ? hud_xft_draw_font : hud_xft_font,
                                     x, y, clipped, (int)length);
             bd_xft_color_free_fn(hud_display,
                               DefaultVisual(hud_display, DefaultScreen(hud_display)),
@@ -1065,6 +1081,10 @@ static const char *hud_panel_tab_hint(int control) {
 
 static void hud_draw_panel_button(HudRect rect, int control, const char *label,
                                   int selected) {
+    void *previous_font = hud_xft_draw_font;
+    if (control >= HUD_PANEL_HOME && control <= HUD_PANEL_DIAGNOSTICS && hud_xft_small_font != NULL) {
+        hud_xft_draw_font = hud_xft_small_font;
+    }
     int enabled = hud_panel_control_enabled(control);
     int pressed = hud_panel_pressed == control;
     int hover = hud_panel_hover == control && !pressed;
@@ -1094,6 +1114,7 @@ static void hud_draw_panel_button(HudRect rect, int control, const char *label,
     int text_x = rect.x + (rect.width - text_width) / 2;
     int text_y = rect.y + rect.height / 2 + 8;
     hud_draw_text_width(text_x, text_y, rect.width - 8, label, text);
+    hud_xft_draw_font = previous_font;
 }
 
 /* Native chrome mirrors the pure recorder's expanded layout. The base RGBA
@@ -1159,7 +1180,7 @@ static void hud_draw_panel_chrome(void) {
     hud_draw_text_width(hud_panel_rect(12, 0, 0, 0).x,
                         hud_panel_rect(0, 330, 0, 0).y,
                         hud_panel_rect(0, 0, 496, 0).width,
-                        "PROMPT  (ENTER = NEWLINE; CTRL+ENTER = SUBMIT)", 0xFFC2BFB8u);
+                        "PROMPT  (CTRL+ENTER = SUBMIT)", 0xFFC2BFB8u);
     HudRect entry = rects[HUD_PANEL_PROMPT];
     int entry_rim = hud_prompt_editing || hud_panel_focus == HUD_PANEL_PROMPT ?
                     0xFFE11D48u : 0xFF9F1239u;

@@ -1644,7 +1644,12 @@ priv fn hud_memory_command(config_dir: Option<str>, input: str) -> str needs { s
 priv fn hud_present_layout(cfg: config.AppConfig, monitor: desktop.Rect, expanded: bool, model: str, status: str, tab: str, position: Option<(i32, i32)>) -> bool needs { overlay.Hud } {
     let opacity = cfg.ui.hud_opacity
     let opts = hud_options_from_config(cfg)
-    let opts = if expanded { overlay.HudOptions { style: overlay.HudStyle.Panel, ..opts } } else { opts }
+    let opts = if expanded {
+        let panel_scale = (opts.scale ?? 1.0) * 1.2
+        overlay.HudOptions { style: overlay.HudStyle.Panel, scale: .Some(panel_scale), ..opts }
+    } else {
+        opts
+    }
     let recorder = overlay.hud_for_options_at(opts, monitor)
     let recorder = if position is .Some((x, y)) {
         overlay.HudRecorder.drag_to(recorder, x - monitor.x, y - monitor.y)
