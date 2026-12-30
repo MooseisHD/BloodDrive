@@ -1,6 +1,6 @@
 # BloodDrive handoff: current state and next work
 
-Current integration handoff: 2026-12-30, code milestone `519785c` (committed locally; not pushed); this documentation handoff is committed separately.
+Current integration handoff: 2026-12-30, code milestone `507077c` (committed locally; not pushed); this documentation handoff is committed separately.
 
 **BloodDrive is not production ready.** The current workspace passes `blood check --all-errors`,
 **524/524** uncached tests, a release build, and `blood lint` with **0 findings** under the
@@ -17,12 +17,14 @@ state was not toggled. DP-4 pointer movement and AT-SPI editor-buffer text inser
 historically; on-disk editor save, physical audio, Windows/macOS native backends, and the remaining
 hardware workflows are not verified.
 
-## Native desktop controller — commit `519785c`
+## Native desktop controller — commits `519785c` and `507077c`
 
 - The X11/XWayland pill now has real expand, microphone, pause/resume, and emergency-stop controls.
   The expanded 11-tab panel provides Home, Task, Models, Voice, Desktop, Automation, Connections,
   Memory, History, Settings, and Diagnostics. Controls emit intents to the shared control plane; they
   do not simulate backend success.
+- Final panel presentation is 780x960 with a smaller bold tab font and a shortened prompt hint;
+  every tab label and the complete prompt instruction are readable in the installed build.
 - The pill is draggable from any surface, including padding and non-expand buttons. Drag coordinates
   persist in `run/hud-position`, select the dropped monitor on restart, and survive panel expansion.
   XRandR placement now uses actual X11 root bounds, including DP-4, DP-5, rotated HDMI-3, fractional

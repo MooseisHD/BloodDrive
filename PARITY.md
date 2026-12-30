@@ -20,7 +20,7 @@ hardware verification, and hardware verification is not production readiness.
 
 ## Verification evidence ledger
 
-The current integrated run for commit `519785c` reports:
+The current integrated run for commit `507077c` reports:
 
 - `blood check --all-errors` passed;
 - uncached `blood test` passed **524/524** project tests;
@@ -40,7 +40,7 @@ installer, and unit-file checks in `HANDOFF.md`.
 Additional named integration/hardware evidence from the verification log:
 
 - at `519785c`, the native pill/panel provides real expand, microphone, pause/resume, stop, tab,
-  prompt, approval, and drag intents. The 500x90 pill and 650x800 panel were captured on GNOME;
+  prompt, approval, and drag intents. The 500x90 pill and 780x960 panel were captured on GNOME;
   dragging persisted `(100,1400)` on DP-5 across restart. XRandR placement now honors actual X11
   bounds, rotation, fractional scaling, and negative origins. ChatGPT focus `0xc00004` survived
   Expand and Close. First-run setup discovered and saved Basalt `mistral`, and a real panel Plan

@@ -22,7 +22,7 @@ Updated 2026-12-30 by the integration lead. Status levels: 0 missing, 1 designed
 | 16 | Complete MCP feature parity | 4 | Shared engine mutations and JSON-RPC-only stdout implemented; full field audit remains | 14 tools discovered; MCP tests and stop/refusal regression pass |
 | 17 | OpenCode and coding-agent integration | 5 | Installed path configured; remaining host presets and app-level MCP Apps permission need review | opencode mcp list shows blooddrive and rea connected; installed-binary screen_capture returned 1920x1080 |
 | 18 | Foreground agents and automation | 4 | ACP/Codex/custom presets, supervision and handoff implemented; CLI selection integration remains | 12 host tests and live ACP test pass |
-| 19 | Native floating HUD and tray | 6 | Interactive pill/panel, drag persistence, focus restoration, and persistent settings are hardware-verified; KDE tray and native wl_surface remain; Wayland capture exclusion unknown | 524/524 project tests and native event tests pass; final 500x90 pill and 650x800 panel captured; ChatGPT focus preserved through Expand/Close |
+| 19 | Native floating HUD and tray | 6 | Interactive pill/panel, drag persistence, focus restoration, and persistent settings are hardware-verified; KDE tray and native wl_surface remain; Wayland capture exclusion unknown | 524/524 project tests and native event tests pass; final 500x90 pill and 780x960 panel captured; ChatGPT focus preserved through Expand/Close |
 | 20 | Guide mode and visual annotations | 4 | Annotation rasterization and Guide rendering implemented; native annotation acceptance remains | Overlay tests pass; draw mocks only |
 | 21 | Interactive terminal UI and settings | 6 | Persistent setup, model discovery, and reload verification are hardware-verified; full daemon-backed terminal acceptance remains | Real first-run setup saved onboarding_completed and mistral, then reopened the normal console; 524/524 tests pass |
 | 22 | Session events, memory and telemetry | 4 | Structural JSONL events, cursors, metrics and redacted memory implemented; production emission audit remains | Event/telemetry tests pass |
@@ -43,6 +43,10 @@ Updated 2026-12-30 by the integration lead. Status levels: 0 missing, 1 designed
 
 ## Verification log
 
+- `507077c`: increased the expanded panel to 780x960 and added a smaller bold tab font plus a
+  shortened prompt hint. All tab labels and the full prompt instruction are readable in the installed
+  panel. Full uncached tests **524/524 PASS**, lint **0 findings**, native event tests and release
+  build PASS.
 - `519785c`: integrated the interactive native pill/panel, Xft typography, XRandR placement,
   persistent dragging, focus restoration, Basalt discovery/setup, provider role tests, daemon desktop
   operations, and native confirmation. Full uncached tests **524/524 PASS**, lint **0 findings**,

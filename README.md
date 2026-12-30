@@ -14,7 +14,7 @@ with small C shims for the native desktop APIs.
 
 ## Current verification snapshot
 
-The current integrated run for commit `519785c` passed `blood check --all-errors`, passed
+The current integrated run for commit `507077c` passed `blood check --all-errors`, passed
 **524/524** uncached project tests, completed a release build, and reported **0 lint findings**.
 The acceptance/platform harness remains **52/52** with its documented two explicit failures and
 five hardware-pending entries. Native pill/panel controls, persistent dragging, focus restoration,
