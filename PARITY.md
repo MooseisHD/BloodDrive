@@ -20,17 +20,18 @@ hardware verification, and hardware verification is not production readiness.
 
 ## Verification evidence ledger
 
-The last full integrated run recorded for commit `7dd0be3` reported:
+The current integrated run for commit `1cf8cfa` reports:
 
 - `blood check --all-errors` passed;
-- uncached `blood test` passed **383/383** project tests;
-- the release build succeeded.
+- uncached `blood test` passed **450/450** project tests;
+- the release build succeeded;
+- targeted acceptance/platform tests passed **52/52 harness cases**, including two expected explicit
+  failures and five hardware-pending results;
+- `blood lint` **did not pass**: it exited 1 with 721 diagnostics, including pre-existing warnings.
 
-Those results belong to that recorded run. Documentation and packaging edits do not turn them into
-proof that every later workspace edit is accepted. The packaging pass separately records shell
-syntax, installer, and unit-file checks in `HANDOFF.md`. Its latest Blood test attempt was not green
-(386 passed, 1 failed, 2 refused) because of concurrent `daemon.blood` edits; no current full-suite
-pass is claimed.
+The earlier `7dd0be3` run reported 383/383 tests and a successful build; it remains historical
+evidence, not proof for the current workspace. The packaging pass separately records shell syntax,
+installer, and unit-file checks in `HANDOFF.md`.
 
 Additional named integration/hardware evidence from the verification log:
 
@@ -41,8 +42,10 @@ Additional named integration/hardware evidence from the verification log:
   `Hello Blood Drive`;
 - scripted first-run and retained `blooddrive ui` consoles accepted `q` and exited successfully.
 
-The GNOME portal inhibition blocker, current region-origin capture, and per-monitor input remain
-pending. No production-ready claim is made from the tests or smoke tests above.
+The final rebuilt self-check at `1cf8cfa` returned `capture_ok:false` after three attempts while
+GNOME `GetActive` was `true`; the 36-byte mode-`0600` portal token was preserved. GNOME portal
+inhibition, current region-origin capture, and per-monitor input remain pending. No production-ready
+claim is made from the tests or smoke tests above.
 
 ## Desktop and platform backends
 
@@ -57,6 +60,7 @@ pending. No production-ready claim is made from the tests or smoke tests above.
 | KWin ScreenShot2 capture | `desktop_wayland.blood` | Implemented seam/fallback; portal path is used on GNOME | KWin-specific live capture remains unverified |
 | Wayland monitor enumeration | `desktop_wayland.blood` | Implemented; enumeration was reported live | Multi-monitor acceptance remains pending |
 | AT-SPI semantic tree | `desktop_wayland.blood`, native AT-SPI shim | Parser and focused-entry tests reported; live semantic discovery pending | Accessibility tree and focused-entry hardware evidence |
+| Windows and macOS contracts | `desktop_platform.blood`, `desktop_platform_tests.blood` | Implemented contracts, coordinate helpers, capability probes, and honest unavailable layers; 17 pure tests pass | Native Windows Graphics Capture/Win32/UI Automation and ScreenCaptureKit/Quartz/Accessibility backends remain unimplemented; no hardware verification |
 | Window geometry, passive observation, preflight | `desktop.blood` types only | Partial type scaffolding; workflows missing | Target checks, hit-testing, and passive observation |
 | Capture exclusion and intervention capabilities | `desktop.blood`, `overlay.blood` | Partial flags/domain model | Native backend enforcement and visible intervention UI |
 
@@ -96,7 +100,7 @@ pending. No production-ready claim is made from the tests or smoke tests above.
 | Host registration | `connect.blood` | Implemented; historical registration tests; OpenCode 2.7.0 live discovery/registration reported | Backup/rollback and live discovery verification for remaining hosts/presets |
 | Resident daemon start/stop/status/logs | `daemon.blood`, `main.blood` | Implemented; historical isolated-data-directory smoke test | Current integration and sustained-session testing |
 | Unix-socket IPC and multi-client behavior | `daemon.blood`, `host.blood` | Implemented/partial; protocol work remains in progress | Multiple clients, persistent sessions, crash recovery, runtime locks |
-| Foreground agent shell and subprocess supervision | — | Missing/partial process support | Agent launch, ACP client, group-kill supervision, context handoff |
+| Foreground agent shell and subprocess supervision | `host.blood`, `main.blood` | Implemented ACP/Codex/custom presets, supervision and handoff; host and live ACP tests reported | Sustained CLI selection and multi-agent acceptance remain |
 | Session events and persistent memory | `telemetry.blood`, `credentials.blood` | Partial scaffolding | Event projection, retention, pricing, and live event streaming |
 
 ## UI, i18n, packaging, and remaining subsystems
@@ -107,8 +111,8 @@ pending. No production-ready claim is made from the tests or smoke tests above.
 | Guide annotations and visible HUD states | `overlay.blood` | Domain implemented; visible rendering missing | Hardware-verified annotations and exclusion |
 | Interactive TUI console | `tui.blood` | Core/static frame and scripted first-run/retained-console smoke tests | Full interactive terminal loop, wizard, and settings acceptance |
 | i18n catalog | `i18n.blood` | Implemented catalog; historical unit tests | Complete translations and localized CLI output |
-| Recording, screenshot export, external surfaces | — | Partial implementation in the current source | Opt-in recording/export and companion signals need live acceptance |
-| Windows and macOS backends | — | Missing | Native backend implementations and hardware tests |
+| Recording, screenshot export, external surfaces | `session.blood`, recording helpers | Implemented/partial; scripted exports pass and an explicit X11 recording produced a valid 0.5 s MP4 | Companion signals and sustained recording acceptance remain |
+| Windows and macOS backends | `desktop_platform.blood` | Contracts and unavailable layers implemented; native backends missing | Native backend implementations and hardware tests |
 | Installation and release packaging | `install.sh`, `blooddrive.service`, `README.md` | User install/uninstall, config backup, dependency detection, release/check commands, and service unit added; shell/installer smoke checks passed | Packaged third-party notice review and end-to-end acceptance remain; not production ready |
 | Cross-platform acceptance | — | Linux-first; Windows/macOS missing | Target-hardware and release acceptance |
 

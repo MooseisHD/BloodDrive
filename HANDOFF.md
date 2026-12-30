@@ -1,15 +1,28 @@
 # BloodDrive handoff: current state and next work
 
-Documentation/packaging review: 2026-12-30. HEAD at review: `7dd0be3`.
-This pass changed only `README.md`, `PARITY.md`, `FEATURE_CHECKLIST.md`, `HANDOFF.md`,
-`install.sh`, `blooddrive.service`, and packaging documentation. It did not edit `CHUNKS.md` or
-Blood/C source and did not commit. The worktree also contains concurrent Blood edits from other
-workstreams; those changes are not part of this packaging pass.
+Current integration handoff: 2026-12-30, code milestone `1cf8cfa` (not pushed); this documentation handoff is committed separately.
 
-**BloodDrive is not production ready.** Earlier test counts and live results belong to the named
-verification runs and must not be used as blanket acceptance evidence for later workspace edits.
+**BloodDrive is not production ready.** The current workspace passes `blood check --all-errors`,
+**450/450** uncached tests, and a release build. The targeted acceptance/platform run passes
+**52/52 harness cases**, but its baseline explicitly contains two failures and five hardware-pending
+workflows. `blood lint` exits 1 with 721 diagnostics, so lint remains an open gate.
 
-## CHUNK 26 packaging delivered
+The final rebuilt self-check returned `capture_ok:false` after three attempts while GNOME
+`GetActive` was `true`. The 36-byte portal restore token remains mode `0600` and was preserved.
+GNOME region capture, application-level editor input, physical audio, Windows/macOS native
+backends, and the remaining hardware acceptance workflows are not verified.
+
+## CHUNK 26 packaging delivered (historical `7dd0be3` review)
+
+The earlier documentation/packaging review changed only `README.md`, `PARITY.md`,
+`FEATURE_CHECKLIST.md`, `HANDOFF.md`, `install.sh`, `blooddrive.service`, and packaging
+documentation. It did not edit `CHUNKS.md` or Blood/C source and did not commit. The worktree also
+contained concurrent Blood edits from other workstreams; those changes were not part of that pass.
+
+Earlier test counts and live results belong to the named verification runs and must not be used as
+blanket acceptance evidence for later workspace edits.
+
+### Packaging implementation details
 
 - `install.sh` provides safe user-level `install`, `uninstall`, `build`, and `check` actions.
   Installation uses temporary files and atomic renames, detects Blood/compiler/`pkg-config` and
@@ -34,6 +47,19 @@ verification runs and must not be used as blanket acceptance evidence for later 
   `./install.sh check`, `./install.sh build`, and `./install.sh install --build`.
 
 ## Verification results
+
+### Current integrated run — commit `1cf8cfa`
+
+- `blood check --all-errors --db /tmp/opencode/dd-lead-026.db`: **PASS**.
+- `BLOOD_NO_VERDICT_CACHE=1 blood test --db /tmp/opencode/dd-lead-026.db`: **450/450 PASS**.
+- `blood build`: **PASS** (`blooddrive.main -> blooddrive`; release `dbg` warning remains).
+- `blood test acceptance_tests.blood desktop_platform_tests.blood --show-output`: **52/52 PASS**.
+  The report contains 28 scripted Pass results, two explicit Fail results (29-30), and five
+  Pending-Hardware results (31-35).
+- `blood lint --db /tmp/opencode/dd-lead-026.db`: **FAIL** (exit 1, 721 diagnostics).
+- `./blooddrive --json self-check` after rebuilding: backend `wayland`, `capture_ok:false`, three
+  failed capture attempts, `input_injection:true`, `physical_input_monitoring:false`.
+- GNOME `GetActive` remained `true`; the 36-byte portal token remained mode `0600`.
 
 ### Last full integrated run (historical evidence)
 
@@ -112,26 +138,27 @@ Wayland windows also remains unverified.
 ## Remaining integration priorities
 
 1. **Control and safety:** route every CLI/MCP/daemon mutation through the permission engine;
-   integrate genuine local confirmation and fail-closed window identity. Add/run the pointer-following
-   fake regression and verify multi-step tasks on the real desktop.
-2. **Configuration:** review the atomic preservation and unknown-key/migration changes. Prove that
-   comments, aliases, logging, provider headers, and blocked/private/region settings survive edits.
+   integrate genuine local confirmation and fail-closed window identity. The pointer-following fake
+   regression now passes; verify multi-step tasks on the real desktop.
+2. **Configuration:** the scripted preservation round trip passes. Prove the live CLI path retains
+   comments, aliases, logging, provider headers, and blocked/private/region settings through edits.
 3. **Voice:** keep EchoSTT/EchoTTS for tests only. The offline Piper/faster-whisper round trip is
    verified; verify physical microphone/speaker operation, microphone reconnect, spoken barge-in,
    and mid-task stop.
 4. **Models:** connect the required decide/motor/verify roles, use streaming where intended, apply
    `vision_max_edge` to outgoing requests, and add provider failover and verification.
-5. **Daemon and MCP:** finish Unix-socket protocol behavior, multiple clients, persistent sessions,
-   crash recovery, runtime locks, response envelopes, and full workflow parity. Re-run the full
-   suite after the current `daemon.blood` edit is complete.
+5. **Daemon and MCP:** the current 450-test suite is green and real systemd/SIGKILL recovery passed;
+   finish sustained multiple-client, persistent-session, runtime-lock, response-envelope, and full
+   workflow-parity acceptance.
 6. **OpenCode and other hosts:** the OpenCode 2.7.0 registration and tool calls are verified;
    verify backup/rollback and live discovery for remaining hosts and presets.
 7. **UI and i18n:** the native X11/XWayland HUD is verified; add tray/native `wl_surface` rendering,
    visible Guide annotations, full interactive TUI/settings acceptance, complete translations, and
    localized CLI output.
 8. **Missing subsystems and acceptance:** foreground agent launching/supervision needs sustained
-   acceptance, session events need production emission audit, recording/export need live acceptance,
-   and Windows/macOS and end-to-end release acceptance remain incomplete.
+   acceptance, session events need production emission audit, and recording/export need sustained
+   live acceptance. Windows/macOS contracts and unavailable layers are implemented and tested, but
+   their native backends and end-to-end release acceptance remain incomplete.
 
 ## Definition of done on this desktop
 

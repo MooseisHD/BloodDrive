@@ -8,11 +8,12 @@ BloodDrive is an **in-progress** port of [lymvista/DeskDive](https://github.com/
 `hardware verified` require the named evidence; `production ready` requires all acceptance gates.
 No subsystem is currently production ready.
 
-The last full integrated run recorded for commit `7dd0be3` passed `blood check --all-errors`,
-passed **383/383** uncached project tests, and completed a release build. Those are named historical
-results, not a claim that every later edit has passed. The packaging pass's shell and installer
-checks are recorded in [HANDOFF.md](HANDOFF.md); its latest partial Blood test run was not green
-because of concurrent `daemon.blood` edits.
+The current integrated run for commit `1cf8cfa` passed `blood check --all-errors`, passed **450/450**
+uncached project tests, and completed a release build. Targeted acceptance/platform tests passed
+**52/52 harness cases**, including expected explicit failures and hardware-pending results. `blood
+lint` still exits 1 with 721 diagnostics, so it is not a passing gate. The earlier `7dd0be3` run
+(383/383) is historical evidence only. Packaging shell and installer checks are recorded in
+[HANDOFF.md](HANDOFF.md).
 
 ## Core agent loop
 
@@ -49,7 +50,7 @@ because of concurrent `daemon.blood` edits.
 | `daemon/` | `daemon.blood` | Implemented/partial | Multi-client, recovery, locks, and sustained-session acceptance remain |
 | `host/` | `host.blood` | Implemented/partial | Observe tokens, receipts, and persistent sessions remain; OpenCode tool calls were verified |
 | `desktop/wayland/` | `desktop_wayland.blood`, `blooddrive_wayland.c`, `blooddrive_portal.c` | Implemented/partial | See the GNOME blocker below; per-monitor input is unverified |
-| `desktop/macos`, `desktop/win32` | — | Missing | Native backends and hardware tests |
+| `desktop/macos`, `desktop/win32` | `desktop_platform.blood`, `desktop_platform_tests.blood` | Contracts, capability probes, coordinate helpers, and unavailable layers implemented; 17 pure tests pass | Native Windows/macOS backends and hardware tests remain missing |
 | `desktop/semantic/` | `desktop_wayland.blood` / native desktop support | Parser and tests reported; live semantic discovery pending | AT-SPI tree and focused-entry acceptance |
 | `desktop/preflight/` | `desktop.blood` types only | Missing workflow | Target stability checks before dispatch |
 | `surface/` | — | Missing | Surface bindings and gestures |
@@ -75,6 +76,8 @@ because of concurrent `daemon.blood` edits.
 - Independent clicks, movement, dragging, scrolling, and typing still need acceptance on every
   scaled or rotated monitor.
 - Portal denial, closure, stale restore tokens, and reconnection need failure-path testing.
+- The rebuilt final self-check at `1cf8cfa` reported `capture_ok:false` after three attempts while
+  GNOME `GetActive` was `true`; the 36-byte mode-`0600` restore token was preserved.
 
 ## Installation and release packaging
 
@@ -97,20 +100,20 @@ below still require current integrated and target-hardware acceptance.
 
 These are release gates, not claims that the current workspace has passed them:
 
-- [ ] `blood check --all-errors` passes on the current integrated workspace.
-- [ ] `blood test` passes, including pointer-following takeover and config-preservation regressions.
-- [ ] `blood lint` passes without undocumented seams.
-- [ ] The integration lead builds the binary successfully with `--release`.
-- [ ] `blooddrive self-check` and `blooddrive doctor` pass on the target desktop.
+- [x] `blood check --all-errors` passes on commit `1cf8cfa`.
+- [x] Uncached `blood test` passes **450/450**, including pointer-following takeover and config-preservation regressions.
+- [ ] `blood lint` passes without undocumented seams — currently exits 1 with 721 diagnostics.
+- [x] The integration lead builds the binary successfully with `--release` on commit `1cf8cfa`.
+- [ ] `blooddrive self-check` and `blooddrive doctor` pass on the target desktop — final self-check capture is blocked by the active GNOME lock screen.
 - [ ] GNOME portal capture, reconnect, inhibition cleanup, and every monitor region pass hardware tests.
 - [ ] Real STT/TTS, spoken interruption, local confirmation, and config preservation pass acceptance.
 - [ ] Release packaging, installer/uninstall behavior, and third-party notices are reviewed.
 
 ## Current integration handoff
 
-- Work at commit `7dd0be3`; this packaging pass does not commit or edit Blood/C source.
+- Current integrated code is committed locally as `1cf8cfa`; nothing has been pushed.
 - Control, cancellation, permissions, configuration, voice, daemon, MCP, and OpenCode workstreams
-  remain active; their source changes must be integrated before acceptance.
+  have integrated changes, but the hardware and lint gates below remain open.
 - EchoSTT/EchoTTS are test stand-ins, not real speech recognition or synthesis.
 - The native X11/XWayland HUD, OpenCode connection/tool calls, and offline Piper/faster-whisper
   round trip are named verified results. Tray/native `wl_surface` and full Guide annotation rendering
