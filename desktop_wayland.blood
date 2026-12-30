@@ -598,8 +598,9 @@ pub fn wayland_capabilities(has_display: bool) -> Capabilities {
 
 /// Runtime Wayland capabilities from actual native probes. X11 root capture is
 /// deliberately excluded: on GNOME it can be black for native Wayland windows.
-pub fn wayland_capabilities_from_probe(shm: bool, kms: bool, portal_capture: bool, portal_input: bool, xtest: bool) -> Capabilities {
-    Capabilities { capture: shm || kms || portal_capture, input_injection: portal_input || xtest, physical_input_monitoring: false, keyboard_confirmation: false }
+priv fn wayland_capabilities_from_probe(shm: bool, kms: bool, portal_capture: bool, portal_input: bool, xtest: bool) -> Capabilities {
+    let base = capabilities_for_session(.Wayland, xtest)
+    Capabilities { capture: shm || kms || portal_capture, input_injection: portal_input || xtest, physical_input_monitoring: base.physical_input_monitoring, keyboard_confirmation: base.keyboard_confirmation }
 }
 
 /// What each layer reports per session type (pure, for tests and doctor):
@@ -805,14 +806,16 @@ pub fn parse_atspi_tree(text: str) -> Option<SemanticTree> {
     for i in 1..records.len() {
         let .Some(record) = records.get_cloned(i) else { continue }
         if record.len() == 0 || record.starts_with("H\x1f") { continue }
-        let .Some(node) = parse_atspi_node(record) else { continue }
+        let parsed = parse_atspi_node(record)
+        if parsed is .None { return .None }
+        let .Some(node) = parsed else { continue }
         nodes.push(node)
     }
     .Some(SemanticTree { backend: backend, mode: mode, truncated: truncated, nodes: nodes })
 }
 
 /// Selects the focused semantic node, if the accessibility bus exposes one.
-pub fn atspi_focus_from_text(text: str) -> Option<SemanticNode> {
+priv fn atspi_focus_from_text(text: str) -> Option<SemanticNode> {
     let .Some(tree) = parse_atspi_tree(text) else { return .None }
     for i in 0..tree.nodes.len() {
         let .Some(node) = tree.nodes.get_cloned(i) else { continue }
@@ -953,7 +956,8 @@ priv fn wayland_error_text() -> str needs { WaylandSys } {
 priv fn x11_for_input() -> std.ffi.MutPtr<u8> needs { WaylandX11Sys, std.sys.Env } fails { DesktopError } {
     let display = std.sys.Env.var("DISPLAY")
     if display is .None {
-        fail DesktopError.Unavailable { detail: "Wayland input: no X server (XWayland) for the XTEST fallback; the native injection seams (wlroots virtual input, portal RemoteDesktop) are documented but unwired this phase" }
+        let note = xwayland_note()
+        fail DesktopError.Unavailable { detail: "Wayland input: no X server (XWayland) for XTEST; $note" }
     }
     let d = WaylandX11Sys.XOpenDisplay(.None)
     let .Some(dpy) = d else {
@@ -1138,12 +1142,23 @@ priv fn capture_kms(bounds: Rect) -> Frame needs { WaylandSys, std.mem.Arena } f
         let mid = m.id.clone()
         let cname = std.ffi.CStr.from_str(mid) catch { _ => fail DesktopError.InvalidInput { detail: "monitor id is not valid UTF-8 for a C string" } }
         let n = if m.primary {
-            WaylandSys.blooddrive_wl_capture_fb(mut buf, w, h)
+            let fb_n = WaylandSys.blooddrive_wl_capture_fb(mut buf, w, h)
+            if fb_n < 0 {
+                let fb_detail = wayland_error_text()
+                let kms_n = WaylandSys.blooddrive_wl_capture_kms(.Some(cname), mut buf, w, h)
+                if kms_n < 0 {
+                    let kms_detail = wayland_error_text()
+                    fail DesktopError.Backend { detail: "fbdev capture failed for '$mid' ($fb_detail); KMS fallback failed ($kms_detail)" }
+                }
+                kms_n
+            } else {
+                fb_n
+            }
         } else {
             WaylandSys.blooddrive_wl_capture_kms(.Some(cname), mut buf, w, h)
         }
         if n < 0 {
-            fail DesktopError.Backend { detail: "KMS/fbdev capture failed for '$mid': ${wayland_error_text()}" }
+            fail DesktopError.Backend { detail: "KMS capture failed for '$mid': ${wayland_error_text()}" }
         }
         copy_region(mut canvas, bounds.width, buf, w, m.bounds.x - bounds.x, m.bounds.y - bounds.y)
     }
@@ -1228,9 +1243,11 @@ priv fn x11_input_available() -> bool needs { WaylandX11Sys, std.sys.Env } {
 }
 
 /// Probes each capture/input mechanism without creating a portal session.
-priv fn runtime_wayland_capabilities() -> Capabilities needs { WaylandSys, PortalSys, WaylandX11Sys, std.sys.Env } {
+priv fn runtime_wayland_capabilities() -> Capabilities needs { WaylandSys, PortalSys, WaylandX11Sys, std.sys.Env, std.sys.Fs } {
     let native = WaylandSys.blooddrive_wl_capabilities()
+    portal_session_seed()
     let portal = PortalSys.blooddrive_portal_capabilities()
+    if portal > 0 && (portal & 4) != 0 { portal_session_persist() }
     let shm = native > 0 && (native & 1) != 0
     let kms = native > 0 && (native & 2) != 0
     // Interface-presence bits alone are not enough while GNOME is locked;
