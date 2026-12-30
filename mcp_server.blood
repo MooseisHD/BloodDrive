@@ -139,12 +139,6 @@ priv fn display_for(cfg: blooddrive.config.AppConfig, monitors: Vec<blooddrive.d
     }
 }
 
-/// The app-level policy decision for the foreground window (defect 9).
-priv fn app_decision(cfg: blooddrive.config.AppConfig) -> blooddrive.policy.Decision needs { blooddrive.desktop.Backend } fails { McpError } {
-    let window = blooddrive.desktop.Backend.foreground_window() catch { e => fail McpError.Backend { detail: desktop_detail(e) } }
-    blooddrive.policy.check_app(cfg, window)
-}
-
 /// Looks up one member of a JSON object by key (`.None` when the document is
 /// not an object or the key is absent). Production paths decode into typed
 /// arg/result structs; this helper serves the tests that inspect encoded
@@ -279,8 +273,42 @@ pub fn capture_screen(full_desktop: bool, cfg: blooddrive.config.AppConfig) -> m
     mcp.Tool.Result { content: [.Image { data_base64: b64, mime_type: "image/png" }] }
 }
 
+/// Applies one MCP mutation through the authoritative engine. Plan and Guide
+/// are observation-only; every input primitive gets the same app, region,
+/// drag-path and cancellation checks as a session action.
+priv fn apply_mcp_primitive(p: blooddrive.desktop.Primitive, cfg: blooddrive.config.AppConfig) -> Result<(), str> needs { blooddrive.desktop.Backend, std.sys.Fs } fails { McpError } {
+    if cfg.control.task_kind != "run" {
+        return .Err { error: "refused: desktop mutations require Run mode" }
+    }
+    let monitors = blooddrive.desktop.Backend.monitors() catch { e => fail McpError.Backend { detail: desktop_detail(e) } }
+    let bounds = blooddrive.desktop.capture_bounds(blooddrive.desktop.CaptureRequest { monitor_id: cfg.control.monitor_id.clone(), max_size: .None, full_desktop: false }, monitors)
+    let window = blooddrive.desktop.Backend.foreground_window() catch { e => fail McpError.Backend { detail: desktop_detail(e) } }
+    let rules = blooddrive.policy.policy_rules_from_config(cfg.clone())
+    if blooddrive.engine.check_task_action(blooddrive.control.TaskKind.Run, p.clone(), rules, window, bounds, .Some(display_for(cfg, monitors))) is .Some(refusal) {
+        return .Err { error: "refused: ${blooddrive.engine.refusal_to_str(refusal)}" }
+    }
+    let cancel = std.tasks.CancelSource.new()
+    defer std.tasks.CancelSource.close(move cancel)
+    let applied = try {
+        blooddrive.engine.apply_primitive_cancellable(p, bounds, cancel, .None)?
+    } catch {
+        e => fail McpError.Backend { detail: desktop_detail(e) },
+    }
+    match applied {
+        .Ok { .. } => .Ok { value: () },
+        .Err { error } => .Err { error: blooddrive.engine.refusal_to_str(error) },
+    }
+}
+
+priv fn mcp_action_error(p: blooddrive.desktop.Primitive, cfg: blooddrive.config.AppConfig) -> Option<str> needs { blooddrive.desktop.Backend, std.sys.Fs } fails { McpError } {
+    match apply_mcp_primitive(p, cfg)? {
+        .Ok { .. } => .None,
+        .Err { error } => .Some(error),
+    }
+}
+
 /// Clicks at a normalized point: move, then press/release `count` times.
-pub fn click_point(args: ClickArgs, cfg: blooddrive.config.AppConfig) -> mcp.Tool.Result needs { blooddrive.desktop.Backend } fails { McpError } {
+pub fn click_point(args: ClickArgs, cfg: blooddrive.config.AppConfig) -> mcp.Tool.Result needs { blooddrive.desktop.Backend, std.sys.Fs } fails { McpError } {
     if args.count < 1 || args.count > 3 {
         return mcp.Tool.Result.error("count must be between 1 and 3")
     }
@@ -292,59 +320,45 @@ pub fn click_point(args: ClickArgs, cfg: blooddrive.config.AppConfig) -> mcp.Too
     if !blooddrive.desktop.norm_point_valid(point) {
         return mcp.Tool.Result.error("x and y must be within 0..1")
     }
-    let monitors = blooddrive.desktop.Backend.monitors() catch { e => fail McpError.Backend { detail: desktop_detail(e) } }
-    let bounds = blooddrive.desktop.capture_bounds(blooddrive.desktop.CaptureRequest { monitor_id: cfg.control.monitor_id.clone(), max_size: .None, full_desktop: false }, monitors)
-    // Defect 9: blocked screen regions are enforced for MCP actions too.
-    match blooddrive.policy.check_point(cfg, point, bounds, .Some(display_for(cfg, monitors))) {
-        .Allow => (),
-        .Refuse { reason } => return mcp.Tool.Result.error("refused: $reason"),
-    }
-    let (px, py) = blooddrive.desktop.norm_to_pixel(point, bounds)
-    blooddrive.desktop.Backend.move_to(px, py) catch { e => fail McpError.Backend { detail: desktop_detail(e) } }
-    let n: u8 = 0
-    while n < args.count {
-        blooddrive.desktop.Backend.button(button, true) catch { e => fail McpError.Backend { detail: desktop_detail(e) } }
-        blooddrive.desktop.Backend.button(button, false) catch { e => fail McpError.Backend { detail: desktop_detail(e) } }
-        n = n + 1
+    let prim = blooddrive.desktop.Primitive.Click { point: point, button: button, count: args.count }
+    match apply_mcp_primitive(prim, cfg)? {
+        .Ok { .. } => (),
+        .Err { error } => return mcp.Tool.Result.error(error),
     }
     mcp.Tool.Result.text("clicked ${args.button} at (${args.x}, ${args.y})")
 }
 
 /// Moves the pointer to a normalized point.
-pub fn move_cursor(args: PointArgs, cfg: blooddrive.config.AppConfig) -> mcp.Tool.Result needs { blooddrive.desktop.Backend } fails { McpError } {
+pub fn move_cursor(args: PointArgs, cfg: blooddrive.config.AppConfig) -> mcp.Tool.Result needs { blooddrive.desktop.Backend, std.sys.Fs } fails { McpError } {
     let point = blooddrive.desktop.NormPoint { x: args.x, y: args.y }
     if !blooddrive.desktop.norm_point_valid(point) {
         return mcp.Tool.Result.error("x and y must be within 0..1")
     }
-    let monitors = blooddrive.desktop.Backend.monitors() catch { e => fail McpError.Backend { detail: desktop_detail(e) } }
-    let bounds = blooddrive.desktop.capture_bounds(blooddrive.desktop.CaptureRequest { monitor_id: cfg.control.monitor_id.clone(), max_size: .None, full_desktop: false }, monitors)
-    // Defect 9: blocked screen regions are enforced for MCP actions too.
-    match blooddrive.policy.check_point(cfg, point, bounds, .Some(display_for(cfg, monitors))) {
-        .Allow => (),
-        .Refuse { reason } => return mcp.Tool.Result.error("refused: $reason"),
+    let prim = blooddrive.desktop.Primitive.Move { point: point }
+    match apply_mcp_primitive(prim, cfg)? {
+        .Ok { .. } => (),
+        .Err { error } => return mcp.Tool.Result.error(error),
     }
-    let (px, py) = blooddrive.desktop.norm_to_pixel(point, bounds)
-    blooddrive.desktop.Backend.move_to(px, py) catch { e => fail McpError.Backend { detail: desktop_detail(e) } }
     mcp.Tool.Result.text("moved cursor to (${args.x}, ${args.y})")
 }
 
 /// Types literal text through the backend. Blocked foreground apps refuse
 /// typing (defect 9: the same app policy as sessions).
-pub fn type_text(text: str, cfg: blooddrive.config.AppConfig) -> mcp.Tool.Result needs { blooddrive.desktop.Backend } fails { McpError } {
+pub fn type_text(text: str, cfg: blooddrive.config.AppConfig) -> mcp.Tool.Result needs { blooddrive.desktop.Backend, std.sys.Fs } fails { McpError } {
     if text.len() == 0 {
         return mcp.Tool.Result.error("text must not be empty")
     }
-    match app_decision(cfg)? {
-        .Allow => (),
-        .Refuse { reason } => return mcp.Tool.Result.error("refused: $reason"),
+    let prim = blooddrive.desktop.Primitive.Text { text: text.clone() }
+    match apply_mcp_primitive(prim, cfg)? {
+        .Ok { .. } => (),
+        .Err { error } => return mcp.Tool.Result.error(error),
     }
-    blooddrive.desktop.Backend.type_text(text) catch { e => fail McpError.Backend { detail: desktop_detail(e) } }
     mcp.Tool.Result.text("typed ${text.len()} characters")
 }
 
 /// Presses a chord: every key down in order, then up in reverse. Blocked
 /// foreground apps refuse key input (defect 9).
-pub fn press_chord(args: PressKeyArgs, cfg: blooddrive.config.AppConfig) -> mcp.Tool.Result needs { blooddrive.desktop.Backend } fails { McpError } {
+pub fn press_chord(args: PressKeyArgs, cfg: blooddrive.config.AppConfig) -> mcp.Tool.Result needs { blooddrive.desktop.Backend, std.sys.Fs } fails { McpError } {
     let keys: Vec<str> = if args.keys is .Some(ks) {
         ks.clone()
     } else if args.chord is .Some(cs) {
@@ -355,27 +369,16 @@ pub fn press_chord(args: PressKeyArgs, cfg: blooddrive.config.AppConfig) -> mcp.
     if keys.len() == 0 {
         return mcp.Tool.Result.error("keys must not be empty")
     }
-    match app_decision(cfg)? {
-        .Allow => (),
-        .Refuse { reason } => return mcp.Tool.Result.error("refused: $reason"),
-    }
-    for k in keys.view_of() {
-        blooddrive.desktop.Backend.key(k, true) catch { e => fail McpError.Backend { detail: desktop_detail(e) } }
-    }
-    let n = keys.len()
-    let i: u64 = 0
-    while i < n {
-        let j = n - 1 - i
-        if keys.get_cloned(j) is .Some(k) {
-            blooddrive.desktop.Backend.key(k, false) catch { e => fail McpError.Backend { detail: desktop_detail(e) } }
-        }
-        i = i + 1
+    let prim = blooddrive.desktop.Primitive.Key { chord: keys.clone() }
+    match apply_mcp_primitive(prim, cfg)? {
+        .Ok { .. } => (),
+        .Err { error } => return mcp.Tool.Result.error(error),
     }
     mcp.Tool.Result.text("pressed ${keys.len()} key(s)")
 }
 
 /// Scrolls the wheel at a normalized point.
-pub fn scroll_point(args: ScrollArgs, cfg: blooddrive.config.AppConfig) -> mcp.Tool.Result needs { blooddrive.desktop.Backend } fails { McpError } {
+pub fn scroll_point(args: ScrollArgs, cfg: blooddrive.config.AppConfig) -> mcp.Tool.Result needs { blooddrive.desktop.Backend, std.sys.Fs } fails { McpError } {
     if args.delta == 0 {
         return mcp.Tool.Result.error("delta must not be zero")
     }
@@ -383,16 +386,11 @@ pub fn scroll_point(args: ScrollArgs, cfg: blooddrive.config.AppConfig) -> mcp.T
     if !blooddrive.desktop.norm_point_valid(point) {
         return mcp.Tool.Result.error("x and y must be within 0..1")
     }
-    let monitors = blooddrive.desktop.Backend.monitors() catch { e => fail McpError.Backend { detail: desktop_detail(e) } }
-    let bounds = blooddrive.desktop.capture_bounds(blooddrive.desktop.CaptureRequest { monitor_id: cfg.control.monitor_id.clone(), max_size: .None, full_desktop: false }, monitors)
-    // Defect 9: blocked screen regions are enforced for MCP actions too.
-    match blooddrive.policy.check_point(cfg, point, bounds, .Some(display_for(cfg, monitors))) {
-        .Allow => (),
-        .Refuse { reason } => return mcp.Tool.Result.error("refused: $reason"),
+    let prim = blooddrive.desktop.Primitive.Scroll { target: point, delta: args.delta }
+    match apply_mcp_primitive(prim, cfg)? {
+        .Ok { .. } => (),
+        .Err { error } => return mcp.Tool.Result.error(error),
     }
-    let (px, py) = blooddrive.desktop.norm_to_pixel(point, bounds)
-    blooddrive.desktop.Backend.move_to(px, py) catch { e => fail McpError.Backend { detail: desktop_detail(e) } }
-    blooddrive.desktop.Backend.wheel(args.delta) catch { e => fail McpError.Backend { detail: desktop_detail(e) } }
     mcp.Tool.Result.text("scrolled by ${args.delta}")
 }
 
@@ -414,10 +412,16 @@ pub fn active_window() -> mcp.Tool.Result needs { blooddrive.desktop.Backend } f
 }
 
 /// Opens a URL with `xdg-open`, reporting the disposition.
-pub fn open_url(url: str) -> mcp.Tool.Result needs { std.sys.Process } {
-    let _ = url
+pub fn open_url(url: str, cfg: blooddrive.config.AppConfig) -> mcp.Tool.Result needs { std.sys.Process } {
     if url.len() == 0 {
         return mcp.Tool.Result.error("url must not be empty")
+    }
+    if cfg.control.task_kind != "run" {
+        return mcp.Tool.Result.error("refused: URL opening requires Run mode")
+    }
+    let rules = blooddrive.policy.policy_rules_from_config(cfg)
+    if blooddrive.engine.check_url_permission(rules, url) is .Some(refusal) {
+        return mcp.Tool.Result.error("refused: ${blooddrive.engine.refusal_to_str(refusal)}")
     }
     let cmd = std.sys.command("xdg-open")
     std.sys.arg(mut cmd, url)
@@ -444,6 +448,9 @@ pub fn open_url(url: str) -> mcp.Tool.Result needs { std.sys.Process } {
 pub struct ServerState {
     observations: u64 = 0,
     annotations: Vec<AnnotateShapeArgs> = Vec.new<AnnotateShapeArgs>(),
+    /// Successful command receipts, keyed by the client's idempotency token.
+    /// A repeated token returns this receipt without repeating the action.
+    completed_commands: Vec<(str, ActReceipt)> = Vec.new<(str, ActReceipt)>(),
 }
 
 /// Honest observation metadata for `desktop_observe` (viewport metadata,
@@ -534,6 +541,12 @@ pub struct StatusArgs {
     wait_ms: Option<u64> = .None,
 }
 
+/// `session_stop` arguments. The optional command id makes stop replayable.
+@derive(std.Json)
+pub struct StopArgs {
+    command_id: Option<str> = .None,
+}
+
 /// The session state file shape (mirrors main.blood's RunState).
 @derive(std.Json)
 priv struct StateFile {
@@ -552,6 +565,10 @@ pub struct ActReceipt {
     action: str,
     command_id: Option<str>,
     detail: Option<str>,
+    /// Structured policy/validation refusal (as opposed to a backend fault).
+    refused: bool = false,
+    /// True only when a prior command with this `command_id` was replayed.
+    replayed: bool = false,
 }
 
 /// `overlay_annotate` result: the stored annotation list + the HUD seam note.
@@ -568,6 +585,27 @@ pub struct SessionStatusJson {
     turns: u64,
     summary: str,
     pending_control: Option<str>,
+}
+
+/// Encodes an action receipt as both JSON text and MCP `structuredContent`.
+/// Errors retain `isError` while the JSON fallback remains machine-readable.
+priv fn receipt_result(receipt: ActReceipt, is_error: bool) -> mcp.Tool.Result {
+    let result = mcp.Tool.Result.structured(receipt) catch { _ => return mcp.Tool.Result.error("cannot encode the action receipt") }
+    if is_error {
+        result.status = mcp.Tool.Status.Error
+    }
+    result
+}
+
+/// Extracts the human-readable fallback from a tool result for wrapping in a
+/// structured refusal receipt.
+priv fn result_error_text(result: mcp.Tool.Result) -> str {
+    for item in result.content.view_of() {
+        if item is .Text { text: text } {
+            return text.clone()
+        }
+    }
+    "tool call refused"
 }
 
 /// Clamps a normalized fraction into [0, 1].
@@ -681,12 +719,9 @@ pub fn observe_desktop(args: ObserveArgs, cfg: blooddrive.config.AppConfig, mut 
     }
 }
 
-/// desktop_act: one guarded desktop action (or annotation / lifecycle
-/// step). Point-bearing actions pass the same blocked-region check as the
-/// session loop; keyboard/text actions check the blocked-app policy first;
-/// `release_all` frees every held input; `hold`/`release` manage held
-/// buttons; the receipt echoes the client's `command_id` (idempotency).
-pub fn act_desktop(args: ActArgs, cfg: blooddrive.config.AppConfig, mut state: ServerState) -> mcp.Tool.Result needs { blooddrive.desktop.Backend, std.sys.Clock, std.sys.Fs, std.sys.Env } fails { McpError } {
+/// Executes one desktop action without idempotency handling. The public
+/// `act_desktop` wrapper adds replay and structured-refusal behavior.
+fn act_desktop_once(args: ActArgs, cfg: blooddrive.config.AppConfig, mut state: ServerState) -> mcp.Tool.Result needs { blooddrive.desktop.Backend, std.sys.Clock, std.sys.Fs, std.sys.Env } fails { McpError } {
     let act = match args.type {
         .Some(s) => s.clone(),
         .None => return mcp.Tool.Result.error("desktop_act requires a 'type'"),
@@ -694,45 +729,23 @@ pub fn act_desktop(args: ActArgs, cfg: blooddrive.config.AppConfig, mut state: S
     let monitors = blooddrive.desktop.Backend.monitors() catch { e => fail McpError.Backend { detail: desktop_detail(e) } }
     let bounds = blooddrive.desktop.capture_bounds(blooddrive.desktop.CaptureRequest { monitor_id: cfg.control.monitor_id.clone(), max_size: .None, full_desktop: false }, monitors)
     let display = display_for(cfg, monitors)
-    let app_ok: fn(blooddrive.policy.Decision) -> Option<mcp.Tool.Result> = { decision => match decision {
-        .Allow => .None,
-        .Refuse { reason } => .Some(mcp.Tool.Result.error("refused: $reason")),
-    } }
     match act {
         "text" => {
-            let refusal = app_ok(blooddrive.policy.check_app(cfg, blooddrive.desktop.Backend.foreground_window() catch { e => fail McpError.Backend { detail: desktop_detail(e) } }))
-            if refusal is .Some(refused) {
-                return mcp.Tool.Result.error("refused: $refused")
-            }
             let txt = args.text ?? ""
             if txt.len() == 0 { return mcp.Tool.Result.error("text action needs 'text'") }
-            blooddrive.desktop.Backend.type_text(txt) catch { e => fail McpError.Backend { detail: desktop_detail(e) } }
+            if mcp_action_error(blooddrive.desktop.Primitive.Text { text: txt.clone() }, cfg)? is .Some(refused) {
+                return mcp.Tool.Result.error(refused)
+            }
         }
         "key" => {
-            let refusal = app_ok(blooddrive.policy.check_app(cfg, blooddrive.desktop.Backend.foreground_window() catch { e => fail McpError.Backend { detail: desktop_detail(e) } }))
-            if refusal is .Some(refused) {
-                return mcp.Tool.Result.error("refused: $refused")
-            }
             let keys = args.keys ?? Vec.new<str>()
             if keys.len() == 0 { return mcp.Tool.Result.error("key action needs a non-empty 'keys' array") }
-            for k in keys.view_of() {
-                blooddrive.desktop.Backend.key(k, true) catch { e => fail McpError.Backend { detail: desktop_detail(e) } }
-            }
-            let n = keys.len()
-            let i: u64 = 0
-            while i < n {
-                if keys.get_cloned(n - 1 - i) is .Some(k) {
-                    blooddrive.desktop.Backend.key(k, false) catch { e => fail McpError.Backend { detail: desktop_detail(e) } }
-                }
-                i = i + 1
+            if mcp_action_error(blooddrive.desktop.Primitive.Key { chord: keys.clone() }, cfg)? is .Some(refused) {
+                return mcp.Tool.Result.error(refused)
             }
         }
         "click" => {
             let p = act_point(args.x, args.y)
-            let refusal = app_ok(blooddrive.policy.check_point(cfg, p, bounds, .Some(display.clone())))
-            if refusal is .Some(refused) {
-                return mcp.Tool.Result.error("refused: $refused")
-            }
             let button = match args.button {
                 .None => blooddrive.desktop.MouseButton.Left,
                 .Some(b) => match parse_mouse_button(b) {
@@ -740,32 +753,21 @@ pub fn act_desktop(args: ActArgs, cfg: blooddrive.config.AppConfig, mut state: S
                     .None => return mcp.Tool.Result.error("button must be left, right or middle"),
                 },
             }
-            let (px, py) = blooddrive.desktop.norm_to_pixel(p, bounds)
-            blooddrive.desktop.Backend.move_to(px, py) catch { e => fail McpError.Backend { detail: desktop_detail(e) } }
             let count = args.count ?? 1
-            let c: u64 = 0
-            while c < count.to_u64() {
-                blooddrive.desktop.Backend.button(button, true) catch { e => fail McpError.Backend { detail: desktop_detail(e) } }
-                blooddrive.desktop.Backend.button(button, false) catch { e => fail McpError.Backend { detail: desktop_detail(e) } }
-                c = c + 1
+            if count < 1 || count > 3 { return mcp.Tool.Result.error("count must be between 1 and 3") }
+            if mcp_action_error(blooddrive.desktop.Primitive.Click { point: p, button: button, count: count }, cfg)? is .Some(refused) {
+                return mcp.Tool.Result.error(refused)
             }
         }
         "move" => {
             let p = act_point(args.x, args.y)
-            let refusal = app_ok(blooddrive.policy.check_point(cfg, p, bounds, .Some(display.clone())))
-            if refusal is .Some(refused) {
-                return mcp.Tool.Result.error("refused: $refused")
+            if mcp_action_error(blooddrive.desktop.Primitive.Move { point: p }, cfg)? is .Some(refused) {
+                return mcp.Tool.Result.error(refused)
             }
-            let (px, py) = blooddrive.desktop.norm_to_pixel(p, bounds)
-            blooddrive.desktop.Backend.move_to(px, py) catch { e => fail McpError.Backend { detail: desktop_detail(e) } }
         }
         "drag" => {
             let from_pt = match args.from { .Some(fp) => act_point(fp.x, fp.y), .None => act_point(.None, .None) }
             let to_pt = match args.to { .Some(tp) => act_point(tp.x, tp.y), .None => act_point(.None, .None) }
-            let refusal = app_ok(blooddrive.policy.check_point(cfg, from_pt, bounds, .Some(display.clone())))
-            if refusal is .Some(refused) {
-                return mcp.Tool.Result.error("refused: $refused")
-            }
             let button = match args.button {
                 .None => blooddrive.desktop.MouseButton.Left,
                 .Some(b) => match parse_mouse_button(b) {
@@ -773,22 +775,15 @@ pub fn act_desktop(args: ActArgs, cfg: blooddrive.config.AppConfig, mut state: S
                     .None => return mcp.Tool.Result.error("button must be left, right or middle"),
                 },
             }
-            let (fx, fy) = blooddrive.desktop.norm_to_pixel(from_pt, bounds)
-            blooddrive.desktop.Backend.move_to(fx, fy) catch { e => fail McpError.Backend { detail: desktop_detail(e) } }
-            blooddrive.desktop.Backend.button(button, true) catch { e => fail McpError.Backend { detail: desktop_detail(e) } }
-            let (tx, ty) = blooddrive.desktop.norm_to_pixel(to_pt, bounds)
-            blooddrive.desktop.Backend.move_to(tx, ty) catch { e => fail McpError.Backend { detail: desktop_detail(e) } }
-            blooddrive.desktop.Backend.button(button, false) catch { e => fail McpError.Backend { detail: desktop_detail(e) } }
+            if mcp_action_error(blooddrive.desktop.Primitive.Drag { from: from_pt, to: to_pt, button: button }, cfg)? is .Some(refused) {
+                return mcp.Tool.Result.error(refused)
+            }
         }
         "scroll" => {
             let p = act_point(args.x, args.y)
-            let refusal = app_ok(blooddrive.policy.check_point(cfg, p, bounds, .Some(display.clone())))
-            if refusal is .Some(refused) {
-                return mcp.Tool.Result.error("refused: $refused")
+            if mcp_action_error(blooddrive.desktop.Primitive.Scroll { target: p, delta: args.delta ?? 3 }, cfg)? is .Some(refused) {
+                return mcp.Tool.Result.error(refused)
             }
-            let (px, py) = blooddrive.desktop.norm_to_pixel(p, bounds)
-            blooddrive.desktop.Backend.move_to(px, py) catch { e => fail McpError.Backend { detail: desktop_detail(e) } }
-            blooddrive.desktop.Backend.wheel(args.delta ?? 3) catch { e => fail McpError.Backend { detail: desktop_detail(e) } }
         }
         "wait" => {
             let secs = std.num.min<f64>(args.secs ?? 1.0, 60.0)
@@ -804,7 +799,9 @@ pub fn act_desktop(args: ActArgs, cfg: blooddrive.config.AppConfig, mut state: S
                     .None => return mcp.Tool.Result.error("button must be left, right or middle"),
                 },
             }
-            blooddrive.desktop.Backend.button(button, true) catch { e => fail McpError.Backend { detail: desktop_detail(e) } }
+            if mcp_action_error(blooddrive.desktop.Primitive.Press { button: button }, cfg)? is .Some(refused) {
+                return mcp.Tool.Result.error(refused)
+            }
         }
         "release" => {
             let button = match args.button {
@@ -814,7 +811,9 @@ pub fn act_desktop(args: ActArgs, cfg: blooddrive.config.AppConfig, mut state: S
                     .None => return mcp.Tool.Result.error("button must be left, right or middle"),
                 },
             }
-            blooddrive.desktop.Backend.button(button, false) catch { e => fail McpError.Backend { detail: desktop_detail(e) } }
+            if mcp_action_error(blooddrive.desktop.Primitive.Release { button: button }, cfg)? is .Some(refused) {
+                return mcp.Tool.Result.error(refused)
+            }
         }
         "release_all" => {
             blooddrive.desktop.Backend.release_all_inputs() catch { e => fail McpError.Backend { detail: desktop_detail(e) } }
@@ -822,7 +821,8 @@ pub fn act_desktop(args: ActArgs, cfg: blooddrive.config.AppConfig, mut state: S
         "annotate" => {
             let shapes = args.shapes ?? Vec.new<AnnotateShapeArgs>()
             state.annotations = shapes.clone()
-            return mcp.Tool.Result.text(std.json.encode(AnnotateReceipt { annotations: state.annotations.clone(), note: "annotations stored for the overlay seam (overlay.blood Hud service)" }))
+            let detail = std.json.encode(AnnotateReceipt { annotations: state.annotations.clone(), note: "annotations stored for the overlay seam (overlay.blood Hud service)" })
+            return receipt_result(ActReceipt { ok: true, action: act.clone(), command_id: args.command_id.clone(), detail: .Some(detail) }, false)
         }
         "begin_turn" => {
             // Lifecycle seam: the resident daemon (phase 7) owns turn state;
@@ -837,7 +837,9 @@ pub fn act_desktop(args: ActArgs, cfg: blooddrive.config.AppConfig, mut state: S
         }
         other => return mcp.Tool.Result.error("unknown act type '$other'; use text, key, click, move, drag, scroll, wait, hold, release, release_all, annotate, begin_turn or finish"),
     }
-    let receipt_json = std.json.encode(ActReceipt { ok: true, action: act.clone(), command_id: args.command_id.clone(), detail: .None })
+    let receipt = ActReceipt { ok: true, action: act.clone(), command_id: args.command_id.clone(), detail: .None }
+    let receipt_json = std.json.encode(receipt)
+    let structured_receipt = receipt_result(receipt, false)
     if args.return_observation ?? false {
         // Post-action observation: a fresh masked capture after the action.
         let post_frame = blooddrive.desktop.Backend.capture(bounds) catch { e => fail McpError.Backend { detail: desktop_detail(e) } }
@@ -845,9 +847,62 @@ pub fn act_desktop(args: ActArgs, cfg: blooddrive.config.AppConfig, mut state: S
         let post_masked = blooddrive.policy.apply_capture_policy(cfg, post_frame, bounds, .Some(display), post_window)
         let post_png = blooddrive.models.frame_to_png_resized(post_masked, .None) catch { e => fail McpError.Backend { detail: std.text.show(e) } }
         let b64 = std.enc.base64_str(post_png.view_of(), std.enc.Base64.Standard)
-        return mcp.Tool.Result { content: [.Image { data_base64: b64, mime_type: "image/png" }, .Text { text: receipt_json }] }
+        return mcp.Tool.Result { content: [.Image { data_base64: b64, mime_type: "image/png" }, .Text { text: receipt_json }], structured: structured_receipt.structured, status: mcp.Tool.Status.Ok }
     }
-    mcp.Tool.Result.text(receipt_json)
+    structured_receipt
+}
+
+/// desktop_act: applies one guarded action and makes `command_id` genuinely
+/// idempotent. Successful tokens replay their original receipt; reusing a token
+/// for a different action is refused. Every validation/policy error is returned
+/// as a structured `ActReceipt` with `refused: true` and MCP `isError` set.
+pub fn act_desktop(args: ActArgs, cfg: blooddrive.config.AppConfig, mut state: ServerState) -> mcp.Tool.Result needs { blooddrive.desktop.Backend, std.sys.Clock, std.sys.Fs, std.sys.Env } fails { McpError } {
+    let action = args.type.clone() ?? ""
+    let command_id = args.command_id.clone()
+    if command_id is .Some(id) && action.len() > 0 {
+        for (key, previous) in state.completed_commands.view_of() {
+            if key == id {
+                if previous.action != action {
+                    return receipt_result(ActReceipt {
+                        ok: false,
+                        action: action.clone(),
+                        command_id: .Some(id.clone()),
+                        detail: .Some("command_id was already used for action '${previous.action}'"),
+                        refused: true,
+                        replayed: false,
+                    }, true)
+                }
+                let replay = previous.clone()
+                replay.replayed = true
+                return receipt_result(replay, false)
+            }
+        }
+    }
+    let result = act_desktop_once(args, cfg, mut state)?
+    if mcp.Tool.Result.is_error(result.clone()) {
+        let detail = result_error_text(result)
+        return receipt_result(ActReceipt {
+            ok: false,
+            action: action,
+            command_id: command_id.clone(),
+            detail: .Some(detail),
+            refused: true,
+            replayed: false,
+        }, true)
+    }
+    if command_id is .Some(id) {
+        // Save the successful receipt, including post-action observations.
+        // Replaying never captures or injects input a second time.
+        for item in result.content.view_of() {
+            if item is .Text { text: text } {
+                let decoded = std.json.decode<ActReceipt>(text.clone()) catch { _ => continue }
+                if decoded.ok {
+                    state.completed_commands.push((id.clone(), decoded))
+                }
+            }
+        }
+    }
+    result
 }
 
 /// overlay_annotate: store (or clear, when the shape list is absent/empty)
@@ -906,23 +961,52 @@ pub fn session_status_tool(args: StatusArgs) -> mcp.Tool.Result needs { std.sys.
 pub fn session_resume_tool() -> mcp.Tool.Result needs { std.sys.Env, std.sys.Fs } fails { McpError } {
     let path = match runtime_control_path() {
         .Some(p) => p,
-        .None => return mcp.Tool.Result.error("no runtime directory (HOME unset)"),
+        .None => return receipt_result(ActReceipt { ok: false, action: "resume", command_id: .None, detail: .Some("no runtime directory (HOME unset)"), refused: true }, true),
     }
     blooddrive.policy.write_control_command(.Some(path), blooddrive.policy.ControlCommand.Resume) catch { e => fail McpError.Backend { detail: std.text.show(e) } }
-    mcp.Tool.Result.text(std.json.encode(ActReceipt { ok: true, action: "resume", command_id: .None, detail: .None }))
+    receipt_result(ActReceipt { ok: true, action: "resume", command_id: .None, detail: .None }, false)
+}
+
+/// session_stop with an optional idempotency token. Repeating a token returns
+/// the original successful receipt without writing or releasing inputs again.
+pub fn session_stop_tool_with_id(command_id: Option<str>, mut state: ServerState) -> mcp.Tool.Result needs { std.sys.Env, std.sys.Fs, blooddrive.desktop.Backend } fails { McpError } {
+    if command_id is .Some(id) {
+        for (key, previous) in state.completed_commands.view_of() {
+            if key == id {
+                if previous.action != "stop" {
+                    return receipt_result(ActReceipt {
+                        ok: false,
+                        action: "stop",
+                        command_id: .Some(id.clone()),
+                        detail: .Some("command_id was already used for action '${previous.action}'"),
+                        refused: true,
+                    }, true)
+                }
+                let replay = previous.clone()
+                replay.replayed = true
+                return receipt_result(replay, false)
+            }
+        }
+    }
+    let path = match runtime_control_path() {
+        .Some(p) => p,
+        .None => return receipt_result(ActReceipt { ok: false, action: "stop", command_id: command_id.clone(), detail: .Some("no runtime directory (HOME unset)"), refused: true }, true),
+    }
+    blooddrive.policy.write_control_command(.Some(path), blooddrive.policy.ControlCommand.Stop) catch { e => fail McpError.Backend { detail: std.text.show(e) } }
+    blooddrive.desktop.Backend.release_all_inputs() catch { e => fail McpError.Backend { detail: desktop_detail(e) } }
+    let receipt = ActReceipt { ok: true, action: "stop", command_id: command_id.clone(), detail: .Some("held inputs released; audio flush is the voice-pipeline seam") }
+    if command_id is .Some(id) {
+        state.completed_commands.push((id.clone(), receipt.clone()))
+    }
+    receipt_result(receipt, false)
 }
 
 /// session_stop: stop automation immediately — write the stop control
 /// command and release every held input (audio flush is the voice-pipeline
-/// seam).
+/// seam). The no-argument form remains available to existing integrations.
 pub fn session_stop_tool() -> mcp.Tool.Result needs { std.sys.Env, std.sys.Fs, blooddrive.desktop.Backend } fails { McpError } {
-    let path = match runtime_control_path() {
-        .Some(p) => p,
-        .None => return mcp.Tool.Result.error("no runtime directory (HOME unset)"),
-    }
-    blooddrive.policy.write_control_command(.Some(path), blooddrive.policy.ControlCommand.Stop) catch { e => fail McpError.Backend { detail: std.text.show(e) } }
-    blooddrive.desktop.Backend.release_all_inputs() catch { e => fail McpError.Backend { detail: desktop_detail(e) } }
-    mcp.Tool.Result.text(std.json.encode(ActReceipt { ok: true, action: "stop", command_id: .None, detail: .Some("held inputs released; audio flush is the voice-pipeline seam") }))
+    let state = ServerState {}
+    session_stop_tool_with_id(.None, mut state)?
 }
 
 // --- Dispatch ---
@@ -951,7 +1035,10 @@ pub fn handle_tool_call(call: mcp.Tool.Call, cfg: blooddrive.config.AppConfig, m
             session_status_tool(args)?
         }
         "session_resume" => session_resume_tool()?,
-        "session_stop" => session_stop_tool()?,
+        "session_stop" => {
+            let args: StopArgs = call.decode() catch { bad => fail McpError.BadArguments { detail: bad.format() } }
+            session_stop_tool_with_id(args.command_id, mut state)?
+        }
         "screen_capture" => {
             let args: CaptureArgs = call.decode() catch { bad => fail McpError.BadArguments { detail: bad.format() } }
             capture_screen(args.full_desktop, cfg)?
@@ -979,9 +1066,15 @@ pub fn handle_tool_call(call: mcp.Tool.Call, cfg: blooddrive.config.AppConfig, m
         "get_active_window" => active_window()?,
         "open_url" => {
             let args: UrlArgs = call.decode() catch { bad => fail McpError.BadArguments { detail: bad.format() } }
-            open_url(args.url)
+            open_url(args.url, cfg)
         }
-        other => mcp.Tool.Result.error("unknown tool '$other'"),
+        other => receipt_result(ActReceipt {
+            ok: false,
+            action: other.clone(),
+            command_id: .None,
+            detail: .Some("unknown tool '$other'"),
+            refused: true,
+        }, true),
     }
 }
 

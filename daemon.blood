@@ -1,9 +1,8 @@
-/// blooddrive.daemon: the resident daemon and its file-based IPC plane
+/// blooddrive.daemon: the resident daemon and its authenticated IPC plane
 /// (phase 7). The daemon owns one session: it writes `daemon.json`
-/// (pid + state), serves the queued request in
-/// `run/ipc/requests/request.json` (single slot; the request is consumed
-/// by emptying it), writes responses to `run/ipc/responses/response.json`,
-/// appends a rotating log and shuts down gracefully on a Stop request.
+/// (pid + state), serves newline-delimited JSON envelopes over a private
+/// Unix socket, retains the legacy single-slot file fallback, appends a
+/// rotating log and shuts down gracefully on a Stop request.
 /// The CLI commands (`blooddrive daemon run|start|stop|status|logs`) are
 /// thin wrappers over these functions.
 namespace blooddrive.daemon
@@ -39,6 +38,31 @@ pub enum IpcResponse {
     Error { detail: str },
 }
 
+/// One authenticated request on a Unix connection. `client_id` is chosen by
+/// the caller and echoed in the reply, so simultaneous clients never share a
+/// response slot. The token authenticates this daemon instance; peer credentials
+/// are additionally read from the kernel.
+@derive(std.Eq, std.Show, std.Json)
+pub struct IpcEnvelope {
+    version: u64,
+    token: str,
+    client_id: str,
+    request: IpcRequest,
+}
+
+/// The response envelope. No authentication token or configuration key is
+/// included, so logging a reply never exposes credentials.
+@derive(std.Eq, std.Show, std.Json)
+pub struct IpcReply {
+    version: u64,
+    client_id: str,
+    connection_id: u64,
+    peer_pid: Option<i32>,
+    peer_uid: u32,
+    peer_gid: u32,
+    response: IpcResponse,
+}
+
 /// The daemon process marker (`run/daemon.json`).
 @derive(std.Json)
 pub struct DaemonProcess {
@@ -67,6 +91,16 @@ priv fn request_path() -> Option<str> needs { std.sys.Env } {
 
 priv fn response_path() -> Option<str> needs { std.sys.Env } {
     match daemon_dir() { .Some(d) => .Some("$d/ipc/responses/response.json"), .None => .None }
+}
+
+/// Private Unix socket for independent client connections.
+priv fn ipc_socket_path() -> Option<str> needs { std.sys.Env } {
+    match daemon_dir() { .Some(d) => .Some("$d/ipc/daemon.sock"), .None => .None }
+}
+
+/// Per-daemon random authentication token (never printed).
+priv fn ipc_auth_path() -> Option<str> needs { std.sys.Env } {
+    match daemon_dir() { .Some(d) => .Some("$d/ipc/auth.token"), .None => .None }
 }
 
 priv fn daemon_log_path() -> Option<str> needs { std.sys.Env } {
@@ -144,6 +178,165 @@ priv fn write_control(cmd: blooddrive.policy.ControlCommand) -> bool needs { std
     }
 }
 
+// --- Authenticated Unix-socket IPC ---
+
+priv fn remove_path(path: str) needs { std.sys.Fs } {
+    let _ = try { std.sys.Fs.remove(path)?; true } catch { std.sys.IoError { .. } => false }
+}
+
+/// Removes socket/auth/legacy-slot orphans when no live daemon marker exists.
+/// Returns false without touching files when the marker names a live process.
+pub fn cleanup_orphans() -> bool needs { std.sys.Fs, std.sys.Env } {
+    match read_daemon_process() {
+        .Some(dp) => if pid_alive(dp.pid) { return false },
+        .None => (),
+    }
+    if ipc_socket_path() is .Some(p) { remove_path(p) }
+    if ipc_auth_path() is .Some(p) { remove_path(p) }
+    if request_path() is .Some(p) { remove_path(p) }
+    if response_path() is .Some(p) { remove_path(p) }
+    if daemon_json_path() is .Some(p) {
+        let _ = try { std.sys.write_text(p, "")?; true } catch { std.sys.IoError { .. } => false }
+    }
+    true
+}
+
+/// Creates a fresh per-daemon bearer token from OS entropy.
+fn new_ipc_token() -> Option<str> needs { std.sys.Random } {
+    let random = std.sys.Random.bytes(32) catch { _ => return .None }
+    if random.len() < 32 { return .None }
+    .Some(std.enc.base64_str(random.view_of(), std.enc.Base64.Standard))
+}
+
+/// Reads the current daemon token without ever logging it.
+fn read_ipc_auth() -> Option<str> needs { std.sys.Fs, std.sys.Env } {
+    let .Some(path) = ipc_auth_path() else { return .None }
+    let text = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } => return .None,
+        std.Malformed { .. } => return .None,
+    }
+    let token = text.trim()
+    if token.len() == 0 { .None } else { .Some(token) }
+}
+
+/// Reads one bounded request/response frame through EOF. Non-blocking reads
+/// bound a stalled peer to two seconds instead of wedging all other clients.
+fn read_socket_message(fd: std.os.Fd) -> Option<str> needs { std.sys.Net, std.sys.Clock } {
+    std.sys.Net.set_nonblocking(fd, true) catch { _ => return .None }
+    let buffer = std.bytes.Bytes.with_capacity(4096)
+    let started = std.perf.now_ns()
+    loop {
+        let attempt: Result<u64, std.sys.IoError> = try { Result.Ok<u64, std.sys.IoError>(std.sys.Net.recv(fd, mut buffer)?) } catch { e => Result.Err<u64, std.sys.IoError>(e) }
+        match attempt {
+            .Ok(n) => {
+                if n == 0 { break }
+                let i: u64 = 0
+                while i < buffer.len() {
+                    if buffer.byte(i) == '\n' {
+                        let text = buffer.to_str_range(0, i + 1) catch { _ => return .None }
+                        return .Some(text)
+                    }
+                    i = i + 1
+                }
+                if buffer.len() > 1_048_576 { return .None }
+            },
+            .Err(std.sys.IoError { kind: .WouldBlock, .. }) => {
+                if std.perf.now_ns().saturating_sub(started) > 2_000_000_000u64 { return .None }
+                std.time.sleep(std.time.millis(10))
+            },
+            .Err(_) => return .None,
+        }
+    }
+    let text = buffer.to_str() catch { _ => return .None }
+    .Some(text)
+}
+
+/// Sends one envelope and half-closes the client's write side.
+fn send_ipc_envelope(fd: std.os.Fd, envelope: IpcEnvelope) -> bool needs { std.sys.Net } {
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_str(std.json.encode(envelope))
+    bytes.push_byte('\n')
+    if !try { std.sys.Net.send(fd, bytes.view_of())?; true } catch { _ => false } {
+        return false
+    }
+    try { std.sys.Net.shutdown_write(fd)?; true } catch { _ => false }
+}
+
+/// Sends one response envelope. The caller closes the connection after this.
+fn send_ipc_reply(fd: std.os.Fd, reply: IpcReply) -> bool needs { std.sys.Net } {
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_str(std.json.encode(reply))
+    bytes.push_byte('\n')
+    try { std.sys.Net.send(fd, bytes.view_of())?; true } catch { _ => false }
+}
+
+/// Reads and validates a reply's protocol version and independent client id.
+fn read_ipc_reply(fd: std.os.Fd, expected_client: str) -> Option<IpcReply> needs { std.sys.Net, std.sys.Clock } {
+    let .Some(text) = read_socket_message(fd) else { return .None }
+    let reply = std.json.decode<IpcReply>(text) catch { _ => return .None }
+    if reply.version != 1 || reply.client_id != expected_client { return .None }
+    .Some(reply)
+}
+
+/// Sends one request on a fresh authenticated connection. Every call uses a
+/// distinct connection and caller-supplied identity; no response file is shared.
+pub fn ipc_request(client_id: str, req: IpcRequest) -> IpcResponse needs { std.sys.Unix, std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    let .Some(socket) = ipc_socket_path() else { return IpcResponse.Error { detail: "no daemon IPC socket (HOME unset)" } }
+    let .Some(token) = read_ipc_auth() else { return IpcResponse.Error { detail: "daemon authentication token unavailable" } }
+    if client_id.len() == 0 || client_id.len() > 256 {
+        return IpcResponse.Error { detail: "client_id must contain 1..256 characters" }
+    }
+    let fd = std.sys.Unix.connect(socket) catch { _ => return IpcResponse.Error { detail: "daemon IPC socket unavailable" } }
+    defer std.sys.Net.close_quiet(move fd)
+    let envelope = IpcEnvelope { version: 1, token: token, client_id: client_id.clone(), request: req.clone() }
+    if !send_ipc_envelope(fd, envelope) {
+        return IpcResponse.Error { detail: "cannot send the daemon IPC request" }
+    }
+    match read_ipc_reply(fd, client_id) {
+        .Some(reply) => reply.response,
+        .None => IpcResponse.Error { detail: "daemon IPC reply was invalid or timed out" },
+    }
+}
+
+/// Serves one accepted connection. Authentication combines the random daemon
+/// token with kernel peer credentials; replies carry both the caller's client
+/// id and a daemon-assigned connection id. Returns true for a graceful Stop.
+fn serve_ipc_client(fd: std.os.Fd, token: str, mut connection_id: u64) -> bool needs { std.sys.Unix, std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    let peer = std.sys.Unix.peer(fd) catch { _ => return false }
+    let peer_pid = peer.pid()
+    let peer_uid = peer.uid()
+    let peer_gid = peer.gid()
+    let .Some(text) = read_socket_message(fd) else {
+        let reply = IpcReply { version: 1, client_id: "", connection_id: connection_id, peer_pid: peer_pid, peer_uid: peer_uid, peer_gid: peer_gid, response: IpcResponse.Error { detail: "empty or invalid IPC frame" } }
+        let _ = send_ipc_reply(fd, reply)
+        return false
+    }
+    let envelope = std.json.decode<IpcEnvelope>(text) catch { _ => {
+        let reply = IpcReply { version: 1, client_id: "", connection_id: connection_id, peer_pid: peer_pid, peer_uid: peer_uid, peer_gid: peer_gid, response: IpcResponse.Error { detail: "bad IPC request envelope" } }
+        let _ = send_ipc_reply(fd, reply)
+        return false
+    } }
+    connection_id = connection_id + 1
+    let authenticated = envelope.version == 1 && envelope.token == token && envelope.client_id.len() > 0
+    let (response, stop) = if authenticated {
+        let stop = envelope.request is .Stop
+        (handle_request(envelope.request), stop)
+    } else {
+        (IpcResponse.Error { detail: "IPC authentication failed" }, false)
+    }
+    let reply = IpcReply {
+        version: 1,
+        client_id: envelope.client_id.clone(),
+        connection_id: connection_id,
+        peer_pid: peer_pid,
+        peer_uid: peer_uid,
+        peer_gid: peer_gid,
+        response: response,
+    }
+    let _ = send_ipc_reply(fd, reply)
+    stop
+}
+
 // --- Request handling ---
 
 /// Handles one IPC request: the session lifecycle writes control commands,
@@ -173,7 +366,11 @@ pub fn handle_request(req: IpcRequest) -> IpcResponse needs { std.sys.Fs, std.sy
         }
         .Stop => {
             if write_control(blooddrive.policy.ControlCommand.Stop) {
-                IpcResponse.Ok { detail: "stop requested" }
+                let (turns, summary) = match read_session_state() {
+                    (_, turns, summary) => (turns, summary),
+                }
+                let _ = write_session_state("stopped", turns, summary)
+                IpcResponse.Ok { detail: "stop requested; held inputs will be released by the active session" }
             } else {
                 IpcResponse.Error { detail: "cannot write the control file" }
             }
@@ -270,10 +467,47 @@ priv fn clear_marker() needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
     }
 }
 
-/// The resident daemon loop (foreground): write `daemon.json`, then serve
-/// the queued IPC request until a Stop request arrives or the marker is
-/// cleared from outside. Single-slot IPC, 200 ms cadence.
-pub fn daemon_run() needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio } {
+/// Serves the legacy single-slot request once. Returns true for Stop so the
+/// resident loop can shut down without waiting for another cadence tick.
+fn serve_legacy_ipc() -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio } {
+    let req_p = match request_path() {
+        .Some(p) => p,
+        .None => return false,
+    }
+    let exists = std.sys.Fs.exists(req_p) catch { std.sys.IoError { .. } => false }
+    if !exists { return false }
+    let text = std.sys.Fs.read_text(req_p) catch {
+        std.sys.IoError { .. } => return false,
+        std.Malformed { .. } => return false,
+    }
+    if text.trim().len() == 0 { return false }
+    let req = std.json.decode<IpcRequest>(text) catch { e => {
+        let err = IpcResponse.Error { detail: "bad IPC request: ${std.text.show(e)}" }
+        if response_path() is .Some(rp) {
+            let _ = std.sys.write_text(rp, std.json.encode(err)) catch { std.sys.IoError { .. } => std.sys.Stdio.eprintln("warning: cannot write the IPC error response") }
+        }
+        let _ = std.sys.write_text(req_p, "") catch { std.sys.IoError { .. } => std.sys.Stdio.eprintln("warning: cannot clear the IPC request slot") }
+        return false
+    } }
+    let resp = handle_request(req.clone())
+    if response_path() is .Some(rp) {
+        let _ = std.sys.write_text(rp, std.json.encode(resp)) catch { std.sys.IoError { .. } => std.sys.Stdio.eprintln("warning: cannot write the IPC response") }
+    }
+    let _ = std.sys.write_text(req_p, "") catch { std.sys.IoError { .. } => std.sys.Stdio.eprintln("warning: cannot clear the IPC request slot") }
+    daemon_log("served ${std.text.show(req)}")
+    if req is .Stop {
+        daemon_log("stop request: shutting down")
+        clear_marker()
+        return true
+    }
+    false
+}
+
+/// The resident daemon loop (foreground): write a private marker/token, listen
+/// on a mode-0600 Unix socket, accept multiple independent clients, and retain
+/// the legacy file slot as a compatibility fallback. Every exit closes the
+/// listener and removes socket/auth/slot orphans before clearing the marker.
+pub fn daemon_run() needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Unix, std.sys.Net, std.sys.Random } {
     let dir = match daemon_dir() {
         .Some(d) => d,
         .None => {
@@ -283,55 +517,119 @@ pub fn daemon_run() needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdi
     }
     std.sys.Fs.make_dir_all("$dir/ipc/requests") catch { std.sys.IoError { .. } => std.sys.Stdio.eprintln("warning: cannot create the IPC request directory") }
     std.sys.Fs.make_dir_all("$dir/ipc/responses") catch { std.sys.IoError { .. } => std.sys.Stdio.eprintln("warning: cannot create the IPC response directory") }
+    std.sys.Fs.make_dir_all("$dir/logs") catch { std.sys.IoError { .. } => std.sys.Stdio.eprintln("warning: cannot create the daemon log directory") }
+    match read_daemon_process() {
+        .Some(dp) => if pid_alive(dp.pid) {
+            daemon_log("daemon already running (pid ${dp.pid})")
+            return
+        },
+        .None => (),
+    }
+    // A missing/dead marker must not make us unlink a live recovery peer.
+    let socket_exists = ipc_socket_path() is .Some(p) && (std.sys.Fs.exists(p) catch { std.sys.IoError { .. } => false })
+    let auth_exists = ipc_auth_path() is .Some(p) && (std.sys.Fs.exists(p) catch { std.sys.IoError { .. } => false })
+    if socket_exists && auth_exists {
+        let probe = ipc_request("recovery-${std.os.current_pid().to_u64()}", IpcRequest.StatusCurrent)
+        if !(probe is .Error) {
+            daemon_log("recovered a responding daemon; not starting a duplicate")
+            return
+        }
+    }
+    let _ = cleanup_orphans()
+    let .Some(token) = new_ipc_token() else {
+        daemon_log("cannot start: OS randomness unavailable for IPC authentication")
+        return
+    }
+    let .Some(socket) = ipc_socket_path() else { return }
+    let .Some(auth) = ipc_auth_path() else { return }
+    if socket.len() > 100 {
+        daemon_log("cannot start: runtime path is too long for a Unix socket")
+        return
+    }
+    std.sys.Fs.write(auth, std.bytes.of_str(token.clone())) catch {
+        std.sys.IoError { .. } => {
+            daemon_log("cannot start: cannot write the private IPC token")
+            return
+        }
+    }
+    let listener = std.sys.Unix.listen_with_mode(socket.clone(), 16, 0o600u32) catch {
+        std.sys.IoError { .. } => {
+            remove_path(auth)
+            daemon_log("cannot start: Unix socket is already in use or unsupported")
+            return
+        }
+    }
+    std.sys.Net.set_nonblocking(listener, true) catch {
+        std.sys.IoError { .. } => {
+            std.sys.Net.close_quiet(move listener)
+            remove_path(socket)
+            remove_path(auth)
+            return
+        }
+    }
     let pid = std.os.current_pid().to_u64()
     let marker = std.json.encode(DaemonProcess { pid: pid, started_ns: std.perf.now_ns(), state: "running" })
-    let _ = std.sys.write_text("$dir/daemon.json", marker) catch { std.sys.IoError { .. } => std.sys.Stdio.eprintln("warning: cannot write the daemon marker") }
+    std.sys.Fs.write("$dir/daemon.json", std.bytes.of_str(marker)) catch {
+        std.sys.IoError { .. } => {
+            std.sys.Net.close_quiet(move listener)
+            remove_path(socket)
+            remove_path(auth)
+            daemon_log("cannot start: cannot write the daemon marker")
+            return
+        }
+    }
     daemon_log("daemon started (pid $pid)")
     let running = true
+    let connection_id = 0u64
     while running {
-        std.time.sleep(std.time.millis(200))
-        // Graceful shutdown: the marker gone or emptied means an outside stop.
+        // Graceful external stop: an emptied/missing marker ends the loop.
         match read_daemon_process() {
             .None => break,
             .Some(_) => (),
         }
-        let req_p = match request_path() {
-            .Some(p) => p,
-            .None => break,
+        let accepted: Option<std.os.Fd> = try { .Some(std.sys.Unix.accept(listener)?) } catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => .None,
+            _ => .None,
         }
-        let exists = std.sys.Fs.exists(req_p) catch { std.sys.IoError { .. } => false }
-        if !exists { continue }
-        let text = std.sys.Fs.read_text(req_p) catch {
-            std.sys.IoError { .. } => continue,
-            std.Malformed { .. } => continue,
+        match accepted {
+            .Some(client) => {
+                let stop = serve_ipc_client(client, token.clone(), mut connection_id)
+                std.sys.Net.close_quiet(move client)
+                if stop {
+                    daemon_log("stop request: shutting down")
+                    running = false
+                }
+                continue
+            },
+            .None => (),
         }
-        if text.trim().len() == 0 { continue }
-        let req = std.json.decode<IpcRequest>(text) catch { e => {
-            let err = IpcResponse.Error { detail: "bad IPC request: ${std.text.show(e)}" }
-            if response_path() is .Some(rp) {
-                let _ = std.sys.write_text(rp, std.json.encode(err)) catch { std.sys.IoError { .. } => std.sys.Stdio.eprintln("warning: cannot write the IPC error response") }
-            }
-            let _ = std.sys.write_text(req_p, "") catch { std.sys.IoError { .. } => std.sys.Stdio.eprintln("warning: cannot clear the IPC request slot") }
+        if serve_legacy_ipc() {
+            running = false
             continue
-        } }
-        let resp = handle_request(req)
-        if response_path() is .Some(rp) {
-            let _ = std.sys.write_text(rp, std.json.encode(resp)) catch { std.sys.IoError { .. } => std.sys.Stdio.eprintln("warning: cannot write the IPC response") }
         }
-        let _ = std.sys.write_text(req_p, "") catch { std.sys.IoError { .. } => std.sys.Stdio.eprintln("warning: cannot clear the IPC request slot") }
-        daemon_log("served ${std.text.show(req)}")
-        if req is .Stop {
-            daemon_log("stop request: shutting down")
-            clear_marker()
-            break
-        }
+        std.time.sleep(std.time.millis(50))
     }
+    std.sys.Net.close_quiet(move listener)
+    remove_path(socket)
+    remove_path(auth)
+    if request_path() is .Some(p) { remove_path(p) }
+    if response_path() is .Some(p) { remove_path(p) }
+    clear_marker()
     daemon_log("daemon stopped")
 }
 
-/// Starts the resident daemon detached (nohup through sh) and reports the
-/// outcome. The daemon writes its own pid marker on start.
-pub fn daemon_start(binary: str) -> IpcResponse needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+/// Builds the direct daemon argv. The executable remains one argv element, so
+/// paths containing spaces, quotes or shell metacharacters need no quoting.
+pub fn daemon_command(binary: str) -> std.sys.Command {
+    let cmd = std.sys.command(binary)
+    std.sys.arg(mut cmd, "daemon")
+    std.sys.arg(mut cmd, "run")
+    cmd
+}
+
+/// Starts the resident daemon directly with `spawn_io`, detached session,
+/// null stdin and append-only merged log output. No shell interprets `binary`.
+pub fn daemon_start(binary: str) -> IpcResponse needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Unix, std.sys.Net, std.sys.Clock } {
     match daemon_dir() {
         .None => IpcResponse.Error { detail: "no runtime directory (HOME unset)" },
         .Some(d) => {
@@ -340,60 +638,124 @@ pub fn daemon_start(binary: str) -> IpcResponse needs { std.sys.Process, std.sys
                     if pid_alive(dp.pid) {
                         return IpcResponse.Ok { detail: "daemon already running (pid ${dp.pid})" }
                     }
-                    // Stale marker: clear it so the new daemon can write.
-                    clear_marker()
                 },
                 .None => (),
             }
-            let cmd = std.sys.command("sh")
-            std.sys.arg(mut cmd, "-c")
-            std.sys.arg(mut cmd, "nohup ${binary} daemon run >> ${d}/logs/daemon-start.log 2>&1 &")
-            // The redirect target must exist before sh starts the daemon.
-            std.sys.Fs.make_dir_all("$d/logs") catch { std.sys.IoError { .. } => std.sys.Stdio.eprintln("warning: cannot create the daemon log directory") }
-            let started = try {
-                std.sys.Process.run(cmd)?
-                IpcResponse.Ok { detail: "daemon starting (detached)" }
-            } catch {
-                std.sys.IoError { .. } => IpcResponse.Error { detail: "cannot start the daemon" },
-                std.sys.Nonzero { .. } => IpcResponse.Error { detail: "the detached starter exited nonzero" },
+            let socket_exists = ipc_socket_path() is .Some(p) && (std.sys.Fs.exists(p) catch { std.sys.IoError { .. } => false })
+            let auth_exists = ipc_auth_path() is .Some(p) && (std.sys.Fs.exists(p) catch { std.sys.IoError { .. } => false })
+            if socket_exists && auth_exists {
+                let probe = ipc_request("start-probe-${std.os.current_pid().to_u64()}", IpcRequest.StatusCurrent)
+                if !(probe is .Error) {
+                    return IpcResponse.Ok { detail: "daemon already responding on its IPC socket" }
+                }
             }
-            started
+            // Remove dead markers, stale sockets and old single-slot orphans.
+            let _ = cleanup_orphans()
+            std.sys.Fs.make_dir_all("$d/ipc/requests") catch { std.sys.IoError { .. } => std.sys.Stdio.eprintln("warning: cannot create the IPC request directory") }
+            std.sys.Fs.make_dir_all("$d/ipc/responses") catch { std.sys.IoError { .. } => std.sys.Stdio.eprintln("warning: cannot create the IPC response directory") }
+            std.sys.Fs.make_dir_all("$d/logs") catch { std.sys.IoError { .. } => std.sys.Stdio.eprintln("warning: cannot create the daemon log directory") }
+            let cmd = daemon_command(binary)
+            let options = std.sys.SpawnOptions {
+                stdin: std.sys.StdinMode.Null,
+                stdout: std.sys.Stream.File { path: "$d/logs/daemon-start.log", append: true },
+                stderr: std.sys.Stream.MergeStdout,
+                own_group: true,
+                reset_sigpipe: true,
+                detached: true,
+            }
+            let child = std.sys.spawn_io(cmd, options) catch {
+                std.sys.IoError { path, .. } => return IpcResponse.Error { detail: "cannot start the daemon directly: $path" },
+            }
+            match std.sys.IoChild.detach(move child) {
+                .Ok(pid) => IpcResponse.Ok { detail: "daemon starting (detached pid $pid)" },
+                .Err(std.sys.IoDetachError { child, .. }) => {
+                    std.sys.IoChild.abort(move child)
+                    IpcResponse.Error { detail: "cannot detach the daemon process" }
+                },
+            }
         },
     }
 }
 
-/// Stops the resident daemon: post the Stop request through the IPC slot
-/// (graceful) or clear a stale marker.
-pub fn daemon_stop() -> IpcResponse needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+/// Waits for graceful exit, also accepting a replaced marker or a dead pid.
+fn wait_daemon_exit(pid: u64) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    let started = std.perf.now_ns()
+    loop {
+        match read_daemon_process() {
+            .None => return true,
+            .Some(current) => {
+                if current.pid != pid || !pid_alive(current.pid) { return true }
+            },
+        }
+        if std.perf.now_ns().saturating_sub(started) > 2_000_000_000u64 { return false }
+        std.time.sleep(std.time.millis(50))
+    }
+}
+
+/// Stops through authenticated socket IPC, falls back to the legacy slot, and
+/// waits for graceful exit. Dead markers and orphaned socket/slot files are
+/// cleaned up; stopping an already stopped daemon is an idempotent success.
+pub fn daemon_stop() -> IpcResponse needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Unix, std.sys.Net, std.sys.Clock } {
     match read_daemon_process() {
-        .None => IpcResponse.Ok { detail: "daemon not running" },
+        .None => {
+            let probe = ipc_request("stop-probe-${std.os.current_pid().to_u64()}", IpcRequest.Stop)
+            if !(probe is .Error) {
+                return IpcResponse.Ok { detail: "daemon stopped gracefully" }
+            }
+            let _ = cleanup_orphans()
+            IpcResponse.Ok { detail: "daemon not running" }
+        },
         .Some(dp) => {
             if !pid_alive(dp.pid) {
-                clear_marker()
-                return IpcResponse.Ok { detail: "daemon was dead; cleared the stale marker" }
+                let _ = cleanup_orphans()
+                return IpcResponse.Ok { detail: "daemon was dead; cleared stale IPC orphans" }
             }
-            if request_path() is .Some(rp) {
-                if daemon_dir() is .Some(d) {
-                    std.sys.Fs.make_dir_all("$d/ipc/requests") catch { std.sys.IoError { .. } => std.sys.Stdio.eprintln("warning: cannot create the IPC request directory") }
+            let client_id = "stop-${dp.pid}-${dp.started_ns}"
+            let socket_response = ipc_request(client_id, IpcRequest.Stop)
+            let socket_delivered = !(socket_response is .Error)
+            let legacy_delivered = false
+            if !socket_delivered {
+                if request_path() is .Some(rp) {
+                    if daemon_dir() is .Some(d) {
+                        std.sys.Fs.make_dir_all("$d/ipc/requests") catch { std.sys.IoError { .. } => std.sys.Stdio.eprintln("warning: cannot create the IPC request directory") }
+                    }
+                    let req = std.json.encode(IpcRequest.Stop)
+                    legacy_delivered = try { std.sys.write_text(rp, req)?; true } catch { std.sys.IoError { .. } => false }
                 }
-                let req = std.json.encode(IpcRequest.Stop)
-                let _ = std.sys.write_text(rp, req) catch { std.sys.IoError { .. } => std.sys.Stdio.eprintln("warning: cannot post the stop request") }
             }
-            IpcResponse.Ok { detail: "stop requested (pid ${dp.pid})" }
+            if wait_daemon_exit(dp.pid) {
+                let _ = cleanup_orphans()
+                return IpcResponse.Ok { detail: "daemon stopped gracefully (pid ${dp.pid})" }
+            }
+            if !socket_delivered && !legacy_delivered {
+                return IpcResponse.Error { detail: "cannot deliver stop through socket IPC or the legacy slot" }
+            }
+            IpcResponse.Error { detail: "daemon did not exit within the graceful-stop timeout (pid ${dp.pid})" }
         },
     }
 }
 
-/// Reports the daemon status: pid, state, liveness and the live session.
-pub fn daemon_status() -> IpcResponse needs { std.sys.Fs, std.sys.Env } {
+/// Reports live session state through the authenticated socket when possible,
+/// with the marker/file state as fallback. Stale markers are cleaned up.
+pub fn daemon_status() -> IpcResponse needs { std.sys.Fs, std.sys.Env, std.sys.Unix, std.sys.Net, std.sys.Clock } {
     match read_daemon_process() {
-        .None => IpcResponse.Status { status: "none", turns: 0, summary: "", daemon: "not running" },
+        .None => {
+            let remote = ipc_request("status-probe-${std.os.current_pid().to_u64()}", IpcRequest.StatusCurrent)
+            if remote is .Status { return remote }
+            let _ = cleanup_orphans()
+            IpcResponse.Status { status: "none", turns: 0, summary: "", daemon: "not running" }
+        },
         .Some(dp) => {
             let (st, turns, summary) = read_session_state()
             if pid_alive(dp.pid) {
-                IpcResponse.Status { status: st, turns: turns, summary: summary, daemon: "running (pid ${dp.pid})" }
+                let remote = ipc_request("status-${dp.pid}-${dp.started_ns}", IpcRequest.StatusCurrent)
+                if remote is .Status { status: remote_status, turns: remote_turns, summary: remote_summary, .. } {
+                    return IpcResponse.Status { status: remote_status, turns: remote_turns, summary: remote_summary, daemon: "running (pid ${dp.pid})" }
+                }
+                IpcResponse.Status { status: st, turns: turns, summary: summary, daemon: "running (pid ${dp.pid}; socket fallback)" }
             } else {
-                IpcResponse.Status { status: st, turns: turns, summary: summary, daemon: "dead (stale marker for pid ${dp.pid})" }
+                let _ = cleanup_orphans()
+                IpcResponse.Status { status: st, turns: turns, summary: summary, daemon: "dead (stale marker for pid ${dp.pid}; orphans cleaned)" }
             }
         },
     }
@@ -477,7 +839,7 @@ test "handle_request serves lifecycle, memory and recording" {
 
 test "daemon status detects a dead marker" {
     let env: std.sys.EnvMap = std.sys.EnvMap.from([("HOME", "/home/daemon2")])?
-    provide { std.sys.Env.Fixed(move env), std.sys.MemFs(), std.sys.Clock.Fixed } {
+    provide { std.sys.Env.Fixed(move env), std.sys.MemFs(), std.sys.Clock.Fixed, std.os.Libc, std.sys.Unix.Live, std.sys.Net.Live } {
         // No marker yet.
         let st = daemon_status()
         if st is .Status { daemon: d } {
@@ -491,6 +853,100 @@ test "daemon status detects a dead marker" {
         if st2 is .Status { daemon: d2 } {
             assert d2.contains("dead")
         } else { assert false }
+    }
+}
+
+test "daemon start command keeps a spaced executable path as one argv item" {
+    let binary = "/opt/blood drive/blooddrive \"quoted\""
+    let cmd = daemon_command(binary)
+    assert cmd.program == binary
+    assert cmd.args.len() == 2
+    assert cmd.args[0] == "daemon"
+    assert cmd.args[1] == "run"
+    assert cmd.program != "sh"
+}
+
+test "ipc envelopes preserve independent client identities without exposing tokens" {
+    let first = IpcEnvelope { version: 1, token: "never-print-this", client_id: "client-a", request: IpcRequest.Pause }
+    let decoded = std.json.decode<IpcEnvelope>(std.json.encode(first.clone()))?
+    assert decoded == first
+    let reply = IpcReply { version: 1, client_id: "client-a", connection_id: 7, peer_pid: .Some(42), peer_uid: 1000, peer_gid: 1000, response: IpcResponse.Ok { detail: "paused" } }
+    let encoded = std.json.encode(reply)
+    assert !encoded.contains("never-print-this")
+    let decoded_reply = std.json.decode<IpcReply>(encoded)?
+    assert decoded_reply.client_id == "client-a"
+    assert decoded_reply.connection_id == 7
+}
+
+test "orphan cleanup removes stale socket auth and legacy slots" {
+    let env: std.sys.EnvMap = std.sys.EnvMap.from([("HOME", "/home/orphan")])?
+    provide { std.sys.Env.Fixed(move env), std.sys.MemFs } {
+        let run = "/home/orphan/.local/share/blooddrive/run"
+        std.sys.Fs.make_dir_all("$run/ipc/requests")?
+        std.sys.Fs.make_dir_all("$run/ipc/responses")?
+        std.sys.write_text("$run/daemon.json", std.json.encode(DaemonProcess { pid: 999999999, started_ns: 1, state: "running" }))?
+        std.sys.write_text("$run/ipc/daemon.sock", "stale")?
+        std.sys.write_text("$run/ipc/auth.token", "stale-token")?
+        std.sys.write_text("$run/ipc/requests/request.json", std.json.encode(IpcRequest.Stop))?
+        std.sys.write_text("$run/ipc/responses/response.json", "stale")?
+        assert cleanup_orphans()
+        assert !std.sys.Fs.exists("$run/ipc/daemon.sock")?
+        assert !std.sys.Fs.exists("$run/ipc/auth.token")?
+        assert !std.sys.Fs.exists("$run/ipc/requests/request.json")?
+        assert !std.sys.Fs.exists("$run/ipc/responses/response.json")?
+        assert std.sys.Fs.read_text("$run/daemon.json")? == ""
+    }
+}
+
+@target(os: "linux", os: "macos")
+test "unix ipc serves multiple clients with independent ids and authentication" {
+    let root = "/tmp/opencode/dd-ipc-${std.os.current_pid().to_u64()}"
+    let env: std.sys.EnvMap = std.sys.EnvMap.from([("HOME", root.clone())])?
+    provide { std.os.Libc, std.sys.Unix.Live, std.sys.Net.Live, std.sys.SystemFs, std.sys.Env.Fixed(move env), std.sys.Clock.Live } {
+        let _ = std.sys.Fs.remove_tree(root.clone()) catch { _ => () }
+        defer { let _ = std.sys.Fs.remove_tree(root.clone()) catch { _ => () } }
+        let run = "$root/.local/share/blooddrive/run"
+        std.sys.Fs.make_dir_all("$run/ipc")?
+        let socket = "$run/ipc/daemon.sock"
+        let token = "test-token"
+        std.sys.Fs.write("$run/ipc/auth.token", std.bytes.of_str(token.clone()))?
+        let listener = std.sys.Unix.listen_with_mode(socket, 4, 0o600u32)?
+        defer std.sys.Net.close_quiet(move listener)
+        let client_a = std.sys.Unix.connect(socket)?
+        defer std.sys.Net.close_quiet(move client_a)
+        let client_b = std.sys.Unix.connect(socket)?
+        defer std.sys.Net.close_quiet(move client_b)
+        let server_a = std.sys.Unix.accept(listener)?
+        defer std.sys.Net.close_quiet(move server_a)
+        let server_b = std.sys.Unix.accept(listener)?
+        defer std.sys.Net.close_quiet(move server_b)
+        let envelope_a = IpcEnvelope { version: 1, token: token.clone(), client_id: "client-a", request: IpcRequest.StatusCurrent }
+        let envelope_b = IpcEnvelope { version: 1, token: token.clone(), client_id: "client-b", request: IpcRequest.StatusCurrent }
+        assert send_ipc_envelope(client_a, envelope_a)
+        assert send_ipc_envelope(client_b, envelope_b)
+        let connection_id = 0u64
+        assert !serve_ipc_client(server_a, token.clone(), mut connection_id)
+        assert !serve_ipc_client(server_b, token.clone(), mut connection_id)
+        let .Some(reply_a) = read_ipc_reply(client_a, "client-a") else { assert false; return }
+        let .Some(reply_b) = read_ipc_reply(client_b, "client-b") else { assert false; return }
+        assert reply_a.client_id == "client-a"
+        assert reply_b.client_id == "client-b"
+        assert reply_a.connection_id == 1
+        assert reply_b.connection_id == 2
+        assert reply_a.response is .Status
+        assert reply_b.response is .Status
+        // A valid frame with the wrong daemon token is refused.
+        let bad_client = std.sys.Unix.connect(socket)?
+        defer std.sys.Net.close_quiet(move bad_client)
+        let bad_server = std.sys.Unix.accept(listener)?
+        defer std.sys.Net.close_quiet(move bad_server)
+        let bad = IpcEnvelope { version: 1, token: "wrong-token", client_id: "bad-client", request: IpcRequest.Stop }
+        assert send_ipc_envelope(bad_client, bad)
+        assert !serve_ipc_client(bad_server, token.clone(), mut connection_id)
+        let .Some(bad_reply) = read_ipc_reply(bad_client, "bad-client") else { assert false; return }
+        assert bad_reply.client_id == "bad-client"
+        assert bad_reply.connection_id == 3
+        assert bad_reply.response is .Error
     }
 }
 

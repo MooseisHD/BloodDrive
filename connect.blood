@@ -193,6 +193,85 @@ fn opencode_entry(binary: str) -> std.json.Value {
     o.finish()
 }
 
+/// Looks up an object member without discarding any sibling values.
+fn json_member(obj: std.json.Value, key: str) -> Option<std.json.Value> {
+    if obj is .Object { keys, values } {
+        let n = std.num.min<u64>(keys.len(), values.len())
+        let i: u64 = 0
+        while i < n {
+            if keys.get(i) == key {
+                return .Some(values.get(i).clone())
+            }
+            i = i + 1
+        }
+    }
+    .None
+}
+
+/// Whether an OpenCode entry contains only the registration options owned by
+/// this module. Custom options such as `disabled`, `environment` or a custom
+/// `pool`/`cwd` make the entry user-owned and therefore never removed.
+fn opencode_managed(entry: std.json.Value) -> bool {
+    if !(entry is .Object) {
+        return false
+    }
+    let pool = json_member(entry.clone(), "pool")
+    let cwd = json_member(entry.clone(), "cwd")
+    let expected: u64 = 2 + (if pool is .Some(_) { 1u64 } else { 0u64 }) + (if cwd is .Some(_) { 1u64 } else { 0u64 })
+    if entry is .Object { keys, .. } {
+        if keys.len() != expected {
+            return false
+        }
+        for key in keys.view_of() {
+            if key != "type" && key != "command" && key != "pool" && key != "cwd" {
+                return false
+            }
+        }
+    }
+    match json_member(entry.clone(), "type") {
+        .Some(.Str { value }) => if value != "local" { return false },
+        _ => return false,
+    }
+    let command = match json_member(entry.clone(), "command") {
+        .Some(.List { items }) => items,
+        _ => return false,
+    }
+    if command.len() != 2 {
+        return false
+    }
+    let executable = match command.get(0) {
+        .Str { value } => value.clone(),
+        _ => return false,
+    }
+    if !std.path.is_abs(executable.clone()) {
+        return false
+    }
+    match command.get(1) {
+        .Str { value } => if value != "mcp" { return false },
+        _ => return false,
+    }
+    if pool is .Some(p) {
+        match p {
+            .Bool { value } => if !value { return false },
+            _ => return false,
+        }
+    }
+    if cwd is .Some(c) {
+        let configured = match c {
+            .Str { value } => value.clone(),
+            _ => return false,
+        }
+        let parent = match std.path.parent_view(executable) {
+            .Some(pv) => pv.to_owned(),
+            .None => return false,
+        }
+        if configured != parent {
+            return false
+        }
+    }
+    true
+}
+
 /// Picks the entry shape for a host.
 fn entry_for(host: HostKind, binary: str) -> std.json.Value {
     match host {
@@ -329,6 +408,36 @@ fn edit_json(raw: Option<str>, sections: Vec<str>, entry: std.json.Value, remove
     (true, out.to_str() ?? "{}")
 }
 
+/// OpenCode disconnect only removes a registration this module manages. A
+/// same-named entry with user options is left byte-for-byte untouched.
+fn edit_opencode_json(raw: Option<str>, entry: std.json.Value, remove: bool) -> (bool, str) fails { ConnectError } {
+    let original = raw.clone() ?? "{}"
+    if remove {
+        if raw is .Some(text) {
+            let root = std.json.Value.parse(text) catch { bad => fail ConnectError.BadConfig { detail: "host config is not valid JSON: ${bad.format()}" } }
+            if !root.is_object() {
+                fail ConnectError.BadConfig { detail: "host config root is not a JSON object" }
+            }
+            let .Some(mcp) = json_member(root, "mcp") else { return (false, original) }
+            if !mcp.is_object() {
+                fail ConnectError.BadConfig { detail: "OpenCode mcp section is not a JSON object" }
+            }
+            let .Some(servers) = json_member(mcp, "servers") else { return (false, original) }
+            if !servers.is_object() {
+                fail ConnectError.BadConfig { detail: "OpenCode mcp.servers section is not a JSON object" }
+            }
+            let .Some(dd) = json_member(servers, "blooddrive") else { return (false, original) }
+            if !opencode_managed(dd) {
+                return (false, original)
+            }
+        } else {
+            return (false, original)
+        }
+    }
+    let edited = edit_json(raw, ["mcp", "servers"], entry, remove)?
+    edited
+}
+
 // --- Codex TOML host (comment-preserving in-place edit) ---
 
 /// The Codex `env_vars` list: the desktop-session variables a Codex-spawned
@@ -428,10 +537,18 @@ pub fn connect(host: HostKind, binary: str, path_override: Option<str>) -> Conne
     let entry = entry_for(host, binary)
     let (changed, next): (bool, str) = match host {
         .Codex => edit_toml(raw ?? "", .Some(binary.clone()))?,
-        .Opencode => edit_json(raw, ["mcp", "servers"], entry, false)?,
+        .Opencode => edit_opencode_json(raw, entry, false)?,
         _ => edit_json(raw, ["mcpServers"], entry, false)?,
     }
     if changed {
+        if host is .Opencode {
+            if raw is .Some(before) {
+                // Keep an exact recovery backup before rewriting. The backup
+                // may contain credentials supplied by the user; this module
+                // never prints the document or any of its keys/values.
+                write_config("$path.bak", before)?
+            }
+        }
         write_config(path, next)?
     }
     ConnectOutcome.Registered { path, changed }
@@ -440,19 +557,23 @@ pub fn connect(host: HostKind, binary: str, path_override: Option<str>) -> Conne
 /// Removes the BloodDrive entry from `host`'s config, leaving other keys intact.
 ///
 /// `path_override` replaces the host's default config path. When the entry is
-/// absent nothing is written (`changed: false`). Note: unlike the Rust
-/// original (which only removes entries whose `command` is this executable),
-/// the port removes any `blooddrive`/`deskdive`-style entry under the host's
-/// server section — `disconnect` has no binary parameter in the contract.
+/// absent nothing is written (`changed: false`). OpenCode entries with custom
+/// options are user-owned and are never removed. Other JSON hosts remove only
+/// the `blooddrive` entry under their server section.
 pub fn disconnect(host: HostKind, path_override: Option<str>) -> ConnectOutcome needs { std.sys.Fs, std.sys.Env } fails { ConnectError } {
     let path = host_config_path(host, path_override)?
     let raw = read_existing(path)?
     let (changed, next): (bool, str) = match host {
         .Codex => edit_toml(raw ?? "", .None)?,
-        .Opencode => edit_json(raw, ["mcp", "servers"], .Str { value: "" }, true)?,
+        .Opencode => edit_opencode_json(raw, .Str { value: "" }, true)?,
         _ => edit_json(raw, ["mcpServers"], .Str { value: "" }, true)?,
     }
     if changed {
+        if host is .Opencode {
+            if raw is .Some(before) {
+                write_config("$path.bak", before)?
+            }
+        }
         write_config(path, next)?
     }
     ConnectOutcome.Removed { path, changed }
