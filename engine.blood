@@ -918,14 +918,59 @@ pub fn escape_chord_detected(chord: Vec<str>) -> bool {
     escapes >= 2
 }
 
-/// True when a primitive warrants a confirmation dialog (the Rust `gate.rs`
-/// protected-entry spirit): text entry, modifier chords and drags change
-/// focused-app state in ways a plain move/click/scroll does not.
+priv fn printable_key(key: str) -> bool {
+    if std.text.ascii_lower_str(key) == "space" { return true }
+    let count: u64 = 0
+    let first = true
+    for ch in key.chars() {
+        if first && (ch < 32 || ch == 127) { return false }
+        first = false
+        count = count + 1
+    }
+    count == 1
+}
+
+priv fn command_modifier(key: str) -> bool {
+    let low = std.text.ascii_lower_str(key)
+    low == "cmd" || low == "command" || low == "meta" || low == "super" || low == "win"
+}
+
+/// True when a primitive warrants a confirmation dialog. This mirrors the
+/// upstream protected-entry rules: literal text, printable keys, paste/save
+/// chords, Shift+Insert and drags all require a real local approval.
 pub fn prim_is_destructive(p: blooddrive.desktop.Primitive) -> bool {
     match p {
-        .Text { .. } => true,
-        .Key { chord } => chord.len() > 1,
-        .Drag { .. } => true,
+        .Text { .. } | .Drag { .. } => true,
+        .Key { chord } => {
+            let command = chord.len()
+            let i: u64 = 0
+            while i < chord.len() {
+                if command_modifier(chord[i]) {
+                    command = i
+                    break
+                }
+                i = i + 1
+            }
+            let shift = false
+            let insert = false
+            for key in chord.view_of() {
+                let low = std.text.ascii_lower_str(key)
+                if low == "shift" { shift = true }
+                if low == "insert" { insert = true }
+            }
+            if shift && insert { return true }
+            let before = 0
+            while before < command {
+                if printable_key(chord[before]) { return true }
+                before = before + 1
+            }
+            let after = command
+            while after < chord.len() {
+                if std.text.ascii_lower_str(chord[after]) == "v" { return true }
+                after = after + 1
+            }
+            false
+        },
         .Move { .. } | .Click { .. } | .Press { .. } | .Release { .. } | .Scroll { .. } => false,
     }
 }

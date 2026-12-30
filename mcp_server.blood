@@ -281,6 +281,10 @@ priv fn apply_mcp_primitive(p: blooddrive.desktop.Primitive, cfg: blooddrive.con
     if cfg.control.task_kind != "run" {
         return .Err { error: "refused: desktop mutations require Run mode" }
     }
+    if blooddrive.engine.prim_is_destructive(p) {
+        let refusal = blooddrive.engine.Refusal.NotConfirmed { prompt: "local operator confirmation required for this sensitive action" }
+        return .Err { error: blooddrive.engine.refusal_to_str(refusal) }
+    }
     let monitors = blooddrive.desktop.Backend.monitors() catch { e => fail McpError.Backend { detail: desktop_detail(e) } }
     let bounds = blooddrive.desktop.capture_bounds(blooddrive.desktop.CaptureRequest { monitor_id: cfg.control.monitor_id.clone(), max_size: .None, full_desktop: false }, monitors)
     let window = blooddrive.desktop.Backend.foreground_window() catch { e => fail McpError.Backend { detail: desktop_detail(e) } }

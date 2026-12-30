@@ -87,13 +87,13 @@ test "click validates button, count and normalized point" {
     }
 }
 
-test "move_cursor and type_text dispatch to the backend" {
+test "move_cursor dispatches and sensitive text requires local confirmation" {
     provide { blooddrive.desktop.Fake, std.sys.Env.Test, std.sys.MemFs } {
         let cfg = blooddrive.config.default_config()
         let moved = move_cursor(PointArgs { x: 0.0, y: 1.0 }, cfg)?
         assert !mcp.Tool.Result.is_error(moved)
         let typed = type_text("hello", cfg)?
-        assert !mcp.Tool.Result.is_error(typed)
+        assert mcp.Tool.Result.is_error(typed)
         let empty = type_text("", cfg)?
         assert mcp.Tool.Result.is_error(empty)
     }
@@ -102,7 +102,7 @@ test "move_cursor and type_text dispatch to the backend" {
 test "press_chord accepts keys or chord and rejects empty" {
     provide { blooddrive.desktop.Fake, std.sys.Env.Test, std.sys.MemFs } {
         let cfg = blooddrive.config.default_config()
-        let with_keys = press_chord(PressKeyArgs { keys: .Some(["ctrl", "s"]), chord: .None }, cfg)?
+        let with_keys = press_chord(PressKeyArgs { keys: .Some(["ctrl", "shift"]), chord: .None }, cfg)?
         assert !mcp.Tool.Result.is_error(with_keys)
         let with_chord = press_chord(PressKeyArgs { keys: .None, chord: .Some(["Enter"]) }, cfg)?
         assert !mcp.Tool.Result.is_error(with_chord)
@@ -194,6 +194,19 @@ test "open_url requires the exact xdg-open shell allowlist" {
         cfg.allowed_shells = ["xdg-open"]
         let allowed = open_url("https://example.org", cfg)
         assert !mcp.Tool.Result.is_error(allowed)
+    }
+}
+
+test "MCP sensitive actions never approve their own confirmation" {
+    provide { blooddrive.desktop.Fake, std.sys.Env.Test, std.sys.MemFs, std.sys.Clock.Fixed } {
+        let cfg = blooddrive.config.default_config()
+        assert mcp.Tool.Result.is_error(type_text("literal", cfg)?)
+        assert mcp.Tool.Result.is_error(press_chord(PressKeyArgs { keys: .Some(["a"]), chord: .None }, cfg)?)
+        let state = ServerState {}
+        let drag = act_desktop(ActArgs { type: .Some("drag"), from: .Some(ActPoint { x: .Some(0.1), y: .Some(0.1) }), to: .Some(ActPoint { x: .Some(0.8), y: .Some(0.8) }) }, cfg, mut state)?
+        assert mcp.Tool.Result.is_error(drag)
+        let click = click_point(ClickArgs { x: 0.5, y: 0.5, button: "left", count: 1 }, cfg)?
+        assert !mcp.Tool.Result.is_error(click)
     }
 }
 
