@@ -159,6 +159,9 @@ test "pcm helpers round-trip and fold channels" {
     let eight = pcm_to_mono([128, 255], 1, 8, 2)
     assert std.f64.abs(eight[0]) < 0.001
     assert std.f64.abs(eight[1] - 1.0) < 0.02
+    // Signed 32-bit PCM must sign-extend the high bit.
+    let thirty_two = pcm_to_mono([0x00, 0x00, 0x00, 0x80], 1, 32, 1)
+    assert std.f64.abs(thirty_two[0] + 1.0) < 0.001
 }
 
 test "format validation accepts pcm widths and refuses the rest" {
@@ -209,4 +212,42 @@ test "live layer degrades gracefully over the test process layer" {
         }
         assert play == "unavailable"
     }
+}
+
+test "cancellable live reports unavailable native devices honestly" {
+    let control = new_audio_control()
+    defer std.sync.Shared.release_mutex<AudioControl>(move control)
+    provide { CancellableLive(std.sync.Shared.share(control)), std.sys.Process.Test } {
+        let capture = try {
+            let _ = Audio.capture_ms(default_audio_format(), 20)?
+            "ok"
+        } catch {
+            AudioError.Unavailable { .. } => "unavailable",
+            e => std.text.show(e),
+        }
+        assert capture == "unavailable"
+        let play = try {
+            Audio.play(default_audio_format(), AudioFrame { samples: [0.1], sample_rate: 16000 })?
+            "ok"
+        } catch {
+            AudioError.Unavailable { .. } => "unavailable",
+            e => std.text.show(e),
+        }
+        assert play == "unavailable"
+    }
+}
+
+test "cancellable live control advances the operation epoch" {
+    let control = new_audio_control()
+    defer std.sync.Shared.release_mutex<AudioControl>(move control)
+    let before = audio_epoch(control)
+    audio_set_capture_pid(control, 41)
+    audio_set_playback_pid(control, 42)
+    provide { CancellableLive(std.sync.Shared.share(control)), std.sys.Process.Test } {
+        Audio.cancel()?
+    }
+    assert audio_epoch(control) == before + 1
+    assert audio_cancelled(control, before)
+    // A new operation uses the new epoch and is therefore not stuck cancelled.
+    assert !audio_cancelled(control, audio_epoch(control))
 }
