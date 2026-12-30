@@ -135,7 +135,7 @@ priv fn claim_of(move r: Result<Claim, Refusal>) -> Claim {
 // --- Ownership ---
 
 test "exclusive ownership: second claim refuses" {
-    provide { blooddrive.desktop.Fake, AutoConfirm, Standard } {
+    provide { blooddrive.desktop.Fake, AutoConfirm, Standard, std.sys.MemFs() } {
         // No grant yet: nothing is permitted.
         assert Engine.permit(ActionClass.Mouse) is .Err { error: Refusal.NoPermission { class: ActionClass.Mouse } }
         let first = Engine.claim("cli")?
@@ -197,11 +197,9 @@ test "claim expiry helper and grants" {
 
 test "blocked app refuses with reason" {
     let cfg = blooddrive.config.default_config()
-    let cfg2 = blooddrive.config.AppConfig {
-        blocked_apps: ["code"],
-        blocked_regions: [blooddrive.config.BlockedRegion { display: "*", x: 100, y: 100, width: 200, height: 100 }],
-        ..cfg
-    }
+    let cfg2 = cfg
+    cfg2.blocked_apps = ["code"]
+    cfg2.blocked_regions = [blooddrive.config.BlockedRegion { display: "*", x: 100, y: 100, width: 200, height: 100 }]
     let bounds = blooddrive.desktop.Rect { x: 0, y: 0, width: 800, height: 600 }
     // Blocked foreground app.
     let win = blooddrive.desktop.WindowInfo { id: "w1", title: "Editor", app: .Some("code"), bounds: .None }
@@ -224,7 +222,7 @@ test "blocked app refuses with reason" {
 }
 
 test "permissive engine still enforces policy refusals" {
-    provide { blooddrive.desktop.Fake, Permissive } {
+    provide { blooddrive.desktop.Fake, Permissive, AutoConfirm, std.sys.MemFs() } {
         // Grants everything: any holder, every class.
         let c1 = Engine.claim("cli")?
         assert c1 is .Ok { .. }
@@ -266,7 +264,7 @@ test "hold registry tracks presses and releases" {
 }
 
 test "held inputs released on interruption" {
-    provide { RecordingFake, std.sys.Stdio.Capture, AutoConfirm, Standard } {
+    provide { RecordingFake, std.sys.Stdio.Capture, AutoConfirm, Standard, std.sys.MemFs() } {
         let claim = claim_of(Engine.claim("cli")?)
         let prims: Vec<blooddrive.desktop.Primitive> = [
             blooddrive.desktop.Primitive.Press { button: blooddrive.desktop.MouseButton.Left },
@@ -287,7 +285,7 @@ test "held inputs released on interruption" {
 }
 
 test "bounded workflow releases held inputs on backend failure" {
-    provide { RecordingFake, std.sys.Stdio.Capture, AutoConfirm } {
+    provide { RecordingFake, std.sys.Stdio.Capture, AutoConfirm, std.sys.MemFs() } {
         let bounds = blooddrive.desktop.default_headless_rect()
         let ledger = ObservationLedger.new()
         ledger.issue_at(1, bounds, 60_000_000_000, std.perf.now_ns(), .None)
@@ -405,7 +403,7 @@ test "stale observation rejected" {
 // --- Lineage + bounded execution ---
 
 test "bounded workflow stops at limit with partial lineage" {
-    provide { blooddrive.desktop.Fake, AutoConfirm } {
+    provide { blooddrive.desktop.Fake, AutoConfirm, std.sys.MemFs() } {
         let cfg = blooddrive.config.default_config()
         let bounds = blooddrive.desktop.default_headless_rect()
         let ledger = ObservationLedger.new()
@@ -446,14 +444,16 @@ test "bounded workflow stops at limit with partial lineage" {
 }
 
 test "bounded workflow completes and records lineage" {
-    provide { blooddrive.desktop.Fake, AutoConfirm } {
+    provide { blooddrive.desktop.Fake, AutoConfirm, std.sys.MemFs() } {
         let bounds = blooddrive.desktop.default_headless_rect()
         let ledger = ObservationLedger.new()
         ledger.issue_at(4, bounds, 60_000_000_000, std.perf.now_ns(), .None)
         let target = WorkflowTarget { observation_id: 4, bounds: bounds, expected_window: .None }
         let prims: Vec<blooddrive.desktop.Primitive> = [blooddrive.desktop.Primitive.Text { text: "hi" }]
         let holds = HoldRegistry.new()
-        let outcome = execute_bounded(prims, blooddrive.config.default_config(), mut ledger, target, Claim { token: 2, holder: "t" }, mut holds, default_knobs(), 9, "type hi", { (p, id) -> () => { let _ = (describe_prim(p), id) } })?
+        let cancel = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move cancel)
+        let outcome = execute_bounded_from(prims, blooddrive.config.default_config(), mut ledger, target, Claim { token: 2, holder: "t" }, mut holds, default_knobs(), 9, "type hi", { (p, id) -> () => { let _ = (describe_prim(p), id) } }, ConfirmationSource.LocalUser, cancel, .None)?
         assert outcome.completed
         assert outcome.refusal is .None
         assert outcome.applied.len() == 1
@@ -466,7 +466,7 @@ test "bounded workflow completes and records lineage" {
 }
 
 test "integration seam runs a bounded turn" {
-    provide { blooddrive.desktop.Fake, AutoConfirm } {
+    provide { blooddrive.desktop.Fake, AutoConfirm, std.sys.MemFs() } {
         let bounds = blooddrive.desktop.default_headless_rect()
         let prims: Vec<blooddrive.desktop.Primitive> = [
             blooddrive.desktop.Primitive.Move { point: blooddrive.desktop.NormPoint { x: 0.5, y: 0.5 } },
@@ -515,11 +515,11 @@ test "ConsoleConfirm parses yes/no and defaults headless-safe" {
         assert !ConfirmGate.confirm("delete file?")
         std.sys.Stdio.Capture.feed_text("Y\n")
         assert ConfirmGate.confirm("proceed?")
-        // An unparseable answer defaults to yes (headless-safe).
+        // Only an explicit local "yes" approves. Unknown answers and EOF
+        // fail closed; a headless/MCP caller must never invent approval.
         std.sys.Stdio.Capture.feed_text("maybe\n")
-        assert ConfirmGate.confirm("ok?")
-        // End of input: headless-safe yes.
-        assert ConfirmGate.confirm("default?")
+        assert !ConfirmGate.confirm("ok?")
+        assert !ConfirmGate.confirm("default?")
         let err = std.sys.Stdio.Capture.stderr_text() catch { std.Malformed { .. } => "(stderr capture unavailable)" }
         assert err.contains("[confirm]")
     }
@@ -536,4 +536,103 @@ test "AutoConfirm always confirms" {
     assert !prim_is_destructive(blooddrive.desktop.Primitive.Move { point: blooddrive.desktop.NormPoint { x: 0.5, y: 0.5 } })
     assert !prim_is_destructive(blooddrive.desktop.Primitive.Click { point: blooddrive.desktop.NormPoint { x: 0.5, y: 0.5 }, button: blooddrive.desktop.MouseButton.Left, count: 1 })
     assert !prim_is_destructive(blooddrive.desktop.Primitive.Key { chord: ["a"] })
+}
+
+test "only genuine local approval authorizes sensitive actions" {
+    assert confirmation_permitted(ConfirmationSource.LocalUser, true)
+    assert !confirmation_permitted(ConfirmationSource.LocalUser, false)
+    assert !confirmation_permitted(ConfirmationSource.Mcp, true)
+    assert !confirmation_permitted(ConfirmationSource.Daemon, true)
+    assert !confirmation_permitted(ConfirmationSource.Automated, true)
+}
+
+test "task authorization checks the complete drag path in every mode" {
+    let bounds = blooddrive.desktop.Rect { x: 0, y: 0, width: 100, height: 100 }
+    let blocked = blooddrive.config.BlockedRegion { display: "*", x: 40, y: 40, width: 20, height: 20 }
+    let rules = blooddrive.policy.PolicyRules { blocked_regions: [blocked], ..blooddrive.policy.default_policy_rules() }
+    let drag = blooddrive.desktop.Primitive.Drag {
+        from: blooddrive.desktop.NormPoint { x: 0.1, y: 0.1 },
+        to: blooddrive.desktop.NormPoint { x: 0.9, y: 0.9 },
+        button: blooddrive.desktop.MouseButton.Left,
+    }
+    for kind in [blooddrive.control.TaskKind.Run, blooddrive.control.TaskKind.Plan, blooddrive.control.TaskKind.Guide] {
+        assert check_task_action(kind, drag.clone(), rules.clone(), .None, bounds, .Some("DP-1")) is .Some(Refusal.Policy { code: blooddrive.policy.RefusalCode.DragPath, .. })
+    }
+}
+
+/// A drag fake which writes stop after the first move. The checked engine
+/// must notice before the destination move and release the held button.
+pub layer StopDuringDragFake: blooddrive.desktop.Backend needs { std.sys.Fs, std.sys.Stdio } {
+    let moves: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+    fn name() -> str { "stop-during-drag-fake" }
+    fn capabilities() -> blooddrive.desktop.Capabilities {
+        blooddrive.desktop.Capabilities { capture: true, input_injection: true, physical_input_monitoring: false, keyboard_confirmation: false }
+    }
+    fn monitors() -> Vec<blooddrive.desktop.MonitorInfo> fails { blooddrive.desktop.DesktopError } {
+        [blooddrive.desktop.MonitorInfo { id: "primary", bounds: blooddrive.desktop.default_headless_rect(), scale_factor: 1.0, primary: true }]
+    }
+    fn capture(bounds: blooddrive.desktop.Rect) -> blooddrive.desktop.Frame fails { blooddrive.desktop.DesktopError } {
+        blooddrive.desktop.Frame { bounds, pixels: Vec.filled<u8>(bounds.width.to_u64() * 4 * bounds.height.to_u64(), 0x80) }
+    }
+    fn move_to(x: i32, y: i32) fails { blooddrive.desktop.DesktopError } {
+        let _ = (x, y)
+        let n = moves.fetch_add(1u64, std.sync.Ordering.SeqCst)
+        if n == 0 {
+            blooddrive.policy.write_control_command(.Some("/run/control"), blooddrive.policy.ControlCommand.Stop) catch { std.sys.IoError { .. } => () }
+        }
+    }
+    fn button(button: blooddrive.desktop.MouseButton, pressed: bool) fails { blooddrive.desktop.DesktopError } { let _ = (button, pressed) }
+    fn key(key: str, pressed: bool) fails { blooddrive.desktop.DesktopError } { let _ = (key.clone(), pressed) }
+    fn type_text(text: str) fails { blooddrive.desktop.DesktopError } { let _ = text }
+    fn wheel(delta: i32) fails { blooddrive.desktop.DesktopError } { let _ = delta }
+    fn release_all_inputs() fails { blooddrive.desktop.DesktopError } {
+        std.sys.Stdio.eprintln("release_all_inputs")
+    }
+    fn pointer() -> Option<blooddrive.desktop.PointerState> fails { blooddrive.desktop.DesktopError } { .None }
+    fn foreground_window() -> Option<blooddrive.desktop.WindowInfo> fails { blooddrive.desktop.DesktopError } { .None }
+}
+
+test "shared stop interrupts a drag and releases held inputs" {
+    provide { StopDuringDragFake, std.sys.MemFs(), std.sys.Stdio.Capture } {
+        let cancel = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move cancel)
+        let drag = blooddrive.desktop.Primitive.Drag {
+            from: blooddrive.desktop.NormPoint { x: 0.1, y: 0.1 },
+            to: blooddrive.desktop.NormPoint { x: 0.9, y: 0.9 },
+            button: blooddrive.desktop.MouseButton.Left,
+        }
+        let outcome = apply_primitive_cancellable(drag, blooddrive.desktop.default_headless_rect(), cancel, .Some("/run/control"))?
+        assert outcome is .Err { error: Refusal.Cancelled { .. } }
+        let err = std.sys.Stdio.Capture.stderr_text() catch { std.Malformed { .. } => "(stderr capture unavailable)" }
+        assert err.contains("release_all_inputs")
+    }
+}
+
+test "MCP cannot silently approve a destructive bounded action" {
+    provide { blooddrive.desktop.Fake, AutoConfirm, std.sys.MemFs() } {
+        let bounds = blooddrive.desktop.default_headless_rect()
+        let ledger = ObservationLedger.new()
+        ledger.issue_at(1, bounds, 60_000_000_000, std.perf.now_ns(), .None)
+        let target = WorkflowTarget { observation_id: 1, bounds: bounds, expected_window: .None }
+        let cancel = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move cancel)
+        let holds = HoldRegistry.new()
+        let outcome = execute_bounded_from(
+            [blooddrive.desktop.Primitive.Text { text: "remote" }],
+            blooddrive.config.default_config(),
+            mut ledger,
+            target,
+            Claim { token: 1, holder: "mcp" },
+            mut holds,
+            default_knobs(),
+            1,
+            "remote reply",
+            { (p, id) -> () => { let _ = (describe_prim(p), id) } },
+            ConfirmationSource.Mcp,
+            cancel,
+            .None,
+        )?
+        assert outcome.refusal is .Some(Refusal.NotConfirmed { .. })
+        assert outcome.applied.len() == 0
+    }
 }

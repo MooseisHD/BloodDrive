@@ -88,6 +88,14 @@ pub enum Refusal {
     Backend { detail: str },
     /// The confirmation gate declined the action.
     NotConfirmed { prompt: str },
+    /// A structured app/region/URL/shell/drag policy refusal.
+    Policy { code: blooddrive.policy.RefusalCode, reason: str },
+    /// Shared cancellation or a persistent stop command interrupted input.
+    Cancelled { reason: str },
+    /// Pause was requested at an input boundary.
+    Paused,
+    /// Reset was requested; the caller clears its conversation history.
+    ResetRequested,
 }
 
 /// The human-readable reason of a refusal (for reports and stderr notes).
@@ -102,6 +110,10 @@ pub fn refusal_to_str(r: Refusal) -> str {
         .StaleObservation { id } => "observation $id is stale",
         .Backend { detail } => "backend failure: $detail",
         .NotConfirmed { prompt } => "confirmation declined: $prompt",
+        .Policy { reason, .. } => reason.clone(),
+        .Cancelled { reason } => "cancelled: $reason",
+        .Paused => "paused at an input boundary",
+        .ResetRequested => "conversation reset requested",
     }
 }
 
@@ -255,6 +267,22 @@ pub fn hold_release_all(mut reg: HoldRegistry) -> HeldSnapshot needs { blooddriv
 // 3. Confirmation gate
 // ---------------------------------------------------------------------------
 
+/// The origin of an approval request. Only a real local user can approve a
+/// sensitive action; MCP, daemon and automated callers never silently approve.
+@derive(Copy, std.Eq, std.Show)
+pub enum ConfirmationSource {
+    LocalUser,
+    Mcp,
+    Daemon,
+    Voice,
+    Automated,
+}
+
+/// The sole approval predicate used by the execution engine.
+pub fn confirmation_permitted(source: ConfirmationSource, approved: bool) -> bool {
+    source is .LocalUser && approved
+}
+
 /// Local confirmation dialogs for destructive actions (mirrors Rust
 /// `gate.rs`): the engine asks before acting; `true` proceeds. The layers
 /// handle IO internally (a confirmation must never fail a workflow).
@@ -272,26 +300,33 @@ pub layer AutoConfirm: ConfirmGate {
 }
 
 /// Asks on stderr and reads one line from stdin (yes/no, y/n, case-
-/// insensitive). Headless-safe: end of input or an unparseable answer
-/// defaults to yes with a printed note — a headless run must never hang on
-/// a dialog nobody can answer. IO errors also default to yes.
+/// insensitive). Only an explicit yes approves. EOF, IO errors and unknown
+/// answers fail closed; headless/MCP callers must use a local approval path.
 pub layer ConsoleConfirm: ConfirmGate needs { std.sys.Stdio } {
     fn confirm(prompt: str) -> bool {
         std.sys.Stdio.eprintln("[confirm] ${prompt} (yes/no)")
         let buf = std.bytes.Bytes.new()
         let n = std.sys.Stdio.read_in(mut buf) catch { std.sys.IoError { .. } => 0 }
         if n == 0 {
-            std.sys.Stdio.eprintln("[confirm] no answer (headless-safe default): yes")
-            return true
+            std.sys.Stdio.eprintln("[confirm] no local answer: refused")
+            return false
         }
         let text = buf.to_str() ?? ""
         let lines = text.split("\n")
         let first = if lines.len() > 0 { lines[0] } else { "" }
         let answer = std.text.ascii_lower_str(first.trim())
         if answer == "y" || answer == "yes" { return true }
-        if answer == "n" || answer == "no" { return false }
-        std.sys.Stdio.eprintln("[confirm] unrecognized answer '$answer' (headless-safe default): yes")
-        true
+        std.sys.Stdio.eprintln("[confirm] no explicit local approval: refused")
+        false
+    }
+}
+
+/// A remote/headless gate which can never approve on the user's behalf.
+/// MCP integration uses this (or routes the request to ConsoleConfirm/UI).
+pub layer DenyConfirm: ConfirmGate {
+    fn confirm(prompt: str) -> bool {
+        let _ = prompt
+        false
     }
 }
 
@@ -764,6 +799,127 @@ pub fn capture_masked(
     blooddrive.policy.apply_capture_policy(cfg, frame, bounds, display, window)
 }
 
+/// Polls both the shared cancellation source and the file control plane at an
+/// input boundary. Stop also cancels the source so inference and voice users
+/// holding the same source observe the interruption immediately.
+priv fn input_interruption(cancel: std.tasks.CancelSource, control_path: Option<str>) -> Option<Refusal> needs { std.sys.Fs } {
+    if std.tasks.CancelSource.is_cancelled(cancel) {
+        return .Some(Refusal.Cancelled { reason: "shared cancellation requested" })
+    }
+    let cmd = blooddrive.policy.poll_control_command(control_path) catch {
+        std.sys.IoError { .. } => return .Some(Refusal.Cancelled { reason: "the control plane is unreadable" }),
+    }
+    match cmd {
+        .Some(blooddrive.policy.ControlCommand.Stop) => {
+            std.tasks.CancelSource.cancel(cancel)
+            .Some(Refusal.Cancelled { reason: "stop command" })
+        },
+        .Some(blooddrive.policy.ControlCommand.Pause) => .Some(Refusal.Paused),
+        .Some(blooddrive.policy.ControlCommand.Reset) => .Some(Refusal.ResetRequested),
+        .Some(blooddrive.policy.ControlCommand.Resume) => .None,
+        .None => .None,
+    }
+}
+
+/// Public cancellation boundary for inference and workflow callers.
+pub fn check_cancellation(cancel: std.tasks.CancelSource, control_path: Option<str>) -> Option<Refusal> needs { std.sys.Fs } {
+    input_interruption(cancel, control_path)
+}
+
+priv fn refuse_and_release(refusal: Refusal) -> Result<(), Refusal> needs { blooddrive.desktop.Backend } {
+    blooddrive.desktop.Backend.release_all_inputs() catch { _ => () }
+    .Err { error: refusal.clone() }
+}
+
+/// Applies one primitive with a cancellation check before and after every
+/// backend input operation. Drags therefore release the button and stop at
+/// the next boundary instead of finishing the whole gesture after stop.
+pub fn apply_primitive_cancellable(
+    p: blooddrive.desktop.Primitive,
+    bounds: blooddrive.desktop.Rect,
+    cancel: std.tasks.CancelSource,
+    control_path: Option<str>,
+) -> Result<(), Refusal> needs { blooddrive.desktop.Backend, std.sys.Fs } fails { blooddrive.desktop.DesktopError } {
+    errdefer blooddrive.desktop.Backend.release_all_inputs() catch { _ => () }
+    match p {
+        .Move { point } => {
+            if input_interruption(cancel, control_path) is .Some(r) { return refuse_and_release(r) }
+            let (x, y) = blooddrive.desktop.norm_to_pixel(point, bounds)
+            blooddrive.desktop.Backend.move_to(x, y)?
+            if input_interruption(cancel, control_path) is .Some(r) { return refuse_and_release(r) }
+        },
+        .Click { point, button, count } => {
+            if input_interruption(cancel, control_path) is .Some(r) { return refuse_and_release(r) }
+            let (x, y) = blooddrive.desktop.norm_to_pixel(point, bounds)
+            blooddrive.desktop.Backend.move_to(x, y)?
+            if input_interruption(cancel, control_path) is .Some(r) { return refuse_and_release(r) }
+            let n = if count == 0 { 1 } else { count.to_u64() }
+            for _ in 0..n {
+                if input_interruption(cancel, control_path) is .Some(r) { return refuse_and_release(r) }
+                blooddrive.desktop.Backend.button(button, true)?
+                if input_interruption(cancel, control_path) is .Some(r) { return refuse_and_release(r) }
+                if input_interruption(cancel, control_path) is .Some(r) { return refuse_and_release(r) }
+                blooddrive.desktop.Backend.button(button, false)?
+                if input_interruption(cancel, control_path) is .Some(r) { return refuse_and_release(r) }
+            }
+        },
+        .Press { button } => {
+            if input_interruption(cancel, control_path) is .Some(r) { return refuse_and_release(r) }
+            blooddrive.desktop.Backend.button(button, true)?
+            if input_interruption(cancel, control_path) is .Some(r) { return refuse_and_release(r) }
+        },
+        .Release { button } => {
+            if input_interruption(cancel, control_path) is .Some(r) { return refuse_and_release(r) }
+            blooddrive.desktop.Backend.button(button, false)?
+            if input_interruption(cancel, control_path) is .Some(r) { return refuse_and_release(r) }
+        },
+        .Drag { from, to, button } => {
+            if input_interruption(cancel, control_path) is .Some(r) { return refuse_and_release(r) }
+            let (fx, fy) = blooddrive.desktop.norm_to_pixel(from, bounds)
+            blooddrive.desktop.Backend.move_to(fx, fy)?
+            if input_interruption(cancel, control_path) is .Some(r) { return refuse_and_release(r) }
+            if input_interruption(cancel, control_path) is .Some(r) { return refuse_and_release(r) }
+            blooddrive.desktop.Backend.button(button, true)?
+            if input_interruption(cancel, control_path) is .Some(r) { return refuse_and_release(r) }
+            let (tx, ty) = blooddrive.desktop.norm_to_pixel(to, bounds)
+            if input_interruption(cancel, control_path) is .Some(r) { return refuse_and_release(r) }
+            blooddrive.desktop.Backend.move_to(tx, ty)?
+            if input_interruption(cancel, control_path) is .Some(r) { return refuse_and_release(r) }
+            if input_interruption(cancel, control_path) is .Some(r) { return refuse_and_release(r) }
+            blooddrive.desktop.Backend.button(button, false)?
+            if input_interruption(cancel, control_path) is .Some(r) { return refuse_and_release(r) }
+        },
+        .Scroll { target, delta } => {
+            if input_interruption(cancel, control_path) is .Some(r) { return refuse_and_release(r) }
+            let (x, y) = blooddrive.desktop.norm_to_pixel(target, bounds)
+            blooddrive.desktop.Backend.move_to(x, y)?
+            if input_interruption(cancel, control_path) is .Some(r) { return refuse_and_release(r) }
+            if input_interruption(cancel, control_path) is .Some(r) { return refuse_and_release(r) }
+            blooddrive.desktop.Backend.wheel(delta)?
+            if input_interruption(cancel, control_path) is .Some(r) { return refuse_and_release(r) }
+        },
+        .Key { chord } => {
+            let n = chord.len()
+            for i in 0..n {
+                if input_interruption(cancel, control_path) is .Some(r) { return refuse_and_release(r) }
+                blooddrive.desktop.Backend.key(chord[i].clone(), true)?
+                if input_interruption(cancel, control_path) is .Some(r) { return refuse_and_release(r) }
+            }
+            for i in 0..n {
+                if input_interruption(cancel, control_path) is .Some(r) { return refuse_and_release(r) }
+                blooddrive.desktop.Backend.key(chord[n - 1 - i].clone(), false)?
+                if input_interruption(cancel, control_path) is .Some(r) { return refuse_and_release(r) }
+            }
+        },
+        .Text { text } => {
+            if input_interruption(cancel, control_path) is .Some(r) { return refuse_and_release(r) }
+            blooddrive.desktop.Backend.type_text(text)?
+            if input_interruption(cancel, control_path) is .Some(r) { return refuse_and_release(r) }
+        },
+    }
+    .Ok { value: () }
+}
+
 /// Runs a bounded multi-action workflow (mirrors Rust `execution.rs`):
 /// - rejects a stale target (ledger) and a window-focus mismatch (per
 ///   `knobs.focus_policy`) before acting;
@@ -779,7 +935,7 @@ pub fn capture_masked(
 ///   policy refusal) releases every held input and returns the partial
 ///   lineage with the refusal reason; on a normal stop it also releases
 ///   whatever is still held, so nothing stays down after a turn.
-pub fn execute_bounded(
+pub fn execute_bounded_from(
     prims: Vec<blooddrive.desktop.Primitive>,
     cfg: blooddrive.config.AppConfig,
     mut ledger: ObservationLedger,
@@ -790,7 +946,10 @@ pub fn execute_bounded(
     turn: u64,
     reply_text: str,
     on_action: (blooddrive.desktop.Primitive, u64) -> (),
-) -> BoundedOutcome needs { blooddrive.desktop.Backend, ConfirmGate } fails { blooddrive.desktop.DesktopError } {
+    source: ConfirmationSource,
+    cancel: std.tasks.CancelSource,
+    control_path: Option<str>,
+) -> BoundedOutcome needs { blooddrive.desktop.Backend, ConfirmGate, std.sys.Fs } fails { blooddrive.desktop.DesktopError } {
     if claim.token == 0 {
         return BoundedOutcome {
             applied: Vec.new<blooddrive.desktop.Primitive>(),
@@ -849,9 +1008,11 @@ pub fn execute_bounded(
             note = "stopped: max ${knobs.max_actions_per_turn} actions per turn reached"
             break
         }
-        // Per-primitive policy: the foreground app and the action points.
+        // Per-primitive policy: the same authoritative rules used by Run,
+        // Plan and Guide, including the complete drag path.
         let window = blooddrive.desktop.Backend.foreground_window()?
-        let prim_refusal = check_execution_policy(cfg, window, [p.clone()], target.bounds)
+        let rules = blooddrive.policy.policy_rules_from_config(cfg.clone())
+        let prim_refusal = check_task_action(blooddrive.control.TaskKind.Run, p.clone(), rules, window, target.bounds, .None)
         if prim_refusal is .Some(r) {
             release_holds(mut holds)?
             refusal = .Some(r.clone())
@@ -859,10 +1020,12 @@ pub fn execute_bounded(
             stopped_early = true
             break
         }
-        // Confirmation seam for destructive actions.
+        // Confirmation seam for destructive actions. Remote callers never
+        // silently approve, even when a test/headless AutoConfirm is present.
         if knobs.confirm_destructive && prim_is_destructive(p) {
             let prompt = "Apply ${describe_prim(p)}?"
-            if !ConfirmGate.confirm(prompt) {
+            let approved = if source is .LocalUser { ConfirmGate.confirm(prompt.clone()) } else { false }
+            if !confirmation_permitted(source, approved) {
                 release_holds(mut holds)?
                 refusal = .Some(Refusal.NotConfirmed { prompt: prompt.clone() })
                 note = "stopped: confirmation declined"
@@ -873,14 +1036,17 @@ pub fn execute_bounded(
         // Apply, tracking held inputs; a backend failure recovers the same
         // way: release everything held, keep the partial lineage.
         let outcome: Result<blooddrive.desktop.Primitive, Refusal> = try {
-            blooddrive.control.apply_primitive(p, target.bounds)?
-            .Ok { value: p.clone() }
+            let input = apply_primitive_cancellable(p.clone(), target.bounds, cancel, control_path)?
+            match input {
+                .Ok { .. } => .Ok { value: p.clone() },
+                .Err { error } => .Err { error: error },
+            }
         } catch {
             blooddrive.desktop.DesktopError.Unavailable { detail } => .Err { error: Refusal.Backend { detail: detail.clone() } },
             blooddrive.desktop.DesktopError.InvalidInput { detail } => .Err { error: Refusal.Backend { detail: detail.clone() } },
             blooddrive.desktop.DesktopError.Backend { detail } => .Err { error: Refusal.Backend { detail: detail.clone() } },
             blooddrive.desktop.DesktopError.StaleObservation { observation_id } => .Err { error: Refusal.StaleObservation { id: observation_id } },
-            blooddrive.desktop.DesktopError.Cancelled => .Err { error: Refusal.Busy },
+            blooddrive.desktop.DesktopError.Cancelled => .Err { error: Refusal.Cancelled { reason: "desktop backend cancelled" } },
         }
         match outcome {
             .Ok { value: applied_prim } => {
@@ -930,6 +1096,26 @@ pub fn execute_bounded(
     }
 }
 
+/// Compatibility wrapper with a fresh shared source. It is fail-closed for
+/// sensitive actions; local callers must use `execute_bounded_from` with
+/// `ConfirmationSource.LocalUser` and a real local gate.
+pub fn execute_bounded(
+    prims: Vec<blooddrive.desktop.Primitive>,
+    cfg: blooddrive.config.AppConfig,
+    mut ledger: ObservationLedger,
+    target: WorkflowTarget,
+    claim: Claim,
+    mut holds: HoldRegistry,
+    knobs: EngineKnobs,
+    turn: u64,
+    reply_text: str,
+    on_action: (blooddrive.desktop.Primitive, u64) -> (),
+) -> BoundedOutcome needs { blooddrive.desktop.Backend, ConfirmGate, std.sys.Fs } fails { blooddrive.desktop.DesktopError } {
+    let cancel = std.tasks.CancelSource.new()
+    defer std.tasks.CancelSource.close(move cancel)
+    execute_bounded_from(prims, cfg, mut ledger, target, claim, mut holds, knobs, turn, reply_text, on_action, ConfirmationSource.Automated, cancel, .None)?
+}
+
 /// Releases every input automation holds on the backend and clears the
 /// registry (the bounded workflow's recovery path).
 priv fn release_holds(mut holds: HoldRegistry) needs { blooddrive.desktop.Backend } fails { blooddrive.desktop.DesktopError } {
@@ -949,7 +1135,7 @@ priv fn release_holds(mut holds: HoldRegistry) needs { blooddrive.desktop.Backen
 /// fresh `ObservationLedger` (reading the expected window back for the
 /// target), and `execute_bounded` applies the prims over a fresh
 /// `HoldRegistry`, releasing everything it holds.
-pub fn run_bounded_turn(
+pub fn run_bounded_turn_from(
     prims: Vec<blooddrive.desktop.Primitive>,
     cfg: blooddrive.config.AppConfig,
     observation_id: u64,
@@ -960,7 +1146,10 @@ pub fn run_bounded_turn(
     turn: u64,
     reply_text: str,
     on_action: (blooddrive.desktop.Primitive, u64) -> (),
-) -> BoundedOutcome needs { blooddrive.desktop.Backend, ConfirmGate } fails { blooddrive.desktop.DesktopError } {
+    source: ConfirmationSource,
+    cancel: std.tasks.CancelSource,
+    control_path: Option<str>,
+) -> BoundedOutcome needs { blooddrive.desktop.Backend, ConfirmGate, std.sys.Fs } fails { blooddrive.desktop.DesktopError } {
     // Emergency stop: the double-Escape chord halts the turn before acting.
     if escape_chord_detected(observed_chord) {
         return BoundedOutcome {
@@ -988,7 +1177,7 @@ pub fn run_bounded_turn(
         expected_window: ObservationLedger.expected_window(ledger, observation_id),
     }
     let holds = HoldRegistry.new()
-    let outcome = execute_bounded(prims, cfg, mut ledger, target, claim, mut holds, knobs, turn, reply_text, on_action)?
+    let outcome = execute_bounded_from(prims, cfg, mut ledger, target, claim, mut holds, knobs, turn, reply_text, on_action, source, cancel, control_path)?
     // Summarize the turn's lineage for the caller's report: the receipt count
     // and the turn of the first applied receipt.
     let receipts = ActionLineage.len(outcome.lineage)
@@ -1003,9 +1192,83 @@ pub fn run_bounded_turn(
     BoundedOutcome { note: "${outcome.note} (${receipts} receipt(s), first turn $first_turn)", ..outcome }
 }
 
+/// Compatibility bounded-turn wrapper. Sensitive actions are refused unless
+/// the caller uses `run_bounded_turn_from` with a genuine local approval.
+pub fn run_bounded_turn(
+    prims: Vec<blooddrive.desktop.Primitive>,
+    cfg: blooddrive.config.AppConfig,
+    observation_id: u64,
+    bounds: blooddrive.desktop.Rect,
+    from: blooddrive.desktop.NormPoint,
+    observed_chord: Vec<str>,
+    claim: Claim,
+    turn: u64,
+    reply_text: str,
+    on_action: (blooddrive.desktop.Primitive, u64) -> (),
+) -> BoundedOutcome needs { blooddrive.desktop.Backend, ConfirmGate, std.sys.Fs } fails { blooddrive.desktop.DesktopError } {
+    let cancel = std.tasks.CancelSource.new()
+    defer std.tasks.CancelSource.close(move cancel)
+    run_bounded_turn_from(prims, cfg, observation_id, bounds, from, observed_chord, claim, turn, reply_text, on_action, ConfirmationSource.Automated, cancel, .None)?
+}
+
 // ---------------------------------------------------------------------------
 // 9. Policy integration (consumes blooddrive.policy)
 // ---------------------------------------------------------------------------
+
+priv fn engine_policy_refusal(refusal: blooddrive.policy.PolicyRefusal) -> Refusal {
+    Refusal.Policy { code: refusal.code, reason: refusal.reason.clone() }
+}
+
+/// Authoritative Run/Plan/Guide action authorization. All modes validate the
+/// same app, region and drag-path rules; only Run is later allowed to inject
+/// input by the caller.
+pub fn check_task_action(
+    kind: blooddrive.control.TaskKind,
+    p: blooddrive.desktop.Primitive,
+    rules: blooddrive.policy.PolicyRules,
+    window: Option<blooddrive.desktop.WindowInfo>,
+    bounds: blooddrive.desktop.Rect,
+    display: Option<str>,
+) -> Option<Refusal> {
+    let _ = kind
+    match blooddrive.policy.check_app_rules(rules.clone(), window) {
+        .Allow => { () },
+        .Refuse { refusal } => return .Some(engine_policy_refusal(refusal)),
+    }
+    match p.clone() {
+        .Drag { from, to, .. } => {
+            match blooddrive.policy.check_drag_path(rules, from, to, bounds, display) {
+                .Allow => .None,
+                .Refuse { refusal } => .Some(engine_policy_refusal(refusal)),
+            }
+        },
+        _ => {
+            for pt in prim_points(p) {
+                match blooddrive.policy.check_point_rules(rules.clone(), pt, bounds, display) {
+                    .Allow => { () },
+                    .Refuse { refusal } => return .Some(engine_policy_refusal(refusal)),
+                }
+            }
+            .None
+        },
+    }
+}
+
+/// URL authorization mapped to the engine's structured refusal type.
+pub fn check_url_permission(rules: blooddrive.policy.PolicyRules, url: str) -> Option<Refusal> {
+    match blooddrive.policy.check_url(rules, url) {
+        .Allow => .None,
+        .Refuse { refusal } => .Some(engine_policy_refusal(refusal)),
+    }
+}
+
+/// Shell/argv authorization mapped to the engine's structured refusal type.
+pub fn check_shell_permission(rules: blooddrive.policy.PolicyRules, program: str, args: Vec<str>) -> Option<Refusal> {
+    match blooddrive.policy.check_shell(rules, program, args) {
+        .Allow => .None,
+        .Refuse { refusal } => .Some(engine_policy_refusal(refusal)),
+    }
+}
 
 /// The app-level policy screen: the foreground window against the blocked
 /// app list (`blooddrive.policy.check_app`). `.None` when allowed.
@@ -1092,7 +1355,7 @@ priv fn engine_core_empty() -> EngineCore {
 /// `blooddrive.config.default_config()` (the layer cannot take parameters);
 /// callers enforcing a custom config use the pure `check_execution_policy`
 /// seam or wrap the engine.
-pub layer Standard: Engine needs { blooddrive.desktop.Backend, ConfirmGate } {
+pub layer Standard: Engine needs { blooddrive.desktop.Backend, ConfirmGate, std.sys.Fs } {
     let core: std.sync.Mutex<EngineCore> = std.sync.Mutex.new<EngineCore>(engine_core_empty())
     let knobs: EngineKnobs = default_knobs()
     let policy_cfg: blooddrive.config.AppConfig = blooddrive.config.default_config()
@@ -1154,6 +1417,9 @@ pub layer Standard: Engine needs { blooddrive.desktop.Backend, ConfirmGate } {
 
     fn execute(prims: Vec<blooddrive.desktop.Primitive>, bounds: blooddrive.desktop.Rect, claim: Claim)
         -> Result<Vec<blooddrive.desktop.Primitive>, Refusal> fails { blooddrive.desktop.DesktopError } {
+        let cancel = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move cancel)
+        let source = ConfirmationSource.Automated
         let now = std.perf.now_ns()
         let verdict = std.sync.Mutex.with(core, |c| {
             match c.active {
@@ -1168,11 +1434,14 @@ pub layer Standard: Engine needs { blooddrive.desktop.Backend, ConfirmGate } {
         if verdict == "expired" {
             return .Err { error: Refusal.Expired }
         }
-        // Policy: blocked apps (foreground) and blocked regions (points).
+        // Policy: the same authoritative app/region/drag rules as every
+        // other task mode.
         let window = blooddrive.desktop.Backend.foreground_window()?
-        let refusal = check_execution_policy(policy_cfg, window, prims, bounds)
-        if refusal is .Some(r) {
-            return .Err { error: r.clone() }
+        let rules = blooddrive.policy.policy_rules_from_config(policy_cfg.clone())
+        for p in prims {
+            if check_task_action(blooddrive.control.TaskKind.Run, p.clone(), rules.clone(), window.clone(), bounds, .None) is .Some(r) {
+                return .Err { error: r }
+            }
         }
         // Permission: every primitive's action class must be in the grant.
         let allowed = std.sync.Mutex.with(core, |c| c.allowed.clone())
@@ -1182,12 +1451,13 @@ pub layer Standard: Engine needs { blooddrive.desktop.Backend, ConfirmGate } {
                 return .Err { error: Refusal.NoPermission { class: class } }
             }
         }
-        // Confirmation seam: destructive actions ask the gate first.
+        // Confirmation seam: destructive actions ask the local gate first.
         if knobs.confirm_destructive {
             for p in prims {
                 if prim_is_destructive(p) {
                     let prompt = "Apply ${describe_prim(p)}?"
-                    if !ConfirmGate.confirm(prompt) {
+                    let approved = if source is .LocalUser { ConfirmGate.confirm(prompt.clone()) } else { false }
+                    if !confirmation_permitted(source, approved) {
                         return .Err { error: Refusal.NotConfirmed { prompt: prompt.clone() } }
                     }
                 }
@@ -1203,7 +1473,11 @@ pub layer Standard: Engine needs { blooddrive.desktop.Backend, ConfirmGate } {
             })
         }
         for p in prims {
-            blooddrive.control.apply_primitive(p, bounds)?
+            let input = apply_primitive_cancellable(p.clone(), bounds, cancel, .None)?
+            match input {
+                .Ok { .. } => { () },
+                .Err { error } => return .Err { error: error },
+            }
             let _ = std.sync.Mutex.with(core, |c| {
                 match p {
                     .Press { button } => c.holds.press_button(button),
@@ -1217,11 +1491,11 @@ pub layer Standard: Engine needs { blooddrive.desktop.Backend, ConfirmGate } {
     }
 }
 
-/// The test/headless seam: grants everything (any claim, every action
-/// class, no confirmation friction) but still enforces the policy
-/// refusals — blocked apps and blocked regions via
-/// `blooddrive.policy` — and still applies through the backend.
-pub layer Permissive: Engine needs { blooddrive.desktop.Backend } {
+/// The test/headless seam: grants every class but still enforces the same
+/// policy, cancellation and local confirmation path as `Standard`. Tests
+/// provide `AutoConfirm`; production/MCP must provide a real local gate or
+/// `DenyConfirm`.
+pub layer Permissive: Engine needs { blooddrive.desktop.Backend, ConfirmGate, std.sys.Fs } {
     let policy_cfg: blooddrive.config.AppConfig = blooddrive.config.default_config()
 
     fn claim(holder: str) -> Result<Claim, Refusal> {
@@ -1239,15 +1513,35 @@ pub layer Permissive: Engine needs { blooddrive.desktop.Backend } {
 
     fn execute(prims: Vec<blooddrive.desktop.Primitive>, bounds: blooddrive.desktop.Rect, claim: Claim)
         -> Result<Vec<blooddrive.desktop.Primitive>, Refusal> fails { blooddrive.desktop.DesktopError } {
+        let cancel = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move cancel)
+        let source = ConfirmationSource.Automated
         let _ = claim
         let window = blooddrive.desktop.Backend.foreground_window()?
-        let refusal = check_execution_policy(policy_cfg, window, prims, bounds)
-        if refusal is .Some(r) {
-            return .Err { error: r.clone() }
+        let rules = blooddrive.policy.policy_rules_from_config(policy_cfg.clone())
+        for p in prims {
+            if check_task_action(blooddrive.control.TaskKind.Run, p.clone(), rules.clone(), window.clone(), bounds, .None) is .Some(r) {
+                return .Err { error: r }
+            }
+        }
+        if default_knobs().confirm_destructive {
+            for p in prims {
+                if prim_is_destructive(p) {
+                    let prompt = "Apply ${describe_prim(p)}?"
+                    let approved = if source is .LocalUser { ConfirmGate.confirm(prompt.clone()) } else { false }
+                    if !confirmation_permitted(source, approved) {
+                        return .Err { error: Refusal.NotConfirmed { prompt: prompt.clone() } }
+                    }
+                }
+            }
         }
         let applied = Vec.new<blooddrive.desktop.Primitive>()
         for p in prims {
-            blooddrive.control.apply_primitive(p, bounds)?
+            let input = apply_primitive_cancellable(p.clone(), bounds, cancel, .None)?
+            match input {
+                .Ok { .. } => { () },
+                .Err { error } => return .Err { error: error },
+            }
             applied.push(p.clone())
         }
         .Ok { value: applied }

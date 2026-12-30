@@ -19,6 +19,87 @@ pub enum Decision {
     Refuse { reason: str },
 }
 
+/// Stable, machine-readable refusal codes. Callers can serialize these in
+/// MCP/daemon responses without parsing human-readable sentences.
+@derive(Copy, std.Eq, std.Show, std.Json)
+pub enum RefusalCode {
+    BlockedApp,
+    AppNotAllowed,
+    UnknownApp,
+    BlockedRegion,
+    RegionNotAllowed,
+    InvalidUrl,
+    BlockedUrl,
+    UrlNotAllowed,
+    InvalidShell,
+    BlockedShell,
+    ShellNotAllowed,
+    DragPath,
+    Cancelled,
+    Paused,
+    ResetRequested,
+    PolicyUnavailable,
+}
+
+/// A structured policy refusal with both a stable code and a user reason.
+@derive(std.Eq, std.Show, std.Json)
+pub struct PolicyRefusal {
+    code: RefusalCode,
+    reason: str,
+}
+
+/// The result of a rule-based authorization check.
+@derive(std.Eq, std.Show)
+pub enum RuleDecision {
+    Allow,
+    Refuse { refusal: PolicyRefusal },
+}
+
+/// The complete authorization policy used by Run, Plan and Guide. Empty
+/// allow lists mean "no additional restriction" for apps/regions/URLs; shell
+/// execution is deliberately deny-by-default until a program is allowlisted.
+@derive(std.Eq, std.Show)
+pub struct PolicyRules {
+    allowed_apps: Vec<str>,
+    blocked_apps: Vec<str>,
+    allowed_regions: Vec<blooddrive.config.BlockedRegion>,
+    blocked_regions: Vec<blooddrive.config.BlockedRegion>,
+    allowed_urls: Vec<str>,
+    blocked_urls: Vec<str>,
+    allowed_shells: Vec<str>,
+    blocked_shells: Vec<str>,
+}
+
+/// An empty policy: existing blocked lists only, with no shell programs
+/// implicitly trusted.
+pub fn default_policy_rules() -> PolicyRules {
+    PolicyRules {
+        allowed_apps: [],
+        blocked_apps: [],
+        allowed_regions: [],
+        blocked_regions: [],
+        allowed_urls: [],
+        blocked_urls: [],
+        allowed_shells: [],
+        blocked_shells: [],
+    }
+}
+
+/// Lifts the existing AppConfig lists into the authoritative rule set. The
+/// lead adds allow-list/URL/shell config fields and merges them here when the
+/// shared config schema is extended.
+pub fn policy_rules_from_config(cfg: blooddrive.config.AppConfig) -> PolicyRules {
+    PolicyRules {
+        blocked_apps: cfg.blocked_apps.clone(),
+        blocked_regions: cfg.blocked_regions.clone(),
+        ..default_policy_rules()
+    }
+}
+
+priv fn rule_refusal(code: RefusalCode, reason: str) -> RuleDecision {
+    RuleDecision.Refuse { refusal: PolicyRefusal { code: code, reason: reason.clone() } }
+}
+
 // --- Application policy ---
 
 /// The app name of a window: its app id, falling back to the title when the
@@ -55,6 +136,29 @@ pub fn check_app(cfg: blooddrive.config.AppConfig, window: Option<blooddrive.des
     Decision.Allow
 }
 
+/// Authoritative app check with allow-list semantics. A missing window is
+/// fail-closed whenever an allow list is configured; blocked entries always
+/// win over allowed entries.
+pub fn check_app_rules(rules: PolicyRules, window: Option<blooddrive.desktop.WindowInfo>) -> RuleDecision {
+    match app_name_of(window) {
+        .None => {
+            if rules.allowed_apps.len() > 0 {
+                return rule_refusal(RefusalCode.UnknownApp, "the foreground application is unknown; an app allow list requires a known window")
+            }
+            RuleDecision.Allow
+        },
+        .Some(name) => {
+            if name_in_list(name.clone(), rules.blocked_apps) {
+                return rule_refusal(RefusalCode.BlockedApp, "the foreground app '$name' is on the blocked list")
+            }
+            if rules.allowed_apps.len() > 0 && !name_in_list(name.clone(), rules.allowed_apps) {
+                return rule_refusal(RefusalCode.AppNotAllowed, "the foreground app '$name' is not on the allowed app list")
+            }
+            RuleDecision.Allow
+        },
+    }
+}
+
 /// True when the foreground app is marked private: its screen content must
 /// not be shared with the model (the frame is masked at capture time).
 pub fn is_private_app(cfg: blooddrive.config.AppConfig, window: Option<blooddrive.desktop.WindowInfo>) -> bool {
@@ -69,9 +173,9 @@ pub fn is_private_app(cfg: blooddrive.config.AppConfig, window: Option<blooddriv
 /// The blocked regions of the config that apply to `display`, as
 /// display-local rectangles. An empty display name or `"*"` matches every
 /// display; otherwise the name must match case-insensitively.
-pub fn regions_for_display(cfg: blooddrive.config.AppConfig, display: Option<str>) -> Vec<blooddrive.desktop.Rect> {
+priv fn regions_from_list(list: Vec<blooddrive.config.BlockedRegion>, display: Option<str>) -> Vec<blooddrive.desktop.Rect> {
     let out = Vec.new<blooddrive.desktop.Rect>()
-    for r in cfg.blocked_regions {
+    for r in list {
         let matches = match display {
             .None => true,
             .Some(d) => {
@@ -84,6 +188,18 @@ pub fn regions_for_display(cfg: blooddrive.config.AppConfig, display: Option<str
         }
     }
     out
+}
+
+/// The blocked regions of the config that apply to `display`, as
+/// display-local rectangles. An empty display name or `"*"` matches every
+/// display; otherwise the name must match case-insensitively.
+pub fn regions_for_display(cfg: blooddrive.config.AppConfig, display: Option<str>) -> Vec<blooddrive.desktop.Rect> {
+    regions_from_list(cfg.blocked_regions, display)
+}
+
+/// Allowed regions use the same display-local rectangle representation.
+pub fn allowed_regions_for_display(rules: PolicyRules, display: Option<str>) -> Vec<blooddrive.desktop.Rect> {
+    regions_from_list(rules.allowed_regions, display)
 }
 
 /// Point check: a normalized action point is refused when it lands inside a
@@ -104,10 +220,213 @@ pub fn check_point(cfg: blooddrive.config.AppConfig, point: blooddrive.desktop.N
     Decision.Allow
 }
 
+priv fn point_in_region(point: blooddrive.desktop.NormPoint, bounds: blooddrive.desktop.Rect, r: blooddrive.desktop.Rect) -> bool {
+    let (px, py) = blooddrive.desktop.norm_to_pixel(point, bounds)
+    let lx = px - bounds.x
+    let ly = py - bounds.y
+    lx >= r.x && lx < r.x + r.width.to_i32() && ly >= r.y && ly < r.y + r.height.to_i32()
+}
+
+priv fn has_display_specific_regions(list: Vec<blooddrive.config.BlockedRegion>) -> bool {
+    for r in list {
+        let spec = r.display.trim()
+        if spec.len() > 0 && spec != "*" { return true }
+    }
+    false
+}
+
+/// Authoritative point check. Blocked regions win; when an allow list is
+/// present every point must be inside at least one allowed region. Display-
+/// specific rules fail closed when the caller cannot identify the display.
+pub fn check_point_rules(rules: PolicyRules, point: blooddrive.desktop.NormPoint, bounds: blooddrive.desktop.Rect, display: Option<str>) -> RuleDecision {
+    match display.clone() {
+        .None => {
+            if has_display_specific_regions(rules.allowed_regions.clone()) || has_display_specific_regions(rules.blocked_regions.clone()) {
+                return rule_refusal(RefusalCode.PolicyUnavailable, "display is unknown; display-specific region policy cannot be evaluated")
+            }
+        },
+        .Some(_) => { () },
+    }
+    let blocked = regions_from_list(rules.blocked_regions, display)
+    for r in blocked {
+        if point_in_region(point, bounds, r) {
+            return rule_refusal(RefusalCode.BlockedRegion, "the point falls in a blocked screen region")
+        }
+    }
+    if rules.allowed_regions.len() > 0 {
+        let allowed = regions_from_list(rules.allowed_regions, display)
+        let inside = false
+        for r in allowed {
+            if point_in_region(point, bounds, r) { inside = true }
+        }
+        if !inside {
+            return rule_refusal(RefusalCode.RegionNotAllowed, "the point is outside every allowed screen region")
+        }
+    }
+    RuleDecision.Allow
+}
+
+/// Samples the complete drag segment, not just its endpoints. Any blocked or
+/// disallowed sample refuses the whole drag with a DragPath refusal code.
+pub fn check_drag_path(rules: PolicyRules, from: blooddrive.desktop.NormPoint, to: blooddrive.desktop.NormPoint, bounds: blooddrive.desktop.Rect, display: Option<str>) -> RuleDecision {
+    let (x0, y0) = blooddrive.desktop.norm_to_pixel(from, bounds)
+    let (x1, y1) = blooddrive.desktop.norm_to_pixel(to, bounds)
+    let dx = if x1 >= x0 { x1 - x0 } else { x0 - x1 }
+    let dy = if y1 >= y0 { y1 - y0 } else { y0 - y1 }
+    // At most half a pixel between samples: narrow blocked rectangles cannot
+    // fall between two samples on a long drag.
+    let samples = std.num.max<u64>(32, (dx.to_u64() + dy.to_u64()) * 2 + 1)
+    let i: u64 = 0
+    while i <= samples {
+        let t = i.to_f64() / samples.to_f64()
+        let point = blooddrive.desktop.NormPoint { x: from.x + (to.x - from.x) * t, y: from.y + (to.y - from.y) * t }
+        match check_point_rules(rules.clone(), point, bounds, display) {
+            .Allow => { () },
+            .Refuse { refusal } => {
+                return rule_refusal(RefusalCode.DragPath, "drag path crosses a restricted screen region: ${refusal.reason}")
+            },
+        }
+        i = i + 1
+    }
+    RuleDecision.Allow
+}
+
+priv fn valid_url(url: str) -> bool {
+    let trimmed = url.trim()
+    if trimmed.len() == 0 { return false }
+    let low = std.text.ascii_lower_str(trimmed)
+    let scheme_ok = low.starts_with("http://") || low.starts_with("https://")
+    if !scheme_ok { return false }
+    let i: u64 = 0
+    while i < trimmed.len() {
+        let b = trimmed.byte(i)
+        if b <= 0x20 || b == 0x7f { return false }
+        i = i + 1
+    }
+    let authority = if low.starts_with("http://") { trimmed[7..].clone() } else { trimmed[8..].clone() }
+    if authority.len() == 0 || authority.starts_with("/") || authority.starts_with("?") || authority.starts_with("#") {
+        return false
+    }
+    true
+}
+
+priv fn url_in_list(url: str, list: Vec<str>) -> bool {
+    let low = std.text.ascii_lower_str(url.trim())
+    for entry in list {
+        let spec = std.text.ascii_lower_str(entry.trim())
+        if spec.ends_with("*") {
+            let prefix = spec[0..spec.len() - 1].clone()
+            if low.starts_with(prefix) { return true }
+        } else if low == spec {
+            return true
+        }
+    }
+    false
+}
+
+/// URL authorization is fail-closed for empty, malformed and non-http(s)
+/// URLs. Allow lists use exact matches or a trailing `*` prefix wildcard.
+pub fn check_url(rules: PolicyRules, url: str) -> RuleDecision {
+    if !valid_url(url) {
+        return rule_refusal(RefusalCode.InvalidUrl, "only non-empty http:// and https:// URLs are allowed")
+    }
+    if url_in_list(url, rules.blocked_urls) {
+        return rule_refusal(RefusalCode.BlockedUrl, "the URL is on the blocked URL list")
+    }
+    if rules.allowed_urls.len() > 0 && !url_in_list(url, rules.allowed_urls) {
+        return rule_refusal(RefusalCode.UrlNotAllowed, "the URL is not on the allowed URL list")
+    }
+    RuleDecision.Allow
+}
+
+priv fn shell_basename(program: str) -> str {
+    let n = program.len()
+    let start: u64 = 0
+    let i: u64 = 0
+    while i < n {
+        if program.byte(i) == 47 { start = i + 1 }
+        i = i + 1
+    }
+    program[start..n].clone()
+}
+
+priv fn valid_shell_program(program: str) -> bool {
+    if program.trim().len() == 0 || program.trim() != program { return false }
+    let i: u64 = 0
+    while i < program.len() {
+        let b = program.byte(i)
+        if b <= 0x20 || b == 0x7f || b == 59 || b == 38 || b == 124 || b == 36 || b == 96 || b == 60 || b == 62 || b == 40 || b == 41 || b == 123 || b == 125 || b == 42 || b == 63 || b == 33 || b == 35 || b == 92 || b == 39 || b == 34 {
+            return false
+        }
+        i = i + 1
+    }
+    true
+}
+
+priv fn shell_in_list(program: str, list: Vec<str>) -> bool {
+    if name_in_list(program.clone(), list.clone()) { return true }
+    name_in_list(shell_basename(program), list)
+}
+
+/// Shell authorization uses argv, never a shell string. Programs are
+/// deny-by-default; metacharacters in the executable are rejected outright.
+pub fn check_shell(rules: PolicyRules, program: str, args: Vec<str>) -> RuleDecision {
+    let _ = args
+    if !valid_shell_program(program) {
+        return rule_refusal(RefusalCode.InvalidShell, "the shell program is empty or contains shell metacharacters")
+    }
+    if shell_in_list(program.clone(), rules.blocked_shells) {
+        return rule_refusal(RefusalCode.BlockedShell, "the shell program '$program' is on the blocked list")
+    }
+    if rules.allowed_shells.len() == 0 || !shell_in_list(program.clone(), rules.allowed_shells) {
+        return rule_refusal(RefusalCode.ShellNotAllowed, "the shell program '$program' is not explicitly allowed")
+    }
+    RuleDecision.Allow
+}
+
 /// Capture masking: black out (RGBA 0,0,0,0) every blocked region, and the
 /// whole frame when the foreground app is private — the model never sees
 /// blocked or private pixels. Pure: returns a new frame, leaves the config
 /// untouched.
+priv fn zero_pixels(mut pixels: Vec<u8>) {
+    let i: u64 = 0
+    while i < pixels.len() {
+        pixels[i] = 0
+        i = i + 1
+    }
+}
+
+/// Masks a display-local rectangle. Malformed RGBA buffers are masked in
+/// full rather than leaving unexamined pixels visible to the model.
+priv fn mask_local_rect(mut pixels: Vec<u8>, frame_bounds: blooddrive.desktop.Rect, r: blooddrive.desktop.Rect) {
+    let w = frame_bounds.width.to_i32()
+    let h = frame_bounds.height.to_i32()
+    let expected = w.to_u64() * h.to_u64() * 4
+    if expected != pixels.len() {
+        zero_pixels(mut pixels)
+        return
+    }
+    let x0 = std.num.max<i32>(0, r.x)
+    let y0 = std.num.max<i32>(0, r.y)
+    let x1 = std.num.min<i32>(w, r.x + r.width.to_i32())
+    let y1 = std.num.min<i32>(h, r.y + r.height.to_i32())
+    let y = y0
+    while y < y1 {
+        let x = x0
+        while x < x1 {
+            let idx = (y.to_u64() * w.to_u64() + x.to_u64()) * 4
+            if idx + 3 < pixels.len() {
+                pixels[idx] = 0
+                pixels[idx + 1] = 0
+                pixels[idx + 2] = 0
+                pixels[idx + 3] = 255
+            }
+            x = x + 1
+        }
+        y = y + 1
+    }
+}
+
 pub fn apply_capture_policy(
     cfg: blooddrive.config.AppConfig,
     move frame: blooddrive.desktop.Frame,
@@ -115,41 +434,51 @@ pub fn apply_capture_policy(
     display: Option<str>,
     window: Option<blooddrive.desktop.WindowInfo>,
 ) -> blooddrive.desktop.Frame {
+    let _ = bounds
     let frame_bounds = frame.bounds
     let pixels = frame.pixels
-    let w = frame_bounds.width.to_i32()
-    let h = frame_bounds.height.to_i32()
-    if is_private_app(cfg, window) {
-        // Private app: mask the entire capture.
-        let i: u64 = 0
-        while i < pixels.len() {
-            pixels[i] = 0
-            i = i + 1
-        }
+    let frame_w = frame_bounds.width.to_i32()
+    let frame_h = frame_bounds.height.to_i32()
+    if frame_w.to_u64() * frame_h.to_u64() * 4 != pixels.len() {
+        zero_pixels(mut pixels)
         return blooddrive.desktop.Frame { bounds: frame_bounds, pixels: pixels }
     }
-    for r in regions_for_display(cfg, display) {
-        let x0 = std.num.max<i32>(0, r.x)
-        let y0 = std.num.max<i32>(0, r.y)
-        let x1 = std.num.min<i32>(w, r.x + r.width.to_i32())
-        let y1 = std.num.min<i32>(h, r.y + r.height.to_i32())
-        let y = y0
-        while y < y1 {
-            let x = x0
-            while x < x1 {
-                let idx = (y.to_u64() * w.to_u64() + x.to_u64()) * 4
-                if idx + 3 < pixels.len() {
-                    pixels[idx] = 0
-                    pixels[idx + 1] = 0
-                    pixels[idx + 2] = 0
-                    pixels[idx + 3] = 255
-                }
-                x = x + 1
-            }
-            y = y + 1
+    if is_private_app(cfg, window.clone()) {
+        // A private app with a known window masks its intersection with the
+        // capture. Missing/outside bounds fail closed with a full mask.
+        match window {
+            .Some(win) => match win.bounds {
+                .Some(wb) => {
+                    let local = blooddrive.desktop.Rect {
+                        x: wb.x - frame_bounds.x,
+                        y: wb.y - frame_bounds.y,
+                        width: wb.width,
+                        height: wb.height,
+                    }
+                    let overlaps = local.x < frame_w && local.y < frame_h && local.x + local.width.to_i32() > 0 && local.y + local.height.to_i32() > 0
+                    if !overlaps || local.width == 0 || local.height == 0 {
+                        zero_pixels(mut pixels)
+                        return blooddrive.desktop.Frame { bounds: frame_bounds, pixels: pixels }
+                    }
+                    mask_local_rect(mut pixels, frame_bounds, local)
+                    return blooddrive.desktop.Frame { bounds: frame_bounds, pixels: pixels }
+                },
+                .None => {
+                    zero_pixels(mut pixels)
+                    return blooddrive.desktop.Frame { bounds: frame_bounds, pixels: pixels }
+                },
+            },
+            .None => {
+                zero_pixels(mut pixels)
+                return blooddrive.desktop.Frame { bounds: frame_bounds, pixels: pixels }
+            },
         }
     }
-    blooddrive.desktop.Frame { bounds: frame_bounds, pixels: pixels }
+    let out = pixels
+    for r in regions_for_display(cfg, display) {
+        mask_local_rect(mut out, frame_bounds, r)
+    }
+    blooddrive.desktop.Frame { bounds: frame_bounds, pixels: out }
 }
 
 // --- Session control plane (defect 4: functional stop/pause/resume/reset) ---
@@ -200,10 +529,10 @@ pub fn write_control_command(path: Option<str>, cmd: ControlCommand) needs { std
     }
 }
 
-/// Reads and CONSUMES one pending control command. The file is emptied after
-/// a successful read so a stale command never leaks into the next session. A
-/// missing or empty file means "no command"; unreadable content is treated
-/// the same way (a broken control file must not kill a session).
+/// Reads one pending control command. Transient pause/resume/reset commands
+/// are consumed; `stop` remains latched until resume/reset replaces it so an
+/// inference or input boundary cannot miss it. A missing or empty file means
+/// "no command"; unreadable content is consumed without killing the session.
 pub fn poll_control_command(path: Option<str>) -> Option<ControlCommand> needs { std.sys.Fs } fails { std.sys.IoError } {
     let .Some(p) = path else { return .None }
     let exists = std.sys.Fs.exists(p) catch { std.sys.IoError { .. } => false }
@@ -213,8 +542,17 @@ pub fn poll_control_command(path: Option<str>) -> Option<ControlCommand> needs {
         std.Malformed { .. } => return .None,
     }
     let cmd = parse_control_command(text)
-    if cmd is .Some(_) {
-        std.sys.write_text(p, "")?
+    match cmd {
+        .Some(c) => {
+            // Stop is a persistent latch. Resume/reset/pause replace it via
+            // write_control_command; transient commands are consumed here.
+            if c is .Stop {
+                ()
+            } else {
+                std.sys.write_text(p, "")?
+            }
+        },
+        .None => std.sys.write_text(p, "")?,
     }
     cmd
 }
@@ -231,7 +569,8 @@ pub fn headless_note() -> str {
 
 test "check_app refuses blocked apps and allows the rest" {
     let cfg = blooddrive.config.default_config()
-    let blocked = blooddrive.config.AppConfig { blocked_apps: ["code", "Firefox"], ..cfg.clone() }
+    let blocked = cfg.clone()
+    blocked.blocked_apps = ["code", "Firefox"]
     let win = blooddrive.desktop.WindowInfo { id: "w1", title: "Editor", app: .Some("code"), bounds: .None }
     assert check_app(blocked, .Some(win)) is .Refuse { .. }
     let win2 = blooddrive.desktop.WindowInfo { id: "w2", title: "Browser", app: .Some("firefox"), bounds: .None }
@@ -247,12 +586,14 @@ test "check_app refuses blocked apps and allows the rest" {
 
 priv fn blocked_apps_only() -> blooddrive.config.AppConfig {
     let cfg = blooddrive.config.default_config()
-    blooddrive.config.AppConfig { blocked_apps: ["code"], ..cfg }
+    cfg.blocked_apps = ["code"]
+    cfg
 }
 
 test "is_private_app matches the private list" {
     let cfg = blooddrive.config.default_config()
-    let cfg2 = blooddrive.config.AppConfig { private_apps: ["1password"], ..cfg.clone() }
+    let cfg2 = cfg.clone()
+    cfg2.private_apps = ["1password"]
     let win = blooddrive.desktop.WindowInfo { id: "w", title: "Vault", app: .Some("1Password"), bounds: .None }
     assert is_private_app(cfg2, .Some(win))
     let win2 = blooddrive.desktop.WindowInfo { id: "w2", title: "Other", app: .Some("gedit"), bounds: .None }
@@ -266,7 +607,8 @@ test "regions_for_display filters by display name" {
     regions.push(blooddrive.config.BlockedRegion { display: "DP-1", x: 0, y: 0, width: 100, height: 50 })
     regions.push(blooddrive.config.BlockedRegion { display: "*", x: 200, y: 0, width: 100, height: 50 })
     regions.push(blooddrive.config.BlockedRegion { display: "", x: 400, y: 0, width: 100, height: 50 })
-    let cfg2 = blooddrive.config.AppConfig { blocked_regions: regions, ..cfg }
+    let cfg2 = cfg
+    cfg2.blocked_regions = regions
     assert regions_for_display(cfg2, .Some("dp-1")).len() == 3
     assert regions_for_display(cfg2, .None).len() == 3
     assert regions_for_display(cfg2, .Some("HDMI-A-1")).len() == 2
@@ -276,7 +618,8 @@ test "check_point refuses points inside blocked regions" {
     let cfg = blooddrive.config.default_config()
     let regions = Vec.new<blooddrive.config.BlockedRegion>()
     regions.push(blooddrive.config.BlockedRegion { display: "DP-1", x: 10, y: 10, width: 100, height: 50 })
-    let cfg2 = blooddrive.config.AppConfig { blocked_regions: regions, ..cfg }
+    let cfg2 = cfg
+    cfg2.blocked_regions = regions
     let bounds = blooddrive.desktop.Rect { x: 0, y: 0, width: 800, height: 600 }
     // (0.1, 0.05) of 800x600 -> (80, 30): inside the region (10,10)-(110,60).
     let inside = blooddrive.desktop.NormPoint { x: 0.1, y: 0.05 }
@@ -292,7 +635,8 @@ test "apply_capture_policy masks regions and private apps" {
     let cfg = blooddrive.config.default_config()
     let regions = Vec.new<blooddrive.config.BlockedRegion>()
     regions.push(blooddrive.config.BlockedRegion { display: "*", x: 0, y: 0, width: 4, height: 4 })
-    let cfg2 = blooddrive.config.AppConfig { blocked_regions: regions, ..cfg.clone() }
+    let cfg2 = cfg.clone()
+    cfg2.blocked_regions = regions
     let bounds = blooddrive.desktop.Rect { x: 100, y: 200, width: 8, height: 4 }
     let frame = blooddrive.desktop.Frame { bounds: bounds, pixels: Vec.filled<u8>(8 * 4 * 4, 0x80) }
     let masked = apply_capture_policy(cfg2, frame, bounds, .Some("DP-1"), .None)
@@ -303,7 +647,8 @@ test "apply_capture_policy masks regions and private apps" {
     let far = (3 * 8 + 7) * 4
     assert masked.pixels[far] == 0x80
     // Private apps mask the whole frame.
-    let cfg3 = blooddrive.config.AppConfig { private_apps: ["secret"], ..cfg }
+    let cfg3 = cfg
+    cfg3.private_apps = ["secret"]
     let win = blooddrive.desktop.WindowInfo { id: "w", title: "Secret", app: .Some("secret"), bounds: .None }
     let frame2 = blooddrive.desktop.Frame { bounds: bounds, pixels: Vec.filled<u8>(8 * 4 * 4, 0x80) }
     let masked2 = apply_capture_policy(cfg3, frame2, bounds, .Some("DP-1"), .Some(win))
@@ -322,8 +667,14 @@ test "control commands round-trip and the file is consumed" {
             let text = std.sys.Fs.read_text("/run/control")?
             assert text == control_command_to_str(cmd)
             assert poll_control_command(path)? == .Some(cmd)
-            // Consumed: the file is now empty, so a second poll sees nothing.
-            assert poll_control_command(path)? is .None
+            if cmd is .Stop {
+                // Stop is persistent: a later inference/action boundary must
+                // still observe it until resume/reset replaces the command.
+                assert poll_control_command(path)? == .Some(ControlCommand.Stop)
+            } else {
+                // Transient commands are consumed exactly once.
+                assert poll_control_command(path)? is .None
+            }
         }
         // A missing file means no command.
         assert poll_control_command(.Some("/run/absent"))? is .None
@@ -334,7 +685,90 @@ test "control commands round-trip and the file is consumed" {
     }
 }
 
+test "stop remains latched until resume or reset replaces it" {
+    provide { std.sys.MemFs() } {
+        let path: Option<str> = .Some("/run/control")
+        write_control_command(path, ControlCommand.Stop)?
+        assert poll_control_command(path)? == .Some(ControlCommand.Stop)
+        assert poll_control_command(path)? == .Some(ControlCommand.Stop)
+        write_control_command(path, ControlCommand.Resume)?
+        assert poll_control_command(path)? == .Some(ControlCommand.Resume)
+        assert poll_control_command(path)? is .None
+        write_control_command(path, ControlCommand.Stop)?
+        write_control_command(path, ControlCommand.Reset)?
+        assert poll_control_command(path)? == .Some(ControlCommand.Reset)
+        assert poll_control_command(path)? is .None
+    }
+}
+
 test "headless note is explicit about simulation" {
     assert headless_note().contains("simulates")
     assert headless_note().contains("Fake backend")
+}
+
+test "authoritative rules enforce app, URL and shell allow/block lists" {
+    let rules = PolicyRules {
+        allowed_apps: ["editor"],
+        blocked_apps: ["code"],
+        allowed_urls: ["https://allowed.example/*"],
+        blocked_urls: ["https://blocked.example"],
+        allowed_shells: ["xdg-open"],
+        blocked_shells: ["rm"],
+        ..default_policy_rules()
+    }
+    let editor = blooddrive.desktop.WindowInfo { id: "e", title: "Editor", app: .Some("editor"), bounds: .None }
+    let code = blooddrive.desktop.WindowInfo { id: "c", title: "Code", app: .Some("code"), bounds: .None }
+    let mail = blooddrive.desktop.WindowInfo { id: "m", title: "Mail", app: .Some("mail"), bounds: .None }
+    assert check_app_rules(rules.clone(), .Some(editor)) is .Allow
+    assert check_app_rules(rules.clone(), .Some(code)) is .Refuse { refusal: PolicyRefusal { code: RefusalCode.BlockedApp, .. } }
+    assert check_app_rules(rules.clone(), .Some(mail)) is .Refuse { refusal: PolicyRefusal { code: RefusalCode.AppNotAllowed, .. } }
+    assert check_app_rules(rules.clone(), .None) is .Refuse { refusal: PolicyRefusal { code: RefusalCode.UnknownApp, .. } }
+    assert check_url(rules.clone(), "https://allowed.example/docs") is .Allow
+    assert check_url(rules.clone(), "https://blocked.example") is .Refuse { refusal: PolicyRefusal { code: RefusalCode.BlockedUrl, .. } }
+    assert check_url(rules.clone(), "https://other.example") is .Refuse { refusal: PolicyRefusal { code: RefusalCode.UrlNotAllowed, .. } }
+    assert check_url(rules.clone(), "file:///tmp/private") is .Refuse { refusal: PolicyRefusal { code: RefusalCode.InvalidUrl, .. } }
+    assert check_shell(rules.clone(), "xdg-open", ["https://allowed.example"]) is .Allow
+    assert check_shell(rules.clone(), "rm", ["-rf", "/tmp"]) is .Refuse { refusal: PolicyRefusal { code: RefusalCode.BlockedShell, .. } }
+    assert check_shell(rules.clone(), "sh", ["-c", "echo unsafe"]) is .Refuse { refusal: PolicyRefusal { code: RefusalCode.ShellNotAllowed, .. } }
+    assert check_shell(rules, "xdg-open;rm", []) is .Refuse { refusal: PolicyRefusal { code: RefusalCode.InvalidShell, .. } }
+}
+
+test "region allow lists and drag paths fail closed" {
+    let bounds = blooddrive.desktop.Rect { x: 0, y: 0, width: 100, height: 100 }
+    let blocked = blooddrive.config.BlockedRegion { display: "*", x: 40, y: 40, width: 20, height: 20 }
+    let allowed = blooddrive.config.BlockedRegion { display: "*", x: 0, y: 0, width: 100, height: 100 }
+    let rules = PolicyRules { blocked_regions: [blocked], allowed_regions: [allowed], ..default_policy_rules() }
+    let from = blooddrive.desktop.NormPoint { x: 0.1, y: 0.1 }
+    let to = blooddrive.desktop.NormPoint { x: 0.9, y: 0.9 }
+    assert check_point_rules(rules.clone(), from, bounds, .Some("DP-1")) is .Allow
+    assert check_drag_path(rules, from, to, bounds, .Some("DP-1")) is .Refuse { refusal: PolicyRefusal { code: RefusalCode.DragPath, .. } }
+    let specific = PolicyRules { blocked_regions: [blooddrive.config.BlockedRegion { display: "DP-1", x: 0, y: 0, width: 10, height: 10 }], ..default_policy_rules() }
+    assert check_point_rules(specific, from, bounds, .None) is .Refuse { refusal: PolicyRefusal { code: RefusalCode.PolicyUnavailable, .. } }
+    let large_bounds = blooddrive.desktop.Rect { x: 0, y: 0, width: 1000, height: 1000 }
+    let narrow = PolicyRules { blocked_regions: [blooddrive.config.BlockedRegion { display: "*", x: 499, y: 499, width: 1, height: 1 }], ..default_policy_rules() }
+    assert check_drag_path(narrow, blooddrive.desktop.NormPoint { x: 0.0, y: 0.0 }, blooddrive.desktop.NormPoint { x: 1.0, y: 1.0 }, large_bounds, .Some("DP-1")) is .Refuse { refusal: PolicyRefusal { code: RefusalCode.DragPath, .. } }
+    let outside = PolicyRules { allowed_regions: [blooddrive.config.BlockedRegion { display: "*", x: 0, y: 0, width: 10, height: 10 }], ..default_policy_rules() }
+    assert check_point_rules(outside, to, bounds, .None) is .Refuse { refusal: PolicyRefusal { code: RefusalCode.RegionNotAllowed, .. } }
+}
+
+test "private windows mask only their bounds and malformed frames mask everything" {
+    let bounds = blooddrive.desktop.Rect { x: 0, y: 0, width: 8, height: 8 }
+    let private_window = blooddrive.desktop.WindowInfo {
+        id: "private",
+        title: "Private",
+        app: .Some("secret"),
+        bounds: .Some(blooddrive.desktop.Rect { x: 4, y: 4, width: 4, height: 4 }),
+    }
+    let cfg = blooddrive.config.default_config()
+    cfg.private_apps = ["secret"]
+    let frame = blooddrive.desktop.Frame { bounds: bounds, pixels: Vec.filled<u8>(8 * 8 * 4, 0x80) }
+    let masked = apply_capture_policy(cfg.clone(), frame, bounds, .Some("DP-1"), .Some(private_window))
+    assert masked.pixels[0] == 0x80
+    let inside = (5 * 8 + 5) * 4
+    assert masked.pixels[inside] == 0
+    let malformed = blooddrive.desktop.Frame { bounds: bounds, pixels: [0x80u8, 0x80] }
+    let masked_bad = apply_capture_policy(cfg, malformed, bounds, .None, .None)
+    for b in masked_bad.pixels {
+        assert b == 0
+    }
 }

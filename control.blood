@@ -293,11 +293,39 @@ pub fn apply_primitive(p: blooddrive.desktop.Primitive, bounds: blooddrive.deskt
 
 /// Applies one turn's primitive when the task kind acts (`Run`), and records
 /// it either way so Plan/Guide turns still list what they would have done.
-priv fn dispatch_prim(prim: blooddrive.desktop.Primitive, bounds: blooddrive.desktop.Rect, run: bool, mut recorded: Vec<blooddrive.desktop.Primitive>) needs { blooddrive.desktop.Backend } fails { blooddrive.desktop.DesktopError } {
+priv fn dispatch_prim(
+    prim: blooddrive.desktop.Primitive,
+    bounds: blooddrive.desktop.Rect,
+    run: bool,
+    mut recorded: Vec<blooddrive.desktop.Primitive>,
+    kind: TaskKind,
+    rules: blooddrive.policy.PolicyRules,
+    window: Option<blooddrive.desktop.WindowInfo>,
+    display: Option<str>,
+    cancel: std.tasks.CancelSource,
+    control_path: Option<str>,
+    confirm_destructive: bool,
+) -> Option<blooddrive.engine.Refusal> needs { blooddrive.desktop.Backend, blooddrive.engine.ConfirmGate, std.sys.Fs } fails { blooddrive.desktop.DesktopError } {
+    if blooddrive.engine.check_task_action(kind, prim.clone(), rules, window, bounds, display) is .Some(r) {
+        return .Some(r)
+    }
+    if run && confirm_destructive && blooddrive.engine.prim_is_destructive(prim) {
+        let prompt = "Apply ${blooddrive.engine.describe_prim(prim)}?"
+        let approved = blooddrive.engine.ConfirmGate.confirm(prompt.clone())
+        if !blooddrive.engine.confirmation_permitted(blooddrive.engine.ConfirmationSource.LocalUser, approved) {
+            blooddrive.desktop.Backend.release_all_inputs() catch { _ => () }
+            return .Some(blooddrive.engine.Refusal.NotConfirmed { prompt: prompt })
+        }
+    }
     if run {
-        apply_primitive(prim, bounds)?
+        let outcome = blooddrive.engine.apply_primitive_cancellable(prim.clone(), bounds, cancel, control_path)?
+        match outcome {
+            .Ok { .. } => { () },
+            .Err { error } => return .Some(error),
+        }
     }
     recorded.push(prim.clone())
+    .None
 }
 
 // --- Records and options ---
@@ -427,8 +455,9 @@ pub fn control_transition(state: ControlState, cmd: blooddrive.policy.ControlCom
         },
         .Stopped => match cmd {
             .Stop => ControlState.Stopped,
-            .Pause => ControlState.Paused,
-            .Resume => ControlState.Running,
+            // Stop is a persistent latch; only reset starts a fresh session.
+            .Pause => ControlState.Stopped,
+            .Resume => ControlState.Stopped,
             .Reset => ControlState.Running,
         },
     }
@@ -442,18 +471,31 @@ priv struct StateSnapshot {
     started_ns: u64,
     turns: u64,
     summary: str,
+    pid: Option<u64> = .None,
+}
+
+priv fn read_state_snapshot(path: str) -> Option<StateSnapshot> needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text(path) catch { _ => return .None }
+    let decoded = std.json.decode<StateSnapshot>(text) catch { _ => return .None }
+    .Some(decoded)
 }
 
 /// Writes the live session state (defect 4: pause/stop are observable via
-/// `session status` while the session runs). Failures are swallowed: a
-/// broken state file must never kill the session.
+/// `session status` while the session runs). The original start time and pid
+/// survive pause/stop/reset writes. Failures are swallowed: a broken state
+/// file must never kill the session.
 priv fn write_state_snapshot(path: Option<str>, status: str, turns: u64, summary: str) needs { std.sys.Fs, std.sys.Stdio } {
     if path is .Some(p) {
         let parent = std.path.parent(p) catch { std.NotFound { .. } => "." }
         if parent.len() > 0 {
             std.sys.Fs.make_dir_all(parent) catch { std.sys.IoError { .. } => std.sys.Stdio.eprintln("warning: cannot create the session state directory") }
         }
-        let text = std.json.encode(StateSnapshot { status: status.clone(), started_ns: std.perf.now_ns(), turns: turns, summary: summary.clone() })
+        let previous = read_state_snapshot(p)
+        let (started_ns, pid): (u64, Option<u64>) = match previous {
+            .Some(s) => (s.started_ns, s.pid),
+            .None => (std.perf.now_ns(), .None),
+        }
+        let text = std.json.encode(StateSnapshot { status: status.clone(), started_ns: started_ns, turns: turns, summary: summary.clone(), pid: pid })
         std.sys.write_text(p, text) catch { std.sys.IoError { .. } => std.sys.Stdio.eprintln("warning: cannot write the session state file") }
     }
 }
@@ -461,9 +503,8 @@ priv fn write_state_snapshot(path: Option<str>, status: str, turns: u64, summary
 /// Waits while the session is paused: writes the paused state, then polls
 /// the control file every 200 ms until a resume (true) or stop (false)
 /// arrives. Poll failures are swallowed and retried.
-priv fn wait_while_paused(control_path: Option<str>, state_path: Option<str>, turn: u64, summary: str) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+priv fn wait_while_paused(control_path: Option<str>, state_path: Option<str>, turn: u64, summary: str, move history: Vec<blooddrive.models.BrainMessage>) -> (bool, Vec<blooddrive.models.BrainMessage>) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
     write_state_snapshot(state_path, "paused", turn, summary)
-    let outcome = false
     loop {
         std.time.sleep(std.time.millis(200))
         let cmd = blooddrive.policy.poll_control_command(control_path) catch {
@@ -472,20 +513,22 @@ priv fn wait_while_paused(control_path: Option<str>, state_path: Option<str>, tu
         match cmd {
             .Some(c) => {
                 if c is .Stop {
-                    outcome = false
-                    break
+                    return (false, history)
                 }
                 if c is .Resume {
                     write_state_snapshot(state_path, "running", turn, summary)
-                    outcome = true
-                    break
+                    return (true, history)
                 }
-                // Pause again / Reset while paused: keep waiting.
+                if c is .Reset {
+                    history = Vec.new<blooddrive.models.BrainMessage>()
+                    write_state_snapshot(state_path, "paused", turn, "conversation reset")
+                }
+                // Pause again keeps waiting; reset clears history but does
+                // not accidentally resume the session.
             },
             .None => (),
         }
     }
-    outcome
 }
 
 // --- Prompt reading (defect 11) ---
@@ -593,13 +636,12 @@ pub fn describe_primitive(p: blooddrive.desktop.Primitive) -> str {
 ///
 /// Defect 6: `defer` guarantees `Backend.release_all_inputs()` on every exit
 /// path — success, failure and interruption alike.
-pub fn run_session_with_records(opts: SessionOptions, cfg: blooddrive.config.AppConfig, bundle: blooddrive.models.ModelBundle, memory: Vec<str>) -> (SessionResult, Vec<TurnRecord>) needs { blooddrive.desktop.Backend, http.Client, std.sys.Stdio, std.sys.Clock, std.sys.Fs, std.tasks.Tasks } fails { ControlError, blooddrive.models.ModelError, blooddrive.desktop.DesktopError } {
+pub fn run_session_with_records_cancellable(opts: SessionOptions, cfg: blooddrive.config.AppConfig, bundle: blooddrive.models.ModelBundle, memory: Vec<str>, cancel: std.tasks.CancelSource) -> (SessionResult, Vec<TurnRecord>) needs { blooddrive.desktop.Backend, http.Client, std.sys.Stdio, std.sys.Clock, std.sys.Fs, std.tasks.Tasks, blooddrive.engine.ConfirmGate } fails { ControlError, blooddrive.models.ModelError, blooddrive.desktop.DesktopError } {
     // Defect 6: release every input the automation holds on ALL exit paths
     // (fallthrough, `?` failures and interruption alike). Cleanup is
     // best-effort: a release failure is reported but never masks the
     // session outcome.
     defer blooddrive.desktop.Backend.release_all_inputs() catch { e => std.sys.Stdio.eprintln("warning: input release failed: ${std.text.show(e)}") }
-
     let kind = match opts.task_kind {
         .Some(k) => k,
         .None => task_kind_from_str(cfg.control.task_kind) ?? TaskKind.Run,
@@ -640,6 +682,14 @@ pub fn run_session_with_records(opts: SessionOptions, cfg: blooddrive.config.App
             break
         }
 
+        if std.tasks.CancelSource.is_cancelled(cancel) {
+            stopped_by_user = true
+            stop_reason = "stop_command"
+            ended_note = "stopped by shared cancellation"
+            let _ = blooddrive.engine.hold_release_all(mut holds)?
+            write_state_snapshot(opts.state_path, "stopped", turn, summary)
+            break
+        }
         // Defect 4: the control plane (stop/pause/resume/reset written by
         // `blooddrive stop` / `blooddrive session ...`).
         let cmd = blooddrive.policy.poll_control_command(opts.control_path) catch {
@@ -649,22 +699,32 @@ pub fn run_session_with_records(opts: SessionOptions, cfg: blooddrive.config.App
             .Some(c) => {
                 state = control_transition(state, c)
                 if c is .Stop {
+                    std.tasks.CancelSource.cancel(cancel)
                     stopped_by_user = true
                     stop_reason = "stop_command"
                     ended_note = "stopped by the stop command"
+                    let _ = blooddrive.engine.hold_release_all(mut holds)?
                     write_state_snapshot(opts.state_path, "stopped", turn, summary)
                     break
                 }
                 if c is .Reset {
                     history = Vec.new<blooddrive.models.BrainMessage>()
+                    write_state_snapshot(opts.state_path, "running", turn, "conversation reset")
                 }
                 // Pause sets the state to Paused (handled below); Resume
                 // while running keeps it Running.
             },
             .None => (),
         }
+        if state is .Stopped {
+            stopped_by_user = true
+            stop_reason = "stop_command"
+            ended_note = "stopped by the stop command"
+            break
+        }
         if state is .Paused {
-            let resumed = wait_while_paused(opts.control_path, opts.state_path, turn, summary)
+            let (resumed, paused_history) = wait_while_paused(opts.control_path, opts.state_path, turn, summary, move history)
+            history = paused_history
             state = ControlState.Running
             if !resumed {
                 stopped_by_user = true
@@ -795,6 +855,38 @@ pub fn run_session_with_records(opts: SessionOptions, cfg: blooddrive.config.App
             write_state_snapshot(opts.state_path, "stopped", turn, summary)
             break
         }
+        // Final post-response stop/pause/reset boundary. In particular this
+        // runs after the post-reply pointer poll and before parsing/actions.
+        match blooddrive.engine.check_cancellation(cancel, opts.control_path) {
+            .Some(blooddrive.engine.Refusal.Cancelled { .. }) => {
+                stopped_by_user = true
+                stop_reason = "stop_command"
+                ended_note = "stopped by the stop command"
+                let _ = blooddrive.engine.hold_release_all(mut holds)?
+                write_state_snapshot(opts.state_path, "stopped", turn, summary)
+                break
+            },
+            .Some(blooddrive.engine.Refusal.Paused) => {
+                state = ControlState.Paused
+                let (resumed, paused_history) = wait_while_paused(opts.control_path, opts.state_path, turn, summary, move history)
+                history = paused_history
+                state = ControlState.Running
+                if !resumed {
+                    stopped_by_user = true
+                    stop_reason = "stop_command"
+                    ended_note = "stopped by the stop command"
+                    let _ = blooddrive.engine.hold_release_all(mut holds)?
+                    write_state_snapshot(opts.state_path, "stopped", turn, summary)
+                    break
+                }
+            },
+            .Some(blooddrive.engine.Refusal.ResetRequested) => {
+                history = Vec.new<blooddrive.models.BrainMessage>()
+                write_state_snapshot(opts.state_path, "running", turn, "conversation reset")
+            },
+            .Some(_) => { () },
+            .None => (),
+        }
         let parsed = parse_model_reply(reply.text)?
 
         // Act or record. Defect 7: a `blocked` verdict records its actions
@@ -808,91 +900,103 @@ pub fn run_session_with_records(opts: SessionOptions, cfg: blooddrive.config.App
         let waits: u64 = 0
         let refusals: Vec<str> = Vec.new<str>()
         let stop_during_wait = false
+        let action_interrupt: Option<blooddrive.engine.Refusal> = .None
+        let rules = blooddrive.policy.policy_rules_from_config(cfg.clone())
+        let confirm_destructive = cfg.control.confirm_destructive ?? true
         for a in parsed.actions {
-            // Point-bearing actions get a blocked-region check first
-            // (defect 8). A drag checks its start point.
-            let point: Option<blooddrive.desktop.NormPoint> = match a {
-                .Move { point: pt } => .Some(pt),
-                .Click { point: pt, .. } => .Some(pt),
-                .Drag { from: pt, .. } => .Some(pt),
-                .Scroll { target: pt, .. } => .Some(pt),
-                .Press { .. } => .None,
-                .Release { .. } => .None,
-                .Key { .. } => .None,
-                .Text { .. } => .None,
+            if action_interrupt is .Some(_) { break }
+            let prim: Option<blooddrive.desktop.Primitive> = match a {
+                .Move { point: pt } => .Some(blooddrive.desktop.Primitive.Move { point: pt }),
+                .Click { point: pt, button: btn, count: ct } => .Some(blooddrive.desktop.Primitive.Click { point: pt, button: btn, count: ct }),
+                .Drag { from: f, to: t, button: btn } => .Some(blooddrive.desktop.Primitive.Drag { from: f, to: t, button: btn }),
+                .Scroll { target: pt, delta: dl } => .Some(blooddrive.desktop.Primitive.Scroll { target: pt, delta: dl }),
+                .Press { button: btn } => .Some(blooddrive.desktop.Primitive.Press { button: btn }),
+                .Release { button: btn } => .Some(blooddrive.desktop.Primitive.Release { button: btn }),
+                .Key { chord: ch } => .Some(blooddrive.desktop.Primitive.Key { chord: ch.clone() }),
+                .Text { text: tx } => .Some(blooddrive.desktop.Primitive.Text { text: tx.clone() }),
                 .Wait { .. } => .None,
             }
-            let allowed = match point {
-                .None => true,
-                .Some(pt) => match blooddrive.policy.check_point(cfg, pt, bounds, display) {
-                    .Allow => true,
-                    .Refuse { reason: why } => {
-                        refusals.push(why.clone())
-                        false
-                    },
+            if prim is .None {
+                let secs = match a { .Wait { secs } => secs, _ => 0.0 }
+                if is_run && secs > 0.0 {
+                    let total_ms = (secs * 1000.0).to_i64()
+                    let slept_ms: i64 = 0
+                    let chunk_ms: i64 = 200
+                    while slept_ms < total_ms {
+                        let step = std.num.min<i64>(chunk_ms, total_ms - slept_ms)
+                        std.time.sleep(std.time.millis(step))
+                        slept_ms = slept_ms + step
+                        match blooddrive.engine.check_cancellation(cancel, opts.control_path) {
+                            .Some(blooddrive.engine.Refusal.ResetRequested) => {
+                                history = Vec.new<blooddrive.models.BrainMessage>()
+                                write_state_snapshot(opts.state_path, "running", turn, "conversation reset")
+                            },
+                            .Some(r) => {
+                                action_interrupt = .Some(r)
+                                break
+                            },
+                            .None => (),
+                        }
+                        if action_interrupt is .Some(_) { break }
+                        if cfg.control.max_task_secs is .Some(secs_limit) && std.perf.now_ns() - started_ns >= secs_limit * 1_000_000_000 {
+                            stop_during_wait = true
+                            break
+                        }
+                    }
+                }
+                waits = waits + 1
+                continue
+            }
+            let .Some(p) = prim else { continue }
+            let window_now = blooddrive.desktop.Backend.foreground_window()?
+            let dispatch_refusal = dispatch_prim(p.clone(), bounds, is_run && execute_actions, mut turn_prims, kind, rules.clone(), window_now, display.clone(), cancel, opts.control_path, confirm_destructive)?
+            match dispatch_refusal {
+                .Some(r) => {
+                    refusals.push(blooddrive.engine.refusal_to_str(r.clone()))
+                    match r {
+                        blooddrive.engine.Refusal.ResetRequested => {
+                            history = Vec.new<blooddrive.models.BrainMessage>()
+                            write_state_snapshot(opts.state_path, "running", turn, "conversation reset")
+                        },
+                        blooddrive.engine.Refusal.Cancelled { .. } | blooddrive.engine.Refusal.Paused => {
+                            action_interrupt = .Some(r)
+                            break
+                        },
+                        blooddrive.engine.Refusal.NotConfirmed { .. } => {
+                            let _ = blooddrive.engine.hold_release_all(mut holds)?
+                        },
+                        _ => { () },
+                    }
+                },
+                .None => {
+                    match p {
+                        .Press { button } => blooddrive.engine.HoldRegistry.press_button(mut holds, button),
+                        .Release { button } => blooddrive.engine.HoldRegistry.release_button(mut holds, button),
+                        _ => { () },
+                    }
                 },
             }
-            if allowed {
-                match a {
-                    .Move { point: pt } => dispatch_prim(blooddrive.desktop.Primitive.Move { point: pt }, bounds, is_run && execute_actions, mut turn_prims)?,
-                    .Click { point: pt, button: btn, count: ct } => {
-                        blooddrive.engine.HoldRegistry.press_button(mut holds, btn)
-                        dispatch_prim(blooddrive.desktop.Primitive.Click { point: pt, button: btn, count: ct }, bounds, is_run && execute_actions, mut turn_prims)?
-                        blooddrive.engine.HoldRegistry.release_button(mut holds, btn)
-                    }
-                    .Press { button: btn } => {
-                        blooddrive.engine.HoldRegistry.press_button(mut holds, btn)
-                        dispatch_prim(blooddrive.desktop.Primitive.Press { button: btn }, bounds, is_run && execute_actions, mut turn_prims)?
-                    }
-                    .Release { button: btn } => {
-                        blooddrive.engine.HoldRegistry.release_button(mut holds, btn)
-                        dispatch_prim(blooddrive.desktop.Primitive.Release { button: btn }, bounds, is_run && execute_actions, mut turn_prims)?
-                    }
-                    .Drag { from: f, to: t, button: btn } => {
-                        blooddrive.engine.HoldRegistry.press_button(mut holds, btn)
-                        dispatch_prim(blooddrive.desktop.Primitive.Drag { from: f, to: t, button: btn }, bounds, is_run && execute_actions, mut turn_prims)?
-                        blooddrive.engine.HoldRegistry.release_button(mut holds, btn)
-                    }
-                    .Scroll { target: pt, delta: dl } => dispatch_prim(blooddrive.desktop.Primitive.Scroll { target: pt, delta: dl }, bounds, is_run && execute_actions, mut turn_prims)?,
-                    .Key { chord: ch } => {
-                        for k in ch.view_of() {
-                            blooddrive.engine.HoldRegistry.press_key(mut holds, k.clone())
-                        }
-                        dispatch_prim(blooddrive.desktop.Primitive.Key { chord: ch.clone() }, bounds, is_run && execute_actions, mut turn_prims)?
-                        for k in ch.view_of() {
-                            blooddrive.engine.HoldRegistry.release_key(mut holds, k.clone())
-                        }
-                    }
-                    .Text { text: tx } => dispatch_prim(blooddrive.desktop.Primitive.Text { text: tx.clone() }, bounds, is_run && execute_actions, mut turn_prims)?,
-                    .Wait { secs } => {
-                        if is_run && secs > 0.0 {
-                            // Defect 5: waits are interruptible — sleep in
-                            // small increments, polling the control plane
-                            // and the task time limit between chunks.
-                            let total_ms = (secs * 1000.0).to_i64()
-                            let slept_ms: i64 = 0
-                            let chunk_ms: i64 = 200
-                            while slept_ms < total_ms {
-                                let step = std.num.min<i64>(chunk_ms, total_ms - slept_ms)
-                                std.time.sleep(std.time.millis(step))
-                                slept_ms = slept_ms + step
-                                let wctl = blooddrive.policy.poll_control_command(opts.control_path) catch {
-                                    std.sys.IoError { .. } => .None,
-                                }
-                                if wctl is .Some(blooddrive.policy.ControlCommand.Stop) {
-                                    stop_during_wait = true
-                                    break
-                                }
-                                if cfg.control.max_task_secs is .Some(secs_limit) && std.perf.now_ns() - started_ns >= secs_limit * 1_000_000_000 {
-                                    stop_during_wait = true
-                                    break
-                                }
-                            }
-                        }
-                        waits = waits + 1
-                    },
-                }
+        }
+        if action_interrupt is .Some(blooddrive.engine.Refusal.Paused) {
+            state = ControlState.Paused
+            let (resumed, paused_history) = wait_while_paused(opts.control_path, opts.state_path, turn, summary, move history)
+            history = paused_history
+            state = ControlState.Running
+            if !resumed {
+                stopped_by_user = true
+                stop_reason = "stop_command"
+                ended_note = "stopped by the stop command"
+                write_state_snapshot(opts.state_path, "stopped", turn, summary)
+                break
             }
+        }
+        if action_interrupt is .Some(blooddrive.engine.Refusal.Cancelled { .. }) {
+            stopped_by_user = true
+            stop_reason = "stop_command"
+            ended_note = "stopped by the stop command"
+            let _ = blooddrive.engine.hold_release_all(mut holds)?
+            write_state_snapshot(opts.state_path, "stopped", turn, summary)
+            break
         }
         // A stop command or the time limit hit during a wait ends the session.
         if stop_during_wait {
@@ -904,6 +1008,7 @@ pub fn run_session_with_records(opts: SessionOptions, cfg: blooddrive.config.App
                 stop_reason = "stop_command"
                 ended_note = "stopped by the stop command"
             }
+            let _ = blooddrive.engine.hold_release_all(mut holds)?
             write_state_snapshot(opts.state_path, "stopped", turn, summary)
             break
         }
@@ -949,7 +1054,7 @@ pub fn run_session_with_records(opts: SessionOptions, cfg: blooddrive.config.App
             observation_id: observations,
             actions: turn_prims.clone(),
             reply: reply.text.clone(),
-            applied: is_run && execute_actions,
+            applied: is_run && execute_actions && turn_prims.len() > 0,
             note: note,
         })
         if is_run && execute_actions {
@@ -982,6 +1087,9 @@ pub fn run_session_with_records(opts: SessionOptions, cfg: blooddrive.config.App
         }
     }
 
+    if stopped_by_user {
+        write_state_snapshot(opts.state_path, "stopped", turn, summary)
+    }
     (SessionResult {
         status: status,
         summary: if finished_by_model && summary.len() > 0 { summary } else { ended_note },
@@ -995,9 +1103,17 @@ pub fn run_session_with_records(opts: SessionOptions, cfg: blooddrive.config.App
     }, records)
 }
 
+/// Compatibility wrapper with a session-owned cancellation source. Callers
+/// sharing cancellation with inference/voice use the `_cancellable` variant.
+pub fn run_session_with_records(opts: SessionOptions, cfg: blooddrive.config.AppConfig, bundle: blooddrive.models.ModelBundle, memory: Vec<str>) -> (SessionResult, Vec<TurnRecord>) needs { blooddrive.desktop.Backend, http.Client, std.sys.Stdio, std.sys.Clock, std.sys.Fs, std.tasks.Tasks, blooddrive.engine.ConfirmGate } fails { ControlError, blooddrive.models.ModelError, blooddrive.desktop.DesktopError } {
+    let cancel = std.tasks.CancelSource.new()
+    defer std.tasks.CancelSource.close(move cancel)
+    run_session_with_records_cancellable(opts, cfg, bundle, memory, cancel)?
+}
+
 /// Runs one session and reports its `SessionResult`; see
 /// `run_session_with_records` for the loop and its stop conditions.
-pub fn run_session(opts: SessionOptions, cfg: blooddrive.config.AppConfig, bundle: blooddrive.models.ModelBundle, memory: Vec<str>) -> SessionResult needs { blooddrive.desktop.Backend, http.Client, std.sys.Stdio, std.sys.Clock, std.sys.Fs, std.tasks.Tasks } fails { ControlError, blooddrive.models.ModelError, blooddrive.desktop.DesktopError } {
+pub fn run_session(opts: SessionOptions, cfg: blooddrive.config.AppConfig, bundle: blooddrive.models.ModelBundle, memory: Vec<str>) -> SessionResult needs { blooddrive.desktop.Backend, http.Client, std.sys.Stdio, std.sys.Clock, std.sys.Fs, std.tasks.Tasks, blooddrive.engine.ConfirmGate } fails { ControlError, blooddrive.models.ModelError, blooddrive.desktop.DesktopError } {
     let outcome = run_session_with_records(opts, cfg, bundle, memory)?
     outcome.0
 }
