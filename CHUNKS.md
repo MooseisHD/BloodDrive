@@ -11,7 +11,7 @@ Updated 2026-12-30 by the integration lead. Status levels: 0 missing, 1 designed
 | 05 | GNOME Wayland screen capture | 5 | Native portal descriptor fix works in one live run; reconnect and per-monitor acceptance remain | Real 3-stream frames consumed; full-desktop PNGs 7680x2560, non-black and changing |
 | 06 | Multi-monitor and input control | 4 | Native portal/X11 input implemented; click/move/drag/scroll/type acceptance on all three monitors remains | Monitor metadata and input regressions pass; hardware acceptance pending |
 | 07 | Window intelligence and semantic control | 4 | Native AT-SPI tree/focus implemented; OCR, aliases and semantic discovery integration remain | AT-SPI parser/tests pass; live semantic acceptance pending |
-| 08 | Action execution and verification | 4 | Bounded workflows, lineage, receipts and post-action verification implemented; full editor-task acceptance remains | 383 project tests pass; Basalt plan smoke test passes |
+| 08 | Action execution and verification | 4 | Bounded workflows, lineage, receipts and post-action verification implemented; full editor-task acceptance remains | 400 project tests pass; Basalt plan smoke test passes |
 | 09 | Screenshot and vision optimization | 4 | vision_max_edge is applied in outgoing model requests; production latency/coordinate acceptance remains | Model resize tests pass |
 | 10 | Basalt and local model integration | 4 | Role routing, failover, streaming and metered usage implemented; live multi-role task remains | Basalt plan smoke test and model tests pass |
 | 11 | Advanced model providers | 4 | Responses, Anthropic, Gemini and realtime codecs implemented; realtime WebSocket transport remains | Adapter tests pass |
@@ -49,9 +49,11 @@ Updated 2026-12-30 by the integration lead. Status levels: 0 missing, 1 designed
 - Capture now accepts a desktop origin, crops per-monitor regions, skips non-intersecting streams, and selects the motion stream under the pointer.
 - Live `self-check` (before the region refactor): three portal streams consumed 8,294,400 / 21,233,664 / 14,745,600 bytes; `capture: ok`.
 - Two real MCP `screen_capture` calls returned 7680x2560 PNGs with non-black content and different frame hashes.
-- Final integrated verification: `blood check --all-errors` passes; uncached `blood test` passes 383/383; release build succeeds.
+- Final integrated verification: `blood check --all-errors` passes; uncached `blood test` passes 400/400; release build succeeds.
 - Native X11/XWayland HUD window was observed during a real Basalt plan and hidden on exit.
 - OpenCode 2.7.0 shows both `blooddrive` and `rea` connected; `move_cursor` and `screen_capture` were called through OpenCode.
 - Offline voice installation verified with a real Piper synthesis and faster-whisper transcription (`Hello Blood Drive`).
 - `blooddrive ui` first-run and normal retained consoles both accepted scripted `q` and exited 0.
+- Explicit X11 recording captured one frame and produced a valid MP4 (`ffprobe` duration 0.5 s); raw paths now work across CLI processes.
+- Isolated install/uninstall and real systemd user start/status/stop all passed; configuration and voice models were preserved.
 - Current GNOME portal inhibition remains a hardware blocker; region-origin capture and per-monitor input are not claimed live-verified.
