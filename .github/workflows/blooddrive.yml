@@ -1,0 +1,42 @@
+name: blooddrive
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install native build and packaging dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential pkg-config libx11-dev libxtst-dev libxext-dev libwayland-dev libdbus-1-dev libdrm-dev shellcheck
+      - name: Install Blood v0.0.26
+        run: curl -fsSL https://blood-lang.org/install.sh | sh -s -- --version 0.0.26
+      - name: Check BloodDrive
+        run: |
+          export PATH="$HOME/.blood/bin:$PATH"
+          blood check --all-errors
+      - name: Run uncached tests
+        run: |
+          export PATH="$HOME/.blood/bin:$PATH"
+          BLOOD_NO_VERDICT_CACHE=1 blood test
+      - name: Lint BloodDrive
+        run: |
+          export PATH="$HOME/.blood/bin:$PATH"
+          blood lint
+      - name: Build release binary
+        run: |
+          export PATH="$HOME/.blood/bin:$PATH"
+          blood build blooddrive.main --release -o blooddrive
+      - name: Check native C shims
+        run: cc -fsyntax-only -Wall -Wextra $(pkg-config --cflags wayland-client x11 libdrm dbus-1) blooddrive_x11.c blooddrive_wayland.c blooddrive_portal.c blooddrive_hud.c
+      - name: Check installer and service unit
+        run: |
+          bash -n install.sh
+          shellcheck -x install.sh
+          systemd-analyze verify blooddrive.service
+      - name: Check diff hygiene
+        run: git diff --check
