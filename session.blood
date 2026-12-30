@@ -470,7 +470,7 @@ pub layer FfmpegEncoder: RecordingEncoder needs { std.sys.Process } {
         let cmd = std.sys.argv_command(argv)
         let _output = std.sys.Process.run(cmd) catch {
             std.sys.IoError { .. } => fail blooddrive.telemetry.TelemetryError.Bad { detail: "ffmpeg could not start" },
-            std.sys.Nonzero { .. } => fail blooddrive.telemetry.TelemetryError.Bad { detail: "ffmpeg exited nonzero" },
+            std.sys.Nonzero { output } => fail blooddrive.telemetry.TelemetryError.Bad { detail: "ffmpeg exited nonzero: ${output.stderr}" },
         }
         output_path.clone()
     }
@@ -510,7 +510,10 @@ priv fn write_recording_status(status: RecordingStatus) needs { std.sys.Env, std
 }
 
 priv fn recording_raw_path(output_dir: str) -> str {
-    "$output_dir/.recording-${std.os.current_pid()}.part.rgba"
+    // All CLI/daemon processes share one explicit recording session. A PID-
+    // based name would make stop unable to find frames written by the task
+    // process that actually captured them.
+    "$output_dir/.recording.part.rgba"
 }
 
 /// Starts an explicitly requested raw-frame recording. The output directory
