@@ -1,0 +1,473 @@
+/// Regression tests for chunk 18 foreground agents. All process execution is
+/// injected through AgentProcessRunner; no agent binary or network is required.
+namespace blooddrive.host
+
+/// The exact invocation observed by the fake process runner.
+priv struct AgentCall {
+    cmd: std.sys.Command,
+    transport: AgentTransport,
+    input: AgentInput,
+    prompt: str,
+    cwd: str,
+    resume: Option<str>,
+    mcp_servers_json: str,
+    timeout_ns: u64,
+}
+
+priv struct FakeAgentState {
+    calls: Vec<AgentCall>,
+    captures: Vec<AgentProcessCapture>,
+    cursor: u64,
+    failure: Option<AgentError>,
+}
+
+priv fn fake_capture(code: u8, stdout: str, stderr: str) -> AgentProcessCapture {
+    AgentProcessCapture { exit: .Code { code }, stdout: stdout.clone(), stderr: stderr.clone() }
+}
+
+priv fn fake_state(captures: Vec<AgentProcessCapture>) -> std.sync.Shared<std.sync.Mutex<FakeAgentState>> {
+    std.sync.Shared.new_mutex(FakeAgentState {
+        calls: [],
+        captures: captures.clone(),
+        cursor: 0,
+        failure: .None,
+    })
+}
+
+priv fn failing_fake_state(error: AgentError) -> std.sync.Shared<std.sync.Mutex<FakeAgentState>> {
+    std.sync.Shared.new_mutex(FakeAgentState {
+        calls: [],
+        captures: [],
+        cursor: 0,
+        failure: .Some(error.clone()),
+    })
+}
+
+/// A process runner that records calls and returns one canned capture per run.
+pub layer FakeAgentRunner(state: std.sync.Shared<std.sync.Mutex<FakeAgentState>>): AgentProcessRunner {
+    fn run(
+        cmd: std.sys.Command,
+        transport: AgentTransport,
+        input: AgentInput,
+        prompt: str,
+        cwd: str,
+        resume: Option<str>,
+        mcp_servers_json: str,
+        timeout_ns: u64,
+        cancel: std.tasks.CancelSource,
+    ) -> AgentProcessCapture fails { AgentError } {
+        if cancel.is_cancelled() {
+            fail AgentError.Cancelled
+        }
+        let outcome = std.sync.Shared.with_mutex<FakeAgentState, (Option<AgentProcessCapture>, Option<AgentError>)>(state, |mut s: FakeAgentState| {
+            s.calls.push(AgentCall {
+                cmd: cmd.clone(),
+                transport,
+                input,
+                prompt: prompt.clone(),
+                cwd: cwd.clone(),
+                resume: resume.clone(),
+                mcp_servers_json: mcp_servers_json.clone(),
+                timeout_ns,
+            })
+            let failure = s.failure.clone()
+            let capture: Option<AgentProcessCapture> = if s.cursor < s.captures.len() {
+                let next = s.captures.get_cloned(s.cursor)
+                s.cursor = s.cursor + 1
+                next
+            } else {
+                .None
+            }
+            (capture, failure)
+        })
+        if outcome.1 is .Some(error) {
+            fail error.clone()
+        }
+        match outcome.0 {
+            .Some(capture) => capture,
+            .None => fail AgentError.Protocol { detail: "fake runner has no canned capture" },
+        }
+    }
+}
+
+priv fn test_env() -> std.sys.EnvMap fails { std.Malformed } {
+    std.sys.EnvMap.from([
+        ("HOME", "/home/agent-test"),
+        ("PATH", "/usr/bin:/bin"),
+        ("OPENCODE_CONFIG_CONTENT", "do-not-forward"),
+        ("CODEX_THREAD_ID", "ambient-thread"),
+        ("DISPLAY", ":99"),
+    ])?
+}
+
+priv fn require_preset(name: str) -> AgentProfile fails { AgentError } {
+    match agent_preset(name) {
+        .Some(profile) => profile,
+        .None => fail AgentError.Protocol { detail: "test preset is unavailable" },
+    }
+}
+
+priv fn request_for(profile: AgentProfile) -> AgentRequest {
+    agent_request(profile, "inspect the desktop", "/workspace")
+}
+
+priv fn assert_one_call(state: std.sync.Shared<std.sync.Mutex<FakeAgentState>>, program: str) {
+    std.sync.Shared.with_mutex<FakeAgentState, ()>(state, |mut s: FakeAgentState| {
+        assert s.calls.len() == 1
+        let call = s.calls.get_cloned(0)
+        if call is .Some(value) {
+            assert value.cmd.program == program
+        } else {
+            assert false
+        }
+    })
+}
+
+priv const OPENCODE_NEW_TRANSCRIPT: str = """
+{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentCapabilities":{"sessionCapabilities":{"resume":true},"loadSession":true}}}
+{"jsonrpc":"2.0","id":2,"result":{"sessionId":"oc-session-1"}}
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"oc-session-1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Hello "}}}}
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"oc-session-1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"world"}}}}
+{"jsonrpc":"2.0","id":3,"result":{"stopReason":"end_turn"}}
+"""
+
+priv const CODEX_TRANSCRIPT: str = """
+{"type":"thread.started","thread_id":"thread-1"}
+{"type":"item.completed","item":{"type":"reasoning","text":"not reply text"}}
+{"type":"item.completed","item":{"type":"agent_message","text":"Codex answer"}}
+{"type":"turn.completed"}
+"""
+
+priv const ACP_LIVE_SCRIPT: str = """
+#!/bin/sh
+printf '%s\\n' '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentCapabilities":{"sessionCapabilities":{"resume":true}}}}'
+IFS= read -r request
+printf '%s\\n' '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"live-acp"}}'
+IFS= read -r request
+printf '%s\\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"live-acp","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"live ACP"}}}}'
+printf '%s\\n' '{"jsonrpc":"2.0","id":3,"result":{"stopReason":"end_turn"}}'
+"""
+
+test "installed presets build safe fixed commands" {
+    let env = test_env()?
+    provide { std.sys.Env.Fixed(move env) } {
+        let op = require_preset("OPEN-CODE")?
+        validate_agent_profile(op.clone())?
+        let op_request = request_for(op)
+        let op_cmd = agent_command(op_request)?
+        assert op_cmd.program == "opencode"
+        assert op_cmd.args == ["acp"]
+        assert op_cmd.cwd == "/workspace"
+        assert op_cmd.timeout_ns == DEFAULT_AGENT_TIMEOUT_MS * 1000000
+        let spaced = request_for(op.clone())
+        spaced.mcp_servers_json = " [ ] "
+        let _ = agent_command(spaced)?
+        let op_env = match op_cmd.env.clone() { .Some(entries) => entries, .None => [] }
+        assert op_env.contains("OPENCODE_CLIENT=acp")
+        assert !op_env.contains("OPENCODE_CONFIG_CONTENT=do-not-forward")
+
+        let cx = require_preset("codex")?
+        let cx_request = request_for(cx)
+        cx_request.context.conversation_id = .Some("thread-1")
+        let cx_cmd = agent_command(cx_request)?
+        assert cx_cmd.program == "codex"
+        assert cx_cmd.args == ["exec", "--skip-git-repo-check", "--json", "resume", "thread-1", "-"]
+        let cx_env = match cx_cmd.env.clone() { .Some(entries) => entries, .None => [] }
+        assert !cx_env.contains("CODEX_THREAD_ID=ambient-thread")
+    }
+}
+
+test "custom commands validate argv and substitute one whole prompt" {
+    let profile = custom_agent_profile("review", "/usr/bin/printf", ["--", "{prompt}"], .Text, .Argument, false)?
+    validate_agent_profile(profile.clone())?
+    let env = test_env()?
+    provide { std.sys.Env.Fixed(move env) } {
+        let request = request_for(profile)
+        let cmd = agent_command(request)?
+        assert cmd.program == "/usr/bin/printf"
+        assert cmd.args == ["--", "inspect the desktop"]
+    }
+    let bad = try {
+        let _ = custom_agent_profile("bad", "relative-agent", ["{prompt}"], .Text, .Argument, false)?
+        false
+    } catch {
+        AgentError.InvalidProfile { .. } => true,
+        _ => false,
+    }
+    assert bad
+    let shell = try {
+        let _ = custom_agent_profile("shell", "/bin/sh", ["{prompt}"], .Text, .Argument, false)?
+        false
+    } catch {
+        AgentError.InvalidProfile { .. } => true,
+        _ => false,
+    }
+    assert shell
+    let dangerous = try {
+        let _ = custom_agent_profile("danger", "/usr/bin/agent", ["--yolo", "{prompt}"], .Text, .Argument, false)?
+        false
+    } catch {
+        AgentError.InvalidProfile { .. } => true,
+        _ => false,
+    }
+    assert dangerous
+}
+
+test "context handoff is JSON framed and reusable" {
+    let handoff = make_agent_handoff("previous question", "previous answer")?
+    assert handoff.summary == "previous answer"
+    assert handoff.turns.len() == 2
+    let rendered = render_agent_prompt("next question", .Some(handoff.clone()))?
+    assert rendered.contains("<BLOODDRIVE_CONTEXT_HANDOFF>")
+    assert rendered.contains("previous question")
+    assert rendered.contains("previous answer")
+    let too_many: Vec<AgentTurn> = Vec.filled<AgentTurn>(65, AgentTurn { role: "user", text: "x" })
+    let invalid = AgentHandoff { summary: "s", turns: too_many }
+    let rejected = try {
+        let _ = render_agent_prompt("p", .Some(invalid))?
+        false
+    } catch {
+        AgentError.InvalidProfile { .. } => true,
+        _ => false,
+    }
+    assert rejected
+    let large_bytes: Vec<u8> = Vec.filled<u8>(70000, 'x')
+    let large_reply = std.text.from_utf8(large_bytes)?
+    let large_handoff = make_agent_handoff("next", large_reply)?
+    assert large_handoff.turns[1].text.len() == 65536
+    let _ = render_agent_prompt("again", .Some(large_handoff))?
+}
+
+test "OpenCode ACP transcript resumes and produces a persistent handoff" {
+    let state = fake_state([fake_capture(0, OPENCODE_NEW_TRANSCRIPT, "")])
+    defer std.sync.Shared.release_mutex<FakeAgentState>(move state)
+    let env = test_env()?
+    let cancel = std.tasks.CancelSource.new()
+    defer std.tasks.CancelSource.close(move cancel)
+    provide { FakeAgentRunner(state), std.sys.Env.Fixed(move env) } {
+        let op = require_preset("opencode")?
+        let reply = run_foreground_agent(request_for(op), cancel)?
+        assert reply.text == "Hello world"
+        assert reply.conversation_id == .Some("oc-session-1")
+        assert reply.handoff is .Some
+        let handoff = reply.handoff.clone()
+        assert handoff is .Some
+    }
+    assert_one_call(state, "opencode")
+}
+
+test "OpenCode resume handle and handoff reach the next invocation" {
+    let state = fake_state([fake_capture(0, OPENCODE_NEW_TRANSCRIPT, "")])
+    defer std.sync.Shared.release_mutex<FakeAgentState>(move state)
+    let env = test_env()?
+    let cancel = std.tasks.CancelSource.new()
+    defer std.tasks.CancelSource.close(move cancel)
+    provide { FakeAgentRunner(state), std.sys.Env.Fixed(move env) } {
+        let op = require_preset("opencode")?
+        let request = request_for(op)
+        request.context.conversation_id = .Some("oc-session-1")
+        request.context.handoff = .Some(make_agent_handoff("old", "context")?)
+        let reply = run_foreground_agent(request, cancel)?
+        assert reply.text == "Hello world"
+        assert reply.conversation_id == .Some("oc-session-1")
+    }
+    std.sync.Shared.with_mutex<FakeAgentState, ()>(state, |mut s: FakeAgentState| {
+        let call = s.calls.get_cloned(0)
+        if call is .Some(value) {
+            assert value.resume == .Some("oc-session-1")
+            assert value.prompt.contains("old")
+            assert value.prompt.contains("context")
+        } else {
+            assert false
+        }
+    })
+}
+
+test "Codex NDJSON keeps only the final agent message" {
+    let state = fake_state([fake_capture(0, CODEX_TRANSCRIPT, "")])
+    defer std.sync.Shared.release_mutex<FakeAgentState>(move state)
+    let env = test_env()?
+    let cancel = std.tasks.CancelSource.new()
+    defer std.tasks.CancelSource.close(move cancel)
+    provide { FakeAgentRunner(state), std.sys.Env.Fixed(move env) } {
+        let cx = require_preset("codex")?
+        let request = request_for(cx)
+        request.context.conversation_id = .Some("thread-1")
+        let reply = run_foreground_agent(request, cancel)?
+        assert reply.text == "Codex answer"
+        assert reply.conversation_id == .Some("thread-1")
+        assert !reply.text.contains("not reply text")
+    }
+    assert_one_call(state, "codex")
+}
+
+test "custom text transport returns output without a conversation handle" {
+    let profile = custom_agent_profile("text", "/usr/bin/printf", ["{prompt}"], .Text, .Argument, false)?
+    let state = fake_state([fake_capture(0, "plain\\nanswer", "")])
+    defer std.sync.Shared.release_mutex<FakeAgentState>(move state)
+    let env = test_env()?
+    let cancel = std.tasks.CancelSource.new()
+    defer std.tasks.CancelSource.close(move cancel)
+    provide { FakeAgentRunner(state), std.sys.Env.Fixed(move env) } {
+        let reply = run_foreground_agent(request_for(profile), cancel)?
+        assert reply.text == "plain\\nanswer"
+        assert reply.conversation_id is .None
+        assert reply.handoff is .Some
+    }
+}
+
+test "nonzero exits classify login recovery and malformed protocols" {
+    let state = fake_state([fake_capture(7, "", "login required")])
+    defer std.sync.Shared.release_mutex<FakeAgentState>(move state)
+    let env = test_env()?
+    let cancel = std.tasks.CancelSource.new()
+    defer std.tasks.CancelSource.close(move cancel)
+    provide { FakeAgentRunner(state), std.sys.Env.Fixed(move env) } {
+        let cx = require_preset("codex")?
+        let failed = try {
+            let _ = run_foreground_agent(request_for(cx), cancel)?
+            false
+        } catch {
+            AgentError.LoginRequired { .. } => true,
+            _ => false,
+        }
+        assert failed
+    }
+    let malformed = try {
+        let _ = parse_codex_agent_reply("not json\n", .None)?
+        false
+    } catch {
+        AgentError.Protocol { .. } => true,
+        _ => false,
+    }
+    assert malformed
+}
+
+test "timeouts and pre-cancelled sources are not converted into replies" {
+    let timeout_state = failing_fake_state(AgentError.Timeout { timeout_ms: 25 })
+    defer std.sync.Shared.release_mutex<FakeAgentState>(move timeout_state)
+    let env = test_env()?
+    let cancel = std.tasks.CancelSource.new()
+    defer std.tasks.CancelSource.close(move cancel)
+    provide { FakeAgentRunner(timeout_state), std.sys.Env.Fixed(move env) } {
+        let op = require_preset("opencode")?
+        let request = request_for(op)
+        request.timeout_ms = 25
+        let timed_out = try {
+            let _ = run_foreground_agent(request, cancel)?
+            false
+        } catch {
+            AgentError.Timeout { timeout_ms } => timeout_ms == 25,
+            _ => false,
+        }
+        assert timed_out
+    }
+    let cancelled_state = fake_state([fake_capture(0, "", "")])
+    defer std.sync.Shared.release_mutex<FakeAgentState>(move cancelled_state)
+    let env2 = test_env()?
+    let cancel2 = std.tasks.CancelSource.new()
+    std.tasks.CancelSource.cancel(cancel2)
+    defer std.tasks.CancelSource.close(move cancel2)
+    provide { FakeAgentRunner(cancelled_state), std.sys.Env.Fixed(move env2) } {
+        let cx = require_preset("codex")?
+        let cancelled = try {
+            let _ = run_foreground_agent(request_for(cx), cancel2)?
+            false
+        } catch {
+            AgentError.Cancelled => true,
+            _ => false,
+        }
+        assert cancelled
+    }
+}
+
+test "reply limit and invalid resume handles fail closed" {
+    let bytes: Vec<u8> = Vec.filled<u8>(MAX_AGENT_REPLY_BYTES + 1, 'x')
+    let large = std.text.from_utf8(bytes)?
+    let limited = try {
+        let _ = parse_text_agent_reply(large)?
+        false
+    } catch {
+        AgentError.OutputLimit { .. } => true,
+        _ => false,
+    }
+    assert limited
+    let bad_resume = try {
+        let _ = parse_codex_agent_reply(CODEX_TRANSCRIPT, .Some("latest"))?
+        false
+    } catch {
+        AgentError.ResumeUnavailable { .. } => true,
+        _ => false,
+    }
+    assert bad_resume
+}
+
+test "live runner captures output and kills a timed-out process group" {
+    if std.os.target() is .Windows | .Wasm {
+        return
+    }
+    let cancel = std.tasks.CancelSource.new()
+    defer std.tasks.CancelSource.close(move cancel)
+    let pid_path = "/tmp/opencode/dd-agent-tree-${std.os.current_pid()}.pid"
+    provide { std.sys.Host, Live } {
+        defer {
+            let _ = std.sys.Fs.remove(pid_path.clone()) catch { _ => () }
+        }
+        let echo = std.sys.command("/bin/sh")
+        std.sys.arg(mut echo, "-c")
+        std.sys.arg(mut echo, "printf live-ok")
+        let capture = AgentProcessRunner.run(echo, .Text, .Argument, "", "/tmp", .None, "[]", 1000000000, cancel)?
+        assert capture.exit == .Code { code: 0 }
+        assert capture.stdout == "live-ok"
+
+        let sleeper = std.sys.command("/bin/sh")
+        std.sys.arg(mut sleeper, "-c")
+        std.sys.arg(mut sleeper, "sleep 30 & child=$$!; echo $$child > $pid_path; wait")
+        let timed_out = try {
+            let _ = AgentProcessRunner.run(sleeper, .Text, .Argument, "", "/tmp", .None, "[]", 30000000, cancel)?
+            false
+        } catch {
+            AgentError.Timeout { .. } => true,
+            _ => false,
+        }
+        assert timed_out
+        let pid_text = std.sys.Fs.read_text(pid_path)?
+        let pid = std.num.parse_u64(pid_text.trim())?
+        let gone = false
+        for _ in 0..200 {
+            let missing = try {
+                std.sys.Process.kill(pid, 0)?
+                false
+            } catch {
+                std.os.Errno { code } => code == std.os.ESRCH,
+            }
+            if missing {
+                gone = true
+                break
+            }
+            std.time.sleep(std.time.millis(10))
+        }
+        assert gone
+    }
+}
+
+test "live ACP runner drives initialize session and prompt" {
+    if std.os.target() is .Windows | .Wasm {
+        return
+    }
+    let script = "/tmp/opencode/dd-agent-acp-${std.os.current_pid()}.sh"
+    let cancel = std.tasks.CancelSource.new()
+    defer std.tasks.CancelSource.close(move cancel)
+    provide { std.sys.Host, Live } {
+        defer {
+            let _ = std.sys.Fs.remove(script.clone()) catch { _ => () }
+        }
+        std.sys.write_text(script.clone(), ACP_LIVE_SCRIPT)?
+        let cmd = std.sys.command("/bin/sh")
+        std.sys.arg(mut cmd, script.clone())
+        let capture = AgentProcessRunner.run(cmd, .Acp, .Stdin, "hello", "/tmp", .None, "[]", 1000000000, cancel)?
+        let reply = parse_acp_agent_reply(capture.stdout, .None)?
+        assert reply.text == "live ACP"
+        assert reply.conversation_id == .Some("live-acp")
+    }
+}
