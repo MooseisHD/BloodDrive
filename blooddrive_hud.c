@@ -553,7 +553,7 @@ static void hud_reset_pointer_state(void) {
     hud_panel_focus = HUD_PANEL_NONE;
 }
 
-typedef void (*BdXftFontDestroy)(void *);
+typedef void (*BdXftFontDestroy)(Display *, void *);
 typedef void (*BdXftDrawDestroy)(void *);
 static BdXftFontDestroy bd_xft_font_destroy_fn;
 static BdXftDrawDestroy bd_xft_draw_destroy_fn;
@@ -563,6 +563,14 @@ static void hud_cleanup(void) {
     hud_event_head = 0;
     hud_event_count = 0;
     if (hud_display != NULL) {
+        /* Process exit reclaims Xft draw/font objects with the display. Do not
+         * individually destroy them here: some Xft builds also register cleanup
+         * handlers that must still be valid during XCloseDisplay. */
+        hud_xft_draw = NULL;
+        hud_xft_font = NULL;
+        hud_xft_small_font = NULL;
+        hud_xft_draw_font = NULL;
+        hud_xft_ready = 0;
         if (hud_image != NULL) {
             XDestroyImage(hud_image);
             hud_image = NULL;
@@ -574,20 +582,6 @@ static void hud_cleanup(void) {
         if (hud_font != NULL) {
             XFreeFont(hud_display, hud_font);
             hud_font = NULL;
-        }
-        if (hud_xft_ready) {
-            if (hud_xft_draw != NULL) bd_xft_draw_destroy_fn(hud_xft_draw);
-            if (hud_xft_font != NULL) bd_xft_font_destroy_fn(hud_xft_font);
-            if (hud_xft_small_font != NULL) bd_xft_font_destroy_fn(hud_xft_small_font);
-            hud_xft_draw = NULL;
-            hud_xft_font = NULL;
-            hud_xft_small_font = NULL;
-            hud_xft_draw_font = NULL;
-            hud_xft_ready = 0;
-        }
-        if (hud_xft_library != NULL) {
-            dlclose(hud_xft_library);
-            hud_xft_library = NULL;
         }
         XCloseDisplay(hud_display);
         hud_display = NULL;
@@ -782,14 +776,14 @@ static int hud_xft_load(void) {
                                       DefaultVisual(hud_display, DefaultScreen(hud_display)),
                                       DefaultColormap(hud_display, DefaultScreen(hud_display)));
     if (hud_xft_draw == NULL) {
-        bd_xft_font_destroy_fn(hud_xft_font);
+        bd_xft_font_destroy_fn(hud_display, hud_xft_font);
         hud_xft_font = NULL;
         return 0;
     }
     hud_xft_small_font = bd_xft_font_open_name_fn(hud_display, DefaultScreen(hud_display),
                                                    "DejaVu Sans:style=Bold:size=8");
     if (hud_xft_small_font == NULL) {
-        bd_xft_font_destroy_fn(hud_xft_font);
+        bd_xft_font_destroy_fn(hud_display, hud_xft_font);
         bd_xft_draw_destroy_fn(hud_xft_draw);
         hud_xft_font = NULL;
         hud_xft_draw = NULL;

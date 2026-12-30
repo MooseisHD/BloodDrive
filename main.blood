@@ -1465,6 +1465,19 @@ priv fn hud_spawn_task(config_path: Option<str>, runtime: str, prompt: str) -> u
     }
 }
 
+priv fn hud_stop_service() needs { std.sys.Process, std.sys.Stdio } {
+    let cmd = std.sys.command("systemctl")
+    std.sys.arg(mut cmd, "--user")
+    std.sys.arg(mut cmd, "stop")
+    std.sys.arg(mut cmd, "blooddrive.service")
+    try {
+        let _ = std.sys.Process.run(cmd)?
+        ()
+    } catch {
+        std.sys.IoError { .. } | std.sys.Nonzero { .. } => std.sys.Stdio.eprintln("warning: could not stop BloodDrive service")
+    }
+}
+
 priv fn hud_kill_voice(pid: u64) -> bool needs { std.sys.Process } {
     if pid == 0 { return true }
     try { std.sys.Process.kill(pid, 9)?; true } catch { std.os.Errno { .. } => false }
@@ -1734,6 +1747,8 @@ pub fn hud_command(config_path: Option<str>, move cfg: config.AppConfig, detecte
                     task_pid = 0
                     let _ = desktop.Backend.release_all_inputs() catch { e => { let _ = dbg(e); () } }
                     hud_status = "Stopped — local Resume required"
+                    hud_stop_service()
+                    close_requested = true
                     let _ = overlay.Hud.set_state(overlay.HudState.Stopped) catch { e => { let _ = dbg(e); () } }
                     let _ = overlay.Hud.set_status(hud_status) catch { e => { let _ = dbg(e); () } }
                 },
