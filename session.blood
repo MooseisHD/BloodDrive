@@ -248,6 +248,613 @@ pub fn x11_display_name() -> Option<str> needs { std.sys.Env } {
     .Some(":$n.$m")
 }
 
+// --- Structural session events ---
+
+/// Schema version for the persistent event stream.
+pub const SESSION_EVENT_SCHEMA: u8 = 1
+/// Maximum retained events. Older rows are compacted away, and readers report
+/// the resulting gap instead of silently returning a partial history.
+pub const SESSION_EVENT_RETENTION: u64 = 1024
+
+/// Monotonic event stamp. `mono_us` is process-local and is not wall-clock
+/// time; `sequence` is the cursor used by IPC clients.
+@derive(std.Json, std.Eq, std.Show)
+pub struct EventStamp {
+    schema: u8,
+    instance_id: str,
+    sequence: u64,
+    mono_us: u64,
+}
+
+/// Closed vocabularies keep event payloads structural and privacy-safe.
+@derive(Copy, std.Eq, std.Show, std.Json)
+pub enum SessionAction { Move, Click, Drag, Scroll, Key, Text, Wait, Inspect, Launch, Focus }
+@derive(Copy, std.Eq, std.Show, std.Json)
+pub enum SessionPolicyDecision { Allow, Refuse, Confirm, Decline, Unavailable }
+@derive(Copy, std.Eq, std.Show, std.Json)
+pub enum SessionReviewDisposition { Accepted, Rejected, Unavailable }
+@derive(Copy, std.Eq, std.Show, std.Json)
+pub enum SessionVerificationDisposition { Confirmed, Contradicted, Uncertain, Unavailable }
+@derive(Copy, std.Eq, std.Show, std.Json)
+pub enum SessionDispatch { Applied, Planned, Blocked, Failed, Cancelled }
+@derive(Copy, std.Eq, std.Show, std.Json)
+pub enum SessionInterventionKind { UserPointer, UserStop, Paused, Reset, Error }
+@derive(Copy, std.Eq, std.Show, std.Json)
+pub enum SessionOutcome { Completed, Blocked, Stopped, Failed, Cancelled }
+
+/// Structural facts only. The stream deliberately has no prompt, reply,
+/// command, key identity, window title or free-form error payload.
+@derive(std.Json, std.Eq, std.Show)
+pub enum SessionEventFact {
+    TurnOpened { turn: u64, origin: str },
+    ObservationPublished { observation_id: u64, after_resume_of: Option<u64> },
+    ViewDelivered { view_id: u64, sequence: u64 },
+    ActionProposed { step: u64, action: SessionAction, applied: bool },
+    PolicyEvaluated { step: u64, decision: SessionPolicyDecision, policy_revision: u64 },
+    ReviewSettled { step: u64, review_id: u64, disposition: SessionReviewDisposition },
+    ActuationSettled { step: u64, dispatch: SessionDispatch, adapter_received: Option<bool>, held_keys: u32, held_buttons: u32, unresolved: u32 },
+    VerificationSettled { step: u64, disposition: SessionVerificationDisposition },
+    InputStateChanged { step: u64, keys: u32, buttons: u32, modifiers: u32, unresolved: u32 },
+    Intervention { kind: SessionInterventionKind, prior_observation: Option<u64> },
+    SessionResumed { pause_id: u64, resume_observation: Option<u64> },
+    AuthorityRevoked { epoch: u64 },
+    ExchangeBound { origin: str, exchange: u64 },
+    TurnClosed { turn: u64, outcome: SessionOutcome },
+    Gap { first_missing: u64, last_missing: u64 },
+}
+
+/// One JSONL event. `session_id` and `origin` are identifiers, never text
+/// supplied by a model or user.
+@derive(std.Json, std.Eq, std.Show)
+pub struct SessionEvent {
+    stamp: EventStamp,
+    session_id: str,
+    fact: SessionEventFact,
+}
+
+/// A persistent event journal rooted at the shared runtime directory.
+@derive(std.Eq, std.Show)
+pub struct EventJournal {
+    base_dir: str,
+    session_id: str,
+    instance_id: str,
+}
+
+/// Opens the current process's journal. No file is created until the first
+/// event is appended; event streaming is therefore opt-in like recording.
+pub fn event_journal(session_id: str) -> Option<EventJournal> needs { std.sys.Env } {
+    let .Some(dir) = blooddrive.telemetry.runtime_dir() else { return .None }
+    let pid = std.os.current_pid().to_u64()
+    .Some(EventJournal { base_dir: dir, session_id: session_id.clone(), instance_id: "pid-$pid-$session_id" })
+}
+
+/// Constructs a journal at an explicit directory (useful for embedders and
+/// isolated tests).
+pub fn EventJournal.at(base_dir: str, session_id: str, instance_id: str) -> EventJournal {
+    EventJournal { base_dir: base_dir.clone(), session_id: session_id.clone(), instance_id: instance_id.clone() }
+}
+
+/// The event JSONL path.
+pub fn event_path(journal: EventJournal) -> str {
+    "${journal.base_dir}/events.jsonl"
+}
+
+priv fn decode_events(journal: EventJournal) -> Vec<SessionEvent> needs { std.sys.Fs } fails { blooddrive.telemetry.TelemetryError } {
+    let events = Vec.new<SessionEvent>()
+    for line in blooddrive.telemetry.read_jsonl_rows(event_path(journal))? {
+        let event: SessionEvent = std.json.decode(line) catch {
+            std.json.Bad { .. } => fail blooddrive.telemetry.TelemetryError.Bad { detail: "session event row is not valid JSON" },
+        }
+        if event.stamp.schema != SESSION_EVENT_SCHEMA {
+            fail blooddrive.telemetry.TelemetryError.Bad { detail: "unsupported session event schema" }
+        }
+        events.push(move event)
+    }
+    events
+}
+
+priv fn write_events(journal: EventJournal, events: Vec<SessionEvent>) needs { std.sys.Fs } fails { blooddrive.telemetry.TelemetryError } {
+    let lines = Vec.new<str>()
+    for event in events { lines.push(std.json.encode(event)) }
+    blooddrive.telemetry.write_jsonl_rows(event_path(journal), lines)?
+}
+
+priv fn gap_event(journal: EventJournal, first_missing: u64, last_missing: u64, next: EventStamp) -> SessionEvent {
+    SessionEvent {
+        stamp: EventStamp { schema: SESSION_EVENT_SCHEMA, instance_id: next.instance_id.clone(), sequence: last_missing, mono_us: next.mono_us },
+        session_id: journal.session_id.clone(),
+        fact: SessionEventFact.Gap { first_missing: first_missing, last_missing: last_missing },
+    }
+}
+
+/// Appends one structural event, assigning the next sequence number. The
+/// journal keeps the newest 1024 rows and rewrites atomically on compaction.
+pub fn append_session_event(journal: EventJournal, fact: SessionEventFact) needs { std.sys.Fs } fails { blooddrive.telemetry.TelemetryError } {
+    std.sys.Fs.make_dir_all(journal.base_dir) catch {
+        _ => fail blooddrive.telemetry.TelemetryError.Io { detail: "cannot create '${journal.base_dir}'" },
+    }
+    let events = decode_events(journal.clone())?
+    let sequence = if events.len() == 0 { 1 } else {
+        let latest = events[events.len() - 1].stamp.sequence
+        if latest == std.u64.MAX { fail blooddrive.telemetry.TelemetryError.Bad { detail: "session event sequence exhausted" } }
+        latest + 1
+    }
+    let stamp = EventStamp { schema: SESSION_EVENT_SCHEMA, instance_id: journal.instance_id.clone(), sequence: sequence, mono_us: std.perf.now_ns() / 1000 }
+    let event = SessionEvent { stamp: stamp, session_id: journal.session_id.clone(), fact: fact.clone() }
+    blooddrive.telemetry.append_jsonl_row(event_path(journal.clone()), std.json.encode(event.clone()))?
+    if events.len() >= SESSION_EVENT_RETENTION {
+        events.push(event)
+        while events.len() > SESSION_EVENT_RETENTION {
+            let _ = events.remove(0) catch { std.NotFound { .. } => events[0].clone() }
+        }
+        write_events(journal, events)?
+    }
+}
+
+/// Reads all currently retained events in sequence order.
+pub fn read_session_events(journal: EventJournal) -> Vec<SessionEvent> needs { std.sys.Fs } fails { blooddrive.telemetry.TelemetryError } {
+    decode_events(journal)?
+}
+
+/// Reads events after `after`, inserting a `Gap` for every evicted range.
+/// The returned last stamp (including a gap) is the cursor the caller should
+/// pass next time; `next_event_cursor` computes that value directly.
+pub fn read_session_events_after(journal: EventJournal, after: u64) -> Vec<SessionEvent> needs { std.sys.Fs } fails { blooddrive.telemetry.TelemetryError } {
+    let events = decode_events(journal.clone())?
+    let out = Vec.new<SessionEvent>()
+    let cursor = after
+    for event in events {
+        let next = event.stamp.sequence
+        if next <= cursor { continue }
+        if next > cursor + 1 {
+            out.push(gap_event(journal.clone(), cursor + 1, next - 1, event.stamp.clone()))
+        }
+        out.push(event.clone())
+        cursor = next
+    }
+    out
+}
+
+/// Advances a cursor to the last returned event, or leaves it unchanged when
+/// there are no events. Gaps participate just like ordinary records.
+pub fn next_event_cursor(events: Vec<SessionEvent>, after: u64) -> u64 {
+    let cursor = after
+    for event in events { cursor = event.stamp.sequence }
+    cursor
+}
+
+// --- Explicit opt-in recording ---
+
+/// Recording is idle until `recording_start` is called explicitly. No status
+/// check or screenshot operation starts capture implicitly.
+@derive(Copy, std.Eq, std.Show, std.Json)
+pub enum RecordingState { Idle, Recording, ProtectedPaused, Stopping, Unavailable, Failed }
+
+/// Persistent recording state. Pixel data stays in the raw part file; this
+/// JSON contains only paths and counters.
+@derive(std.Json, std.Eq, std.Show)
+pub struct RecordingStatus {
+    state: RecordingState,
+    started_ns: Option<u64>,
+    elapsed_secs: Option<u64>,
+    output_dir: Option<str>,
+    last_file: Option<str>,
+    frames: u64,
+    width: u32,
+    height: u32,
+    origin_x: i32 = 0,
+    origin_y: i32 = 0,
+    include_hud: bool,
+    error_detail: Option<str>,
+}
+
+/// The default idle status; it does not create a state file.
+pub fn RecordingStatus.idle() -> RecordingStatus {
+    RecordingStatus { state: .Idle, started_ns: .None, elapsed_secs: .None, output_dir: .None, last_file: .None, frames: 0, width: 0, height: 0, include_hud: false, error_detail: .None }
+}
+
+/// Native/raw-frame encoder seam. The production layer uses ffmpeg; tests can
+/// provide a deterministic encoder without spawning a process.
+pub service RecordingEncoder {
+    /// Encodes tightly packed RGBA frames into one MP4 and returns its path.
+    fn encode(raw_path: str, output_path: str, width: u32, height: u32, frame_rate: u32) -> str fails { blooddrive.telemetry.TelemetryError };
+}
+
+/// ffmpeg rawvideo encoder. Start remains default-off; this layer is provided
+/// only by the daemon/main integration that explicitly starts recording.
+pub layer FfmpegEncoder: RecordingEncoder needs { std.sys.Process } {
+    fn encode(raw_path: str, output_path: str, width: u32, height: u32, frame_rate: u32) -> str fails { blooddrive.telemetry.TelemetryError } {
+        let size = "${width}x${height}"
+        let rate = std.text.show(frame_rate)
+        let argv: Vec<str> = ["ffmpeg", "-y", "-f", "rawvideo", "-pixel_format", "rgba", "-video_size", size, "-framerate", rate, "-i", raw_path.clone(), "-c:v", "libx264", "-pix_fmt", "yuv420p", output_path.clone()]
+        let cmd = std.sys.argv_command(argv)
+        let _output = std.sys.Process.run(cmd) catch {
+            std.sys.IoError { .. } => fail blooddrive.telemetry.TelemetryError.Bad { detail: "ffmpeg could not start" },
+            std.sys.Nonzero { .. } => fail blooddrive.telemetry.TelemetryError.Bad { detail: "ffmpeg exited nonzero" },
+        }
+        output_path.clone()
+    }
+}
+
+/// The recording state file (kept beside the daemon's other run state).
+pub fn recording_state_path() -> Option<str> needs { std.sys.Env } {
+    let .Some(dir) = blooddrive.telemetry.runtime_dir() else { return .None }
+    .Some("$dir/run/record.json")
+}
+
+priv fn read_recording_status() -> RecordingStatus needs { std.sys.Env, std.sys.Fs } {
+    let .Some(path) = recording_state_path() else { return RecordingStatus.idle() }
+    let exists = std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => return RecordingStatus.idle() }
+    if !exists { return RecordingStatus.idle() }
+    let text = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } => return RecordingStatus.idle(),
+        std.Malformed { .. } => return RecordingStatus { state: .Failed, started_ns: .None, elapsed_secs: .None, output_dir: .None, last_file: .None, frames: 0, width: 0, height: 0, include_hud: false, error_detail: .Some("recording state is not UTF-8") },
+    }
+    if text.trim().len() == 0 { return RecordingStatus.idle() }
+    std.json.decode<RecordingStatus>(text) catch {
+        _ => RecordingStatus { state: .Failed, started_ns: .None, elapsed_secs: .None, output_dir: .None, last_file: .None, frames: 0, width: 0, height: 0, include_hud: false, error_detail: .Some("recording state is not valid JSON") },
+    }
+}
+
+priv fn write_recording_status(status: RecordingStatus) needs { std.sys.Env, std.sys.Fs } fails { blooddrive.telemetry.TelemetryError } {
+    let .Some(path) = recording_state_path() else {
+        fail blooddrive.telemetry.TelemetryError.Io { detail: "no runtime directory for recording state" }
+    }
+    let parent = std.path.parent(path) catch { std.NotFound { .. } => "." }
+    std.sys.Fs.make_dir_all(parent) catch {
+        _ => fail blooddrive.telemetry.TelemetryError.Io { detail: "cannot create the recording state directory" },
+    }
+    std.sys.write_text(path, std.json.encode(status)) catch {
+        std.sys.IoError { .. } => fail blooddrive.telemetry.TelemetryError.Io { detail: "cannot write recording state" },
+    }
+}
+
+priv fn recording_raw_path(output_dir: str) -> str {
+    "$output_dir/.recording-${std.os.current_pid()}.part.rgba"
+}
+
+/// Starts an explicitly requested raw-frame recording. The output directory
+/// defaults to `<runtime>/recordings`; no frames are captured by this call.
+pub fn recording_start(output_dir: Option<str>, monitor_id: Option<str>) -> RecordingStatus needs { std.sys.Env, std.sys.Fs, blooddrive.desktop.Backend } fails { blooddrive.telemetry.TelemetryError, blooddrive.desktop.DesktopError } {
+    let current = read_recording_status()
+    if current.state == .Recording || current.state == .ProtectedPaused || current.state == .Stopping {
+        fail blooddrive.telemetry.TelemetryError.Bad { detail: "recording is already active" }
+    }
+    let .Some(runtime) = blooddrive.telemetry.runtime_dir() else {
+        fail blooddrive.telemetry.TelemetryError.Io { detail: "no runtime directory for recording" }
+    }
+    let output = match output_dir {
+        .Some(d) => if d.trim().len() > 0 { d.clone() } else { "$runtime/recordings" },
+        .None => "$runtime/recordings",
+    }
+    std.sys.Fs.make_dir_all(output) catch {
+        _ => fail blooddrive.telemetry.TelemetryError.Io { detail: "cannot create the recording directory" },
+    }
+    let monitors = blooddrive.desktop.Backend.monitors()?
+    let bounds = blooddrive.desktop.capture_bounds(blooddrive.desktop.CaptureRequest { monitor_id: monitor_id.clone(), max_size: .None, full_desktop: false }, monitors)
+    let raw = recording_raw_path(output.clone())
+    std.sys.write_text(raw, "") catch {
+        std.sys.IoError { .. } => fail blooddrive.telemetry.TelemetryError.Io { detail: "cannot create the raw recording file" },
+    }
+    let status = RecordingStatus {
+        state: .Recording,
+        started_ns: .Some(std.perf.now_ns()),
+        elapsed_secs: .Some(0),
+        output_dir: .Some(output.clone()),
+        last_file: .None,
+        frames: 0,
+        width: bounds.width,
+        height: bounds.height,
+        origin_x: bounds.x,
+        origin_y: bounds.y,
+        include_hud: false,
+        error_detail: .None,
+    }
+    write_recording_status(status.clone())?
+    status
+}
+
+/// Reads status without creating a file. Elapsed time is computed from the
+/// monotonic start stamp and is unknown for idle/failed states without one.
+pub fn recording_status() -> RecordingStatus needs { std.sys.Env, std.sys.Fs } {
+    let status = read_recording_status()
+    if status.state != .Recording && status.state != .ProtectedPaused && status.state != .Stopping { return status }
+    if status.started_ns is .Some(started) {
+        let elapsed = std.perf.now_ns().saturating_sub(started) / 1_000_000_000
+        RecordingStatus { state: status.state, started_ns: status.started_ns, elapsed_secs: .Some(elapsed), output_dir: status.output_dir, last_file: status.last_file, frames: status.frames, width: status.width, height: status.height, origin_x: status.origin_x, origin_y: status.origin_y, include_hud: status.include_hud, error_detail: status.error_detail }
+    } else { status }
+}
+
+/// Captures and appends one RGBA frame only while recording is active.
+pub fn record_frame() -> u64 needs { std.sys.Env, std.sys.Fs, blooddrive.desktop.Backend } fails { blooddrive.telemetry.TelemetryError, blooddrive.desktop.DesktopError } {
+    let status = read_recording_status()
+    if status.state != .Recording {
+        fail blooddrive.telemetry.TelemetryError.Bad { detail: "record_frame requires an active explicit recording" }
+    }
+    let .Some(output) = status.output_dir.clone() else {
+        fail blooddrive.telemetry.TelemetryError.Bad { detail: "active recording has no output directory" }
+    }
+    let bounds = blooddrive.desktop.Rect { x: status.origin_x, y: status.origin_y, width: status.width, height: status.height }
+    let frame = blooddrive.desktop.Backend.capture(bounds)?
+    let expected = status.width.to_u64() * status.height.to_u64() * 4
+    if frame.pixels.len() != expected || frame.bounds.width != status.width || frame.bounds.height != status.height {
+        fail blooddrive.telemetry.TelemetryError.Bad { detail: "captured frame dimensions changed during recording" }
+    }
+    let raw = recording_raw_path(output)
+    let fd = std.sys.Fs.open(raw, .Append) catch {
+        std.sys.IoError { .. } => fail blooddrive.telemetry.TelemetryError.Io { detail: "cannot open the raw recording file" },
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, frame.pixels) catch {
+        std.sys.IoError { .. } => fail blooddrive.telemetry.TelemetryError.Io { detail: "cannot append the raw recording frame" },
+    }
+    let frames = status.frames + 1
+    let next = RecordingStatus { state: status.state, started_ns: status.started_ns, elapsed_secs: status.elapsed_secs, output_dir: status.output_dir, last_file: status.last_file, frames: frames, width: status.width, height: status.height, origin_x: status.origin_x, origin_y: status.origin_y, include_hud: status.include_hud, error_detail: status.error_detail }
+    write_recording_status(next)?
+    frames
+}
+
+/// One privacy-safe recording history row; no raster or audio payload is
+/// persisted in the JSONL history.
+@derive(std.Json, std.Eq, std.Show)
+pub struct RecordingHistoryRecord {
+    ts: str,
+    file: str,
+    frames: u64,
+    elapsed_secs: u64,
+    redacted: bool,
+}
+
+priv fn recording_history_path() -> Option<str> needs { std.sys.Env } {
+    let .Some(dir) = blooddrive.telemetry.runtime_dir() else { return .None }
+    .Some("$dir/recording-history.jsonl")
+}
+
+/// Stops the active recording, encodes the raw frames, removes the part file,
+/// and appends bounded metadata history. No frames means no fake MP4.
+pub fn recording_stop() -> RecordingStatus needs { std.sys.Env, std.sys.Fs, std.sys.Clock, RecordingEncoder } fails { blooddrive.telemetry.TelemetryError } {
+    let status = read_recording_status()
+    if status.state != .Recording && status.state != .ProtectedPaused && status.state != .Stopping {
+        fail blooddrive.telemetry.TelemetryError.Bad { detail: "recording is not active" }
+    }
+    if status.frames == 0 {
+        fail blooddrive.telemetry.TelemetryError.Bad { detail: "cannot stop a recording with no captured frames" }
+    }
+    let .Some(output) = status.output_dir.clone() else {
+        fail blooddrive.telemetry.TelemetryError.Bad { detail: "active recording has no output directory" }
+    }
+    let .Some(started) = status.started_ns else {
+        fail blooddrive.telemetry.TelemetryError.Bad { detail: "active recording has no monotonic start" }
+    }
+    let raw = recording_raw_path(output.clone())
+    let file = "$output/recording-$started-${std.os.current_pid()}.mp4"
+    let encoded = RecordingEncoder.encode(raw.clone(), file.clone(), status.width, status.height, 2)?
+    let exists = std.sys.Fs.exists(encoded) catch { std.sys.IoError { .. } => false }
+    if !exists { fail blooddrive.telemetry.TelemetryError.Bad { detail: "encoder did not publish the recording" } }
+    let _ = std.sys.Fs.remove(raw) catch { std.sys.IoError { .. } => () }
+    let elapsed = std.perf.now_ns().saturating_sub(started) / 1_000_000_000
+    let idle = RecordingStatus { state: .Idle, started_ns: .None, elapsed_secs: .None, output_dir: .Some(output), last_file: .Some(encoded.clone()), frames: status.frames, width: status.width, height: status.height, origin_x: status.origin_x, origin_y: status.origin_y, include_hud: false, error_detail: .None }
+    write_recording_status(idle.clone())?
+    if recording_history_path() is .Some(path) {
+        blooddrive.telemetry.append_jsonl_row(path, std.json.encode(RecordingHistoryRecord { ts: blooddrive.telemetry.now_rfc3339(), file: encoded, frames: status.frames, elapsed_secs: elapsed, redacted: true }))?
+        recording_history(100)?
+    }
+    idle
+}
+
+/// Reads recording metadata history and compacts it to `max_rows` newest rows.
+pub fn recording_history(max_rows: u64) -> Vec<RecordingHistoryRecord> needs { std.sys.Env, std.sys.Fs } fails { blooddrive.telemetry.TelemetryError } {
+    let .Some(path) = recording_history_path() else { return [] }
+    let rows = Vec.new<RecordingHistoryRecord>()
+    for line in blooddrive.telemetry.read_jsonl_rows(path.clone())? {
+        let row: RecordingHistoryRecord = std.json.decode(line) catch {
+            std.json.Bad { .. } => fail blooddrive.telemetry.TelemetryError.Bad { detail: "recording history row is not valid JSON" },
+        }
+        rows.push(row.clone())
+    }
+    let original = rows.len()
+    while rows.len() > max_rows { let _ = rows.remove(0) catch { std.NotFound { .. } => rows[0].clone() } }
+    if original > max_rows || max_rows == 0 {
+        let lines = Vec.new<str>()
+        for row in rows.clone() { lines.push(std.json.encode(row)) }
+        blooddrive.telemetry.write_jsonl_rows(path, lines)?
+    }
+    rows
+}
+
+// --- Screenshot, region and window exports ---
+
+/// The surface exported by one screenshot request.
+@derive(Copy, std.Eq, std.Show, std.Json)
+pub enum ExportKind { Screen, Region, Window }
+
+/// A request is explicit about its surface; an empty window id means the
+/// foreground window, while a region always wins over the window fallback.
+@derive(std.Eq, std.Show)
+pub struct ExportRequest {
+    kind: ExportKind,
+    output_dir: Option<str>,
+    area: Option<blooddrive.desktop.Rect>,
+    window_id: Option<str>,
+    redact: bool,
+}
+
+/// Numeric region metadata is safe to persist; window titles and app names are
+/// deliberately excluded from export history.
+@derive(std.Json, std.Eq, std.Show)
+pub struct ExportRegion {
+    x: i32,
+    y: i32,
+    width: u32,
+    height: u32,
+}
+
+/// One published PNG and its privacy-safe metadata.
+@derive(std.Json, std.Eq, std.Show)
+pub struct ExportRecord {
+    ts: str,
+    kind: ExportKind,
+    path: str,
+    width: u32,
+    height: u32,
+    bytes: u64,
+    redacted: bool,
+    area: ExportRegion,
+    window_id_hash: u64,
+}
+
+/// Pure half-open rectangle intersection. Negative monitor origins are kept;
+/// empty and disjoint regions return `None` rather than a placeholder frame.
+pub fn export_intersection(a: blooddrive.desktop.Rect, b: blooddrive.desktop.Rect) -> Option<blooddrive.desktop.Rect> {
+    let left = std.num.max<i64>(a.x.to_i64(), b.x.to_i64())
+    let top = std.num.max<i64>(a.y.to_i64(), b.y.to_i64())
+    let right = std.num.min<i64>(a.x.to_i64() + a.width.to_i64(), b.x.to_i64() + b.width.to_i64())
+    let bottom = std.num.min<i64>(a.y.to_i64() + a.height.to_i64(), b.y.to_i64() + b.height.to_i64())
+    if right <= left || bottom <= top { return .None }
+    .Some(blooddrive.desktop.Rect { x: left.to_i32(), y: top.to_i32(), width: (right - left).to_u32(), height: (bottom - top).to_u32() })
+}
+
+priv fn export_region(r: blooddrive.desktop.Rect) -> ExportRegion {
+    ExportRegion { x: r.x, y: r.y, width: r.width, height: r.height }
+}
+
+priv fn export_hash(text: str) -> u64 {
+    let hash: u64 = 0xcbf2_9ce4_8422_2325
+    for i in 0..text.len() {
+        // FNV-1a is only a stable metadata reference, not a security hash.
+        hash = std.u64.wrapping_mul(hash ^ text.byte(i).to_u64(), 0x0000_0100_0000_01b3)
+    }
+    hash
+}
+
+priv fn export_history_path() -> Option<str> needs { std.sys.Env } {
+    let .Some(dir) = blooddrive.telemetry.runtime_dir() else { return .None }
+    .Some("$dir/exports.jsonl")
+}
+
+/// Reads export metadata, newest last, and compacts to `max_rows`. There are
+/// no window titles, application names, commands or pixel buffers in this
+/// history; paths and numeric region references are the only payload.
+pub fn export_history(max_rows: u64) -> Vec<ExportRecord> needs { std.sys.Env, std.sys.Fs } fails { blooddrive.telemetry.TelemetryError } {
+    let .Some(path) = export_history_path() else { return [] }
+    let rows = Vec.new<ExportRecord>()
+    for line in blooddrive.telemetry.read_jsonl_rows(path.clone())? {
+        let row: ExportRecord = std.json.decode(line) catch {
+            std.json.Bad { .. } => fail blooddrive.telemetry.TelemetryError.Bad { detail: "export history row is not valid JSON" },
+        }
+        rows.push(row.clone())
+    }
+    let original = rows.len()
+    while rows.len() > max_rows { let _ = rows.remove(0) catch { std.NotFound { .. } => rows[0].clone() } }
+    if original > max_rows || max_rows == 0 {
+        let lines = Vec.new<str>()
+        for row in rows.clone() { lines.push(std.json.encode(row)) }
+        blooddrive.telemetry.write_jsonl_rows(path, lines)?
+    }
+    rows
+}
+
+/// Bounds-checked RGBA crop for the image API pinned by Blood 0.0.26 (which
+/// predates `image.crop`). The result remains tightly packed RGBA8.
+priv fn crop_rgba(source: image.Image, x: u32, y: u32, width: u32, height: u32) -> image.Image fails { blooddrive.telemetry.TelemetryError } {
+    let expected = source.w.to_u64() * source.h.to_u64() * 4
+    if source.pixels.len() != expected || width == 0 || height == 0 || x > source.w || y > source.h || width > source.w - x || height > source.h - y {
+        fail blooddrive.telemetry.TelemetryError.Bad { detail: "invalid RGBA crop bounds" }
+    }
+    let pixels = Vec.new<u8>()
+    for row in y..y + height {
+        let start = (row.to_u64() * source.w.to_u64() + x.to_u64()) * 4
+        let len = width.to_u64() * 4
+        pixels.push_bytes(source.pixels[start..start + len])
+    }
+    image.Image { w: width, h: height, pixels: move pixels }
+}
+
+/// Captures and publishes one PNG. The full desktop is captured first so a
+/// region/window is an exact crop, never a resampled or fabricated frame.
+/// Blocked regions are masked when `redact` is true; private apps always fail
+/// closed through the shared capture policy.
+pub fn export_screenshot(request: ExportRequest, cfg: blooddrive.config.AppConfig) -> ExportRecord needs { std.sys.Env, std.sys.Fs, std.sys.Clock, blooddrive.desktop.Backend } fails { blooddrive.telemetry.TelemetryError, blooddrive.desktop.DesktopError } {
+    let monitors = blooddrive.desktop.Backend.monitors()?
+    let full = blooddrive.desktop.capture_bounds(blooddrive.desktop.CaptureRequest { monitor_id: .None, max_size: .None, full_desktop: true }, monitors)
+    let frame = blooddrive.desktop.Backend.capture(full)?
+    let window: Option<blooddrive.desktop.WindowInfo> = .None
+    if request.kind is .Window {
+        let .Some(found) = blooddrive.desktop.Backend.foreground_window()? else {
+            fail blooddrive.telemetry.TelemetryError.Bad { detail: "window export has no foreground window" }
+        }
+        if request.window_id is .Some(want) && found.id != want {
+            fail blooddrive.telemetry.TelemetryError.Bad { detail: "requested window is not the foreground window" }
+        }
+        window = .Some(found)
+    }
+    let requested = match request.kind {
+        .Screen => full,
+        .Region => {
+            let .Some(r) = request.area.clone() else {
+                fail blooddrive.telemetry.TelemetryError.Bad { detail: "region export requires a rectangle" }
+            }
+            r
+        },
+        .Window => {
+            let .Some(w) = window.clone() else {
+                fail blooddrive.telemetry.TelemetryError.Bad { detail: "window export has no window identity" }
+            }
+            let .Some(r) = w.bounds else {
+                fail blooddrive.telemetry.TelemetryError.Bad { detail: "foreground window bounds are unknown" }
+            }
+            r
+        },
+    }
+    let .Some(selected) = export_intersection(full, requested) else {
+        fail blooddrive.telemetry.TelemetryError.Bad { detail: "export region does not intersect the desktop" }
+    }
+    let policy_cfg = if request.redact { cfg.clone() } else { blooddrive.config.AppConfig { blocked_regions: [], ..cfg.clone() } }
+    let masked = blooddrive.policy.apply_capture_policy(policy_cfg, frame, full, .None, window.clone())
+    let source = image.Image { w: masked.bounds.width, h: masked.bounds.height, pixels: masked.pixels.clone() }
+    let cropped = crop_rgba(source, (selected.x - full.x).to_u32(), (selected.y - full.y).to_u32(), selected.width, selected.height)?
+    let encoded = image.png_encode(cropped) catch {
+        e => fail blooddrive.telemetry.TelemetryError.Bad { detail: "cannot encode export PNG: ${std.text.show(e)}" },
+    }
+    let .Some(runtime) = blooddrive.telemetry.runtime_dir() else {
+        fail blooddrive.telemetry.TelemetryError.Io { detail: "no runtime directory for exports" }
+    }
+    let output = match request.output_dir.clone() {
+        .Some(d) => if d.trim().len() > 0 { d.clone() } else { "$runtime/exports" },
+        .None => "$runtime/exports",
+    }
+    std.sys.Fs.make_dir_all(output) catch {
+        _ => fail blooddrive.telemetry.TelemetryError.Io { detail: "cannot create the export directory" },
+    }
+    let wall = std.time.wall_ns()
+    let stamp = if wall < 0 { 0 } else { wall.to_u64() }
+    let path = "$output/screenshot-$stamp-${std.os.current_pid()}.png"
+    let bytes = encoded.len()
+    std.sys.Fs.write(path.clone(), encoded) catch {
+        std.sys.IoError { .. } => fail blooddrive.telemetry.TelemetryError.Io { detail: "cannot write the export PNG" },
+    }
+    let window_hash = if window is .Some(w) { export_hash(w.id.clone()) } else { 0 }
+    let record = ExportRecord {
+        ts: blooddrive.telemetry.now_rfc3339(),
+        kind: request.kind,
+        path: path.clone(),
+        width: selected.width,
+        height: selected.height,
+        bytes: bytes,
+        redacted: request.redact,
+        area: export_region(selected),
+        window_id_hash: window_hash,
+    }
+    std.sys.Fs.make_dir_all(runtime) catch {
+        _ => fail blooddrive.telemetry.TelemetryError.Io { detail: "cannot create the export history directory" },
+    }
+    if export_history_path() is .Some(history) {
+        blooddrive.telemetry.append_jsonl_row(history, std.json.encode(record.clone()))?
+        let _ = export_history(256)?
+    }
+    record
+}
+
 // --- Tests ---
 
 test "session names parse loosely" {
