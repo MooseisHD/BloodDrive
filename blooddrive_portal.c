@@ -22,8 +22,9 @@
 //       written; negative on error. The portal shows its consent dialog.
 //   blooddrive_portal_capture(dst, cap, width, height)
 //       Consumes one frame per shared monitor through gst-launch-1.0
-//       (pipewiresrc path=<node> ! videorate ! videoconvert ! videoscale !
-//       video/x-raw,format=RGBA,width=<w>,height=<h> ! fdsink fd=1) and
+//       (pipewiresrc fd=0 target-object=<pipewire-serial> ! videorate !
+//       videoconvert ! videoscale ! video/x-raw,format=RGBA,width=<w>,height=<h>
+//       ! fdsink fd=1) and
 //       composes them onto the width x height canvas at each stream's
 //       position. Returns bytes written (width*height*4) or negative.
 //   blooddrive_portal_stream_info(dst, cap)
@@ -46,6 +47,13 @@
 //       (axis 0 vertical; positive = up).
 //   blooddrive_portal_remote_close()
 //       Closes the live session (the restore token is kept for reuse).
+//   blooddrive_portal_set_restore_token(src, len)
+//       Seeds the cached restore token from the Blood side (loaded at
+//       startup from the user-only token file). Returns 0.
+//   blooddrive_portal_restore_token(dst, cap)
+//       Copies the cached token (the last Start's restore_token, or the
+//       seeded one) NUL-terminated; bytes written, 0 when none. The Blood
+//       side persists it to a user-only file after each Start.
 //
 // Design notes:
 //   * ONE session serves capture AND input (upstream authorize()): the
@@ -99,7 +107,15 @@ static int32_t bd_stream_x[BD_MAX_STREAMS];
 static int32_t bd_stream_y[BD_MAX_STREAMS];
 static uint32_t bd_stream_w[BD_MAX_STREAMS];
 static uint32_t bd_stream_h[BD_MAX_STREAMS];
+static uint64_t bd_stream_serial[BD_MAX_STREAMS];
 static int bd_stream_count = 0;
+static unsigned long bd_handle_seq = 0;
+static int bd_cleanup_registered = 0;
+static void portal_cleanup(void);
+int64_t blooddrive_portal_remote_close(void);
+/* Authorized PipeWire connection returned by OpenPipeWireRemote.  The
+ * descriptor must remain open in the parent and be inherited by gst. */
+static int bd_pw_fd = -1;
 
 static void portal_set_error(const char *fmt, ...) {
     char buf[256];
@@ -108,6 +124,17 @@ static void portal_set_error(const char *fmt, ...) {
     vsnprintf(buf, sizeof(buf), fmt, ap);
     va_end(ap);
     snprintf(bd_portal_error, sizeof(bd_portal_error), "%s", buf);
+}
+
+// Retire a denied, closed or restarted session. The restore token survives so
+// the next handshake can reuse the user's permission without another dialog.
+static void portal_retire_session(void) {
+    bd_session[0] = '\0';
+    bd_stream_count = 0;
+    if (bd_pw_fd >= 0) {
+        close(bd_pw_fd);
+        bd_pw_fd = -1;
+    }
 }
 
 int64_t blooddrive_portal_error(char *dst, int64_t cap) {
@@ -130,6 +157,10 @@ static DBusConnection *portal_open(void) {
         return NULL;
     }
     bd_conn = conn;
+    if (!bd_cleanup_registered) {
+        (void)atexit(portal_cleanup);
+        bd_cleanup_registered = 1;
+    }
     // The bus only delivers signals to connections with a matching rule:
     // subscribe to the portal's Request::Response signals (AddMatch is
     // ordered before any later method call on this connection).
@@ -235,7 +266,7 @@ static int portal_request(DBusConnection *conn, DBusMessage *msg, DBusMessage **
             portal_set_error("portal request cancelled by the user");
             return 1;
         }
-        portal_set_error("portal request denied (response %d)", code);
+        portal_set_error("portal %s denied (response %d)", dbus_message_get_member(msg), code);
         return -1;
     }
     *out_msg = resp;
@@ -349,10 +380,23 @@ static void portal_variant_pair(DBusMessageIter *variant, int32_t *out_a, int32_
 // OpenPipeWireRemote. Caches session + streams + restore token.
 static int portal_ensure_session(DBusConnection *conn) {
     if (bd_session[0] != '\0') return 0; // cached
-    char handle[64];
+    // Each portal call gets its OWN handle_token: the portal derives the
+    // request object path from it, and one shared token across calls
+    // collides ("An object is already exported ..." — observed with
+    // xdg-desktop-portal-gnome 50 on every run).
+    long stamp = (long)time(NULL);
+    unsigned long seq = ++bd_handle_seq;
+    int pid = (int)getpid();
+    char h_create[64];
+    char h_devices[64];
+    char h_sources[64];
+    char h_start[64];
     char session_token[64];
-    snprintf(handle, sizeof(handle), "blooddrive_%ld", (long)time(NULL));
-    snprintf(session_token, sizeof(session_token), "blooddrive_sess_%ld", (long)time(NULL));
+    snprintf(h_create, sizeof(h_create), "blooddrive_%d_%ld_%lu_create", pid, stamp, seq);
+    snprintf(h_devices, sizeof(h_devices), "blooddrive_%d_%ld_%lu_devices", pid, stamp, seq);
+    snprintf(h_sources, sizeof(h_sources), "blooddrive_%d_%ld_%lu_sources", pid, stamp, seq);
+    snprintf(h_start, sizeof(h_start), "blooddrive_%d_%ld_%lu_start", pid, stamp, seq);
+    snprintf(session_token, sizeof(session_token), "blooddrive_sess_%d_%ld_%lu", pid, stamp, seq);
 
     // 1. RemoteDesktop.CreateSession — options MUST carry handle_token and
     //    session_handle_token (missing session_handle_token trips the
@@ -366,7 +410,7 @@ static int portal_ensure_session(DBusConnection *conn) {
     dbus_message_iter_init_append(msg, &iter);
     DBusMessageIter dict;
     portal_open_dict(&iter, &dict);
-    portal_dict_string(&dict, "handle_token", handle);
+    portal_dict_string(&dict, "handle_token", h_create);
     portal_dict_string(&dict, "session_handle_token", session_token);
     dbus_message_iter_close_container(&iter, &dict);
     DBusMessage *resp = NULL;
@@ -403,7 +447,9 @@ static int portal_ensure_session(DBusConnection *conn) {
         dbus_message_iter_init_append(msg, &iter);
         dbus_message_iter_append_basic(&iter, DBUS_TYPE_OBJECT_PATH, &spath);
         portal_open_dict(&iter, &dict);
-        portal_dict_string(&dict, "handle_token", handle);
+        char h_devices_attempt[80];
+        snprintf(h_devices_attempt, sizeof(h_devices_attempt), "%s_%d", h_devices, attempt);
+        portal_dict_string(&dict, "handle_token", h_devices_attempt);
         portal_dict_uint(&dict, "types", 3);
         portal_dict_uint(&dict, "persist_mode", 2);
         if (attempt == 0 && bd_restore_token[0] != '\0') {
@@ -433,7 +479,7 @@ static int portal_ensure_session(DBusConnection *conn) {
     dbus_message_iter_init_append(msg, &iter);
     dbus_message_iter_append_basic(&iter, DBUS_TYPE_OBJECT_PATH, &spath);
     portal_open_dict(&iter, &dict);
-    portal_dict_string(&dict, "handle_token", handle);
+    portal_dict_string(&dict, "handle_token", h_sources);
     portal_dict_uint(&dict, "types", 1);
     portal_dict_bool(&dict, "multiple", 1);
     dbus_message_iter_close_container(&iter, &dict);
@@ -454,7 +500,7 @@ static int portal_ensure_session(DBusConnection *conn) {
     const char *empty = "";
     dbus_message_iter_append_basic(&iter, DBUS_TYPE_STRING, &empty);
     portal_open_dict(&iter, &dict);
-    portal_dict_string(&dict, "handle_token", handle);
+    portal_dict_string(&dict, "handle_token", h_start);
     dbus_message_iter_close_container(&iter, &dict);
     resp = NULL;
     rc = portal_request(conn, msg, &resp);
@@ -496,6 +542,7 @@ static int portal_ensure_session(DBusConnection *conn) {
                         }
                         dbus_message_iter_next(&stream); // to a{sv}
                         int32_t sx = 0, sy = 0, sw = 0, sh = 0;
+                        uint64_t serial = 0;
                         if (dbus_message_iter_get_arg_type(&stream) == DBUS_TYPE_ARRAY) {
                             DBusMessageIter sprops;
                             dbus_message_iter_recurse(&stream, &sprops);
@@ -511,6 +558,9 @@ static int portal_ensure_session(DBusConnection *conn) {
                                     portal_variant_pair(&pvariant, &sx, &sy);
                                 } else if (pkey != NULL && strcmp(pkey, "size") == 0) {
                                     portal_variant_pair(&pvariant, &sw, &sh);
+                                } else if (pkey != NULL && strcmp(pkey, "pipewire-serial") == 0 &&
+                                           dbus_message_iter_get_arg_type(&pvariant) == DBUS_TYPE_UINT64) {
+                                    dbus_message_iter_get_basic(&pvariant, &serial);
                                 }
                                 dbus_message_iter_next(&sprops);
                             }
@@ -521,6 +571,7 @@ static int portal_ensure_session(DBusConnection *conn) {
                             bd_stream_y[bd_stream_count] = sy;
                             bd_stream_w[bd_stream_count] = sw > 0 ? (uint32_t)sw : 1920;
                             bd_stream_h[bd_stream_count] = sh > 0 ? (uint32_t)sh : 1080;
+                            bd_stream_serial[bd_stream_count] = serial;
                             bd_stream_count++;
                         }
                         dbus_message_iter_next(&arr);
@@ -537,10 +588,10 @@ static int portal_ensure_session(DBusConnection *conn) {
     }
     snprintf(bd_session, sizeof(bd_session), "%s", session_path);
 
-    // 6. OpenPipeWireRemote materializes the streams' PipeWire nodes (GNOME
-    //    creates them lazily; without this call the nodes are absent from
-    //    the registry and gst pipewiresrc finds no target). The fd itself is
-    //    not kept: gst connects to the core and selects by path=<node>.
+    // 6. OpenPipeWireRemote materializes the streams' PipeWire nodes and
+    //    returns the authorized PipeWire connection.  Keep a duplicated fd:
+    //    gst must connect through this descriptor (fd=0 in the child), not
+    //    through a new default-context connection.
     msg = dbus_message_new_method_call(BD_PORTAL_SERVICE, BD_PORTAL_ROOT, BD_PORTAL_CAST, "OpenPipeWireRemote");
     if (msg == NULL) {
         portal_set_error("out of memory");
@@ -556,10 +607,32 @@ static int portal_ensure_session(DBusConnection *conn) {
     dbus_message_unref(msg);
     if (oreply == NULL) {
         portal_set_error("OpenPipeWireRemote failed (%s)", oerr.message ? oerr.message : "unknown");
+        portal_retire_session();
         dbus_error_free(&oerr);
         return -1;
     }
+    DBusMessageIter oiter;
+    int remote_fd = -1;
+    if (dbus_message_iter_init(oreply, &oiter) &&
+        dbus_message_iter_get_arg_type(&oiter) == DBUS_TYPE_UNIX_FD) {
+        dbus_message_iter_get_basic(&oiter, &remote_fd);
+    }
     dbus_message_unref(oreply);
+    if (remote_fd < 0) {
+        portal_set_error("OpenPipeWireRemote returned no PipeWire fd");
+        portal_retire_session();
+        return -1;
+    }
+    if (bd_pw_fd >= 0) close(bd_pw_fd);
+    bd_pw_fd = dup(remote_fd);
+    if (bd_pw_fd < 0) {
+        portal_set_error("cannot retain PipeWire fd (%s)", strerror(errno));
+        portal_retire_session();
+        return -1;
+    }
+    fcntl(bd_pw_fd, F_SETFD, FD_CLOEXEC);
+    for (int i = 0; i < bd_stream_count; i++) {
+    }
     return 0;
 }
 
@@ -604,8 +677,9 @@ int64_t blooddrive_portal_stream_info(char *dst, int64_t cap) {
 }
 
 // Consumes one frame of one stream through gst-launch-1.0 into `dst`
-// (width*height*4 RGBA). Returns bytes written or negative.
-static int64_t portal_consume_stream(uint32_t node, uint32_t width, uint32_t height, uint8_t *dst, int64_t cap) {
+// (width*height*4 RGBA). Returns bytes written or negative. The child uses
+// the authorized OpenPipeWireRemote descriptor and the stream's serial.
+static int64_t portal_consume_gst(uint32_t node, uint32_t width, uint32_t height, uint8_t *dst, int64_t cap) {
     size_t need = (size_t)width * 4 * (size_t)height;
     if ((int64_t)need > cap) {
         portal_set_error("capture buffer too small for %ux%u RGBA", width, height);
@@ -625,22 +699,35 @@ static int64_t portal_consume_stream(uint32_t node, uint32_t width, uint32_t hei
         return -1;
     }
     if (pid == 0) {
-        // Child: stdout = the pipe; stdin /dev/null.
-        int devnull = open("/dev/null", O_RDONLY);
-        if (devnull >= 0) {
-            dup2(devnull, 0);
-            if (devnull > 2) close(devnull);
+        // Child: stdin = the authorized PipeWire connection; stdout = pipe.
+        if (bd_pw_fd >= 0) {
+            if (dup2(bd_pw_fd, 0) < 0) _exit(127);
+            if (bd_pw_fd > 2) close(bd_pw_fd);
+        } else {
+            int devnull = open("/dev/null", O_RDONLY);
+            if (devnull >= 0) {
+                dup2(devnull, 0);
+                if (devnull > 2) close(devnull);
+            }
         }
         dup2(pipefd[1], 1);
         close(pipefd[0]);
         close(pipefd[1]);
-        char src_arg[64];
-        snprintf(src_arg, sizeof(src_arg), "path=%u", node);
+        uint64_t serial = 0;
+        for (int i = 0; i < bd_stream_count; i++) {
+            if (bd_stream_node[i] == node) serial = bd_stream_serial[i];
+        }
+        char src_arg[96];
+        if (serial != 0) {
+            snprintf(src_arg, sizeof(src_arg), "target-object=%llu", (unsigned long long)serial);
+        } else {
+            snprintf(src_arg, sizeof(src_arg), "path=%u", node);
+        }
         char caps_arg[160];
         snprintf(caps_arg, sizeof(caps_arg), "video/x-raw,format=RGBA,width=%u,height=%u", width, height);
         char *args[] = {
             "gst-launch-1.0", "-q",
-            "pipewiresrc", src_arg, "keepalive-time=250", "num-buffers=1",
+            "pipewiresrc", "fd=0", src_arg, "keepalive-time=250", "num-buffers=1",
             "!", "videorate", "drop-only=true", "max-rate=8",
             "!", "videoconvert",
             "!", "videoscale",
@@ -701,7 +788,7 @@ static int64_t portal_consume_stream(uint32_t node, uint32_t width, uint32_t hei
     return result;
 }
 
-int64_t blooddrive_portal_capture(uint8_t *dst, int64_t cap, int64_t width, int64_t height) {
+static int64_t portal_capture_region(uint8_t *dst, int64_t cap, int64_t width, int64_t height, int64_t origin_x, int64_t origin_y) {
     if (width <= 0 || height <= 0) {
         portal_set_error("capture dimensions must be positive");
         return -1;
@@ -717,24 +804,26 @@ int64_t blooddrive_portal_capture(uint8_t *dst, int64_t cap, int64_t width, int6
         return -1;
     }
     memset(dst, 0, canvas_need);
-    int32_t min_x = 0, min_y = 0;
-    uint32_t cw = 0, ch = 0;
-    portal_canvas(&cw, &ch, &min_x, &min_y);
     // Each stream frame is consumed separately and blitted at its offset.
     for (int i = 0; i < bd_stream_count; i++) {
+        int32_t dx = bd_stream_x[i] - (int32_t)origin_x;
+        int32_t dy = bd_stream_y[i] - (int32_t)origin_y;
+        if (dx >= (int32_t)width || dy >= (int32_t)height ||
+            dx + (int32_t)bd_stream_w[i] <= 0 || dy + (int32_t)bd_stream_h[i] <= 0) {
+            continue;
+        }
         uint8_t *frame = (uint8_t *)malloc((size_t)bd_stream_w[i] * 4 * bd_stream_h[i]);
         if (frame == NULL) {
             portal_set_error("out of memory for the stream frame");
             return -1;
         }
-        int64_t got = portal_consume_stream(bd_stream_node[i], bd_stream_w[i], bd_stream_h[i], frame, (int64_t)bd_stream_w[i] * 4 * bd_stream_h[i]);
+        int64_t got = portal_consume_gst(bd_stream_node[i], bd_stream_w[i], bd_stream_h[i], frame, (int64_t)bd_stream_w[i] * 4 * bd_stream_h[i]);
         if (got < 0) {
             free(frame);
+            portal_retire_session();
             return -1;
         }
-        // Blit the frame onto the canvas at (stream position - canvas origin).
-        int32_t dx = bd_stream_x[i] - min_x;
-        int32_t dy = bd_stream_y[i] - min_y;
+        // Blit the frame onto the requested region at (stream position - origin).
         for (uint32_t y = 0; y < bd_stream_h[i]; y++) {
             int32_t cy = dy + (int32_t)y;
             if (cy < 0 || cy >= (int32_t)height) continue;
@@ -754,6 +843,23 @@ int64_t blooddrive_portal_capture(uint8_t *dst, int64_t cap, int64_t width, int6
         free(frame);
     }
     return (int64_t)canvas_need;
+}
+
+
+int64_t blooddrive_portal_capture(uint8_t *dst, int64_t cap, int64_t width, int64_t height) {
+    DBusConnection *conn = portal_open();
+    if (conn == NULL) return -1;
+    if (portal_ensure_session(conn) < 0) return -1;
+    uint32_t cw = 0, ch = 0;
+    int32_t min_x = 0, min_y = 0;
+    portal_canvas(&cw, &ch, &min_x, &min_y);
+    return portal_capture_region(dst, cap, width, height, min_x, min_y);
+}
+
+// Capture exactly the requested desktop rectangle, including negative origins.
+int64_t blooddrive_portal_capture_region(uint8_t *dst, int64_t cap, int64_t width, int64_t height,
+                                         int64_t origin_x, int64_t origin_y) {
+    return portal_capture_region(dst, cap, width, height, origin_x, origin_y);
 }
 
 // --- RemoteDesktop input (same combined session) ----------------------------
@@ -778,7 +884,9 @@ static int64_t portal_notify_send(DBusMessage *msg) {
     DBusMessage *reply = dbus_connection_send_with_reply_and_block(conn, msg, BD_PORTAL_CALL_MS, &err);
     dbus_message_unref(msg);
     if (reply == NULL) {
-        portal_set_error("portal notify failed (%s)", err.message ? err.message : "unknown");
+        portal_set_error("portal session closed, denied or restarted (%s); reconnect and authorize again",
+                         err.message ? err.message : "unknown");
+        portal_retire_session();
         dbus_error_free(&err);
         return -1;
     }
@@ -837,7 +945,7 @@ int64_t blooddrive_portal_remote_button(int64_t button, int64_t pressed) {
     return portal_notify_send(msg);
 }
 
-int64_t blooddrive_portal_remote_motion(double x, double y) {
+static int64_t portal_remote_motion(uint32_t node, double x, double y) {
     if (bd_session[0] == '\0') {
         portal_set_error("no portal session live");
         return -1;
@@ -847,11 +955,39 @@ int64_t blooddrive_portal_remote_motion(double x, double y) {
     if (msg == NULL) return -1;
     // (o a{sv} u d d): the stream's node id, then x/y in the stream's
     // LOGICAL pixels (not 0..1 normalized).
-    uint32_t node = bd_stream_node[0];
     dbus_message_iter_append_basic(&tail, DBUS_TYPE_UINT32, &node);
     dbus_message_iter_append_basic(&tail, DBUS_TYPE_DOUBLE, &x);
     dbus_message_iter_append_basic(&tail, DBUS_TYPE_DOUBLE, &y);
     return portal_notify_send(msg);
+}
+
+int64_t blooddrive_portal_remote_motion(double x, double y) {
+    return portal_remote_motion(bd_stream_node[0], x, y);
+}
+
+// Select the shared stream under a desktop-grid point. Portal positions and
+// sizes use the same logical desktop grid as the Wayland backend; clamp at
+// the stream edge for points in the small gaps between monitors.
+int64_t blooddrive_portal_remote_motion_desktop(double x, double y) {
+    if (bd_session[0] == '\0' || bd_stream_count == 0) {
+        portal_set_error("no portal session live");
+        return -1;
+    }
+    int selected = 0;
+    for (int i = 0; i < bd_stream_count; i++) {
+        if (x >= bd_stream_x[i] && x < bd_stream_x[i] + (double)bd_stream_w[i] &&
+            y >= bd_stream_y[i] && y < bd_stream_y[i] + (double)bd_stream_h[i]) {
+            selected = i;
+            break;
+        }
+    }
+    double lx = x - bd_stream_x[selected];
+    double ly = y - bd_stream_y[selected];
+    if (lx < 0) lx = 0;
+    if (ly < 0) ly = 0;
+    if (lx > bd_stream_w[selected]) lx = bd_stream_w[selected];
+    if (ly > bd_stream_h[selected]) ly = bd_stream_h[selected];
+    return portal_remote_motion(bd_stream_node[selected], lx, ly);
 }
 
 int64_t blooddrive_portal_remote_wheel(int64_t delta) {
@@ -884,9 +1020,49 @@ int64_t blooddrive_portal_remote_close(void) {
     DBusMessage *reply = dbus_connection_send_with_reply_and_block(conn, msg, 5000, &err);
     dbus_message_unref(msg);
     if (reply != NULL) dbus_message_unref(reply);
-    // The restore token is kept for the next session; the session and its
-    // streams are retired.
-    bd_session[0] = '\0';
-    bd_stream_count = 0;
+    // The restore token is kept for the next session; the session, its
+    // streams and its authorized PipeWire connection are retired.
+    portal_retire_session();
     return 0;
+}
+
+// Process-exit cleanup is required: GNOME inhibits new remote-desktop sessions
+// while earlier sessions are still live. Close the portal session first, then
+// release the private bus connection and authorized PipeWire fd.
+static void portal_cleanup(void) {
+    if (bd_session[0] != '\0') {
+        (void)blooddrive_portal_remote_close();
+    }
+    if (bd_conn != NULL) {
+        dbus_connection_close(bd_conn);
+        dbus_connection_unref(bd_conn);
+        bd_conn = NULL;
+    }
+    portal_retire_session();
+}
+
+// --- Restore-token handoff ------------------------------------------------
+// The shim caches the token in memory only; the Blood side owns the durable
+// user-only file (load at startup, replace after each Start).
+
+// Seeds the cached restore token from the Blood side. NUL-terminated copy,
+// truncated to the buffer. Returns 0.
+int64_t blooddrive_portal_set_restore_token(const char *src, int64_t len) {
+    if (src == NULL || len <= 0) {
+        bd_restore_token[0] = '\0';
+        return 0;
+    }
+    size_t n = (size_t)len;
+    if (n > sizeof(bd_restore_token) - 1) n = sizeof(bd_restore_token) - 1;
+    memcpy(bd_restore_token, src, n);
+    bd_restore_token[n] = '\0';
+    return 0;
+}
+
+// Copies the cached restore token (the last Start's, or the seeded one) into
+// dst, NUL-terminated. Returns bytes written; 0 when no token is cached.
+int64_t blooddrive_portal_restore_token(char *dst, int64_t cap) {
+    if (dst == NULL || cap <= 0) return 0;
+    snprintf(dst, (size_t)cap, "%s", bd_restore_token);
+    return (int64_t)strlen(dst);
 }

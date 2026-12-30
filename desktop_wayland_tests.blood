@@ -292,13 +292,6 @@ test "parse_portal_stream_info reads the descriptor" {
     assert parse_portal_stream_info("width=100 height=50") is .None // no node
 }
 
-test "portal_stream_target picks serial or node" {
-    let a = PortalStreamInfo { node: 42, serial: .Some(7), width: 1920, height: 1080 }
-    assert portal_stream_target(a) == "target-object=7"
-    let b = PortalStreamInfo { node: 42, serial: .None, width: 1920, height: 1080 }
-    assert portal_stream_target(b) == "path=42"
-}
-
 test "resample_frame_rgba nearest-neighbour" {
     // 2x2 RGBA: red, green, blue, white.
     let src = [255u8, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 255, 255]
@@ -342,4 +335,69 @@ test "portal_button_code maps the evdev codes" {
     assert portal_button_code(MouseButton.Left) == 0x110
     assert portal_button_code(MouseButton.Right) == 0x111
     assert portal_button_code(MouseButton.Middle) == 0x112
+}
+
+// --- restore-token persistence (user-only file) ---
+
+test "portal token file path prefers XDG_CONFIG_HOME" {
+    let env: std.sys.EnvMap = std.sys.EnvMap.from([("XDG_CONFIG_HOME", "/xdg/cfg"), ("HOME", "/home/dev")])?
+    provide { std.sys.Env.Fixed(move env) } {
+        match portal_token_file_path() {
+            .Some(p) => assert p == "/xdg/cfg/blooddrive/portal_restore_token",
+            .None => assert false,
+        }
+    }
+}
+
+test "portal token file path falls back to HOME" {
+    let env: std.sys.EnvMap = std.sys.EnvMap.from([("HOME", "/home/dev")])?
+    provide { std.sys.Env.Fixed(move env) } {
+        match portal_token_file_path() {
+            .Some(p) => assert p == "/home/dev/.config/blooddrive/portal_restore_token",
+            .None => assert false,
+        }
+    }
+}
+
+test "portal token file path is None without HOME or XDG_CONFIG_HOME" {
+    provide { std.sys.Env.Empty } {
+        assert portal_token_file_path() is .None
+    }
+}
+
+test "portal token store and load round-trip" {
+    provide { std.sys.MemFs } {
+        let path = "/cfg/blooddrive/portal_restore_token"
+        assert portal_token_store(path, "tok-abc123")
+        if portal_token_load(path) is .Some(t) {
+            assert t == "tok-abc123"
+        } else {
+            assert false
+        }
+        // A second save replaces the first token.
+        assert portal_token_store(path, "tok-def456")
+        if portal_token_load(path) is .Some(t2) {
+            assert t2 == "tok-def456"
+        } else {
+            assert false
+        }
+    }
+}
+
+test "portal token load is None when the file is missing" {
+    provide { std.sys.MemFs } {
+        assert portal_token_load("/cfg/blooddrive/portal_restore_token") is .None
+    }
+}
+
+test "portal token load trims whitespace" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/cfg/blooddrive")?
+        std.sys.write_text("/cfg/blooddrive/portal_restore_token", "tok-xyz\n")?
+        if portal_token_load("/cfg/blooddrive/portal_restore_token") is .Some(t) {
+            assert t == "tok-xyz"
+        } else {
+            assert false
+        }
+    }
 }

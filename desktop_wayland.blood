@@ -95,6 +95,8 @@ extern service PortalSys {
     /// One composed frame (all shared monitors) into tightly packed RGBA8;
     /// bytes written or negative.
     fn blooddrive_portal_capture(mut dst: [u8], width: i64, height: i64) -> i64 = "blooddrive_portal_capture";
+    /// Capture one desktop rectangle (including negative origins).
+    fn blooddrive_portal_capture_region(mut dst: [u8], width: i64, height: i64, origin_x: i64, origin_y: i64) -> i64 = "blooddrive_portal_capture_region";
     /// The cached primary stream: "node=<n> width=<w> height=<h>"; negative
     /// when no session is live.
     fn blooddrive_portal_stream_info(mut dst: [u8]) -> i64 = "blooddrive_portal_stream_info";
@@ -105,12 +107,20 @@ extern service PortalSys {
     /// NotifyPointerMotionAbsolute (o a{sv} u d d): x/y in the stream's logical
     /// pixels (the shim fills the stream's node id).
     fn blooddrive_portal_remote_motion(x: f64, y: f64) -> i64 = "blooddrive_portal_remote_motion";
+    /// NotifyPointerMotionAbsolute using desktop coordinates; the shim picks
+    /// the stream containing the point and converts to that stream's origin.
+    fn blooddrive_portal_remote_motion_desktop(x: f64, y: f64) -> i64 = "blooddrive_portal_remote_motion_desktop";
     /// NotifyPointerButton (o a{sv} i u): evdev code, pressed 0/1.
     fn blooddrive_portal_remote_button(button: i64, pressed: i64) -> i64 = "blooddrive_portal_remote_button";
     /// NotifyPointerAxisDiscrete (o a{sv} u i): axis 0 vertical, positive = up.
     fn blooddrive_portal_remote_wheel(delta: i64) -> i64 = "blooddrive_portal_remote_wheel";
     /// Close the live session (the restore token is kept for reuse).
     fn blooddrive_portal_remote_close() -> i64 = "blooddrive_portal_remote_close";
+    /// Seed the cached restore token (loaded at startup from the user-only
+    /// token file); 0 on success.
+    fn blooddrive_portal_set_restore_token(src: [u8]) -> i64 = "blooddrive_portal_set_restore_token";
+    /// Copy the cached restore token (the last Start's); bytes or 0.
+    fn blooddrive_portal_restore_token(mut dst: [u8]) -> i64 = "blooddrive_portal_restore_token";
 }
 
 /// The shared ScreenCast stream reported by the portal handshake (node id,
@@ -162,16 +172,6 @@ pub fn parse_portal_stream_info(text: str) -> Option<PortalStreamInfo> {
     match (node, width, height) {
         (.Some(n), .Some(w), .Some(h)) if w > 0 && h > 0 => .Some(PortalStreamInfo { node: n, serial: serial, width: w, height: h, canvas_w: canvas_w ?? 0, canvas_h: canvas_h ?? 0 }),
         _ => .None,
-    }
-}
-
-/// The gst-launch target property for a stream (upstream Source::target):
-/// target-object=<serial> when the portal reports a pipewire-serial, else
-/// path=<node>. Pure.
-pub fn portal_stream_target(info: PortalStreamInfo) -> str {
-    match info.serial {
-        .Some(s) => "target-object=$s",
-        .None => "path=${info.node}",
     }
 }
 
@@ -813,12 +813,83 @@ priv fn x11_for_input() -> std.ffi.MutPtr<u8> needs { WaylandX11Sys, std.sys.Env
     dpy
 }
 
+// --- Restore-token persistence (user-only file) ---
+// The C shim keeps the token in memory only. The durable copy lives in a
+// user-only file: loaded at startup (the first portal handshake of the
+// process) and replaced after every Start.
+
+/// The user-only token file: `<config dir>/blooddrive/portal_restore_token`
+/// (`$XDG_CONFIG_HOME` or `$HOME/.config`). None when neither env var is
+/// set — the token is then kept in memory for the process lifetime only.
+pub fn portal_token_file_path() -> Option<str> needs { std.sys.Env } {
+    let .Some(dir) = blooddrive.config.config_dir() else { return .None }
+    .Some("$dir/blooddrive/portal_restore_token")
+}
+
+/// Loads the saved restore token. Best effort: a missing, unreadable or
+/// empty file is .None (the session simply asks for consent again).
+/// Whitespace (trailing newline) is trimmed.
+pub fn portal_token_load(path: str) -> Option<str> needs { std.sys.Fs } {
+    let bytes = std.sys.Fs.read_regular_bounded(path, 4096) catch { std.sys.IoError { .. } => std.bytes.Bytes.new() }
+    let tok = (bytes.to_str() ?? "").trim()
+    if tok.len() == 0 { .None } else { .Some(tok) }
+}
+
+/// Saves the restore token to `path` as a user-only file (0o600): creates
+/// the parent directory, writes the token (replacing any previous one),
+/// then tightens the permissions regardless of the process umask.
+/// Best effort: false on any IO error (the session keeps working from the
+/// in-memory token).
+pub fn portal_token_store(path: str, token: str) -> bool needs { std.sys.Fs } {
+    let dir = std.path.parent(path) catch { std.NotFound { .. } => "." }
+    if dir.len() > 0 {
+        std.sys.Fs.make_dir_all(dir) catch { std.sys.IoError { .. } => return false }
+    }
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_str(token)
+    std.sys.Fs.write(path, bytes.into_vec()) catch { std.sys.IoError { .. } => return false }
+    let fd = std.sys.Fs.open_os(std.path.OsPath.from_str(path), .ReadWrite) catch { std.sys.IoError { .. } => return false }
+    // Tighten to user-only (0o600) regardless of the process umask. A
+    // virtual layer (MemFs) may not support modes; the write already
+    // succeeded, so a mode failure is tolerated.
+    let _ = try { std.sys.set_file_mode(fd, 0o600)?; true } catch { std.sys.IoError { .. } => false }
+    std.sys.close_quiet(fd)
+    true
+}
+
+/// Seeds the shim's cached token from the user-only file (startup load).
+/// Best effort: no file / no token / a seed failure all continue with the
+/// in-memory token (the consent dialog appears once more).
+priv fn portal_session_seed() needs { PortalSys, std.sys.Env, std.sys.Fs } {
+    let .Some(path) = portal_token_file_path() else { return }
+    let .Some(tok) = portal_token_load(path) else { return }
+    let tb = std.bytes.Bytes.new()
+    tb.push_str(tok)
+    let _ = PortalSys.blooddrive_portal_set_restore_token(tb.into_vec())
+}
+
+/// Replaces the saved token with the one from the last Start (persist after
+/// each Start). Best effort: a save error never fails the session.
+priv fn portal_session_persist() needs { PortalSys, std.sys.Env, std.sys.Fs } {
+    let .Some(path) = portal_token_file_path() else { return }
+    let buf = Vec.filled<u8>(256, 0)
+    let n = PortalSys.blooddrive_portal_restore_token(mut buf)
+    if n <= 0 { return }
+    let tok = (std.text.from_utf8(buf.slice(0, n.to_u64())) ?? "").trim()
+    if tok.len() == 0 { return }
+    let _ = portal_token_store(path, tok)
+}
+
 /// The portal RemoteDesktop input path (upstream remote.rs): compositor-level
 /// events that reach native Wayland windows (XTEST only reaches XWayland
 /// windows). True when the combined portal session is live — the C shim
-/// caches it after the first consent.
-priv fn portal_input_available() -> bool needs { PortalSys } {
-    PortalSys.blooddrive_portal_remote_ensure() > 0
+/// caches it after the first consent. Seeds the restore token from the
+/// user-only file before the handshake and saves the new one after it.
+priv fn portal_input_available() -> bool needs { PortalSys, std.sys.Env, std.sys.Fs } {
+    portal_session_seed()
+    let live = PortalSys.blooddrive_portal_remote_ensure() > 0
+    if live { portal_session_persist() }
+    live
 }
 
 /// The last portal error string (for error propagation: a failed portal
@@ -827,24 +898,6 @@ priv fn portal_error_text() -> str needs { PortalSys, std.mem.Arena } {
     let ebuf = Vec.filled<u8>(256, 0)
     let en = PortalSys.blooddrive_portal_error(mut ebuf)
     if en > 0 { std.text.from_utf8(ebuf.slice(0, en.to_u64())) ?? "portal error" } else { "portal error" }
-}
-
-/// The shared stream's logical coordinates for a desktop pixel position
-/// (upstream remote.rs Geometry::Stream): the hit monitor's within-monitor
-/// fraction scaled by the stream's logical size. The C shim fills the
-/// stream's node id into the motion event.
-priv fn stream_motion_for(x: i32, y: i32) -> (f64, f64) needs { PortalSys, WaylandSys, std.mem.Arena } fails { DesktopError } {
-    let buf = Vec.filled<u8>(256, 0)
-    let n = PortalSys.blooddrive_portal_stream_info(mut buf)
-    if n <= 0 {
-        fail DesktopError.Backend { detail: "portal stream info unavailable: ${portal_error_text()}" }
-    }
-    let text = std.text.from_utf8(buf.slice(0, n.to_u64())) ?? ""
-    let .Some(info) = parse_portal_stream_info(text) else {
-        fail DesktopError.Backend { detail: "portal stream descriptor malformed: '$text'" }
-    }
-    let mons = shm_monitors() catch { DesktopError.Unavailable { .. } | DesktopError.StaleObservation { .. } | DesktopError.InvalidInput { .. } | DesktopError.Cancelled | DesktopError.Backend { .. } => [] }
-    stream_motion_coords(x, y, mons, info.width, info.height)
 }
 
 /// The evdev button codes for the portal pointer-button events (upstream
@@ -930,28 +983,26 @@ priv fn capture_kwin(bounds: Rect) -> Frame needs { std.sys.Env, std.sys.Process
 /// consumes one gst-launch frame per call and resamples it onto the
 /// requested bounds. Falls back to X11/XWayland root capture (with the
 /// honest note) when the portal handshake is unavailable.
-priv fn capture_portal(bounds: Rect) -> Frame needs { PortalSys, WaylandX11Sys, std.sys.Env, std.mem.Arena } fails { DesktopError } {
-    // The ScreenCast portal capture first: real pixels on GNOME, where the
-    // X11 root capture sees only black.
+priv fn capture_portal(bounds: Rect) -> Frame needs { PortalSys, WaylandX11Sys, std.sys.Env, std.sys.Fs, std.mem.Arena } fails { DesktopError } {
+    // Seed the shim's cached token from the user-only file (startup load)
+    // before the handshake; the ScreenCast portal capture first: real
+    // pixels on GNOME, where the X11 root capture sees only black.
+    portal_session_seed()
     let desc = Vec.filled<u8>(256, 0)
     let n = PortalSys.blooddrive_portal_screencast(mut desc)
     if n > 0 {
+        // Start succeeded: replace the saved token with the new one.
+        portal_session_persist()
         let text = std.text.from_utf8(desc.slice(0, n.to_u64())) ?? ""
         match parse_portal_stream_info(text) {
             .Some(info) => {
-                // The composed canvas over all shared monitors (the
-                // descriptor's canvas fields; default to the stream size).
-                let cw = if info.canvas_w > 0 { info.canvas_w } else { info.width }
-                let ch = if info.canvas_h > 0 { info.canvas_h } else { info.height }
-                let pixels = Vec.filled<u8>(cw.to_u64() * 4 * ch.to_u64(), 0)
-                let m = PortalSys.blooddrive_portal_capture(mut pixels, cw.to_i64(), ch.to_i64())
+                // Compose only the requested rectangle. This keeps per-monitor
+                // captures independent instead of squeezing the whole desktop
+                // into every monitor's bounds.
+                let pixels = Vec.filled<u8>(bounds.width.to_u64() * 4 * bounds.height.to_u64(), 0)
+                let m = PortalSys.blooddrive_portal_capture_region(mut pixels, bounds.width.to_i64(), bounds.height.to_i64(), bounds.x.to_i64(), bounds.y.to_i64())
                 if m > 0 {
-                    let fitted = if cw == bounds.width && ch == bounds.height {
-                        pixels
-                    } else {
-                        resample_frame_rgba(pixels, cw, ch, bounds.width, bounds.height)
-                    }
-                    return Frame { bounds, pixels: fitted }
+                    return Frame { bounds, pixels }
                 }
                 // The handshake worked but the frame failed: report honestly.
                 let detail = portal_error_text()
@@ -1051,8 +1102,7 @@ pub layer Wayland: Backend needs { WaylandSys, WaylandX11Sys, PortalSys, std.sys
         // Wayland windows. A failed portal call is an error (no silent XTEST
         // retry); XTEST through XWayland is only the no-portal fallback.
         if portal_input_available() {
-            let (sx, sy) = stream_motion_for(x, y)?
-            let r = PortalSys.blooddrive_portal_remote_motion(sx, sy)
+            let r = PortalSys.blooddrive_portal_remote_motion_desktop(x.to_f64(), y.to_f64())
             if r < 0 {
                 fail DesktopError.Backend { detail: "portal pointer motion failed: ${portal_error_text()}" }
             }

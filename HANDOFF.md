@@ -32,17 +32,18 @@ changes.
 - Not verified: XWayland may not report pointer movement over native Wayland windows, so
   takeover may not be detected on GNOME. Test on the real desktop.
 
-### 2. Screen capture is black on GNOME, and `run` can still act
+### 2. Screen capture and portal input verification
 
-The frame is 100% black here. `self-check` still says `capture: ok`. The "native backend
-live-verified" claim covers monitor metadata, not pixels.
+The native portal path now retains the `OpenPipeWireRemote` descriptor and passes it to
+`pipewiresrc fd=0`, selecting each stream with `target-object=<pipewire-serial>`. Live
+`self-check` consumed frames from all three monitors and reported `capture: ok`; two real
+MCP full-desktop PNGs were 7680x2560, non-black and changed between calls. Per-monitor
+capture now crops the requested region rather than resampling the whole desktop.
 
-- Refuse to inject input when the captured frame is all black.
-- Report `capture: failed` for it.
-- Port portal capture from upstream: `src/desktop/wayland/portal.rs` and `remote.rs` implement
-  `ScreenCast` and `RemoteDesktop`. "Upstream has the same limits" is wrong for capture:
-  upstream documents GNOME capture through ScreenCast. It reports GNOME input as not ok, so
-  input needs real testing.
+Still verify on the real desktop: independent clicks, movement, dragging, scrolling and typing
+on every scaled/rotated monitor; reconnect after portal denial/closure; and actual user takeover.
+The restore token remains in `$XDG_CONFIG_HOME/blooddrive/portal_restore_token` (or
+`~/.config/blooddrive/portal_restore_token`) with mode `0600`.
 
 ### 3. Voice can act on noise, and cannot be stopped mid-task
 
@@ -61,10 +62,9 @@ live-verified" claim covers monitor metadata, not pixels.
 
 ## Smaller faults
 
-- `blooddrive mcp` prints `mcp server stopped` to stdout, which must carry only JSON-RPC. Send
-  it to stderr.
-- `daemon_start` builds an `sh -c` string with unquoted binary and directory paths. It breaks on
-  spaces. Quote them or spawn without a shell.
+- `blooddrive mcp` now sends `mcp server stopped` to stderr; stdout carries only JSON-RPC.
+  Verify the shutdown round trip after the next integration build.
+- `daemon_start` still needs direct subprocess execution or correct quoting for paths with spaces.
 
 ## Built but not reachable from the app
 

@@ -69,7 +69,7 @@ Every Rust module maps to a Blood home below. Status: `done` / `in progress` / `
 | Shared control engine (phase 2: ownership, claims, gates, holds, motion, validation, lineage, bounded execution, double-Escape) | `engine.blood` | unit tested (17); integration seams documented |
 | Local voice (phase 3: STT local-service + bundled whisper, TTS local/piper/flite, VAD, wake, PTT, emergency stop, recovery) | `voice.blood` | unit tested (35); config mapping wired |
 | Models/Basalt (phase 5: normalization, keyless loopback, resize, streaming SSE, discovery, caps, retry, prompt cache) | `models.blood` | unit tested (27) + hardware verified against live Basalt |
-| Wayland backend (phase 4: wlr-screencopy capture, portal/KWin seams, XTEST input, honest capabilities) | `desktop_wayland.blood` + `blooddrive_wayland.c` | unit tested (22) + live-verified (3 monitors on GNOME); portal capture = documented seam |
+| Wayland backend (phase 4: wlr-screencopy capture, portal/KWin seams, XTEST input, honest capabilities) | `desktop_wayland.blood` + `blooddrive_wayland.c` + `blooddrive_portal.c` | unit tests + live GNOME portal capture verified on 3 streams; per-monitor input acceptance still pending |
 | Overlay HUD domain (phase 8: anchors, styles, skins, annotations, states, trails, shortcuts) | `overlay.blood` | unit tested; native pkg/ui layer = seam |
 | TUI console core (phase 8: tabs, wizard, dashboard, render core) | `tui.blood` | unit tested; terminal loop = seam |
 | i18n (9 locales × 49 keys) | `i18n.blood` | unit tested |
