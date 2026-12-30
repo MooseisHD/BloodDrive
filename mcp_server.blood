@@ -276,7 +276,8 @@ pub fn capture_screen(full_desktop: bool, cfg: blooddrive.config.AppConfig) -> m
 /// Applies one MCP mutation through the authoritative engine. Plan and Guide
 /// are observation-only; every input primitive gets the same app, region,
 /// drag-path and cancellation checks as a session action.
-priv fn apply_mcp_primitive(p: blooddrive.desktop.Primitive, cfg: blooddrive.config.AppConfig) -> Result<(), str> needs { blooddrive.desktop.Backend, std.sys.Fs } fails { McpError } {
+priv fn apply_mcp_primitive(p: blooddrive.desktop.Primitive, cfg: blooddrive.config.AppConfig) -> Result<(), str> needs { blooddrive.desktop.Backend, std.sys.Fs, std.sys.Env } fails { McpError } {
+    if mcp_control_refusal() is .Some(reason) { return .Err { error: reason } }
     if cfg.control.task_kind != "run" {
         return .Err { error: "refused: desktop mutations require Run mode" }
     }
@@ -290,7 +291,7 @@ priv fn apply_mcp_primitive(p: blooddrive.desktop.Primitive, cfg: blooddrive.con
     let cancel = std.tasks.CancelSource.new()
     defer std.tasks.CancelSource.close(move cancel)
     let applied = try {
-        blooddrive.engine.apply_primitive_cancellable(p, bounds, cancel, .None)?
+        blooddrive.engine.apply_primitive_cancellable(p, bounds, cancel, runtime_control_path())?
     } catch {
         e => fail McpError.Backend { detail: desktop_detail(e) },
     }
@@ -300,7 +301,7 @@ priv fn apply_mcp_primitive(p: blooddrive.desktop.Primitive, cfg: blooddrive.con
     }
 }
 
-priv fn mcp_action_error(p: blooddrive.desktop.Primitive, cfg: blooddrive.config.AppConfig) -> Option<str> needs { blooddrive.desktop.Backend, std.sys.Fs } fails { McpError } {
+priv fn mcp_action_error(p: blooddrive.desktop.Primitive, cfg: blooddrive.config.AppConfig) -> Option<str> needs { blooddrive.desktop.Backend, std.sys.Fs, std.sys.Env } fails { McpError } {
     match apply_mcp_primitive(p, cfg)? {
         .Ok { .. } => .None,
         .Err { error } => .Some(error),
@@ -308,7 +309,7 @@ priv fn mcp_action_error(p: blooddrive.desktop.Primitive, cfg: blooddrive.config
 }
 
 /// Clicks at a normalized point: move, then press/release `count` times.
-pub fn click_point(args: ClickArgs, cfg: blooddrive.config.AppConfig) -> mcp.Tool.Result needs { blooddrive.desktop.Backend, std.sys.Fs } fails { McpError } {
+pub fn click_point(args: ClickArgs, cfg: blooddrive.config.AppConfig) -> mcp.Tool.Result needs { blooddrive.desktop.Backend, std.sys.Fs, std.sys.Env } fails { McpError } {
     if args.count < 1 || args.count > 3 {
         return mcp.Tool.Result.error("count must be between 1 and 3")
     }
@@ -329,7 +330,7 @@ pub fn click_point(args: ClickArgs, cfg: blooddrive.config.AppConfig) -> mcp.Too
 }
 
 /// Moves the pointer to a normalized point.
-pub fn move_cursor(args: PointArgs, cfg: blooddrive.config.AppConfig) -> mcp.Tool.Result needs { blooddrive.desktop.Backend, std.sys.Fs } fails { McpError } {
+pub fn move_cursor(args: PointArgs, cfg: blooddrive.config.AppConfig) -> mcp.Tool.Result needs { blooddrive.desktop.Backend, std.sys.Fs, std.sys.Env } fails { McpError } {
     let point = blooddrive.desktop.NormPoint { x: args.x, y: args.y }
     if !blooddrive.desktop.norm_point_valid(point) {
         return mcp.Tool.Result.error("x and y must be within 0..1")
@@ -344,7 +345,7 @@ pub fn move_cursor(args: PointArgs, cfg: blooddrive.config.AppConfig) -> mcp.Too
 
 /// Types literal text through the backend. Blocked foreground apps refuse
 /// typing (defect 9: the same app policy as sessions).
-pub fn type_text(text: str, cfg: blooddrive.config.AppConfig) -> mcp.Tool.Result needs { blooddrive.desktop.Backend, std.sys.Fs } fails { McpError } {
+pub fn type_text(text: str, cfg: blooddrive.config.AppConfig) -> mcp.Tool.Result needs { blooddrive.desktop.Backend, std.sys.Fs, std.sys.Env } fails { McpError } {
     if text.len() == 0 {
         return mcp.Tool.Result.error("text must not be empty")
     }
@@ -358,7 +359,7 @@ pub fn type_text(text: str, cfg: blooddrive.config.AppConfig) -> mcp.Tool.Result
 
 /// Presses a chord: every key down in order, then up in reverse. Blocked
 /// foreground apps refuse key input (defect 9).
-pub fn press_chord(args: PressKeyArgs, cfg: blooddrive.config.AppConfig) -> mcp.Tool.Result needs { blooddrive.desktop.Backend, std.sys.Fs } fails { McpError } {
+pub fn press_chord(args: PressKeyArgs, cfg: blooddrive.config.AppConfig) -> mcp.Tool.Result needs { blooddrive.desktop.Backend, std.sys.Fs, std.sys.Env } fails { McpError } {
     let keys: Vec<str> = if args.keys is .Some(ks) {
         ks.clone()
     } else if args.chord is .Some(cs) {
@@ -378,7 +379,7 @@ pub fn press_chord(args: PressKeyArgs, cfg: blooddrive.config.AppConfig) -> mcp.
 }
 
 /// Scrolls the wheel at a normalized point.
-pub fn scroll_point(args: ScrollArgs, cfg: blooddrive.config.AppConfig) -> mcp.Tool.Result needs { blooddrive.desktop.Backend, std.sys.Fs } fails { McpError } {
+pub fn scroll_point(args: ScrollArgs, cfg: blooddrive.config.AppConfig) -> mcp.Tool.Result needs { blooddrive.desktop.Backend, std.sys.Fs, std.sys.Env } fails { McpError } {
     if args.delta == 0 {
         return mcp.Tool.Result.error("delta must not be zero")
     }
@@ -412,7 +413,8 @@ pub fn active_window() -> mcp.Tool.Result needs { blooddrive.desktop.Backend } f
 }
 
 /// Opens a URL with `xdg-open`, reporting the disposition.
-pub fn open_url(url: str, cfg: blooddrive.config.AppConfig) -> mcp.Tool.Result needs { std.sys.Process } {
+pub fn open_url(url: str, cfg: blooddrive.config.AppConfig) -> mcp.Tool.Result needs { std.sys.Process, std.sys.Env, std.sys.Fs, blooddrive.desktop.Backend } {
+    if mcp_control_refusal() is .Some(reason) { return mcp.Tool.Result.error(reason) }
     if url.len() == 0 {
         return mcp.Tool.Result.error("url must not be empty")
     }
@@ -421,6 +423,9 @@ pub fn open_url(url: str, cfg: blooddrive.config.AppConfig) -> mcp.Tool.Result n
     }
     let rules = blooddrive.policy.policy_rules_from_config(cfg)
     if blooddrive.engine.check_url_permission(rules, url) is .Some(refusal) {
+        return mcp.Tool.Result.error("refused: ${blooddrive.engine.refusal_to_str(refusal)}")
+    }
+    if blooddrive.engine.check_shell_permission(rules, "xdg-open", [url.clone()]) is .Some(refusal) {
         return mcp.Tool.Result.error("refused: ${blooddrive.engine.refusal_to_str(refusal)}")
     }
     let cmd = std.sys.command("xdg-open")

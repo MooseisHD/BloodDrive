@@ -57,7 +57,7 @@ test "tool catalog preserves all six upstream tools and extensions" {
 }
 
 test "screen_capture returns base64 png image content" {
-    provide { blooddrive.desktop.Fake, std.sys.MemFs } {
+    provide { blooddrive.desktop.Fake, std.sys.Env.Test, std.sys.MemFs } {
         let cfg = blooddrive.config.default_config()
         let result = capture_screen(true, cfg)?
         assert result.content.len() == 1
@@ -74,7 +74,7 @@ test "screen_capture returns base64 png image content" {
 }
 
 test "click validates button, count and normalized point" {
-    provide { blooddrive.desktop.Fake, std.sys.MemFs } {
+    provide { blooddrive.desktop.Fake, std.sys.Env.Test, std.sys.MemFs } {
         let cfg = blooddrive.config.default_config()
         let bad_button = click_point(ClickArgs { x: 0.5, y: 0.5, button: "up", count: 1 }, cfg)?
         assert mcp.Tool.Result.is_error(bad_button)
@@ -88,7 +88,7 @@ test "click validates button, count and normalized point" {
 }
 
 test "move_cursor and type_text dispatch to the backend" {
-    provide { blooddrive.desktop.Fake, std.sys.MemFs } {
+    provide { blooddrive.desktop.Fake, std.sys.Env.Test, std.sys.MemFs } {
         let cfg = blooddrive.config.default_config()
         let moved = move_cursor(PointArgs { x: 0.0, y: 1.0 }, cfg)?
         assert !mcp.Tool.Result.is_error(moved)
@@ -100,7 +100,7 @@ test "move_cursor and type_text dispatch to the backend" {
 }
 
 test "press_chord accepts keys or chord and rejects empty" {
-    provide { blooddrive.desktop.Fake, std.sys.MemFs } {
+    provide { blooddrive.desktop.Fake, std.sys.Env.Test, std.sys.MemFs } {
         let cfg = blooddrive.config.default_config()
         let with_keys = press_chord(PressKeyArgs { keys: .Some(["ctrl", "s"]), chord: .None }, cfg)?
         assert !mcp.Tool.Result.is_error(with_keys)
@@ -117,7 +117,7 @@ test "press_chord accepts keys or chord and rejects empty" {
 // session loop — blocked apps, blocked regions, no bypass.
 
 test "mcp tools refuse actions inside blocked screen regions" {
-    provide { blooddrive.desktop.Fake, std.sys.MemFs } {
+    provide { blooddrive.desktop.Fake, std.sys.Env.Test, std.sys.MemFs } {
         let cfg = blooddrive.config.default_config()
         let regions = Vec.new<blooddrive.config.BlockedRegion>()
         regions.push(blooddrive.config.BlockedRegion { display: "*", x: 0, y: 0, width: 400, height: 300 })
@@ -137,7 +137,7 @@ test "mcp tools refuse actions inside blocked screen regions" {
 }
 
 test "mcp tools refuse input when the foreground app is blocked" {
-    provide { blooddrive.desktop.Fake, std.sys.MemFs } {
+    provide { blooddrive.desktop.Fake, std.sys.Env.Test, std.sys.MemFs } {
         // The Fake backend reports the foreground app as "fake".
         let cfg = blooddrive.config.default_config()
         let cfg2 = cfg.clone()
@@ -153,7 +153,7 @@ test "mcp tools refuse input when the foreground app is blocked" {
 }
 
 test "scroll rejects a zero delta" {
-    provide { blooddrive.desktop.Fake, std.sys.MemFs } {
+    provide { blooddrive.desktop.Fake, std.sys.Env.Test, std.sys.MemFs } {
         let cfg = blooddrive.config.default_config()
         let zero = scroll_point(ScrollArgs { x: 0.5, y: 0.5, delta: 0 }, cfg)?
         assert mcp.Tool.Result.is_error(zero)
@@ -163,7 +163,7 @@ test "scroll rejects a zero delta" {
 }
 
 test "active_window serializes the focused window as json" {
-    provide { blooddrive.desktop.Fake, std.sys.MemFs } {
+    provide { blooddrive.desktop.Fake, std.sys.Env.Test, std.sys.MemFs } {
         let result = active_window()?
         assert !mcp.Tool.Result.is_error(result)
         if result.content[0] is .Text { text: t } {
@@ -180,14 +180,25 @@ test "active_window serializes the focused window as json" {
 }
 
 test "open_url rejects an empty url" {
-    provide { std.sys.Process.Test } {
+    provide { blooddrive.desktop.Fake, std.sys.Env.Test, std.sys.MemFs, std.sys.Process.Test } {
         let bad = open_url("", blooddrive.config.default_config())
         assert mcp.Tool.Result.is_error(bad)
     }
 }
 
+test "open_url requires the exact xdg-open shell allowlist" {
+    provide { blooddrive.desktop.Fake, std.sys.Env.Test, std.sys.MemFs, std.sys.Process.Test } {
+        let cfg = blooddrive.config.default_config()
+        let denied = open_url("https://example.org", cfg)
+        assert mcp.Tool.Result.is_error(denied)
+        cfg.allowed_shells = ["xdg-open"]
+        let allowed = open_url("https://example.org", cfg)
+        assert !mcp.Tool.Result.is_error(allowed)
+    }
+}
+
 test "MCP mutations refuse Plan mode" {
-    provide { blooddrive.desktop.Fake, std.sys.MemFs } {
+    provide { blooddrive.desktop.Fake, std.sys.Env.Test, std.sys.MemFs } {
         let cfg = blooddrive.config.default_config()
         cfg.control.task_kind = "plan"
         let result = move_cursor(PointArgs { x: 0.5, y: 0.5 }, cfg)?
@@ -409,9 +420,17 @@ test "session_stop refuses later desktop_act mutations until local resume" {
         assert mcp.Tool.Result.is_error(drag)
         let scrolled = act_desktop(ActArgs { type: .Some("scroll"), x: .Some(0.5), y: .Some(0.5), delta: .Some(3) }, cfg, mut state)?
         assert mcp.Tool.Result.is_error(scrolled)
+        let flat_click = click_point(ClickArgs { x: 0.2, y: 0.3, button: "left", count: 1 }, cfg)?
+        assert mcp.Tool.Result.is_error(flat_click)
+        let flat_text = type_text("also refused", cfg)?
+        assert mcp.Tool.Result.is_error(flat_text)
+        let flat_scroll = scroll_point(ScrollArgs { x: 0.5, y: 0.5, delta: 2 }, cfg)?
+        assert mcp.Tool.Result.is_error(flat_scroll)
         blooddrive.policy.write_control_command(.Some("/home/mcp-stop-gate/.local/share/blooddrive/run/control"), blooddrive.policy.ControlCommand.Resume)?
         let resumed = act_desktop(ActArgs { type: .Some("move"), x: .Some(0.4), y: .Some(0.6) }, cfg, mut state)?
         assert !mcp.Tool.Result.is_error(resumed)
+        let flat_resumed = move_cursor(PointArgs { x: 0.4, y: 0.6 }, cfg)?
+        assert !mcp.Tool.Result.is_error(flat_resumed)
     }
 }
 
