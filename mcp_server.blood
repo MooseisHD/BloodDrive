@@ -3488,6 +3488,7 @@ pub fn run_mcp_server(headless: bool, cfg_path: Option<str>) needs { std.sys.Std
                 // EOF: flush a trailing line without a newline, then stop.
                 if framer.finish_into(mut line_buf) is .Line {
                     let _ = serve_line(mut session, line_buf.view_of(), cfg, mut state, mut wire)
+                    persist_dispatch_server_state(state)?
                 }
                 persist_dispatch_server_state(state)?
                 break
@@ -3497,6 +3498,7 @@ pub fn run_mcp_server(headless: bool, cfg_path: Option<str>) needs { std.sys.Std
         match framer.feed(chunk, mut line_buf) {
             .Line(consumed) => {
                 let ok = serve_line(mut session, line_buf.view_of(), cfg, mut state, mut wire)
+                persist_dispatch_server_state(state)?
                 read_buf.consume(consumed)
                 if !ok {
                     break
@@ -3870,7 +3872,7 @@ shareable extern service DispatchSys {
     fn blooddrive_dispatch_write(data: [u8], timeout_ms: i64) -> i64 = "blooddrive_dispatch_write";
     fn blooddrive_dispatch_read_line(mut dst: [u8], timeout_ms: i64) -> i64 = "blooddrive_dispatch_read_line";
     fn blooddrive_dispatch_error(mut dst: [u8]) -> i64 = "blooddrive_dispatch_error";
-    fn blooddrive_dispatch_close() -> i64 = "blooddrive_dispatch_close";
+    fn blooddrive_dispatch_close(timeout_ms: i64) -> i64 = "blooddrive_dispatch_close";
     fn blooddrive_dispatch_abort() -> i64 = "blooddrive_dispatch_abort";
 }
 
@@ -3881,6 +3883,12 @@ priv fn dispatch_error_text() -> str needs { DispatchSys } {
     std.text.from_utf8(buffer.slice(0, count.to_u64())) ?? ""
 }
 
+priv fn dispatch_remaining_ms(deadline_ns: u64) -> u64 {
+    let now = std.perf.now_ns()
+    if now >= deadline_ns { return 0 }
+    (deadline_ns - now) / 1_000_000u64
+}
+
 /// The live runner keeps one full MCP child per dispatcher.  Portal operations
 /// still execute in the daemon owner, so resident children do not create
 /// competing RemoteDesktop/ScreenCast sessions.
@@ -3888,6 +3896,8 @@ pub layer McpDispatchLive: McpDispatchRunner needs { std.sys.Process, std.sys.En
     fn run(cmd: std.sys.Command, input: [u8]) -> std.sys.Output fails { McpError } {
         let _guard = acquire_dispatch_lock()?
         defer _guard.release()
+        let timeout_ns = if cmd.timeout_ns == 0 { 120_000_000_000u64 } else { cmd.timeout_ns }
+        let deadline_ns = std.perf.now_ns() + timeout_ns
         let payload = dispatch_resident_payload(input)
         let .Some(wanted) = dispatch_request_id(payload) else {
             fail McpError.Transport { detail: "full MCP call has no response id" }
@@ -3919,27 +3929,25 @@ pub layer McpDispatchLive: McpDispatchRunner needs { std.sys.Process, std.sys.En
             fail McpError.Transport { detail: "cannot start the resident full MCP server" }
         }
         let outbound = if started == 1 { input } else { payload }
-        let written = DispatchSys.blooddrive_dispatch_write(outbound, 120000)
+        let written = DispatchSys.blooddrive_dispatch_write(outbound, dispatch_remaining_ms(deadline_ns).to_i64())
         if written != outbound.len().to_i64() {
             let detail = dispatch_error_text()
-            let _ = DispatchSys.blooddrive_dispatch_close()
+            let _ = DispatchSys.blooddrive_dispatch_close(dispatch_remaining_ms(deadline_ns).to_i64())
             if detail.len() == 0 { fail McpError.Transport { detail: "could not write the full MCP request" } }
             fail McpError.Transport { detail }
         }
         let skip_initialize = started == 1
-        let began = std.perf.now_ns()
         loop {
-            let elapsed = std.perf.now_ns().saturating_sub(began)
-            if elapsed >= 120_000_000_000u64 {
-                let _ = DispatchSys.blooddrive_dispatch_close()
-                fail McpError.Transport { detail: "full MCP response loop exceeded 120 seconds" }
+            let remaining_ms = dispatch_remaining_ms(deadline_ns)
+            if remaining_ms == 0 {
+                let _ = DispatchSys.blooddrive_dispatch_close(0)
+                fail McpError.Transport { detail: "full MCP response loop exceeded its deadline" }
             }
-            let remaining_ms = 120000u64 - (elapsed / 1_000_000u64)
             let line = Vec.filled<u8>(8_388_608, 0)
             let count = DispatchSys.blooddrive_dispatch_read_line(mut line, remaining_ms.to_i64())
             if count <= 0 {
                 let detail = dispatch_error_text()
-                let _ = DispatchSys.blooddrive_dispatch_close()
+                let _ = DispatchSys.blooddrive_dispatch_close(dispatch_remaining_ms(deadline_ns).to_i64())
                 if detail.len() == 0 { fail McpError.Transport { detail: "full MCP server closed or timed out waiting for a response" } }
                 fail McpError.Transport { detail }
             }
@@ -3958,7 +3966,7 @@ pub layer McpDispatchLive: McpDispatchRunner needs { std.sys.Process, std.sys.En
     }
 
     fn close() {
-        let _ = DispatchSys.blooddrive_dispatch_close()
+        let _ = DispatchSys.blooddrive_dispatch_close(120000)
     }
 }
 

@@ -2115,15 +2115,21 @@ int64_t blooddrive_dispatch_error(char *dst, int64_t cap) {
     return (int64_t)count;
 }
 
-int64_t blooddrive_dispatch_close(void) {
+static int64_t bd_dispatch_monotonic_ms(void) {
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return 0;
+    return (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+}
+
+int64_t blooddrive_dispatch_close(int64_t timeout_ms) {
     if (bd_dispatch_in >= 0) {
         close(bd_dispatch_in);
         bd_dispatch_in = -1;
     }
     if (bd_dispatch_pid > 0) {
-        /* Allow the full call budget for stdin EOF and state persistence. */
+        int64_t deadline = bd_dispatch_monotonic_ms() + (timeout_ms > 0 ? timeout_ms : 0);
         int exited = 0;
-        for (int attempt = 0; attempt < 12000; attempt++) {
+        while (bd_dispatch_monotonic_ms() < deadline) {
             bd_dispatch_drain_fd(bd_dispatch_out);
             bd_dispatch_drain_fd(bd_dispatch_err);
             int status = 0;
@@ -2134,11 +2140,13 @@ int64_t blooddrive_dispatch_close(void) {
                 break;
             }
             if (result < 0 && errno != EINTR) break;
+            int64_t remaining = deadline - bd_dispatch_monotonic_ms();
+            if (remaining <= 0) break;
             struct pollfd fds[2] = {
                 {.fd = bd_dispatch_out, .events = POLLIN, .revents = 0},
                 {.fd = bd_dispatch_err, .events = POLLIN, .revents = 0},
             };
-            (void)poll(fds, 2, 10);
+            (void)poll(fds, 2, remaining > 10 ? 10 : (int)remaining);
         }
         if (!exited) bd_dispatch_kill_and_reap();
     }
