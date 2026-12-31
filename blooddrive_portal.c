@@ -1895,6 +1895,8 @@ static size_t bd_dispatch_scan = 0;
 static char bd_dispatch_error_log[65536];
 static size_t bd_dispatch_error_len = 0;
 
+static int64_t bd_dispatch_monotonic_ms(void);
+
 static void bd_dispatch_close_fds(void) {
     if (bd_dispatch_in >= 0) close(bd_dispatch_in);
     if (bd_dispatch_out >= 0) close(bd_dispatch_out);
@@ -1953,8 +1955,17 @@ static void bd_dispatch_drain_fd(int fd) {
 static void bd_dispatch_kill_and_reap(void) {
     if (bd_dispatch_pid <= 0) return;
     (void)kill(bd_dispatch_pid, SIGKILL);
-    int status = 0;
-    while (waitpid(bd_dispatch_pid, &status, 0) < 0 && errno == EINTR) {}
+    int64_t deadline = bd_dispatch_monotonic_ms() + 1000;
+    for (;;) {
+        int status = 0;
+        pid_t result;
+        do { result = waitpid(bd_dispatch_pid, &status, WNOHANG); } while (result < 0 && errno == EINTR);
+        if (result == bd_dispatch_pid || (result < 0 && errno == ECHILD)) break;
+        if (result < 0 && errno != EINTR) break;
+        int64_t now = bd_dispatch_monotonic_ms();
+        if (now < 0 || now >= deadline) break;
+        usleep(1000);
+    }
 }
 
 int64_t blooddrive_dispatch_start(const char *binary, const char *config,
@@ -2023,12 +2034,14 @@ int64_t blooddrive_dispatch_start(const char *binary, const char *config,
 
 int64_t blooddrive_dispatch_write(const uint8_t *data, int64_t len, int64_t timeout_ms) {
     if (bd_dispatch_in < 0 || data == NULL || len < 0) return -1;
-    time_t deadline = time(NULL) + (timeout_ms > 0 ? timeout_ms / 1000 : 0);
+    int64_t deadline = bd_dispatch_monotonic_ms() + (timeout_ms > 0 ? timeout_ms : 0);
     int64_t written = 0;
     while (written < len) {
-        time_t now = time(NULL);
+        int64_t now = bd_dispatch_monotonic_ms();
+        if (now < 0) return -1;
         if (now >= deadline) return -2;
-        int remaining = (int)((deadline - now) * 1000);
+        int64_t remaining_ms = deadline - now;
+        int remaining = (int)(remaining_ms > 1000 ? 1000 : remaining_ms);
         if (remaining <= 0) remaining = 1;
         struct pollfd fds[2] = {
             {.fd = bd_dispatch_in, .events = POLLOUT, .revents = 0},
@@ -2056,8 +2069,11 @@ int64_t blooddrive_dispatch_write(const uint8_t *data, int64_t len, int64_t time
 
 int64_t blooddrive_dispatch_read_line(char *dst, int64_t cap, int64_t timeout_ms) {
     if (dst == NULL || cap <= 0 || bd_dispatch_out < 0) return -1;
-    time_t deadline = time(NULL) + (timeout_ms > 0 ? timeout_ms / 1000 : 0);
+    int64_t deadline = bd_dispatch_monotonic_ms() + (timeout_ms > 0 ? timeout_ms : 0);
     for (;;) {
+        int64_t now = bd_dispatch_monotonic_ms();
+        if (now < 0) return -1;
+        if (now >= deadline) return 0;
         for (size_t i = bd_dispatch_scan; i < bd_dispatch_pending_len; i++) {
             if (bd_dispatch_pending[i] == '\n') {
                 size_t line_len = i + 1;
@@ -2072,9 +2088,11 @@ int64_t blooddrive_dispatch_read_line(char *dst, int64_t cap, int64_t timeout_ms
         }
         if (bd_dispatch_pending_len >= (size_t)cap) return -2;
         bd_dispatch_scan = bd_dispatch_pending_len ? bd_dispatch_pending_len - 1 : 0;
-        time_t now = time(NULL);
+        now = bd_dispatch_monotonic_ms();
+        if (now < 0) return -1;
         if (now >= deadline) return 0;
-        int remaining_ms = (int)((deadline - now) * 1000);
+        int64_t remaining = deadline - now;
+        int remaining_ms = (int)(remaining > 1000 ? 1000 : remaining);
         if (remaining_ms <= 0) remaining_ms = 1;
         struct pollfd fds[2] = {
             {.fd = bd_dispatch_out, .events = POLLIN, .revents = 0},
@@ -2117,7 +2135,7 @@ int64_t blooddrive_dispatch_error(char *dst, int64_t cap) {
 
 static int64_t bd_dispatch_monotonic_ms(void) {
     struct timespec ts;
-    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return 0;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return -1;
     return (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
 }
 
@@ -2127,9 +2145,22 @@ int64_t blooddrive_dispatch_close(int64_t timeout_ms) {
         bd_dispatch_in = -1;
     }
     if (bd_dispatch_pid > 0) {
-        int64_t deadline = bd_dispatch_monotonic_ms() + (timeout_ms > 0 ? timeout_ms : 0);
+        int64_t started = bd_dispatch_monotonic_ms();
+        if (started < 0) {
+            bd_dispatch_kill_and_reap();
+            bd_dispatch_close_fds();
+            bd_dispatch_pid = -1;
+            return 0;
+        }
+        int64_t deadline = started + (timeout_ms > 0 ? timeout_ms : 0);
         int exited = 0;
-        while (bd_dispatch_monotonic_ms() < deadline) {
+        for (;;) {
+            int64_t now = bd_dispatch_monotonic_ms();
+            if (now < 0) {
+                bd_dispatch_kill_and_reap();
+                break;
+            }
+            if (now >= deadline) break;
             bd_dispatch_drain_fd(bd_dispatch_out);
             bd_dispatch_drain_fd(bd_dispatch_err);
             int status = 0;

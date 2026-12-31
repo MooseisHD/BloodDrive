@@ -867,7 +867,7 @@ fn read_socket_message_timeout(fd: std.os.Fd, timeout_ns: u64) -> Option<str> ne
 }
 
 fn read_socket_message(fd: std.os.Fd) -> Option<str> needs { std.sys.Net, std.sys.Clock } {
-    read_socket_message_timeout(fd, 2_000_000_000u64)
+    read_socket_message_timeout(fd, 65_000_000_000u64)
 }
 
 /// Sends one envelope and half-closes the client's write side.
@@ -900,7 +900,7 @@ fn read_ipc_reply_for_request_timeout(fd: std.os.Fd, expected_client: str, expec
 }
 
 fn read_ipc_reply_for_request(fd: std.os.Fd, expected_client: str, expected_request: Option<str>) -> Option<IpcReply> needs { std.sys.Net, std.sys.Clock } {
-    read_ipc_reply_for_request_timeout(fd, expected_client, expected_request, 2_000_000_000u64)
+    read_ipc_reply_for_request_timeout(fd, expected_client, expected_request, 65_000_000_000u64)
 }
 
 fn read_ipc_reply(fd: std.os.Fd, expected_client: str) -> Option<IpcReply> needs { std.sys.Net, std.sys.Clock } {
@@ -959,7 +959,7 @@ fn ipc_exchange_timeout(client_id: str, req: IpcRequest, version: u64, request_i
 /// Sends one request on a fresh authenticated connection. Every call uses a
 /// distinct connection and caller-supplied identity; no response file is shared.
 fn ipc_exchange(client_id: str, req: IpcRequest, version: u64, request_id: Option<str>) -> IpcReply needs { std.sys.Unix, std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Clock } {
-    ipc_exchange_timeout(client_id, req, version, request_id, 2_000_000_000u64)
+    ipc_exchange_timeout(client_id, req, version, request_id, 65_000_000_000u64)
 }
 
 /// A v1 daemon rejects the v2 offer once, after which the same request is retried
@@ -975,7 +975,7 @@ fn ipc_request_envelope_versioned_timeout(client_id: str, req: IpcRequest, reque
 }
 
 fn ipc_request_envelope_versioned(client_id: str, req: IpcRequest, request_id: Option<str>) -> IpcReply needs { std.sys.Unix, std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Clock } {
-    ipc_request_envelope_versioned_timeout(client_id, req, request_id, 2_000_000_000u64)
+    ipc_request_envelope_versioned_timeout(client_id, req, request_id, 65_000_000_000u64)
 }
 
 pub fn ipc_request_envelope(client_id: str, req: IpcRequest) -> IpcReply needs { std.sys.Unix, std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Clock } {
@@ -997,7 +997,8 @@ pub fn ipc_request(client_id: str, req: IpcRequest) -> IpcResponse needs { std.s
 }
 
 /// Portal operations may legitimately wait for one 60-second consent dialog.
-/// Other IPC callers retain the short default timeout through `ipc_request`.
+/// Other IPC callers use the default authenticated wait, which also covers a
+/// busy owner or consent dialog; the resident loop retains its stalled-client bound.
 pub fn ipc_request_with_timeout(client_id: str, req: IpcRequest, timeout_ns: u64) -> IpcResponse needs { std.sys.Unix, std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Clock } {
     ipc_request_envelope_versioned_timeout(client_id, req, .None, timeout_ns).response
 }
@@ -3489,9 +3490,9 @@ priv fn recording_worker_start_response(instance_id: str, output_dir: Option<str
             abort_recording_worker_start(move child, pid, state_path, ready_path, stop_path)
             return recording_start_error("recording worker exited before becoming ready")
         }
-        if std.perf.now_ns().saturating_sub(began) >= 2_000_000_000u64 {
+        if std.perf.now_ns().saturating_sub(began) >= 30_000_000_000u64 {
             abort_recording_worker_start(move child, pid, state_path, ready_path, stop_path)
-            return recording_start_error("recording worker did not become ready within two seconds; process group aborted")
+            return recording_start_error("recording worker did not become ready within 30 seconds; process group aborted")
         }
         std.time.sleep(std.time.millis(10))
     }
