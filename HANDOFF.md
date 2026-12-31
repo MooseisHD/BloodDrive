@@ -109,7 +109,11 @@ without pushing. The previous code milestones `56c46f1` and `617e1a7` were commi
   Settings press. The final locked GNOME portal denied capture, so the live MCP semantic observation
   smoke remains hardware-pending; the lock was not toggled.
 - Native `wl_surface` presentation and the private SNI/DBusMenu tray have focused tests; target-monitor
-  visuals, capture exclusion, physical audio, portal lifecycle, and sustained soak remain open.
+  visuals, capture exclusion, physical audio, portal lifecycle, and multi-client sleep/wake/runtime-lock
+  acceptance remain open.
+- **Eight-hour supervised soak completed:** 480/480 one-minute samples passed with no daemon exit,
+  stale marker, or orphan worker. RSS remained **9,612 KiB** and FD count remained **6** throughout
+  (`min=max` for both). Evidence: `/tmp/opencode/blooddrive-soak.3rGWn9/soak-results.jsonl`.
 
 **BloodDrive is not production ready.** The last fully verified 0.0.26 workspace passed
 `blood check --all-errors`, **524/524** uncached tests, a release build, and `blood lint` with

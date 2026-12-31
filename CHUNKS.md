@@ -64,6 +64,9 @@ Updated 2026-12-30 by the integration lead. Status levels: 0 missing, 1 designed
 - Guide annotation publishing, ACP cancellation, and the pure passive Watch core are integrated:
   overlay **38/38**, MCP **36/36**, host **21/21**, and Watch **10/10** focused tests pass. Recovery
   harnesses now wait for zombie PID cleanup after stop; the full suite is **601/601 PASS**.
+- Eight-hour supervised daemon soak completed **480/480** one-minute samples with RSS fixed at
+  **9,612 KiB** and FD count fixed at **6**, with no daemon exit or orphan worker. Evidence:
+  `/tmp/opencode/blooddrive-soak.3rGWn9/soak-results.jsonl`.
 - Final MCP integration: **17 tools** including Watch lifecycle and semantic AT-SPI actions. Real
   daemon Watch start/duplicate/status/stop IPC passed without replay. Native AT-SPI smoke discovered
   **239 buttons**, rejected a stale press, and completed a native Settings press. The full suite is

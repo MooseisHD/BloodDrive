@@ -21,8 +21,10 @@ installed at `/home/gumbyj/.local/bin/blooddrive` with matching source/installed
 captured **1920x1080**; the final run occurred while GNOME was locked and capture failed after three
 attempts. The lock was not toggled. The earlier 0.0.26 run for commit `617e1a7` passed **524/524**
 tests and remains historical evidence.
-The acceptance/platform harness remains **52/52**: item 29 passes through a real isolated daemon
-lifecycle, item 30 is the intentional Windows/macOS failure, and items 31–35 are hardware-pending.
+The eight-hour supervised daemon soak also completed **480/480** samples with RSS fixed at
+**9,612 KiB** and FD count fixed at **6**, with no daemon exit or orphan worker. The acceptance/platform
+harness remains **52/52**: item 29 passes through a real isolated daemon lifecycle, item 30 is the
+intentional Windows/macOS failure, and items 31–35 are hardware-pending.
 Native pill/panel controls, persistent dragging, focus restoration,
 Basalt discovery/setup, and a real panel Plan task were also verified on GNOME. Emergency Stop now
 exits the HUD and service cleanly, and persistent ALSA playback plus retained conversation history

@@ -40,7 +40,7 @@ remain historical evidence only. Packaging shell and installer checks are record
   two failures and five hardware-pending entries. Real panel Plan execution completed with
   `applied: 0`; OpenCode shows `blooddrive` and `rea` connected.
 - Still not production ready: native `wl_surface`, KDE tray, verified Wayland capture exclusion,
-  resident task/voice executors, full-desktop performance, sustained soak, and Windows/macOS.
+  resident task/voice executors, full-desktop performance, multi-client sleep/wake, and Windows/macOS.
 
 ## Core agent loop
 
@@ -161,6 +161,9 @@ These are release gates, not claims that the current workspace has passed them:
 - The MCP catalog exposes **17 tools**, including resident Watch lifecycle and semantic AT-SPI button
   actions. Real daemon Watch IPC and native AT-SPI discovery/press smoke passed; locked portal capture
   keeps the live MCP semantic observation smoke hardware-pending.
+- The eight-hour supervised daemon soak completed **480/480** samples with RSS fixed at **9,612 KiB**
+  and FD count fixed at **6**, with no daemon exit or orphan worker. Evidence:
+  `/tmp/opencode/blooddrive-soak.3rGWn9/soak-results.jsonl`.
 - Guide annotation publishing/replacement/clearing, ACP cancellation, and the pure passive Watch core
   are implemented with focused tests (overlay **38/38**, MCP **36/36**, host **21/21**, Watch **10/10**).
   Resident Watch configuration/worker wiring and target-hardware acceptance remain open.

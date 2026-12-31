@@ -105,6 +105,9 @@ Additional named integration/hardware evidence from the verification log:
 - MCP observation/tools tests passed **38/38**, including observation correlation, stale rejection,
   fresh action receipts, and metadata-only behavior. Atomic screenshot publication passed **5/5**;
   portable voice tests passed **62/62**, and model streaming tests passed **46/46**.
+- the eight-hour supervised daemon soak completed **480/480** one-minute samples with RSS fixed at
+  **9,612 KiB** and FD count fixed at **6**, with no daemon exit or orphan worker. Evidence:
+  `/tmp/opencode/blooddrive-soak.3rGWn9/soak-results.jsonl`.
 - the MCP catalog exposes **17 tools**, including resident Watch lifecycle and semantic AT-SPI button
   actions. Real daemon Watch IPC passed without replay. Native AT-SPI smoke discovered **239 buttons**,
   rejected a stale press, and completed a native Settings press; locked GNOME portal capture keeps the
@@ -180,7 +183,7 @@ claim is made from the tests or smoke tests above.
 |---|---|---|---|
 | Stdio MCP server and desktop tools | `mcp_server.blood` | Implemented; 14-tool catalog, observation-bound receipts, and **38/38** focused tests pass | Full response-envelope and workflow parity remain |
 | Host registration | `connect.blood` | Implemented; OpenCode now shows `blooddrive` and `rea` connected using `/home/gumbyj/.local/bin/blooddrive`; installed MCP capture passed | App-level MCP Apps permission remains disabled; remaining host presets/backup rollback need verification |
-| Resident daemon start/stop/status/logs | `daemon.blood`, `main.blood` | Implemented; real acceptance item 29 start/status/logs/stop and SIGKILL recovery pass | Sustained-session and eight-hour soak acceptance remain |
+| Resident daemon start/stop/status/logs | `daemon.blood`, `main.blood` | Implemented; real acceptance item 29 start/status/logs/stop, SIGKILL recovery, and **480/480** eight-hour soak samples pass | Multi-client sleep/wake and runtime-lock acceptance remain |
 | Unix-socket IPC and multi-client behavior | `daemon.blood`, `host.blood` | IPC v2, stalled-client isolation, instance-scoped replay, request watermarks, and invalid-scope regressions pass | Sustained multi-client soak, sleep/wake reconnect, and runtime-lock acceptance remain |
 | Foreground agent shell and subprocess supervision | `host.blood`, `main.blood` | Implemented ACP/Codex/custom presets, supervision and handoff; host and live ACP tests reported | Sustained CLI selection and multi-agent acceptance remain |
 | Session events and persistent memory | `telemetry.blood`, `credentials.blood` | Partial scaffolding | Event projection, retention, pricing, and live event streaming |

@@ -134,5 +134,7 @@ The integrated 0.0.28 candidate passed `blood check --all-errors`, **601/601** u
 `a0822437f45a0ff0191df1cb67fbdfd1fc0b2df63dd0250b08e4491cf841504b`. Earlier unlocked self-check
 captured **1920x1080**; the final locked run failed capture after three attempts, and the lock was not
 toggled. Native C/event, Xvfb, and installer checks pass. Real resident ListeningStart/Stop and
-OpenCode/REA connections also passed. Hardware-specific acceptance and production-readiness claims
-remain pending; see [HANDOFF.md](HANDOFF.md) for the complete evidence and remaining blockers.
+OpenCode/REA connections also passed. The eight-hour supervised daemon soak completed **480/480** samples with RSS fixed at **9,612 KiB**
+and FD count fixed at **6**, with no daemon exit or orphan worker. Hardware-specific acceptance and
+production-readiness claims remain pending; see [HANDOFF.md](HANDOFF.md) for the complete evidence and
+remaining blockers.
