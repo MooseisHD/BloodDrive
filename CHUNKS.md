@@ -6,10 +6,10 @@ Updated 2026-12-31 by the integration lead. Status levels: 0 missing, 1 designed
 |---|---|---:|---|---|
 | 01 | Emergency stop and cancellation | 5 | Physical pointer/keyboard takeover and spoken-stop hardware acceptance remain | 100/100 MCP stop→click→text→drag→scroll cycles refused until local Resume; p50 0.32 ms, p95 0.437 ms, max 2.329 ms |
 | 02 | Unified desktop permission engine | 4 | Allow-list schema and daemon target checks need final review | Plan/Guide/app/region/MCP tests pass |
-| 03 | Privacy and local confirmation | 4 | Genuine local console approval wired; hardware dialog verification pending | Confirmation and privacy regressions pass |
+| 03 | Privacy and local confirmation | 6 | Genuine HUD approval and fail-closed timeout verified; remaining console/hardware review stays open | Approved drag completed; unapproved timeout refused; confirmation and privacy regressions pass |
 | 04 | Configuration and data preservation | 4 | Live CLI round-trip and migration review remain | 12 config tests pass; BloodDrive profile directories, boundaries/privacy, memory and credentials regressions pass |
-| 05 | GNOME Wayland screen capture | 5 | Denial/cancellation, negative-origin gaps, and remaining region/reconnect cases remain | Three consecutive 1920x1080 self-check/doctor cycles passed; real 7680x2920 full-desktop MCP frames changed between calls; DP-4/DP-5/rotated HDMI-3 captured with correct labels |
-| 06 | Multi-monitor and input control | 5 | XWarpPointer and native AT-SPI insertion/replacement work; repeated Firefox Save As focus changes remain | DP-4/DP-5/rotated HDMI-3 pointer centers `(6912,1728)`/`(1920,2376)`/`(11424,3136)` and left/right click/scroll passed; editor saved exactly `BloodDrive final acceptance 2026-12-30.` and preserved it after reopen |
+| 05 | GNOME Wayland screen capture | 5 | Shared on-demand owner and stop cancellation verified; denial latch, negative-origin gaps, and remaining region/reconnect cases remain | Unlocked three-stream capture and idle cleanup passed; restore token is atomic/private |
+| 06 | Multi-monitor and input control | 5 | Mixed-scale logical pointer mapping fixed; repeated Firefox Save As focus changes and other-monitor drags remain | Genuine HUD-approved DP-3 drag ended at X11 `(3072,2724)`, matching the normalized endpoint |
 | 07 | Window intelligence and semantic control | 4 | Native AT-SPI tree/focus implemented; OCR, aliases and semantic discovery integration remain | AT-SPI parser/tests pass; live semantic acceptance pending |
 | 08 | Action execution and verification | 5 | Action/update/workflow unions, checkpoint/review receipts and post-action capture implemented; full editor-task and owner-driven asynchronous review acceptance remains | 678 project tests pass; workflow and post-action receipt regressions pass |
 | 09 | Screenshot and vision optimization | 4 | vision_max_edge is applied in outgoing model requests; production latency/coordinate acceptance remains | Model resize tests pass |
@@ -18,8 +18,8 @@ Updated 2026-12-31 by the integration lead. Status levels: 0 missing, 1 designed
 | 12 | Real local speech recognition | 6 | Microphone reconnect and mid-task interruption acceptance remain | Physical microphone recording transcribed “Hello blood drive”; live voice loop completed Basalt summary and spoken response; voice/audio 71/71 tests pass |
 | 13 | Real local text-to-speech | 5 | Resident Piper/Kokoro/Flite fallback, selected-output routing and 20 ms cancellation implemented; subjective speaker quality and mid-task interruption remain | Live voice loop completed the spoken-response path; voice/audio 71/71 tests pass |
 | 14 | Natural conversational voice | 5 | Microphone reconnect, spoken barge-in, and sustained conversation acceptance remain | Live user speech transcribed and Basalt summary/spoken response completed; voice/audio 71/71 tests pass |
-| 15 | Production daemon and IPC | 5 | Sustained multi-client soak, sleep/wake reconnect, and runtime-lock acceptance remain | Stalled-client isolation, instance-scoped replay, request watermarks, invalid scopes, and SIGKILL recovery passed |
-| 16 | Complete MCP feature parity | 5 | 21-tool catalog, action/update/workflow unions, modern discovery/state handles and observation receipts implemented; semantic-query/view-normalized/scoped hold-release/JPEG/budget/owner-review subsets remain | 21 tools discovered; 678 project tests and stop/refusal regressions pass |
+| 15 | Production daemon and IPC | 5 | Single portal owner, coalesced leases, stop-file cancellation, and idle cleanup implemented; sustained multi-client sleep/wake acceptance remains | Two concurrent dispatchers shared one daemon; stop interrupted consent and left no owner behind; 685/685 tests pass |
+| 16 | Complete MCP feature parity | 5 | 21-tool catalog, action/update/workflow unions, modern discovery/state handles and observation receipts implemented; semantic-query/view-normalized/scoped hold-release/JPEG/budget/owner-review subsets remain | 21 tools discovered; 685/685 project tests and stop/refusal regressions pass |
 | 17 | OpenCode and coding-agent integration | 5 | Installed path configured; remaining host presets and app-level MCP Apps permission need review | opencode mcp list shows blooddrive and rea connected; installed-binary screen_capture returned 1920x1080 |
 | 18 | Foreground agents and automation | 5 | Configured shell profiles, production agent_shell supervision, bounded ACP cancellation and control-latch polling implemented; managed desktop-required attachment, relay routes and persistent multi-prompt sidecars remain | Host/production-agent regressions and 678 project tests pass |
 | 19 | Native floating HUD and tray | 6 | Interactive pill/panel, drag persistence, focus restoration, persistent settings, and Automation recording controls are integrated; GNOME KDE tray host behavior and native wl_surface remain; Wayland capture exclusion unknown | 678 project tests and native event tests pass; tray fork regression fixed; XTest recording Start/Stop/Status passed; final 500x90 pill and 780x960 panel captured; ChatGPT focus preserved through Expand/Close |
@@ -27,7 +27,7 @@ Updated 2026-12-31 by the integration lead. Status levels: 0 missing, 1 designed
 | 21 | Interactive terminal UI and settings | 6 | Persistent setup, model discovery, and reload verification are hardware-verified; full daemon-backed terminal acceptance remains | Real first-run setup saved onboarding_completed and mistral, then reopened the normal console; 524/524 tests pass |
 | 22 | Session events, memory and telemetry | 4 | Structural JSONL events, cursors, metrics and redacted memory implemented; production emission audit remains | Event/telemetry tests pass |
 | 23 | Recording, screenshots and surfaces | 5 | Resident CLI/HUD/MCP recording, bounded stop/finalization retry, protected frames and microphone PCM sidecar implemented; shared playback taps, per-segment offsets, AAC streaming, start-time x11grab, export geometry and sustained GNOME/physical audio remain | 678 project tests pass; repeated Xvfb start/stop soak and audio/video retry pass |
-| 24 | Performance and resource optimization | 5 | Portal composition and bounded AT-SPI discovery implemented; full-desktop capture latency targets and sustained workload acceptance remain | 20,000 composition comparisons, ASan/UBSan, Valgrind and 100 repeated native runs pass; unavailable AT-SPI observations are bounded to about 1 s, not a new live latency claim |
+| 24 | Performance and resource optimization | 5 | Native zlib PNG encoding, shared AT-SPI snapshots, dynamic response buffers, row copies, and TTL compaction implemented; final <200 ms target and extended stability remain | Informal GNOME checks only; the final benchmark was stopped before all phases completed and is not acceptance evidence; ASan runtime is environment-blocked |
 | 25 | Reliability and error recovery | 4 | Portal cleanup/retry, fail-closed capture and agent recovery implemented; sustained failure testing remains | Portal and ACP recovery tests pass; SIGKILL recovery passed |
 | 26 | Installation, packaging and documentation | 5 | MIT/Apache notices, voice setup and parity docs added; final notice/release review remains | User install preserved config; checksum-matched binary/service installed; OpenCode connected; SIGKILL recovery and clean stop passed |
 | 27 | Cross-platform parity | 3 | Windows/macOS native backends are not integrated; only contracts and honest unavailable layers exist | 17 platform contract tests pass; no Windows/macOS hardware verification |
@@ -43,6 +43,33 @@ Updated 2026-12-31 by the integration lead. Status levels: 0 missing, 1 designed
 
 ## Verification log
 
+- `5634284`: shares one AT-SPI observation snapshot with a 100 ms discovery budget,
+  reuses dynamic MCP response buffers, compacts expired delivered observations,
+  coalesces portal lease operations, and adds a native zlib PNG fast path with
+  Sub/Up filtering. Full compiler/uncached tests passed **685/685** with **0**
+  lint findings; daemon lifecycle and **50/50** SIGKILL recovery cycles passed.
+- `9293711`: saves each mutation before flushing its MCP response, shares one monotonic deadline
+  across write/response/close, bounds forced reaping, and extends authenticated IPC waits for busy
+  owners. Full compiler/uncached tests passed **683/683** with **0** lint findings.
+- `1aea941`: persists MCP state after every served frame and applies one monotonic 120-second
+  deadline across resident writes, response waits, and graceful close. The experimental persistent
+  GStreamer path was reverted after GNOME showed no latency improvement.
+- `207d490`: made resident writes nonblocking with stderr draining, capped each drain, and extended
+  graceful close to the full 120-second state-persistence budget. Recovery passed **50/50** SIGKILL
+  cycles and stop/resume passed **100/100** cycles with **500/500** mutations refused.
+- `341c446`: hardened the resident pipe shim with bounded writes/reaping, graceful state-preserving
+  close, stderr draining, capped incremental line framing, SIGPIPE suppression, and colliding-ID
+  handling. Capability probes remain side-effect free. Full compiler/uncached tests passed **683/683**
+  with **0** lint findings.
+- `c3c06cb`: resident MCP children now preserve the exact modern `server/discover` handshake and
+  reuse ordered pipe framing across calls; dispatch waits cover portal consent and explicit Stop
+  remains latched until Resume. Full compiler/uncached tests passed **683/683** with **0** lint findings.
+- `d85ce50`: shared the on-demand daemon as the sole combined portal owner; added leased IPC
+  capture/input forwarding, private RGBA handoff, atomic token rotation, denial latching, and
+  stop-file cancellation. Full compiler/uncached tests passed **683/683** with **0** lint findings.
+  Unlocked GNOME passed sequential/concurrent dispatcher reuse and idle cleanup. A real Basalt task
+  completed, and genuine HUD approval completed a mixed-scale drag with the correct DP-3 endpoint.
+  Native ASan was refused because `libclang_rt.asan` is missing; no sanitizer pass is claimed.
 - `acf3163`: integrated MCP/workflow unions and receipts, client-scoped SHA-256 observations, physical
   evdev takeover, condition-driven Watch, offline voice/configuration hardening, foreground-agent
   supervision, Ollama NDJSON streaming, atomic credentials, and recording stop/finalization retry.

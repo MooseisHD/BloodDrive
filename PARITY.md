@@ -20,6 +20,27 @@ hardware verification, and hardware verification is not production readiness.
 
 ## Verification evidence ledger
 
+### Capture and dispatch optimization candidate — `5634284`
+
+- Optimizations include a shared AT-SPI observation snapshot with a 100 ms discovery budget, reusable dynamic MCP response buffers, TTL-based delivered-observation compaction, coalesced portal leases, row-copy composition fast paths, and a native zlib PNG encoder with Sub/Up filtering.
+
+- Compiler checks, **685/685** uncached tests, and **0** lint findings passed; release and installed
+  binaries match at SHA-256 `fa403439b577ba7dbb6811094b84d3478b7f3258007e85a917c8884a347a5730`.
+- The daemon owns one combined portal session across capture, input, recording, Guide mode, monitor
+  switching, and MCP calls. Each dispatcher reuses one resident child and forwards modern
+  `server/discover` negotiation. Probes are side-effect free; leases, atomic token rotation, denial
+  latching, stop-file cancellation, and idle/Emergency Stop cleanup are implemented.
+- Unlocked GNOME passed one three-stream capture, sequential and concurrent dispatcher reuse, and
+  idle cleanup. OpenCode/Basalt completed a real observation and pointer action. A genuine HUD
+  approval completed a drag with the correct mixed-scale DP-3 endpoint `(3072,2724)`; timeout failed
+  closed.
+- A complete final benchmark has not finished; the partial report is not acceptance evidence.
+  Native ASan was refused because the installed compiler-rt package is missing. Physical speaker,
+  voice recovery, HUD exclusion,
+  recording, and extended stability remain open; no subsystem is marked production ready.
+
+### Earlier integrated candidate — `f7b76b1` (historical)
+
 The current Blood 0.0.28 integrated candidate `f7b76b1` (parity integration `acf3163`, AT-SPI
 timeout fix `3500f6f`, restart finalization `f7b76b1`) reports (compiler, test, lint, release, and installation gates passed):
 

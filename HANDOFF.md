@@ -6,7 +6,38 @@ and `da29177` were pushed to `origin/main` through `f6c8754`; later audit and in
 committed locally without pushing. The previous code milestones `56c46f1` and `617e1a7` were committed
 locally before those pushes.
 
-## Current integrated candidate — 2026-12-31
+## Capture and dispatch optimization milestone — `5634284`
+
+- Optimizations include a shared AT-SPI observation snapshot with a 100 ms discovery budget, reusable dynamic MCP response buffers, TTL-based delivered-observation compaction, coalesced portal leases, row-copy composition fast paths, and a native zlib PNG encoder with Sub/Up filtering.
+
+- The on-demand daemon is now the single owner of the combined RemoteDesktop/ScreenCast
+  session. Each dispatcher reuses one resident full MCP child and forwards the exact
+  `server/discover` handshake; actual capture and input go through authenticated daemon IPC;
+  capability, discovery, status, and diagnostics probes do not create a session or display consent.
+  Lease files keep the owner alive during active calls, and idle/Emergency Stop closes the session
+  while retaining the restore token for the next explicit request.
+- Restore-token replacement is atomic and private (`0600`), stale tokens are cleared before the
+  no-token retry, and denial/cancellation is latched until an explicit owner close/retry. A stop
+  file interrupts a blocked portal wait so daemon shutdown remains responsive.
+- Unlocked GNOME verification passed one combined three-stream capture, three sequential MCP calls
+  through one dispatcher, two concurrent dispatchers with one daemon, and idle shutdown. A real
+  OpenCode/Basalt task completed `desktop_observe` and `move_cursor`; the observation label now
+  falls back to the actual primary monitor instead of a stale configured ID.
+- Genuine HUD approval completed a destructive drag. The final DP-3 pointer was `(3072,2724)` in
+  X11 root coordinates, matching the normalized endpoint after mixed-scale conversion. A timeout
+  without approval failed closed.
+- `blood check --all-errors`, **685/685** uncached tests, and `blood lint` (**0 findings**) passed.
+  The release binary and installed binary have matching SHA-256
+  `fa403439b577ba7dbb6811094b84d3478b7f3258007e85a917c8884a347a5730`.
+  `blooddrive.service` remains disabled/inactive; OpenCode's `mcp-dispatch`/`pool=false` registration,
+  REA, and Basalt `mistral` with the **1,048,576-token** context are preserved.
+- A complete final benchmark has not finished. The saved report is partial because the run was
+  stopped to avoid desktop lag; informal latency checks are not acceptance evidence. Native ASan could not run because the
+  installed Clang lacks `libclang_rt.asan`; this is an environment refusal, not a passing sanitizer
+  claim. Physical speaker, voice interruption/recovery, native HUD exclusion, recording, and the
+  remaining extended-stability gates are still open. BloodDrive is not yet production ready.
+
+## Earlier integrated candidate — `f7b76b1` (historical)
 
 - Local milestones `acf3163` (Linux parity and recording lifecycle), `3500f6f` (bounded AT-SPI
   discovery), and `f7b76b1` (orphaned-recording restart finalization) are committed locally. `origin/main` is `d294db65ce93532b0aa1dca58bff0bc313242381`;

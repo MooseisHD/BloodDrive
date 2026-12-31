@@ -14,27 +14,27 @@ with small C shims for the native desktop APIs.
 
 ## Current verification snapshot
 
-The current Blood 0.0.28 integrated candidate `f7b76b1` (parity integration `acf3163`, AT-SPI
-timeout fix `3500f6f`, restart finalization `f7b76b1`) passed `blood check --all-errors`, **678/678** uncached project tests, and
-`blood lint` with **0 findings**. The release binary was installed at
-`/home/gumbyj/.local/bin/blooddrive` with matching source/installed SHA-256
-`4f058edddb3e237e136802285c6d8e105f3e0464b73ba809d8ae6ff0f4bd4d01`. The installed MCP catalog
-contains **21 tools**, including recording lifecycle/history. On-demand MCP smoke, **100/100** stop
-cycles with **500/500** refusals, **100/100** capture-cancellation cycles, **50/50** SIGKILL recovery
-cycles, and native/ASan/UBSan/Valgrind gates passed. The final 120-second mixed soak completed
-**97/97 cycles with zero failures** (peak **3,566,940 KiB RSS**, **39 FDs**, **2 workers**); evidence:
-`/tmp/opencode/blooddrive-mixed-soak-751273.jsonl`.
-The acceptance/platform harness remains **52/52**: item 29 passes through a real isolated daemon
-lifecycle, item 30 is the intentional Windows/macOS failure, and items 31–35 are hardware-pending.
-The earlier eight-hour **480/480** daemon soak and 0.0.26 **524/524** run remain historical evidence.
-Native pill/panel controls, persistent dragging, focus restoration, Basalt discovery/setup, and a real
-panel Plan task were also verified on GNOME. Emergency Stop exits the HUD and service cleanly without
-stopping Basalt inference. The tray’s forked D-Bus cleanup regression is fixed and passed 100 repeated
-private-bus lifecycle runs under ASan/UBSan and child-traced Valgrind. Recording now retries bounded
-finalization without replaying capture, and native AT-SPI discovery returns an honest unavailable
-result instead of stalling for roughly 25 seconds. These results do not make the remaining hardware
-or reliability workflows production ready.
-See [HANDOFF.md](HANDOFF.md) for the current evidence and blockers.
+Local milestone `5634284` adds a shared AT-SPI observation snapshot with a 100 ms discovery budget, reusable dynamic MCP response buffers, TTL-based delivered-observation compaction, coalesced portal leases, row-copy composition fast paths, and a native zlib PNG encoder with Sub/Up filtering.
+
+Local milestone `5634284` passes `blood check --all-errors`, **685/685** uncached project tests, and
+`blood lint` with **0 findings**. The release binary at `/home/gumbyj/.local/bin/blooddrive` matches
+the source SHA-256 `fa403439b577ba7dbb6811094b84d3478b7f3258007e85a917c8884a347a5730`.
+The on-demand daemon now owns one combined GNOME portal session for capture and input; each
+dispatcher reuses one resident MCP child and forwards modern `server/discover` negotiation.
+Capability, discovery, status, and diagnostics probes do not trigger consent. Leases, atomic private restore-token
+rotation, denial latching, stop-file cancellation, and idle/Emergency Stop cleanup are implemented.
+
+Unlocked GNOME verification passed three-stream capture, sequential and concurrent dispatcher reuse,
+and idle shutdown. A real OpenCode/Basalt task completed `desktop_observe` and `move_cursor`. Genuine
+HUD approval completed a destructive drag with the correct mixed-scale DP-3 endpoint `(3072,2724)`;
+an unapproved timeout failed closed. A complete final benchmark has not finished; the partial
+report is not acceptance evidence.
+
+`blooddrive.service` remains disabled/inactive. OpenCode's `mcp-dispatch`/`pool=false` registration,
+REA, and Basalt `mistral` with the **1,048,576-token** context are preserved. Native ASan is currently
+environment-blocked by the missing `libclang_rt.asan` runtime. Physical speaker, voice
+interruption/recovery, native HUD exclusion, recording, and extended stability remain open. BloodDrive
+is not yet production ready. See [HANDOFF.md](HANDOFF.md) for the complete evidence and blockers.
 
 The following native/integration results were also recorded in the verification log:
 
@@ -44,11 +44,10 @@ The following native/integration results were also recorded in the verification 
 - Offline voice produced a real Piper synthesis and faster-whisper transcription of
   `Hello Blood Drive`.
 
-**GNOME portal and hardware acceptance remain blockers.** The final self-check/doctor run was locked
-and failed capture after three attempts; earlier unlocked captures passed. Region-origin capture and
-cropping, pointer-stream selection, independent per-monitor input, physical microphone/speaker
-reconnect, and mid-task voice interruption remain unverified. No BloodDrive subsystem is marked
-production ready.
+**Remaining hardware acceptance is still open.** Unlocked GNOME capture and the shared portal owner
+are verified, but independent drags on every scaled/rotated monitor, region-origin edge cases, native
+HUD capture exclusion, physical speaker output, microphone/speaker reconnect, and mid-task voice
+interruption still require verification. No BloodDrive subsystem is marked production ready.
 
 ## Implemented areas
 
@@ -288,8 +287,10 @@ The service adds the voice virtual environment to `PATH`. For a foreground shell
 ## GNOME portal troubleshooting
 
 GNOME's `xdg-desktop-portal-gnome` inhibits new RemoteDesktop sessions while earlier sessions
-are still live. BloodDrive has process-exit cleanup that closes the portal session, but repeated
-session creation, portal denial/closure, and reconnect behavior still require hardware testing.
+are still live. BloodDrive's on-demand daemon owns one combined session and closes it on idle or
+Emergency Stop; other processes forward through authenticated IPC instead of creating competing
+sessions. Restore-token rotation is atomic and private. Denial/closure and reconnect behavior still
+require hardware testing.
 
 If capture or input fails:
 
@@ -298,12 +299,13 @@ If capture or input fails:
 2. Confirm that `xdg-desktop-portal-gnome`, PipeWire, `gst-launch-1.0`, and the PipeWire GStreamer
    plugin are installed and running. Accept the portal permission dialog and select the desired
    monitors.
-3. Close other RemoteDesktop sessions and retry BloodDrive. Do not assume that process-exit cleanup
-   has recovered inhibition until repeated start/stop cycles pass on GNOME.
+3. Stop the on-demand daemon with `blooddrive daemon stop` and retry an explicit capture. Idle and
+   Emergency Stop close the shared session; the next explicit request restores authorization.
 4. Test full-desktop and each monitor region separately, including negative origins, gaps between
-   monitors, and scaled or rotated displays. The current region refactor is not live-verified.
-5. Exercise clicks, movement, dragging, scrolling, and typing independently on every monitor.
-   Portal RemoteDesktop input is implemented, but per-monitor acceptance is pending.
+   monitors, and scaled or rotated displays. Mixed-scale pointer mapping is implemented, but remaining
+   region edge cases still need hardware verification.
+5. Exercise clicks, movement, dragging, scrolling, and typing independently on every monitor. The
+   DP-3 mixed-scale drag is verified; the other monitors remain acceptance-pending.
 
 A black frame or failed portal session is not evidence that the region refactor works. The earlier
 three-stream, 7680x2560 full-desktop captures predate that refactor and are not acceptance evidence

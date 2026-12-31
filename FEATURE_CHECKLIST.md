@@ -8,6 +8,24 @@ BloodDrive is an **in-progress** port of [lymvista/DeskDive](https://github.com/
 `hardware verified` require the named evidence; `production ready` requires all acceptance gates.
 No subsystem is currently production ready.
 
+## Capture and dispatch optimization milestone — `5634284`
+
+- Shared one AT-SPI observation snapshot with a 100 ms discovery budget, reusable dynamic MCP response buffers, TTL-based delivered-observation compaction, coalesced portal leases, row-copy composition fast paths, and a native zlib PNG encoder with Sub/Up filtering.
+
+- **685/685** uncached tests, compiler checks, **0** lint findings, and checksum-matched release
+  installation passed. The on-demand daemon now owns the single combined portal session for all
+  desktop operations; probes do not trigger consent, leases prevent idle cleanup during calls, and
+  stop-file cancellation keeps shutdown responsive.
+- Unlocked GNOME passed three-stream capture, sequential/concurrent MCP reuse, idle shutdown, a real
+  OpenCode/Basalt observation/move task, and genuine HUD approval of a mixed-scale drag. The DP-3
+  endpoint was `(3072,2724)` in X11 root coordinates; an unapproved timeout failed closed.
+- A complete final benchmark has not finished; the saved report is partial and is not acceptance
+  evidence. Native ASan is environment-blocked by the missing `libclang_rt.asan` runtime. Physical
+  speaker, voice recovery, HUD exclusion, recording,
+  and extended stability remain open. No subsystem is production ready.
+
+## Earlier integrated candidate — `f7b76b1` (historical)
+
 The current Blood 0.0.28 integrated candidate `f7b76b1` (parity integration `acf3163`, AT-SPI
 timeout fix `3500f6f`, restart finalization `f7b76b1`) passed `blood check --all-errors`, **678/678** uncached project tests with
 **0 skipped**, completed a release build and user installation, and reported **0 lint findings** under

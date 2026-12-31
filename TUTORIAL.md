@@ -4,12 +4,15 @@ BloodDrive is a Linux desktop-control agent with a floating HUD, offline voice t
 daemon, and an MCP server for OpenCode/Basalt/Claude Code. It is still a work in progress; use the
 verification notes in [HANDOFF.md](HANDOFF.md) before treating it as production ready.
 
-The current local candidate `f7b76b1` passes **678/678** Blood tests, compiler checks, lint, release
-installation, on-demand MCP smoke, emergency-stop/capture-cancellation stress, daemon recovery, and
-native sanitizer/Valgrind gates. The final 120-second mixed soak completed **97/97 cycles with zero
-failures** (peak **3,566,940 KiB RSS**, **39 FDs**, **2 workers**); evidence:
-`/tmp/opencode/blooddrive-mixed-soak-751273.jsonl`. GNOME remains locked, so portal capture, target-monitor placement, physical
-audio, and live latency remain hardware-pending. Basalt stays running with `mistral` and the
+Local milestone `5634284` passes **685/685** Blood tests, compiler checks, lint, and release
+installation. It shares one AT-SPI observation snapshot with a 100 ms discovery budget, reuses dynamic MCP response buffers, compacts expired delivered observations, coalesces portal leases, and adds row-copy and native zlib PNG fast paths. The on-demand daemon owns one combined GNOME portal session for capture and input;
+probes do not trigger consent, and idle/Emergency Stop closes it while preserving the atomic private
+restore token. Each dispatcher reuses one resident MCP child and forwards modern `server/discover`
+negotiation. Unlocked GNOME passed sequential/concurrent MCP reuse, a real OpenCode/Basalt task,
+and genuine HUD approval of a mixed-scale drag. A complete final benchmark has not finished;
+the partial report is not acceptance evidence. Native ASan is environment-blocked by the
+missing `libclang_rt.asan` runtime. Physical speaker, voice recovery, HUD exclusion, recording, and
+extended stability remain hardware-pending. Basalt stays running with `mistral` and the
 **1,048,576-token** context; OpenCode’s lightweight dispatcher and REA configuration are preserved.
 
 ## 1. Install build requirements
