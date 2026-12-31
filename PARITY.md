@@ -20,13 +20,13 @@ hardware verification, and hardware verification is not production readiness.
 
 ## Verification evidence ledger
 
-The current Blood 0.0.28 integrated candidate `5bc17bc` (tray fix `b162c2b`) reports (compiler, test,
-lint, release, and installation gates passed):
+The current Blood 0.0.28 integrated candidate `7eb2e72` (HUD `74dbb97`, recording `5bc17bc`, tray
+fix `b162c2b`) reports (compiler, test, lint, release, and installation gates passed):
 
 - `blood check --all-errors` passed;
 - uncached `blood test` passed **610/610** project tests with **0 skipped**;
 - the release build and user installation succeeded; source and installed SHA-256
-  `bb9a51f552c6d0780b2d325f95ab901a2bc355d85ed27f239f4c2a7ddc962a5d` match;
+  `c9f218361a70d9dd7d3f495f4e52c205c7b20e03c6d863acd28aa80b3842fb60` match;
 - targeted acceptance/platform tests passed their **52/52** baseline. Item 29 passes through a real
   isolated daemon lifecycle; item 30 remains the intentional Windows/macOS failure and items 31–35
   remain hardware-pending;
@@ -130,6 +130,11 @@ Additional named integration/hardware evidence from the verification log:
   catalog. Xvfb recording produced a valid **0.5 s** MP4; a missing-WAV mux failure preserved the video,
   and an explicit retry after supplying the WAV returned `Idle` with audio and video streams. No capture
   was replayed. Sustained GNOME recording and physical audio acceptance remain pending.
+- `74dbb97` adds native Automation recording controls with real XTest Start/Stop/Status smoke and
+  **100/100** emergency-stop cycles (**500/500** refusals). `7eb2e72` unifies portal GStreamer
+  `posix_spawn` setup and direct aligned-frame composition while retaining independent remotes and
+  fresh-frame/clipping tests. **20,000** composition comparisons, ASan/UBSan, and child-traced
+  Valgrind pass; live capture latency remains unmeasured because GNOME is locked.
 - the 100-sample capture baseline for binary `02cce43d…` measured primary p50 **886.609 ms**/p95
   **1181.849 ms**, full desktop p50 **1982.288 ms**/p95 **2760.122 ms**, and region p50 **1596.448 ms**/
   p95 **2110.753 ms**, with zero final-run errors. GNOME exposed DP-2/DP-3/transformed HDMI-2, so DP-4

@@ -8,15 +8,16 @@ locally before those pushes.
 
 ## Current integrated candidate — 2026-12-31
 
-- Local `HEAD` is `5bc17bc` (`Complete resident recording worker integration`), with tray crash fix
-  `b162c2b`; `origin/main` remains `f6c8754ccf9adb4d846d144a503d90f5fee26a5e`. Nothing has been pushed.
+- Local code through `7eb2e72` (`Optimize portal frame spawn and composition`) includes native
+  recording controls `74dbb97`, recording integration `5bc17bc`, and tray crash fix `b162c2b`.
+  `origin/main` remains `f6c8754ccf9adb4d846d144a503d90f5fee26a5e`. Nothing has been pushed.
 - The candidate passed `blood check --all-errors`, **610/610** uncached tests with **0 skipped**, and
   `blood lint` with **0 findings**. Release build, native C/HUD/composition/Wayland checks, shell and
   isolated installer checks, daemon lifecycle, and **50/50** SIGKILL recovery cycles passed.
 - The acceptance/platform harness passed its **52/52** baseline: item 29 passed through a real isolated
   daemon lifecycle, item 30 remains intentionally deferred, and items 31–35 remain hardware-pending.
 - The active installation matches source SHA-256
-  `bb9a51f552c6d0780b2d325f95ab901a2bc355d85ed27f239f4c2a7ddc962a5d`. OpenCode reconnected to the
+  `c9f218361a70d9dd7d3f495f4e52c205c7b20e03c6d863acd28aa80b3842fb60`. OpenCode reconnected to the
   installed BloodDrive MCP process; its catalog has **21 tools**, including recording start/stop/status/
   history. Basalt remains running with `mistral` and the **1,048,576-token** context.
 - Tray fix `b162c2b` makes inherited D-Bus connections fork-safe and prevents child `atexit` handlers
@@ -30,6 +31,16 @@ locally before those pushes.
   failure preserved the video, and an explicit second stop after supplying the WAV returned `Idle`
   with both audio and video streams. Retry never replays capture. GNOME hardware recording remains
   unverified because portal capture is denied while the screen is locked.
+- Native HUD `74dbb97` adds Automation-tab Record/Stop rec/Status controls with shared Blood/C
+  geometry, confirmation gating, keyboard navigation, and real PromptSubmit IPC payloads. XTest
+  smoke captured five frames through Start, returned to `Idle` through Stop, and passed Status.
+  Emergency Stop remains **100/100** cycles with **500/500** mutations refused.
+- Capture optimizer `7eb2e72` unifies one-shot and batch `posix_spawn` setup, preserves independent
+  authorized PipeWire remotes, and writes exactly aligned single-monitor frames directly. Deterministic
+  spawn/fd/region tests pass **20,000** composition comparisons plus ASan/UBSan and child-traced
+  Valgrind. No live latency improvement is claimed: GNOME remains locked, so fresh 100-sample portal
+  benchmarks and the **1181.849 ms primary / 2760.122 ms three-monitor / 2110.753 ms region p95**
+  targets are still pending.
 - **BloodDrive is not production ready.** Native `wl_surface` placement/capture exclusion, GNOME KDE
   tray host behavior, portal independence, region/monitor input, physical speaker/microphone/barge-in,
   sustained multi-client/sleep-wake/hot-plug testing, and capture latency targets remain open. GNOME’s

@@ -22,12 +22,12 @@ Updated 2026-12-31 by the integration lead. Status levels: 0 missing, 1 designed
 | 16 | Complete MCP feature parity | 4 | Shared engine mutations and JSON-RPC-only stdout implemented; full field audit remains | 21 tools discovered, including Watch and recording lifecycle/history; MCP tests and stop/refusal regression pass |
 | 17 | OpenCode and coding-agent integration | 5 | Installed path configured; remaining host presets and app-level MCP Apps permission need review | opencode mcp list shows blooddrive and rea connected; installed-binary screen_capture returned 1920x1080 |
 | 18 | Foreground agents and automation | 4 | ACP/Codex/custom presets, supervision and handoff implemented; CLI selection integration remains | 12 host tests and live ACP test pass |
-| 19 | Native floating HUD and tray | 6 | Interactive pill/panel, drag persistence, focus restoration, and persistent settings are hardware-verified; GNOME KDE tray host behavior and native wl_surface remain; Wayland capture exclusion unknown | 610/610 project tests and native event tests pass; tray fork regression fixed; final 500x90 pill and 780x960 panel captured; ChatGPT focus preserved through Expand/Close |
+| 19 | Native floating HUD and tray | 6 | Interactive pill/panel, drag persistence, focus restoration, persistent settings, and Automation recording controls are integrated; GNOME KDE tray host behavior and native wl_surface remain; Wayland capture exclusion unknown | 610/610 project tests and native event tests pass; tray fork regression fixed; XTest recording Start/Stop/Status passed; final 500x90 pill and 780x960 panel captured; ChatGPT focus preserved through Expand/Close |
 | 20 | Guide mode and visual annotations | 4 | Annotation rasterization and Guide rendering implemented; native annotation acceptance remains | Overlay tests pass; draw mocks only |
 | 21 | Interactive terminal UI and settings | 6 | Persistent setup, model discovery, and reload verification are hardware-verified; full daemon-backed terminal acceptance remains | Real first-run setup saved onboarding_completed and mistral, then reopened the normal console; 524/524 tests pass |
 | 22 | Session events, memory and telemetry | 4 | Structural JSONL events, cursors, metrics and redacted memory implemented; production emission audit remains | Event/telemetry tests pass |
 | 23 | Recording, screenshots and surfaces | 5 | Resident CLI/HUD/MCP recording and audio-mux retry are integrated; other surfaces, GNOME capture, and sustained recording acceptance remain | 610/610 project tests pass; Xvfb produced a valid 0.5 s MP4 and recovered from missing-WAV mux failure with audio/video streams |
-| 24 | Performance and resource optimization | 5 | Full-desktop capture optimization and sustained workload acceptance remain | Wayland primary median 100.41 ms/p95 146.01 ms; full-desktop median 1665.88 ms/p95 1990.70 ms; daemon idle previously measured 0% CPU and 8.8 MiB RSS |
+| 24 | Performance and resource optimization | 5 | Full-desktop capture latency targets and sustained workload acceptance remain; optimizer is deterministic-test verified only | Portal spawn/fd/region tests, 20,000 composition comparisons, ASan/UBSan and Valgrind pass; prior Wayland primary median 100.41 ms/p95 146.01 ms and full-desktop median 1665.88 ms/p95 1990.70 ms remain baseline, not new hardware evidence |
 | 25 | Reliability and error recovery | 4 | Portal cleanup/retry, fail-closed capture and agent recovery implemented; sustained failure testing remains | Portal and ACP recovery tests pass; SIGKILL recovery passed |
 | 26 | Installation, packaging and documentation | 5 | MIT/Apache notices, voice setup and parity docs added; final notice/release review remains | User install preserved config; checksum-matched binary/service installed; OpenCode connected; SIGKILL recovery and clean stop passed |
 | 27 | Cross-platform parity | 3 | Windows/macOS native backends are not integrated; only contracts and honest unavailable layers exist | 17 platform contract tests pass; no Windows/macOS hardware verification |
@@ -48,10 +48,20 @@ Updated 2026-12-31 by the integration lead. Status levels: 0 missing, 1 designed
   repeated initialization/interaction/shutdown runs (100 lifecycle cycles per run), ASan/UBSan, and
   Valgrind child tracing; the test process has zero leaks and no new journal segmentation fault or
   orphan tray process was found. GNOME host/watcher and visual acceptance remain hardware-pending.
+- `74dbb97`: added native Automation Record/Stop rec/Status controls with shared Blood/C geometry,
+  confirmation gating, keyboard navigation, and real PromptSubmit IPC payloads. Native event tests,
+  ASan/UBSan, Valgrind, and real XTest Start/Stop/Status smoke passed; recording captured five frames
+  and returned to `Idle`. Emergency Stop remained **100/100** cycles with **500/500** refusals.
+- `7eb2e72`: optimized portal GStreamer startup with unified `posix_spawn` actions and direct aligned
+  single-monitor composition while preserving independent authorized remotes and fresh-frame/clipping
+  behavior. Deterministic spawn/fd/region tests, **20,000** composition comparisons, ASan/UBSan, and
+  child-traced Valgrind passed. Full uncached tests **610/610 PASS**, acceptance baseline **52/52 PASS**,
+  lint **0 findings**, installer and **50/50** recovery cycles **PASS**. No live latency claim is made
+  while GNOME portal capture is locked.
 - `5bc17bc`: completed resident recording worker CLI/main/HUD/MCP wiring and explicit audio-mux retry.
   Full uncached tests **610/610 PASS**, lint **0 findings**, release/native/installer checks **PASS**,
   daemon lifecycle and **50/50** SIGKILL recovery cycles **PASS**, acceptance/platform baseline
-  **52/52 PASS**. Installed/source SHA-256 is `bb9a51f552c6d0780b2d325f95ab901a2bc355d85ed27f239f4c2a7ddc962a5d`.
+  **52/52 PASS**. Installed/source SHA-256 is `c9f218361a70d9dd7d3f495f4e52c205c7b20e03c6d863acd28aa80b3842fb60`.
   Xvfb recording produced a valid **0.5 s** MP4; missing-WAV failure preserved video and a second stop
   after supplying the WAV returned `Idle` with audio and video streams. No capture replay occurred.
   GNOME portal capture, physical audio, native `wl_surface`, and remaining hardware gates stay open.

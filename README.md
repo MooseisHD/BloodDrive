@@ -14,11 +14,12 @@ with small C shims for the native desktop APIs.
 
 ## Current verification snapshot
 
-The current Blood 0.0.28 integrated candidate `5bc17bc` (with tray fix `b162c2b`) passed
+The current Blood 0.0.28 integrated candidate `7eb2e72` (with HUD `74dbb97`, recording `5bc17bc`,
+and tray fix `b162c2b`) passed
 `blood check --all-errors`, **610/610** uncached project tests, completed a release build, and
 reported **0 lint findings**. The release binary was installed at
 `/home/gumbyj/.local/bin/blooddrive` with matching source/installed SHA-256
-`bb9a51f552c6d0780b2d325f95ab901a2bc355d85ed27f239f4c2a7ddc962a5d`. The installed MCP catalog
+`c9f218361a70d9dd7d3f495f4e52c205c7b20e03c6d863acd28aa80b3842fb60`. The installed MCP catalog
 contains **21 tools**, including recording lifecycle/history. Earlier audit self-check captured
 **1920x1080**; the final run occurred while GNOME was locked and capture failed after three attempts.
 The lock was not toggled. The earlier 0.0.26 run for commit `617e1a7` passed **524/524** tests and
@@ -33,7 +34,10 @@ exits the HUD and service cleanly, and persistent ALSA playback plus retained co
 support multi-turn voice interaction. The tray’s forked D-Bus cleanup regression is fixed and passed
 100 repeated private-bus lifecycle runs under ASan/UBSan and child-traced Valgrind. The resident
 recording worker produced a valid Xvfb MP4 and successfully retried audio muxing after a missing-WAV
-failure. These results do not make the remaining hardware or reliability workflows production ready.
+failure. Native Automation recording controls passed real XTest Start/Stop/Status smoke. Portal spawn
+and composition optimizations passed deterministic fd/region tests, ASan/UBSan, and child-traced
+Valgrind; live latency remains unverified while GNOME is locked. These results do not make the
+remaining hardware or reliability workflows production ready.
 See [HANDOFF.md](HANDOFF.md) for the current evidence and blockers.
 
 The following native/integration results were also recorded in the verification log:

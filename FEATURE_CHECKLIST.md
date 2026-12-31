@@ -8,11 +8,12 @@ BloodDrive is an **in-progress** port of [lymvista/DeskDive](https://github.com/
 `hardware verified` require the named evidence; `production ready` requires all acceptance gates.
 No subsystem is currently production ready.
 
-The current Blood 0.0.28 integrated candidate `5bc17bc` (tray fix `b162c2b`) passed
+The current Blood 0.0.28 integrated candidate `7eb2e72` (HUD `74dbb97`, recording `5bc17bc`, tray
+fix `b162c2b`) passed
 `blood check --all-errors`, **610/610** uncached project tests with **0 skipped**, completed a release
 build and user installation, and reported **0 lint findings** under the documented allowances in
 `blood-lint.json`. Source and installed binary SHA-256 match at
-`bb9a51f552c6d0780b2d325f95ab901a2bc355d85ed27f239f4c2a7ddc962a5d`. The installed MCP catalog has
+`c9f218361a70d9dd7d3f495f4e52c205c7b20e03c6d863acd28aa80b3842fb60`. The installed MCP catalog has
 **21 tools**. Earlier unlocked self-check captured **1920x1080**; the final locked run failed capture
 after three attempts and the lock was not toggled. Targeted acceptance/platform tests passed their
 **52/52** baseline. Item 29 passes through a real isolated daemon lifecycle; item 30 remains the
@@ -64,7 +65,7 @@ remain historical evidence only. Packaging shell and installer checks are record
 
 | DeskDive module | BloodDrive home | Implementation state | Verification / remaining work |
 |---|---|---|---|
-| `overlay/` | `overlay.blood`, `blooddrive_hud.c`, `tui.blood` | Interactive pill/panel, persistent dragging, Xft text, live settings, focus restoration, and native Guide canvas rendering implemented; native tray/Wayland slices have focused tests | MCP annotation publishing/shape fidelity and target-hardware capture exclusion remain unverified |
+| `overlay/` | `overlay.blood`, `blooddrive_hud.c`, `tui.blood` | Interactive pill/panel, persistent dragging, Xft text, live settings, focus restoration, native Guide canvas, and Automation recording controls implemented; native tray/Wayland slices have focused tests | MCP annotation publishing/shape fidelity and target-hardware capture exclusion remain unverified |
 | `tui/` | `tui.blood` | Persistent Basalt discovery, first-run setup, atomic save, and reload verified on the real profile | Full daemon-backed terminal loop and remaining settings acceptance remain |
 | `audio/` | `audio.blood`, `voice.blood` | Implemented/partial | Real offline Piper synthesis and faster-whisper transcription were verified; physical microphone/speaker and mid-task interruption acceptance remain |
 | `mcp/`, `mcp.rs` | `mcp_server.blood` | Implemented/partial; 14-tool catalog, IPC/idempotency, stop refusal, and **38/38** observation/tools tests pass | Workflow/schema compatibility and remaining host protocol parity remain |
@@ -167,7 +168,10 @@ These are release gates, not claims that the current workspace has passed them:
 - Tray `b162c2b` fixes forked D-Bus connection and `atexit` ownership. The old implementation fails the
   new child-exit regression; the fixed implementation passes **100** repeated private-bus lifecycle runs
   (100 cycles per run), ASan/UBSan, and Valgrind child tracing. Recording `5bc17bc` passes Xvfb MP4 and
-  missing-WAV retry smoke with audio/video streams and no replay.
+  missing-WAV retry smoke with audio/video streams and no replay. Native HUD `74dbb97` adds
+  Automation recording controls and passes real XTest Start/Stop/Status smoke. Capture `7eb2e72`
+  passes deterministic spawn/fd/region tests, **20,000** composition comparisons, ASan/UBSan, and
+  child-traced Valgrind; live portal latency remains pending while GNOME is locked.
 - The eight-hour supervised daemon soak completed **480/480** samples with RSS fixed at **9,612 KiB**
   and FD count fixed at **6**, with no daemon exit or orphan worker. Evidence:
   `/tmp/opencode/blooddrive-soak.3rGWn9/soak-results.jsonl`.
