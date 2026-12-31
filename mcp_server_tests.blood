@@ -569,3 +569,136 @@ test "crop_frame crops to the normalized ROI" {
     assert cropped.bounds.y == 2
     assert cropped.pixels.len() == 4 * 2 * 4
 }
+
+test "desktop observation correlation carries source viewport and request" {
+    provide { blooddrive.desktop.Fake, std.sys.Clock.Fixed } {
+        let cfg = blooddrive.config.default_config()
+        cfg.control.observation_ttl_ns = .Some(1_000_000_000)
+        let state = ServerState {}
+        let roi = ObserveRoi { x: .Some(0.5), y: .Some(0.5), width: .Some(0.5), height: .Some(0.5) }
+        let result = observe_desktop_at(ObserveArgs { include_image: .Some(false), roi: .Some(roi), request_id: .Some("41") }, cfg, mut state, 1_000_000_000)?
+        assert result.content.len() == 1
+        if result.content[0] is .Text { text: t } {
+            let meta = std.json.decode<ObservationMeta>(t.clone())?
+            assert meta.observation_id == 1
+            assert meta.captured_at_ns == 1_000_000_000
+            assert meta.request_id == .Some("41")
+            assert meta.source_bounds == meta.bounds
+            assert meta.source_bounds.width == blooddrive.desktop.default_headless_rect().width
+            assert meta.viewport.bounds.width < meta.source_bounds.width
+            assert meta.viewport.roi is .Some(_)
+            assert !meta.viewport.include_image
+            assert blooddrive.engine.ObservationLedger.check(state.observations, meta.observation_id, 1_000_000_000) is .Fresh
+            assert blooddrive.engine.ObservationLedger.check(state.observations, meta.observation_id, 2_000_000_000) is .Stale
+        } else {
+            assert false
+        }
+    }
+}
+
+test "metadata-only observations enter the ledger without a raster" {
+    provide { blooddrive.desktop.Fake, std.sys.Clock.Fixed } {
+        let cfg = blooddrive.config.default_config()
+        cfg.control.observation_ttl_ns = .Some(1_000_000_000)
+        let state = ServerState {}
+        let first = observe_desktop_at(ObserveArgs { include_image: .Some(false), max_size: .Some(32), request_id: .Some("42") }, cfg, mut state, 1_000_000_000)?
+        let second = observe_desktop_at(ObserveArgs { include_image: .Some(false), request_id: .Some("43") }, cfg, mut state, 1_000_000_001)?
+        assert first.content.len() == 1
+        assert second.content.len() == 1
+        if first.content[0] is .Text { text: t } {
+            let meta = std.json.decode<ObservationMeta>(t.clone())?
+            assert meta.observation_id == 1
+            assert !meta.viewport.include_image
+            assert meta.viewport.max_size == .Some(32)
+            // Metadata-only mode does not resize the delivered viewport.
+            assert meta.viewport.width == meta.width
+            assert meta.viewport.height == meta.height
+        } else {
+            assert false
+        }
+        if second.content[0] is .Text { text: t2 } {
+            let meta2 = std.json.decode<ObservationMeta>(t2.clone())?
+            assert meta2.observation_id == 2
+            assert meta2.request_id == .Some("43")
+        } else {
+            assert false
+        }
+        assert blooddrive.engine.ObservationLedger.next_id(state.observations) == 3
+    }
+}
+
+test "desktop act rejects a stale delivered observation" {
+    provide { blooddrive.desktop.Fake, std.sys.Clock.Fixed, std.sys.Env.Test, std.sys.MemFs } {
+        std.sys.Env.Test.set("HOME", "/home/mcp-freshness-stale")
+        let cfg = blooddrive.config.default_config()
+        cfg.control.observation_ttl_ns = .Some(1_000_000_000)
+        let state = ServerState {}
+        let observed = observe_desktop_at(ObserveArgs { include_image: .Some(false), request_id: .Some("51") }, cfg, mut state, 1_000_000_000)?
+        if observed.content[0] is .Text { text: observed_text } {
+            let meta = std.json.decode<ObservationMeta>(observed_text.clone())?
+            let stale = act_desktop_at(ActArgs { type: .Some("move"), x: .Some(0.2), y: .Some(0.3), observation_id: .Some(meta.observation_id), request_id: .Some("52"), command_id: .Some("cmd-stale") }, cfg, mut state, 2_000_000_000)?
+            assert mcp.Tool.Result.is_error(stale)
+            if stale.content[0] is .Text { text: t } {
+                let receipt = std.json.decode<ActReceipt>(t.clone())?
+                assert !receipt.ok
+                assert receipt.refused
+                assert receipt.preflight == .Some("stale")
+                assert receipt.source_observation_id == meta.observation_id
+                assert receipt.source_bounds == .Some(meta.source_bounds)
+                assert receipt.request_id == .Some("52")
+            } else {
+                assert false
+            }
+        } else {
+            assert false
+        }
+    }
+}
+
+test "fresh action receipts retain correlation and replay" {
+    provide { blooddrive.desktop.Fake, std.sys.Clock.Fixed, std.sys.Env.Test, std.sys.MemFs } {
+        std.sys.Env.Test.set("HOME", "/home/mcp-freshness-fresh")
+        let cfg = blooddrive.config.default_config()
+        cfg.control.observation_ttl_ns = .Some(1_000_000_000)
+        let state = ServerState {}
+        let observed = observe_desktop_at(ObserveArgs { include_image: .Some(false), request_id: .Some("61") }, cfg, mut state, 1_000_000_000)?
+        if observed.content[0] is .Text { text: observed_text } {
+            let meta = std.json.decode<ObservationMeta>(observed_text.clone())?
+            let args = ActArgs { type: .Some("move"), x: .Some(0.25), y: .Some(0.75), request_id: .Some("61"), command_id: .Some("cmd-fresh"), return_observation: .Some(true) }
+            let fresh = act_desktop_at(args, cfg, mut state, 1_000_000_001)?
+            assert !mcp.Tool.Result.is_error(fresh)
+            assert fresh.content.len() == 2
+            if fresh.content[1] is .Text { text: t } {
+                let receipt = std.json.decode<ActReceipt>(t.clone())?
+                assert receipt.ok
+                assert receipt.observation_id == meta.observation_id
+                assert receipt.source_observation_id == meta.observation_id
+                assert receipt.source_bounds == .Some(meta.source_bounds)
+                assert receipt.request_id == .Some("61")
+                assert receipt.preflight == .Some("fresh")
+                assert receipt.post_observation_id > 0
+                assert receipt.post_observation is .Some(_)
+                if receipt.post_observation is .Some(post) {
+                    assert post.observation_id == receipt.post_observation_id
+                }
+            } else {
+                assert false
+            }
+            // Replay happens before freshness resolution: the original source
+            // and post-action image remain byte-for-byte reusable.
+            let replay = act_desktop_at(args, cfg, mut state, 4_000_000_000)?
+            assert !mcp.Tool.Result.is_error(replay)
+            assert replay.content.len() == 2
+            if replay.content[1] is .Text { text: replay_text } {
+                let receipt = std.json.decode<ActReceipt>(replay_text.clone())?
+                assert receipt.replayed
+                assert receipt.source_observation_id == meta.observation_id
+                assert receipt.post_observation_id > 0
+            } else {
+                assert false
+            }
+        } else {
+            assert false
+        }
+    }
+}

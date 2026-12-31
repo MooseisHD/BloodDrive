@@ -100,7 +100,7 @@ pub struct UrlArgs {
 }
 
 /// The focused-window JSON shape returned by `get_active_window`.
-@derive(Copy, std.Json)
+@derive(Copy, std.Eq, std.Json)
 pub struct BoundsJson {
     x: i32,
     y: i32,
@@ -196,13 +196,13 @@ pub fn tool_catalog() -> Vec<mcp.Tool> fails { McpError } {
     [
         mcp.Tool.new(
             "desktop_observe",
-            "Observe the desktop: a policy-masked PNG capture plus honest metadata (observation_id, bounds, monitor, foreground app, pointer, semantic seam). Optional monitor_id, full_desktop, max_size, normalized ROI crop and include_image=false for metadata only.",
-            parse_schema("{\"type\":\"object\",\"properties\":{\"monitor_id\":{\"type\":\"string\"},\"include_image\":{\"type\":\"boolean\"},\"full_desktop\":{\"type\":\"boolean\"},\"max_size\":{\"type\":\"integer\",\"minimum\":1},\"roi\":{\"type\":\"object\",\"properties\":{\"x\":{\"type\":\"number\",\"minimum\":0,\"maximum\":1},\"y\":{\"type\":\"number\",\"minimum\":0,\"maximum\":1},\"width\":{\"type\":\"number\",\"minimum\":0,\"maximum\":1},\"height\":{\"type\":\"number\",\"minimum\":0,\"maximum\":1}},\"additionalProperties\":false}},\"additionalProperties\":false}")?,
+            "Observe the desktop: a policy-masked PNG capture plus honest metadata (observation_id, source bounds, viewport, request correlation, monitor, foreground app, pointer, semantic seam). Optional monitor_id, full_desktop, max_size, normalized ROI crop and include_image=false for metadata only; metadata-only observations enter the same freshness ledger.",
+            parse_schema("{\"type\":\"object\",\"properties\":{\"monitor_id\":{\"type\":\"string\"},\"include_image\":{\"type\":\"boolean\"},\"full_desktop\":{\"type\":\"boolean\"},\"max_size\":{\"type\":\"integer\",\"minimum\":1},\"request_id\":{\"type\":\"string\"},\"roi\":{\"type\":\"object\",\"properties\":{\"x\":{\"type\":\"number\",\"minimum\":0,\"maximum\":1},\"y\":{\"type\":\"number\",\"minimum\":0,\"maximum\":1},\"width\":{\"type\":\"number\",\"minimum\":0,\"maximum\":1},\"height\":{\"type\":\"number\",\"minimum\":0,\"maximum\":1}},\"additionalProperties\":false}},\"additionalProperties\":false}")?
         ),
         mcp.Tool.new(
             "desktop_act",
-            "Perform one guarded desktop action. type: text, key, click, move, drag, scroll, wait, hold, release, release_all, annotate, begin_turn or finish. Point actions carry normalized x/y (0..1); key carries a keys array; drag carries from/to points; hold/release carry a button. The receipt echoes command_id (idempotency); return_observation adds a post-action capture.",
-            parse_schema("{\"type\":\"object\",\"required\":[\"type\"],\"properties\":{\"type\":{\"type\":\"string\",\"enum\":[\"text\",\"key\",\"click\",\"move\",\"drag\",\"scroll\",\"wait\",\"hold\",\"release\",\"release_all\",\"annotate\",\"begin_turn\",\"finish\"]},\"text\":{\"type\":\"string\"},\"keys\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"x\":{\"type\":\"number\",\"minimum\":0,\"maximum\":1},\"y\":{\"type\":\"number\",\"minimum\":0,\"maximum\":1},\"button\":{\"type\":\"string\",\"enum\":[\"left\",\"right\",\"middle\"]},\"count\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":3},\"delta\":{\"type\":\"integer\"},\"secs\":{\"type\":\"number\",\"minimum\":0,\"maximum\":60},\"from\":{\"type\":\"object\",\"properties\":{\"x\":{\"type\":\"number\",\"minimum\":0,\"maximum\":1},\"y\":{\"type\":\"number\",\"minimum\":0,\"maximum\":1}},\"additionalProperties\":false},\"to\":{\"type\":\"object\",\"properties\":{\"x\":{\"type\":\"number\",\"minimum\":0,\"maximum\":1},\"y\":{\"type\":\"number\",\"minimum\":0,\"maximum\":1}},\"additionalProperties\":false},\"shapes\":{\"type\":\"array\",\"items\":{\"type\":\"object\",\"required\":[\"kind\"],\"properties\":{\"kind\":{\"type\":\"string\",\"enum\":[\"circle\",\"box\",\"normalized_rect\",\"arrow\",\"label\"]},\"x\":{\"type\":\"number\"},\"y\":{\"type\":\"number\"},\"width\":{\"type\":\"number\"},\"height\":{\"type\":\"number\"},\"x2\":{\"type\":\"number\"},\"y2\":{\"type\":\"number\"},\"label\":{\"type\":\"string\"},\"color\":{\"type\":\"string\"}},\"additionalProperties\":false}},\"command_id\":{\"type\":\"string\"},\"request_id\":{\"type\":\"string\",\"pattern\":\"^[0-9]+$\"},\"return_observation\":{\"type\":\"boolean\"}},\"additionalProperties\":false}")?,
+            "Perform one guarded desktop action against the delivered observation (observation_id/source_observation_id, or its request_id correlation). Point actions carry normalized x/y (0..1) in the observation source bounds, not the cropped viewport; key carries a keys array; drag carries from/to points; hold/release carry a button. The receipt echoes command_id/request_id and source observation identity (idempotency); return_observation adds a ledgered post-action capture.",
+            parse_schema("{\"type\":\"object\",\"required\":[\"type\"],\"properties\":{\"type\":{\"type\":\"string\",\"enum\":[\"text\",\"key\",\"click\",\"move\",\"drag\",\"scroll\",\"wait\",\"hold\",\"release\",\"release_all\",\"annotate\",\"begin_turn\",\"finish\"]},\"text\":{\"type\":\"string\"},\"keys\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"x\":{\"type\":\"number\",\"minimum\":0,\"maximum\":1},\"y\":{\"type\":\"number\",\"minimum\":0,\"maximum\":1},\"button\":{\"type\":\"string\",\"enum\":[\"left\",\"right\",\"middle\"]},\"count\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":3},\"delta\":{\"type\":\"integer\"},\"secs\":{\"type\":\"number\",\"minimum\":0,\"maximum\":60},\"from\":{\"type\":\"object\",\"properties\":{\"x\":{\"type\":\"number\",\"minimum\":0,\"maximum\":1},\"y\":{\"type\":\"number\",\"minimum\":0,\"maximum\":1}},\"additionalProperties\":false},\"to\":{\"type\":\"object\",\"properties\":{\"x\":{\"type\":\"number\",\"minimum\":0,\"maximum\":1},\"y\":{\"type\":\"number\",\"minimum\":0,\"maximum\":1}},\"additionalProperties\":false},\"shapes\":{\"type\":\"array\",\"items\":{\"type\":\"object\",\"required\":[\"kind\"],\"properties\":{\"kind\":{\"type\":\"string\",\"enum\":[\"circle\",\"box\",\"normalized_rect\",\"arrow\",\"label\"]},\"x\":{\"type\":\"number\"},\"y\":{\"type\":\"number\"},\"width\":{\"type\":\"number\"},\"height\":{\"type\":\"number\"},\"x2\":{\"type\":\"number\"},\"y2\":{\"type\":\"number\"},\"label\":{\"type\":\"string\"},\"color\":{\"type\":\"string\"}},\"additionalProperties\":false}},\"command_id\":{\"type\":\"string\"},\"request_id\":{\"type\":\"string\",\"pattern\":\"^[0-9]+$\"},\"observation_id\":{\"type\":\"integer\",\"minimum\":0},\"source_observation_id\":{\"type\":\"integer\",\"minimum\":0},\"return_observation\":{\"type\":\"boolean\"}},\"additionalProperties\":false}")?,
         ),
         mcp.Tool.new(
             "overlay_annotate",
@@ -287,10 +287,16 @@ pub fn capture_screen(full_desktop: bool, cfg: blooddrive.config.AppConfig) -> m
 /// Applies one MCP mutation through the authoritative engine. Plan and Guide
 /// are observation-only; every input primitive gets the same app, region,
 /// drag-path and cancellation checks as a session action.
-priv fn apply_mcp_primitive(p: blooddrive.desktop.Primitive, cfg: blooddrive.config.AppConfig) -> Result<(), str> needs { blooddrive.desktop.Backend, std.sys.Fs, std.sys.Env } fails { McpError } {
+priv fn apply_mcp_primitive_at(p: blooddrive.desktop.Primitive, cfg: blooddrive.config.AppConfig, bounds: blooddrive.desktop.Rect, display: str) -> Result<(), str> needs { blooddrive.desktop.Backend, std.sys.Fs, std.sys.Env } fails { McpError } {
     if mcp_control_refusal() is .Some(reason) { return .Err { error: reason } }
     if cfg.control.task_kind != "run" {
         return .Err { error: "refused: desktop mutations require Run mode" }
+    }
+    // Programmatic MCP input gets the same complete preflight as workflow
+    // input before the first backend edge is sent.
+    let valid = blooddrive.engine.validate_primitive_at(p, bounds)
+    if valid is .Err { error: refusal } {
+        return .Err { error: blooddrive.engine.refusal_to_str(refusal) }
     }
     if blooddrive.engine.prim_is_destructive(p) {
         let refusal = blooddrive.engine.Refusal.NotConfirmed { prompt: "local operator confirmation required for this sensitive action" }
@@ -301,11 +307,9 @@ priv fn apply_mcp_primitive(p: blooddrive.desktop.Primitive, cfg: blooddrive.con
         .Err { error: refusal } => return .Err { error: blooddrive.engine.refusal_to_str(refusal) },
     }
     defer blooddrive.engine.release_execution_lock(execution_fd)
-    let monitors = blooddrive.desktop.Backend.monitors() catch { e => fail McpError.Backend { detail: desktop_detail(e) } }
-    let bounds = blooddrive.desktop.capture_bounds(blooddrive.desktop.CaptureRequest { monitor_id: cfg.control.monitor_id.clone(), max_size: .None, full_desktop: false }, monitors)
     let window = blooddrive.desktop.Backend.foreground_window() catch { e => fail McpError.Backend { detail: desktop_detail(e) } }
     let rules = blooddrive.policy.policy_rules_from_config(cfg)
-    if blooddrive.engine.check_task_action(blooddrive.control.TaskKind.Run, p, rules, window, bounds, .Some(display_for(cfg, monitors))) is .Some(refusal) {
+    if blooddrive.engine.check_task_action(blooddrive.control.TaskKind.Run, p, rules, window, bounds, .Some(display.clone())) is .Some(refusal) {
         return .Err { error: "refused: ${blooddrive.engine.refusal_to_str(refusal)}" }
     }
     let cancel = std.tasks.CancelSource.new()
@@ -321,8 +325,14 @@ priv fn apply_mcp_primitive(p: blooddrive.desktop.Primitive, cfg: blooddrive.con
     }
 }
 
-priv fn mcp_action_error(p: blooddrive.desktop.Primitive, cfg: blooddrive.config.AppConfig) -> Option<str> needs { blooddrive.desktop.Backend, std.sys.Fs, std.sys.Env } fails { McpError } {
-    match apply_mcp_primitive(p, cfg)? {
+priv fn apply_mcp_primitive(p: blooddrive.desktop.Primitive, cfg: blooddrive.config.AppConfig) -> Result<(), str> needs { blooddrive.desktop.Backend, std.sys.Fs, std.sys.Env } fails { McpError } {
+    let monitors = blooddrive.desktop.Backend.monitors() catch { e => fail McpError.Backend { detail: desktop_detail(e) } }
+    let bounds = blooddrive.desktop.capture_bounds(blooddrive.desktop.CaptureRequest { monitor_id: cfg.control.monitor_id.clone(), max_size: .None, full_desktop: false }, monitors)
+    apply_mcp_primitive_at(p, cfg, bounds, display_for(cfg, monitors))?
+}
+
+priv fn mcp_action_error_at(p: blooddrive.desktop.Primitive, cfg: blooddrive.config.AppConfig, bounds: blooddrive.desktop.Rect, display: str) -> Option<str> needs { blooddrive.desktop.Backend, std.sys.Fs, std.sys.Env } fails { McpError } {
+    match apply_mcp_primitive_at(p, cfg, bounds, display)? {
         .Ok { .. } => .None,
         .Err { error } => .Some(error),
     }
@@ -486,20 +496,42 @@ priv struct StoredCommand {
     image_mime: str,
 }
 
-/// The per-call observation counter, overlay annotation buffer and persistent
-/// command-result registry for this MCP server session.
+/// Per-session observation ledger, the exact metadata delivered to the client,
+/// overlay annotation buffer and persistent command-result registry. The
+/// ledger owns observation identity and freshness; the metadata list is only a
+/// delivery/correlation index and never allocates observation IDs.
 pub struct ServerState {
-    observations: u64 = 0,
+    observations: blooddrive.engine.ObservationLedger = blooddrive.engine.ObservationLedger.new(),
+    delivered_observations: Vec<ObservationMeta> = Vec.new<ObservationMeta>(),
     annotations: Vec<AnnotateShapeArgs> = Vec.new<AnnotateShapeArgs>(),
     completed_commands: Vec<StoredCommand> = Vec.new<StoredCommand>(),
 }
 
-/// Honest observation metadata for `desktop_observe` (viewport metadata,
-/// observation reference and the semantic seam).
+/// The source viewport delivered by `desktop_observe`. `bounds` remains in the
+/// original capture coordinate space; normalized action points always resolve
+/// against `ObservationMeta.source_bounds`, never against this cropped view.
+@derive(std.Json)
+pub struct ViewportMeta {
+    bounds: BoundsJson,
+    width: u32,
+    height: u32,
+    roi: Option<ObserveRoi>,
+    max_size: Option<u32>,
+    include_image: bool,
+}
+
+/// Honest observation metadata for `desktop_observe`. `bounds` and
+/// `source_bounds` identify the full capture, while `viewport` describes the
+/// optional ROI and raster delivered to the client. `request_id` correlates a
+/// metadata-only or image observation with a later action request.
 @derive(std.Json)
 pub struct ObservationMeta {
     observation_id: u64,
     captured_at_ns: u64,
+    bounds: BoundsJson,
+    source_bounds: BoundsJson,
+    viewport: ViewportMeta,
+    request_id: Option<str>,
     width: u32,
     height: u32,
     monitor: Option<str>,
@@ -526,6 +558,7 @@ pub struct ObserveArgs {
     full_desktop: Option<bool> = .Some(false),
     max_size: Option<u32> = .None,
     roi: Option<ObserveRoi> = .None,
+    request_id: Option<str> = .None,
 }
 
 /// A normalized point in an `desktop_act` argument.
@@ -573,6 +606,8 @@ pub struct ActArgs {
     shapes: Option<Vec<AnnotateShapeArgs>> = .None,
     command_id: Option<str> = .None,
     request_id: Option<str> = .None,
+    observation_id: Option<u64> = .None,
+    source_observation_id: Option<u64> = .None,
     return_observation: Option<bool> = .None,
 }
 
@@ -609,6 +644,18 @@ pub struct ActReceipt {
     action: str,
     command_id: Option<str>,
     detail: Option<str>,
+    /// The observation whose source bounds grounded this action. Zero means
+    /// that a lifecycle/overlay action had no desktop observation target.
+    observation_id: u64 = 0,
+    source_observation_id: u64 = 0,
+    source_bounds: Option<BoundsJson> = .None,
+    viewport: Option<ViewportMeta> = .None,
+    request_id: Option<str> = .None,
+    /// `fresh` after TTL/focus/preflight validation; `stale` on rejection.
+    preflight: Option<str> = .None,
+    warning: Option<str> = .None,
+    post_observation_id: u64 = 0,
+    post_observation: Option<ObservationMeta> = .None,
     /// Structured policy/validation refusal (as opposed to a backend fault).
     refused: bool = false,
     /// True only when a prior command with this `command_id` was replayed.
@@ -769,10 +816,114 @@ priv fn mcp_control_refusal() -> Option<str> needs { std.sys.Env, std.sys.Fs, bl
     refusal
 }
 
-/// desktop_observe: one observation — a policy-masked capture (optionally
-/// ROI-cropped and max-edge resized) plus honest metadata: observation id,
-/// bounds, monitor, foreground app, pointer and the semantic seam.
-pub fn observe_desktop(args: ObserveArgs, cfg: blooddrive.config.AppConfig, mut state: ServerState) -> mcp.Tool.Result needs { blooddrive.desktop.Backend } fails { McpError } {
+priv fn bounds_json(rect: blooddrive.desktop.Rect) -> BoundsJson {
+    BoundsJson { x: rect.x, y: rect.y, width: rect.width, height: rect.height }
+}
+
+/// Safest local seam for a timestamped captured observation. Blood 0.0.28's
+/// shared `issue_captured` validates geometry but only uses `std.perf.now_ns`;
+/// this wrapper retains that validation and uses the public explicit-time
+/// `ObservationLedger.issue_at` API for deterministic MCP preflight tests.
+priv fn issue_captured_at(mut ledger: blooddrive.engine.ObservationLedger, frame: blooddrive.desktop.Frame, ttl_ns: u64, now_ns: u64, move expected_window: Option<blooddrive.desktop.WindowInfo>) -> blooddrive.engine.ObservationEntry fails { blooddrive.desktop.DesktopError } {
+    let b = frame.bounds
+    let expected_len = b.width.to_u64() * 4u64 * b.height.to_u64()
+    if b.width == 0 || b.height == 0 || frame.pixels.len() != expected_len {
+        fail blooddrive.desktop.DesktopError.InvalidInput { detail: "capture geometry does not match its RGBA buffer" }
+    }
+    let id = blooddrive.engine.ObservationLedger.next_id(ledger)
+    blooddrive.engine.ObservationLedger.issue_at(mut ledger, id, b, ttl_ns, now_ns, expected_window)
+}
+
+/// Records only delivery/correlation metadata. Observation identity and TTL
+/// remain exclusively in the shared ledger.
+priv fn record_delivered_observation(mut state: ServerState, meta: ObservationMeta) {
+    let kept = Vec.new<ObservationMeta>()
+    for old in state.delivered_observations {
+        if old.observation_id != meta.observation_id {
+            kept.push(old.clone())
+        }
+    }
+    kept.push(meta.clone())
+    state.delivered_observations = kept
+}
+
+priv fn delivered_observation(state: ServerState, observation_id: u64) -> Option<ObservationMeta> {
+    for meta in state.delivered_observations.view_of() {
+        if meta.observation_id == observation_id { return .Some(meta.clone()) }
+    }
+    .None
+}
+
+priv fn latest_delivered_observation(state: ServerState) -> Option<ObservationMeta> {
+    let n = state.delivered_observations.len()
+    if n == 0 { return .None }
+    .Some(state.delivered_observations[n - 1].clone())
+}
+
+/// Finds the newest observation delivered for one request correlation token.
+priv fn correlated_delivered_observation(state: ServerState, request_id: str) -> Option<ObservationMeta> {
+    let found = .None
+    if request_id.len() == 0 { return found }
+    for meta in state.delivered_observations.view_of() {
+        if meta.request_id is .Some(correlated) && correlated == request_id {
+            found = .Some(meta.clone())
+        }
+    }
+    found
+}
+
+/// Builds metadata from the exact ledger entry and delivered raster viewport.
+priv fn make_observation_meta(
+    entry: blooddrive.engine.ObservationEntry,
+    source_bounds: blooddrive.desktop.Rect,
+    observed: blooddrive.desktop.Frame,
+    display: str,
+    window: Option<blooddrive.desktop.WindowInfo>,
+    cfg: blooddrive.config.AppConfig,
+    request_id: Option<str>,
+    roi: Option<ObserveRoi>,
+    max_size: Option<u32>,
+    include_image: bool,
+) -> ObservationMeta needs { blooddrive.desktop.Backend } {
+    let observed_bounds = observed.bounds
+    let (viewport_width, viewport_height) = if include_image {
+        match max_size {
+            .Some(n) => blooddrive.models.resize_max_edge(observed_bounds.width, observed_bounds.height, n),
+            .None => (observed_bounds.width, observed_bounds.height),
+        }
+    } else {
+        (observed_bounds.width, observed_bounds.height)
+    }
+    let ptr = blooddrive.desktop.Backend.pointer() catch { blooddrive.desktop.DesktopError.Unavailable { .. } | blooddrive.desktop.DesktopError.StaleObservation { .. } | blooddrive.desktop.DesktopError.InvalidInput { .. } | blooddrive.desktop.DesktopError.Cancelled | blooddrive.desktop.DesktopError.Backend { .. } => .None }
+    let source_json = bounds_json(source_bounds)
+    ObservationMeta {
+        observation_id: entry.id,
+        captured_at_ns: blooddrive.engine.ObservationEntry.captured_at_ns(entry),
+        bounds: source_json,
+        source_bounds: source_json,
+        viewport: ViewportMeta {
+            bounds: bounds_json(observed_bounds),
+            width: viewport_width,
+            height: viewport_height,
+            roi: roi,
+            max_size: max_size,
+            include_image: include_image,
+        },
+        request_id: request_id.clone(),
+        width: observed_bounds.width,
+        height: observed_bounds.height,
+        monitor: .Some(display.clone()),
+        foreground_app: blooddrive.policy.capture_app_name(cfg, window),
+        pointer_x: match ptr { .Some(p) => .Some(p.x), .None => .None },
+        pointer_y: match ptr { .Some(p) => .Some(p.y), .None => .None },
+        semantic: .Some("unavailable: the AT-SPI tree walk is a documented seam this wave"),
+    }
+}
+
+/// desktop_observe at an explicit monotonic instant. Metadata-only mode still
+/// captures and policy-masks a fresh source frame, then ledgers it; it merely
+/// skips ROI raster resizing, PNG encoding and base64 delivery.
+pub fn observe_desktop_at(args: ObserveArgs, cfg: blooddrive.config.AppConfig, mut state: ServerState, now_ns: u64) -> mcp.Tool.Result needs { blooddrive.desktop.Backend } fails { McpError } {
     let monitors = blooddrive.desktop.Backend.monitors() catch { e => fail McpError.Backend { detail: desktop_detail(e) } }
     let monitor_id: Option<str> = match args.monitor_id { .Some(m) => .Some(m.clone()), .None => cfg.control.monitor_id.clone() }
     let max_size: Option<(u32, u32)> = match args.max_size { .Some(n) => .Some((n, n)), .None => .None }
@@ -782,32 +933,26 @@ pub fn observe_desktop(args: ObserveArgs, cfg: blooddrive.config.AppConfig, mut 
     let window = blooddrive.desktop.Backend.foreground_window() catch { e => fail McpError.Backend { detail: desktop_detail(e) } }
     let display = observation_display(cfg, monitors, monitor_id)
     let masked = blooddrive.policy.apply_capture_policy(cfg, frame, bounds, .Some(display.clone()), window)
+    if masked.bounds != bounds {
+        fail McpError.Backend { detail: "capture geometry changed during observation" }
+    }
+    let source_bounds = masked.bounds
     let observed = match args.roi {
         .Some(roi) => crop_frame(masked, roi),
         .None => masked,
     }
-    // Metadata-only observations still require a fresh policy-checked frame.
-    // Never resize, encode, or base64 it if the client omitted the image.
-    let png = if args.include_image ?? true {
+    let include_image = args.include_image ?? true
+    let png = if include_image {
         blooddrive.models.frame_to_png_resized(observed, args.max_size) catch { e => fail McpError.Backend { detail: std.text.show(e) } }
     } else {
         Vec.new<u8>()
     }
-    state.observations = state.observations + 1
-    let ptr = blooddrive.desktop.Backend.pointer() catch { blooddrive.desktop.DesktopError.Unavailable { .. } | blooddrive.desktop.DesktopError.StaleObservation { .. } | blooddrive.desktop.DesktopError.InvalidInput { .. } | blooddrive.desktop.DesktopError.Cancelled | blooddrive.desktop.DesktopError.Backend { .. } => .None }
-    let meta = ObservationMeta {
-        observation_id: state.observations,
-        captured_at_ns: std.perf.now_ns(),
-        width: observed.bounds.width,
-        height: observed.bounds.height,
-        monitor: .Some(display),
-        foreground_app: blooddrive.policy.capture_app_name(cfg, window),
-        pointer_x: match ptr { .Some(p) => .Some(p.x), .None => .None },
-        pointer_y: match ptr { .Some(p) => .Some(p.y), .None => .None },
-        semantic: .Some("unavailable: the AT-SPI tree walk is a documented seam this wave"),
-    }
+    let ttl_ns = blooddrive.engine.knobs_from_config(cfg.control).observation_ttl_ns
+    let entry = issue_captured_at(mut state.observations, masked, ttl_ns, now_ns, window.clone()) catch { e => fail McpError.Backend { detail: desktop_detail(e) } }
+    let meta = make_observation_meta(entry, source_bounds, observed, display, window, cfg, args.request_id, args.roi, args.max_size, include_image)
+    record_delivered_observation(mut state, meta)
     let meta_json = std.json.encode(meta)
-    if args.include_image ?? true {
+    if include_image {
         let b64 = std.enc.base64_str(png.view_of(), std.enc.Base64.Standard)
         mcp.Tool.Result { content: [.Image { data_base64: b64, mime_type: "image/png" }, .Text { text: meta_json }] }
     } else {
@@ -815,33 +960,218 @@ pub fn observe_desktop(args: ObserveArgs, cfg: blooddrive.config.AppConfig, mut 
     }
 }
 
+/// desktop_observe: one ledgered, policy-masked observation with source and
+/// viewport metadata. The production wrapper uses the monotonic clock; tests
+/// use `observe_desktop_at` for deterministic TTL boundaries.
+pub fn observe_desktop(args: ObserveArgs, cfg: blooddrive.config.AppConfig, mut state: ServerState) -> mcp.Tool.Result needs { blooddrive.desktop.Backend } fails { McpError } {
+    observe_desktop_at(args, cfg, mut state, std.perf.now_ns())?
+}
+
+priv fn action_command_id(args: ActArgs) -> Option<str> {
+    match args.command_id.clone() {
+        .Some(id) => .Some(id),
+        .None => args.request_id.clone(),
+    }
+}
+
+/// The observation and its delivered viewport used by one action preflight.
+priv struct ActionObservation {
+    entry: blooddrive.engine.ObservationEntry,
+    delivered: Option<ObservationMeta>,
+    warning: Option<str>,
+}
+
+/// TTL and foreground-focus validation over the public ledger API. This is the
+/// single-action counterpart of the engine's private workflow preflight; it
+/// does not introduce another workflow engine.
+priv fn fresh_action_observation(state: ServerState, observation_id: u64, now_ns: u64, focus: blooddrive.engine.FocusPolicy) -> Result<blooddrive.engine.ObservationEntry, blooddrive.engine.Refusal> needs { blooddrive.desktop.Backend } {
+    let entry = blooddrive.engine.ObservationLedger.entry(state.observations, observation_id)
+    if entry is .None {
+        return .Err { error: blooddrive.engine.Refusal.StaleObservation { id: observation_id } }
+    }
+    let .Some(observed) = entry else {
+        return .Err { error: blooddrive.engine.Refusal.StaleObservation { id: observation_id } }
+    }
+    let verdict = blooddrive.engine.ObservationLedger.check(state.observations, observation_id, now_ns)
+    if verdict is .Stale || verdict is .Unknown {
+        return .Err { error: blooddrive.engine.Refusal.StaleObservation { id: observation_id } }
+    }
+    if blooddrive.engine.ObservationLedger.expected_window(state.observations, observation_id) is .Some(expected) {
+        let current = blooddrive.desktop.Backend.foreground_window() catch { e => return .Err { error: blooddrive.engine.Refusal.Backend { detail: desktop_detail(e) } } }
+        let matched = match current {
+            .None => false,
+            .Some(window) => window.id == expected.id,
+        }
+        if !matched && focus is .Refuse {
+            return .Err { error: blooddrive.engine.Refusal.StaleObservation { id: observation_id } }
+        }
+    }
+    .Ok { value: observed }
+}
+
+priv fn stale_action_receipt(args: ActArgs, action: str, observation_id: u64, entry: Option<blooddrive.engine.ObservationEntry>, delivered: Option<ObservationMeta>, detail: str) -> ActReceipt {
+    let source_bounds: Option<BoundsJson> = .None
+    if entry is .Some(observed) {
+        source_bounds = .Some(bounds_json(blooddrive.engine.ObservationEntry.bounds(observed)))
+    }
+    let viewport: Option<ViewportMeta> = .None
+    if delivered is .Some(meta) { viewport = .Some(meta.viewport.clone()) }
+    ActReceipt {
+        ok: false,
+        action: action.clone(),
+        command_id: action_command_id(args),
+        request_id: args.request_id.clone(),
+        detail: .Some(detail.clone()),
+        observation_id: observation_id,
+        source_observation_id: observation_id,
+        source_bounds: source_bounds,
+        viewport: viewport,
+        preflight: .Some("stale"),
+        refused: true,
+    }
+}
+
+priv fn action_failure(args: ActArgs, action: str, source: Option<ActionObservation>, detail: str) -> ActReceipt {
+    let receipt = ActReceipt {
+        ok: false,
+        action: action.clone(),
+        command_id: action_command_id(args),
+        request_id: args.request_id.clone(),
+        detail: .Some(detail.clone()),
+        refused: true,
+    }
+    if source is .Some(observed) {
+        receipt.observation_id = observed.entry.id
+        receipt.source_observation_id = observed.entry.id
+        receipt.source_bounds = .Some(bounds_json(observed.entry.bounds))
+        receipt.viewport = observed.delivered.clone().map({ move meta => meta.viewport })
+        receipt.preflight = .Some("fresh")
+        receipt.warning = observed.warning.clone()
+    }
+    receipt
+}
+
+/// Resolves the exact observation delivered to this client. An explicit ID is
+/// authoritative; otherwise request_id correlation wins over the latest view.
+/// Legacy calls with no delivered view capture one fresh source observation so
+/// their normalized coordinates and receipts remain grounded and correlated.
+priv fn resolve_action_observation(args: ActArgs, cfg: blooddrive.config.AppConfig, bounds: blooddrive.desktop.Rect, display: str, mut state: ServerState, now_ns: u64) -> Result<ActionObservation, ActReceipt> needs { blooddrive.desktop.Backend } fails { McpError } {
+    let action = args.type.clone() ?? ""
+    let knobs = blooddrive.engine.knobs_from_config(cfg.control)
+    let correlated: Option<ObservationMeta> = match args.request_id.clone() {
+        .Some(request_id) => correlated_delivered_observation(state, request_id),
+        .None => .None,
+    }
+    if args.observation_id is .Some(id) && args.source_observation_id is .Some(alias) && id != alias {
+        return .Err { error: stale_action_receipt(args, action, id, .None, .None, "observation_id and source_observation_id identify different observations") }
+    }
+    let explicit: Option<u64> = if args.observation_id is .Some(_) { args.observation_id } else { args.source_observation_id }
+    if explicit is .Some(id) {
+        if correlated is .Some(meta) && meta.observation_id != id {
+            return .Err { error: stale_action_receipt(args, action, id, blooddrive.engine.ObservationLedger.entry(state.observations, id), delivered_observation(state, id), "request_id is correlated with a different observation") }
+        }
+        let checked = fresh_action_observation(state, id, now_ns, knobs.focus_policy)
+        if checked is .Err { error: refusal } {
+            return .Err { error: stale_action_receipt(args, action, id, blooddrive.engine.ObservationLedger.entry(state.observations, id), delivered_observation(state, id), blooddrive.engine.refusal_to_str(refusal)) }
+        }
+        let .Ok { value: entry } = checked else {
+            return .Err { error: stale_action_receipt(args, action, id, .None, .None, "observation preflight failed") }
+        }
+        let delivered = delivered_observation(state, id)
+        if delivered is .Some(meta) && meta.source_bounds != bounds_json(entry.bounds) {
+            return .Err { error: stale_action_receipt(args, action, id, .Some(entry), delivered, "delivered source bounds no longer match the ledger") }
+        }
+        let warning: Option<str> = .None
+        if knobs.focus_policy is .Warn && blooddrive.engine.ObservationLedger.expected_window(state.observations, id) is .Some(expected) {
+            let current = blooddrive.desktop.Backend.foreground_window() catch { e => fail McpError.Backend { detail: desktop_detail(e) } }
+            let matched = match current { .None => false, .Some(window) => window.id == expected.id }
+            if !matched { warning = .Some("window focus changed since the observation (warn mode)") }
+        }
+        return .Ok { value: ActionObservation { entry: entry, delivered: delivered, warning: warning } }
+    }
+    let selected: Option<ObservationMeta> = if correlated is .Some(_) { correlated } else { latest_delivered_observation(state) }
+    if selected is .Some(meta) {
+        let id = meta.observation_id
+        let checked = fresh_action_observation(state, id, now_ns, knobs.focus_policy)
+        if checked is .Err { error: refusal } {
+            return .Err { error: stale_action_receipt(args, action, id, blooddrive.engine.ObservationLedger.entry(state.observations, id), .Some(meta), blooddrive.engine.refusal_to_str(refusal)) }
+        }
+        let .Ok { value: entry } = checked else {
+            return .Err { error: stale_action_receipt(args, action, id, .None, .Some(meta), "observation preflight failed") }
+        }
+        if meta.source_bounds != bounds_json(entry.bounds) {
+            return .Err { error: stale_action_receipt(args, action, id, .Some(entry), .Some(meta), "delivered source bounds no longer match the ledger") }
+        }
+        let warning: Option<str> = .None
+        if knobs.focus_policy is .Warn && blooddrive.engine.ObservationLedger.expected_window(state.observations, id) is .Some(expected) {
+            let current = blooddrive.desktop.Backend.foreground_window() catch { e => fail McpError.Backend { detail: desktop_detail(e) } }
+            let matched = match current { .None => false, .Some(window) => window.id == expected.id }
+            if !matched { warning = .Some("window focus changed since the observation (warn mode)") }
+        }
+        return .Ok { value: ActionObservation { entry: entry, delivered: .Some(meta), warning: warning } }
+    }
+    // No observation was ever delivered. Preserve legacy flat-call behavior by
+    // capturing and ledgering a source frame before applying normalized input.
+    let frame = blooddrive.desktop.Backend.capture(bounds) catch { e => fail McpError.Backend { detail: desktop_detail(e) } }
+    let window = blooddrive.desktop.Backend.foreground_window() catch { e => fail McpError.Backend { detail: desktop_detail(e) } }
+    let masked = blooddrive.policy.apply_capture_policy(cfg, frame, bounds, .Some(display.clone()), window)
+    if masked.bounds != bounds {
+        fail McpError.Backend { detail: "capture geometry changed during action preflight" }
+    }
+    let ttl_ns = knobs.observation_ttl_ns
+    let entry = issue_captured_at(mut state.observations, masked, ttl_ns, now_ns, window.clone()) catch { e => fail McpError.Backend { detail: desktop_detail(e) } }
+    let meta = make_observation_meta(entry, bounds, masked, display, window, cfg, args.request_id, .None, .None, false)
+    record_delivered_observation(mut state, meta)
+    let checked = fresh_action_observation(state, entry.id, now_ns, knobs.focus_policy)
+    if checked is .Err { error: refusal } {
+        return .Err { error: stale_action_receipt(args, action, entry.id, .Some(entry), .Some(meta), blooddrive.engine.refusal_to_str(refusal)) }
+    }
+    .Ok { value: ActionObservation { entry: entry, delivered: .Some(meta), warning: .None } }
+}
+
 /// Executes one desktop action without idempotency handling. The public
 /// `act_desktop` wrapper adds replay and structured-refusal behavior.
-fn act_desktop_once(args: ActArgs, cfg: blooddrive.config.AppConfig, mut state: ServerState) -> mcp.Tool.Result needs { blooddrive.desktop.Backend, std.sys.Clock, std.sys.Fs, std.sys.Env } fails { McpError } {
+fn act_desktop_once_at(args: ActArgs, cfg: blooddrive.config.AppConfig, mut state: ServerState, now_ns: u64) -> mcp.Tool.Result needs { blooddrive.desktop.Backend, std.sys.Clock, std.sys.Fs, std.sys.Env } fails { McpError } {
     let act = match args.type {
         .Some(s) => s.clone(),
         .None => return mcp.Tool.Result.error("desktop_act requires a 'type'"),
     }
     let guarded = act != "annotate" && act != "begin_turn" && act != "finish" && act != "release_all"
     if guarded && mcp_control_refusal() is .Some(reason) {
-        return receipt_result(ActReceipt { ok: false, action: act.clone(), command_id: args.command_id.clone(), detail: .Some(reason), refused: true }, true)
+        return receipt_result(ActReceipt { ok: false, action: act.clone(), command_id: action_command_id(args), request_id: args.request_id.clone(), detail: .Some(reason), refused: true }, true)
     }
     let monitors = blooddrive.desktop.Backend.monitors() catch { e => fail McpError.Backend { detail: desktop_detail(e) } }
     let bounds = blooddrive.desktop.capture_bounds(blooddrive.desktop.CaptureRequest { monitor_id: cfg.control.monitor_id.clone(), max_size: .None, full_desktop: false }, monitors)
     let display = display_for(cfg, monitors)
+    let command_id = action_command_id(args)
+    let observation_action = act == "text" || act == "key" || act == "click" || act == "move" || act == "drag" || act == "scroll" || act == "hold" || act == "release"
+    if (observation_action || act == "wait") && cfg.control.task_kind != "run" {
+        return receipt_result(ActReceipt { ok: false, action: act.clone(), command_id: command_id.clone(), request_id: args.request_id.clone(), detail: .Some("refused: desktop mutations require Run mode"), refused: true }, true)
+    }
+    let source: Option<ActionObservation> = .None
+    let action_bounds = bounds
+    if observation_action {
+        match resolve_action_observation(args, cfg, bounds, display, mut state, now_ns)? {
+            .Ok { value: observed } => {
+                action_bounds = observed.entry.bounds
+                source = .Some(observed)
+            },
+            .Err { error: refusal } => return receipt_result(refusal, true),
+        }
+    }
     match act {
         "text" => {
             let txt = args.text ?? ""
             if txt.len() == 0 { return mcp.Tool.Result.error("text action needs 'text'") }
-            if mcp_action_error(blooddrive.desktop.Primitive.Text { text: txt.clone() }, cfg)? is .Some(refused) {
-                return mcp.Tool.Result.error(refused)
+            if mcp_action_error_at(blooddrive.desktop.Primitive.Text { text: txt.clone() }, cfg, action_bounds, display)? is .Some(refused) {
+                return receipt_result(action_failure(args, act, source, refused), true)
             }
         }
         "key" => {
             let keys = args.keys ?? Vec.new<str>()
             if keys.len() == 0 { return mcp.Tool.Result.error("key action needs a non-empty 'keys' array") }
-            if mcp_action_error(blooddrive.desktop.Primitive.Key { chord: keys.clone() }, cfg)? is .Some(refused) {
-                return mcp.Tool.Result.error(refused)
+            if mcp_action_error_at(blooddrive.desktop.Primitive.Key { chord: keys.clone() }, cfg, action_bounds, display)? is .Some(refused) {
+                return receipt_result(action_failure(args, act, source, refused), true)
             }
         }
         "click" => {
@@ -855,14 +1185,14 @@ fn act_desktop_once(args: ActArgs, cfg: blooddrive.config.AppConfig, mut state: 
             }
             let count = args.count ?? 1
             if count < 1 || count > 3 { return mcp.Tool.Result.error("count must be between 1 and 3") }
-            if mcp_action_error(blooddrive.desktop.Primitive.Click { point: p, button: button, count: count }, cfg)? is .Some(refused) {
-                return mcp.Tool.Result.error(refused)
+            if mcp_action_error_at(blooddrive.desktop.Primitive.Click { point: p, button: button, count: count }, cfg, action_bounds, display)? is .Some(refused) {
+                return receipt_result(action_failure(args, act, source, refused), true)
             }
         }
         "move" => {
             let p = act_point(args.x, args.y)
-            if mcp_action_error(blooddrive.desktop.Primitive.Move { point: p }, cfg)? is .Some(refused) {
-                return mcp.Tool.Result.error(refused)
+            if mcp_action_error_at(blooddrive.desktop.Primitive.Move { point: p }, cfg, action_bounds, display)? is .Some(refused) {
+                return receipt_result(action_failure(args, act, source, refused), true)
             }
         }
         "drag" => {
@@ -875,14 +1205,14 @@ fn act_desktop_once(args: ActArgs, cfg: blooddrive.config.AppConfig, mut state: 
                     .None => return mcp.Tool.Result.error("button must be left, right or middle"),
                 },
             }
-            if mcp_action_error(blooddrive.desktop.Primitive.Drag { from: from_pt, to: to_pt, button: button }, cfg)? is .Some(refused) {
-                return mcp.Tool.Result.error(refused)
+            if mcp_action_error_at(blooddrive.desktop.Primitive.Drag { from: from_pt, to: to_pt, button: button }, cfg, action_bounds, display)? is .Some(refused) {
+                return receipt_result(action_failure(args, act, source, refused), true)
             }
         }
         "scroll" => {
             let p = act_point(args.x, args.y)
-            if mcp_action_error(blooddrive.desktop.Primitive.Scroll { target: p, delta: args.delta ?? 3 }, cfg)? is .Some(refused) {
-                return mcp.Tool.Result.error(refused)
+            if mcp_action_error_at(blooddrive.desktop.Primitive.Scroll { target: p, delta: args.delta ?? 3 }, cfg, action_bounds, display)? is .Some(refused) {
+                return receipt_result(action_failure(args, act, source, refused), true)
             }
         }
         "wait" => {
@@ -891,7 +1221,7 @@ fn act_desktop_once(args: ActArgs, cfg: blooddrive.config.AppConfig, mut state: 
             let slept_ms: i64 = 0
             while slept_ms < total_ms {
                 if mcp_control_refusal() is .Some(reason) {
-                    return receipt_result(ActReceipt { ok: false, action: act.clone(), command_id: args.command_id.clone(), detail: .Some(reason), refused: true }, true)
+                    return receipt_result(ActReceipt { ok: false, action: act.clone(), command_id: action_command_id(args), request_id: args.request_id.clone(), detail: .Some(reason), refused: true }, true)
                 }
                 let step_ms = std.num.min<i64>(50, total_ms - slept_ms)
                 std.time.sleep(std.time.millis(step_ms))
@@ -906,8 +1236,8 @@ fn act_desktop_once(args: ActArgs, cfg: blooddrive.config.AppConfig, mut state: 
                     .None => return mcp.Tool.Result.error("button must be left, right or middle"),
                 },
             }
-            if mcp_action_error(blooddrive.desktop.Primitive.Press { button: button }, cfg)? is .Some(refused) {
-                return mcp.Tool.Result.error(refused)
+            if mcp_action_error_at(blooddrive.desktop.Primitive.Press { button: button }, cfg, action_bounds, display)? is .Some(refused) {
+                return receipt_result(action_failure(args, act, source, refused), true)
             }
         }
         "release" => {
@@ -918,8 +1248,8 @@ fn act_desktop_once(args: ActArgs, cfg: blooddrive.config.AppConfig, mut state: 
                     .None => return mcp.Tool.Result.error("button must be left, right or middle"),
                 },
             }
-            if mcp_action_error(blooddrive.desktop.Primitive.Release { button: button }, cfg)? is .Some(refused) {
-                return mcp.Tool.Result.error(refused)
+            if mcp_action_error_at(blooddrive.desktop.Primitive.Release { button: button }, cfg, action_bounds, display)? is .Some(refused) {
+                return receipt_result(action_failure(args, act, source, refused), true)
             }
         }
         "release_all" => {
@@ -929,7 +1259,7 @@ fn act_desktop_once(args: ActArgs, cfg: blooddrive.config.AppConfig, mut state: 
             let shapes = args.shapes ?? Vec.new<AnnotateShapeArgs>()
             state.annotations = shapes.clone()
             let detail = std.json.encode(AnnotateReceipt { annotations: state.annotations.clone(), note: "annotations stored for the overlay seam (overlay.blood Hud service)" })
-            return receipt_result(ActReceipt { ok: true, action: act.clone(), command_id: args.command_id.clone(), detail: .Some(detail) }, false)
+            return receipt_result(ActReceipt { ok: true, action: act.clone(), command_id: action_command_id(args), request_id: args.request_id.clone(), detail: .Some(detail) }, false)
         }
         "begin_turn" => {
             // Lifecycle seam: the resident daemon (phase 7) owns turn state;
@@ -944,26 +1274,44 @@ fn act_desktop_once(args: ActArgs, cfg: blooddrive.config.AppConfig, mut state: 
         }
         other => return mcp.Tool.Result.error("unknown act type '$other'; use text, key, click, move, drag, scroll, wait, hold, release, release_all, annotate, begin_turn or finish"),
     }
-    let receipt = ActReceipt { ok: true, action: act.clone(), command_id: args.command_id.clone(), detail: .None }
-    let receipt_json = std.json.encode(receipt)
-    let structured_receipt = receipt_result(receipt, false)
+    let receipt = ActReceipt { ok: true, action: act.clone(), command_id: command_id.clone(), request_id: args.request_id.clone(), detail: .None }
+    if source is .Some(observed) {
+        receipt.observation_id = observed.entry.id
+        receipt.source_observation_id = observed.entry.id
+        receipt.source_bounds = .Some(bounds_json(observed.entry.bounds))
+        receipt.viewport = observed.delivered.clone().map({ move meta => meta.viewport })
+        receipt.preflight = .Some("fresh")
+        receipt.warning = observed.warning.clone()
+    }
     if args.return_observation ?? false {
-        // Post-action observation: a fresh masked capture after the action.
-        let post_frame = blooddrive.desktop.Backend.capture(bounds) catch { e => fail McpError.Backend { detail: desktop_detail(e) } }
+        // Post-action observation: capture and ledger a fresh masked frame only
+        // after dispatch. Its identity is separate from the source observation.
+        let post_frame = blooddrive.desktop.Backend.capture(action_bounds) catch { e => fail McpError.Backend { detail: desktop_detail(e) } }
         let post_window = blooddrive.desktop.Backend.foreground_window() catch { e => fail McpError.Backend { detail: desktop_detail(e) } }
-        let post_masked = blooddrive.policy.apply_capture_policy(cfg, post_frame, bounds, .Some(display), post_window)
+        let post_masked = blooddrive.policy.apply_capture_policy(cfg, post_frame, action_bounds, .Some(display.clone()), post_window)
+        if post_masked.bounds != action_bounds {
+            fail McpError.Backend { detail: "post-action capture geometry changed" }
+        }
         let post_png = blooddrive.models.frame_to_png_resized(post_masked, .None) catch { e => fail McpError.Backend { detail: std.text.show(e) } }
+        let ttl_ns = blooddrive.engine.knobs_from_config(cfg.control).observation_ttl_ns
+        let post_entry = issue_captured_at(mut state.observations, post_masked, ttl_ns, now_ns, post_window.clone()) catch { e => fail McpError.Backend { detail: desktop_detail(e) } }
+        let post_meta = make_observation_meta(post_entry, action_bounds, post_masked, display, post_window, cfg, args.request_id, .None, .None, true)
+        record_delivered_observation(mut state, post_meta)
+        receipt.post_observation_id = post_entry.id
+        receipt.post_observation = .Some(post_meta)
+        let receipt_json = std.json.encode(receipt.clone())
+        let structured_receipt = receipt_result(receipt, false)
         let b64 = std.enc.base64_str(post_png.view_of(), std.enc.Base64.Standard)
         return mcp.Tool.Result { content: [.Image { data_base64: b64, mime_type: "image/png" }, .Text { text: receipt_json }], structured: structured_receipt.structured, status: mcp.Tool.Status.Ok }
     }
-    structured_receipt
+    receipt_result(receipt, false)
 }
 
 /// desktop_act: applies one guarded action and makes `command_id` genuinely
 /// idempotent. Successful tokens replay their original receipt; reusing a token
 /// for a different action is refused. Every validation/policy error is returned
 /// as a structured `ActReceipt` with `refused: true` and MCP `isError` set.
-pub fn act_desktop(args: ActArgs, cfg: blooddrive.config.AppConfig, mut state: ServerState) -> mcp.Tool.Result needs { blooddrive.desktop.Backend, std.sys.Clock, std.sys.Fs, std.sys.Env } fails { McpError } {
+pub fn act_desktop_at(args: ActArgs, cfg: blooddrive.config.AppConfig, mut state: ServerState, now_ns: u64) -> mcp.Tool.Result needs { blooddrive.desktop.Backend, std.sys.Clock, std.sys.Fs, std.sys.Env } fails { McpError } {
     let action = args.type.clone() ?? ""
     let command_id: Option<str> = match args.command_id.clone() {
         .Some(id) => .Some(id),
@@ -993,13 +1341,17 @@ pub fn act_desktop(args: ActArgs, cfg: blooddrive.config.AppConfig, mut state: S
             }
         }
     }
-    let result = act_desktop_once(args, cfg, mut state)?
+    let result = act_desktop_once_at(args, cfg, mut state, now_ns)?
     if mcp.Tool.Result.is_error(result) {
+        // Resolution and policy refusals already carry source correlation and
+        // preflight metadata; do not discard it while adding the fallback.
+        if result.structured is .Some(_) { return result }
         let detail = result_error_text(result)
         return receipt_result(ActReceipt {
             ok: false,
             action: action,
             command_id: command_id.clone(),
+            request_id: args.request_id.clone(),
             detail: .Some(detail),
             refused: true,
             replayed: false,
@@ -1030,6 +1382,12 @@ pub fn act_desktop(args: ActArgs, cfg: blooddrive.config.AppConfig, mut state: S
         }
     }
     result
+}
+
+/// Production `desktop_act` wrapper. The explicit-time form is public for
+/// deterministic freshness tests; existing callers retain this exact API.
+pub fn act_desktop(args: ActArgs, cfg: blooddrive.config.AppConfig, mut state: ServerState) -> mcp.Tool.Result needs { blooddrive.desktop.Backend, std.sys.Clock, std.sys.Fs, std.sys.Env } fails { McpError } {
+    act_desktop_at(args, cfg, mut state, std.perf.now_ns())?
 }
 
 /// overlay_annotate: store (or clear, when the shape list is absent/empty)
@@ -1211,8 +1569,8 @@ pub fn session_stop_tool() -> mcp.Tool.Result needs { std.sys.Env, std.sys.Fs, b
 
 /// Decodes a `tools/call` and runs the matching tool. Tool-level failures
 /// become `isError` results; only schema/argument problems and backend
-/// refusals raise `McpError`. The server state (observation counter,
-/// annotation buffer) threads through the upstream-compatible tools.
+/// refusals raise `McpError`. The server state (observation ledger and delivery
+/// correlation, annotation buffer) threads through the upstream-compatible tools.
 pub fn handle_tool_call(call: mcp.Tool.Call, cfg: blooddrive.config.AppConfig, mut state: ServerState) -> mcp.Tool.Result needs { blooddrive.desktop.Backend, std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock } fails { McpError } {
     let name = call.name.clone()
     let flat_mutation = name == "click" || name == "move_cursor" || name == "type_text" || name == "press_key" || name == "scroll" || name == "open_url"

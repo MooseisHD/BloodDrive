@@ -1224,3 +1224,158 @@ test "model discovery derives the correct URL for each HTTP adapter" {
     let basalt = test_basalt_provider()
     assert provider_models_url(basalt)? == "http://127.0.0.1:8081/v1/models"
 }
+
+/// A POST route whose body yields `prefix` and then fails with BodyRead.
+priv fn test_body_error(path: str, prefix: str) needs { http.ClientStubCtrl } {
+    http.ClientStubCtrl.add_route(http.StubRoute {
+        method: .Some(http.Method.Post),
+        matcher: .Exact { path: path.clone() },
+        reply: .BodyErr {
+            status: 200,
+            headers: http.ClientHeaders.new(),
+            prefix: std.bytes.of_str(prefix),
+            kind: http.RequestError.BodyRead { detail: "interrupted" },
+        },
+    })
+}
+
+priv fn test_stream_messages() -> Vec<BrainMessage> {
+    [BrainMessage { role: "user", content: [BrainContent.Text { text: "hi" }] }]
+}
+
+test "brain_chat_stream retries HTTP 429 before the first delta" {
+    let sse = "data: {\"choices\":[{\"delta\":{\"content\":\"rate-limit-recovered\"}}]}\n\ndata: [DONE]\n\n"
+    provide { FlakyRecover(429, 1, sse), std.tasks.Tasks.Deterministic } {
+        let p = test_basalt_provider()
+        let seen: Vec<str> = Vec.new()
+        let reply = brain_chat_stream(p, test_stream_messages(), |d: str| -> bool {
+            seen.push(d.clone())
+            true
+        })?
+        assert reply.text == "rate-limit-recovered"
+        assert seen.len() == 1 && seen[0] == "rate-limit-recovered"
+    }
+}
+
+test "brain_chat_stream retries HTTP 500 before the first delta" {
+    let sse = "data: {\"choices\":[{\"delta\":{\"content\":\"server-recovered\"}}]}\n\ndata: [DONE]\n\n"
+    provide { FlakyRecover(500, 1, sse), std.tasks.Tasks.Deterministic } {
+        let p = test_basalt_provider()
+        let seen: Vec<str> = Vec.new()
+        let reply = brain_chat_stream(p, test_stream_messages(), |d: str| -> bool {
+            seen.push(d.clone())
+            true
+        })?
+        assert reply.text == "server-recovered"
+        assert seen.len() == 1 && seen[0] == "server-recovered"
+    }
+}
+
+test "brain_chat_stream_failover fails fast on 401 without trying backup" {
+    provide { http.Client.Stub(.empty()), std.tasks.Tasks.Deterministic } {
+        http.ClientStubCtrl.on_post("/primary/chat", 401, "{\"error\":\"bad key\"}")
+        http.ClientStubCtrl.on_post("/backup/chat", 200, "data: {\"choices\":[{\"delta\":{\"content\":\"backup\"}}]}\n\n")
+        let primary = test_adapter_provider("openai-compatible", "https://primary.example/primary/chat", "primary-model")
+        let backup = test_adapter_provider("openai-compatible", "https://backup.example/backup/chat", "backup-model")
+        let seen: Vec<str> = Vec.new()
+        let err = try {
+            let _reply = brain_chat_stream_failover([primary, backup], test_stream_messages(), |d: str| -> bool {
+                seen.push(d.clone())
+                true
+            })?
+            "ok"
+        } catch {
+            ModelError.Http { detail: d } => d,
+            e => std.text.show(e),
+        }
+        assert err.contains("401")
+        assert http.ClientStubCtrl.request_count() == 1
+        assert seen.len() == 0
+    }
+}
+
+test "brain_chat_stream uses resolved backup providers after transient 503" {
+    provide { http.Client.Stub(.empty()), std.tasks.Tasks.Deterministic } {
+        http.ClientStubCtrl.on_post("/primary/chat", 503, "busy")
+        http.ClientStubCtrl.on_post("/backup/chat", 200, "data: {\"choices\":[{\"delta\":{\"content\":\"backup ok\"}}]}\n\n")
+        let primary = test_adapter_provider("openai-compatible", "https://primary.example/primary/chat", "primary-model")
+        let backup = test_adapter_provider("openai-compatible", "https://backup.example/backup/chat", "backup-model")
+        primary.fallbacks.push(backup)
+        let seen: Vec<str> = Vec.new()
+        let reply = brain_chat_stream(primary, test_stream_messages(), |d: str| -> bool {
+            seen.push(d.clone())
+            true
+        })?
+        assert reply.text == "backup ok"
+        assert reply.model == "backup-model"
+        assert http.ClientStubCtrl.request_count() == 4
+        assert seen.len() == 1 && seen[0] == "backup ok"
+    }
+}
+
+test "brain_chat_stream_failover recovers an interrupted body before the first delta" {
+    provide { http.Client.Stub(.empty()), std.tasks.Tasks.Deterministic } {
+        test_body_error("/primary/chat", "")
+        http.ClientStubCtrl.on_post("/backup/chat", 200, "data: {\"choices\":[{\"delta\":{\"content\":\"backup after cut\"}}]}\n\n")
+        let primary = test_adapter_provider("openai-compatible", "https://primary.example/primary/chat", "primary-model")
+        let backup = test_adapter_provider("openai-compatible", "https://backup.example/backup/chat", "backup-model")
+        let seen: Vec<str> = Vec.new()
+        let reply = brain_chat_stream_failover([primary, backup], test_stream_messages(), |d: str| -> bool {
+            seen.push(d.clone())
+            true
+        })?
+        assert reply.text == "backup after cut"
+        assert reply.model == "backup-model"
+        assert http.ClientStubCtrl.request_count() == 4
+        assert http.ClientStubCtrl.open_body_count() == 0
+        assert seen.len() == 1 && seen[0] == "backup after cut"
+    }
+}
+
+test "brain_chat_stream_failover does not retry an interrupted body after the first delta" {
+    provide { http.Client.Stub(.empty()), std.tasks.Tasks.Deterministic } {
+        let prefix = "data: {\"choices\":[{\"delta\":{\"content\":\"partial\"}}]}\n\n"
+        test_body_error("/primary/chat", prefix)
+        http.ClientStubCtrl.on_post("/backup/chat", 200, "data: {\"choices\":[{\"delta\":{\"content\":\"backup\"}}]}\n\n")
+        let primary = test_adapter_provider("openai-compatible", "https://primary.example/primary/chat", "primary-model")
+        let backup = test_adapter_provider("openai-compatible", "https://backup.example/backup/chat", "backup-model")
+        let seen: Vec<str> = Vec.new()
+        let err = try {
+            let _reply = brain_chat_stream_failover([primary, backup], test_stream_messages(), |d: str| -> bool {
+                seen.push(d.clone())
+                true
+            })?
+            "ok"
+        } catch {
+            ModelError.Http { detail: d } => d,
+            e => std.text.show(e),
+        }
+        assert err.contains("interrupted")
+        assert http.ClientStubCtrl.request_count() == 1
+        assert http.ClientStubCtrl.open_body_count() == 0
+        assert seen.len() == 1 && seen[0] == "partial"
+    }
+}
+
+test "brain_chat_stream_failover never replays malformed SSE" {
+    provide { http.Client.Stub(.empty()), std.tasks.Tasks.Deterministic } {
+        http.ClientStubCtrl.on_post("/primary/chat", 200, "data: {bad json}\n\n")
+        http.ClientStubCtrl.on_post("/backup/chat", 200, "data: {\"choices\":[{\"delta\":{\"content\":\"backup\"}}]}\n\n")
+        let primary = test_adapter_provider("openai-compatible", "https://primary.example/primary/chat", "primary-model")
+        let backup = test_adapter_provider("openai-compatible", "https://backup.example/backup/chat", "backup-model")
+        let seen: Vec<str> = Vec.new()
+        let err = try {
+            let _reply = brain_chat_stream_failover([primary, backup], test_stream_messages(), |d: str| -> bool {
+                seen.push(d.clone())
+                true
+            })?
+            "ok"
+        } catch {
+            ModelError.BadResponse { detail: d } => d,
+            e => std.text.show(e),
+        }
+        assert err.contains("stream chunk JSON error")
+        assert http.ClientStubCtrl.request_count() == 1
+        assert seen.len() == 0
+    }
+}

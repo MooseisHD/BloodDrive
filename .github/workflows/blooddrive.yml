@@ -37,7 +37,7 @@ jobs:
           export PATH="$HOME/.blood/bin:$PATH"
           blood lint
       - name: Check native C shims
-        run: cc -fsyntax-only -Wall -Wextra $(pkg-config --cflags wayland-client x11 libdrm dbus-1) blooddrive_x11.c blooddrive_wayland.c blooddrive_portal.c blooddrive_hud.c
+        run: cc -fsyntax-only -Wall -Wextra $(pkg-config --cflags wayland-client x11 libdrm dbus-1) blooddrive_x11.c blooddrive_wayland.c blooddrive_portal.c blooddrive_hud.c blooddrive_tray.c
       - name: Test native HUD event dispatch
         run: |
           cc -std=c11 -Wall -Wextra -O2 hud_native_tests.c -lX11 -lXext -ldl -o "$RUNNER_TEMP/hud-tests"
@@ -46,6 +46,14 @@ jobs:
         run: |
           cc -std=c11 -O2 -Wall -Wextra tests/portal_compose.c $(pkg-config --cflags --libs dbus-1) -o "$RUNNER_TEMP/compose-tests"
           "$RUNNER_TEMP/compose-tests"
+      - name: Test private tray integration
+        run: |
+          cc -std=c11 -Wall -Wextra -O2 tests/tray_tests.c blooddrive_tray.c $(pkg-config --cflags --libs dbus-1) -o "$RUNNER_TEMP/tray-tests"
+          "$RUNNER_TEMP/tray-tests"
+      - name: Test Wayland overlay presentation
+        run: |
+          cc -std=c11 -Wall -Wextra -O2 tests/wayland_overlay_tests.c $(pkg-config --cflags --libs wayland-client x11 libdrm dbus-1) -lX11 -lXtst -lXext -ldl -o "$RUNNER_TEMP/wayland-overlay-tests"
+          "$RUNNER_TEMP/wayland-overlay-tests"
       - name: Test daemon recovery stress
         run: |
           export BLOODDRIVE_TEST_BINARY="$GITHUB_WORKSPACE/blooddrive"

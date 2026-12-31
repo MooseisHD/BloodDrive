@@ -210,6 +210,7 @@ pub shareable service WatchSpeechToText default LocalWatchSpeechToText {
         endpoint: str,
         model: str,
         engine: str,
+        data_dir: str,
     ) -> Transcript fails { VoiceError };
 }
 
@@ -243,9 +244,37 @@ pub fn voice_http_timeout() -> http.ClientTimeout {
     http.ClientTimeout { connect_ms: 10000, headers_ms: 30000, total_ms: 60000, idle_ms: 30000 }
 }
 
-/// Default local Piper model path used by [[ResidentTextToSpeech]].
+/// Default local Piper model path used by [[ResidentTextToSpeech]]. The
+/// relative form is resolved against the profile data directory at runtime.
 pub fn default_piper_model() -> str {
-    "/home/gumbyj/.local/share/blooddrive/models/en_US-lessac-medium.onnx"
+    "models/en_US-lessac-medium.onnx"
+}
+
+/// Resolves the profile-owned data directory without changing the active
+/// Basalt/OpenCode/REA configuration.
+priv fn voice_data_dir() -> Option<str> needs { std.sys.Env } {
+    if std.sys.Env.var("BLOODDRIVE_DATA") is .Some(dir) && dir.trim().len() > 0 {
+        return .Some(dir)
+    }
+    let xdg = std.sys.Env.var("XDG_DATA_HOME") ?? ""
+    if xdg.len() > 0 {
+        return .Some(std.path.join(xdg, "blooddrive"))
+    }
+    let home = std.sys.Env.var("HOME") ?? ""
+    if home.len() > 0 {
+        return .Some(std.path.join(home, ".local/share/blooddrive"))
+    }
+    .None
+}
+
+/// Resolves a relative Piper model against the profile data directory. Absolute
+/// paths and model repository identifiers remain untouched.
+pub fn resolve_piper_model(model: str) -> str needs { std.sys.Env } {
+    if std.path.is_abs(model) || !model.starts_with("models/") {
+        return model.clone()
+    }
+    let .Some(dir) = voice_data_dir() else { return model.clone() }
+    std.path.join(dir, model)
 }
 
 /// Default local Kokoro model directory/repository used by [[ResidentTextToSpeech]].
@@ -486,11 +515,14 @@ pub fn voice_temp_path(name: str) -> str needs { std.sys.Env } {
 /// Runs `which <name>`: `.Some(trimmed path)` when the binary is on PATH,
 /// `.None` when `which` reports it missing (exit non-zero); a real IO failure
 /// fails [[VoiceError.Unavailable]].
-pub fn which_binary(name: str) -> Option<str> needs { std.sys.Process, std.sys.Fs } fails { VoiceError } {
+pub fn which_binary(name: str) -> Option<str> needs { std.sys.Process, std.sys.Fs, std.sys.Env } fails { VoiceError } {
     // The project-owned offline voice environment is preferred over the
     // system Python, which is externally managed on Ubuntu.
-    let local = "/home/gumbyj/.local/share/blooddrive/voice-venv/bin/$name"
-    if std.sys.Fs.exists(local) catch { std.sys.IoError { .. } => false } {
+    let local = match voice_data_dir() {
+        .Some(dir) => std.path.join(dir, "voice-venv/bin/$name"),
+        .None => "",
+    }
+    if local.len() > 0 && (std.sys.Fs.exists(local) catch { std.sys.IoError { .. } => false }) {
         return .Some(local)
     }
     let cmd = std.sys.command("which")
@@ -963,7 +995,7 @@ priv fn piper_argv(model: str, opts: VoiceOptions, out_path: str) -> Vec<str> {
 /// --output_file <wav> [--length-scale <1/speed>]`, then decode the WAV it
 /// wrote. Reports engine problems honestly (`Unavailable`/`Device`); never
 /// simulates audio.
-pub fn piper_synthesize(model: str, text: str, opts: VoiceOptions, out_path: str) -> blooddrive.audio.AudioFrame needs { std.sys.Process, std.sys.Fs } fails { VoiceError } {
+pub fn piper_synthesize(model: str, text: str, opts: VoiceOptions, out_path: str) -> blooddrive.audio.AudioFrame needs { std.sys.Process, std.sys.Fs, std.sys.Env } fails { VoiceError } {
     if model.trim().len() == 0 {
         fail VoiceError.Unavailable { detail: "Piper model path is empty; configure a local .onnx model" }
     }
@@ -971,7 +1003,7 @@ pub fn piper_synthesize(model: str, text: str, opts: VoiceOptions, out_path: str
     if piper_binary is .None {
         fail VoiceError.Unavailable { detail: "Piper TTS is not installed: install the piper binary and provide a local .onnx model" }
     }
-    let argv = piper_argv(model, opts, out_path)
+    let argv = piper_argv(resolve_piper_model(model), opts, out_path)
     let cmd = std.sys.command(argv.get_cloned(0) ?? "piper")
     for i in 1..argv.len() {
         std.sys.arg(mut cmd, argv.get_cloned(i) ?? "")
@@ -1086,7 +1118,7 @@ priv fn flite_argv(opts: VoiceOptions, text: str, out_path: str) -> Vec<str> {
 /// The [[FliteFallback]] core: shell to `ffmpeg -f lavfi -i flite=...`, then
 /// decode the WAV it wrote. The fallback engine of last resort (formant
 /// synthesis quality); reports engine problems honestly.
-pub fn flite_synthesize(text: str, opts: VoiceOptions, out_path: str) -> blooddrive.audio.AudioFrame needs { std.sys.Process, std.sys.Fs } fails { VoiceError } {
+pub fn flite_synthesize(text: str, opts: VoiceOptions, out_path: str) -> blooddrive.audio.AudioFrame needs { std.sys.Process, std.sys.Fs, std.sys.Env } fails { VoiceError } {
     let ffmpeg_binary = which_binary("ffmpeg")?
     if ffmpeg_binary is .None {
         fail VoiceError.Unavailable { detail: "FFmpeg-Flite TTS is not installed: install ffmpeg with the flite filter" }
@@ -1173,7 +1205,7 @@ pub fn kokoro_argv(program: str, model: str, opts: VoiceOptions, out_path: str) 
 /// Runs local Kokoro synthesis and decodes its WAV. A missing Python package,
 /// model, or executable is reported as [[VoiceError.Unavailable]] with the
 /// engine stderr instead of returning a placeholder frame.
-pub fn kokoro_synthesize(model: str, text: str, opts: VoiceOptions, out_path: str) -> blooddrive.audio.AudioFrame needs { std.sys.Process, std.sys.Fs } fails { VoiceError } {
+pub fn kokoro_synthesize(model: str, text: str, opts: VoiceOptions, out_path: str) -> blooddrive.audio.AudioFrame needs { std.sys.Process, std.sys.Fs, std.sys.Env } fails { VoiceError } {
     if model.trim().len() == 0 {
         fail VoiceError.Unavailable { detail: "Kokoro model is empty; configure a local model directory or repository" }
     }
@@ -1666,7 +1698,7 @@ pub struct VoiceSettings {
     /// TTS voice name (engine default when `.None`).
     tts_voice: Option<str> = .None,
     /// Local Piper model path used by the resident fallback composition.
-    piper_model: str = "/home/gumbyj/.local/share/blooddrive/models/en_US-lessac-medium.onnx",
+    piper_model: str = "models/en_US-lessac-medium.onnx",
     /// Local Kokoro model directory/repository used by the resident fallback.
     kokoro_model: str = "hexgrad/Kokoro-82M",
     /// Speech rate multiplier (1.0 = normal).
@@ -2298,6 +2330,7 @@ priv fn poll_watch_emergency_stop(
         request.endpoint,
         request.model,
         request.engine,
+        request.data_dir,
     )?
     is_emergency_stop_phrase(t.text)
 }
@@ -2312,13 +2345,14 @@ priv fn watch_temp_path(name: str) -> str needs { std.sys.Process } {
 
 /// Prefer the project-owned voice environment, then fall back to PATH. Fs is
 /// shareable, so this remains valid inside the stop-watcher fork.
-priv fn watch_python_binary() -> str needs { std.sys.Fs } {
-    let local = "/home/gumbyj/.local/share/blooddrive/voice-venv/bin/python3"
-    if std.sys.Fs.exists(local) catch { std.sys.IoError { .. } => false } {
-        local
-    } else {
-        "python3"
+priv fn watch_python_binary(data_dir: str) -> str needs { std.sys.Fs } {
+    if data_dir.len() > 0 {
+        let local = std.path.join(data_dir, "voice-venv/bin/python3")
+        if std.sys.Fs.exists(local) catch { std.sys.IoError { .. } => false } {
+            return local
+        }
     }
+    "python3"
 }
 
 /// One Python driver keeps the watcher fork independent of http.Client and
@@ -2332,6 +2366,7 @@ priv struct WatchSpeechRequest {
     endpoint: str,
     model: str,
     engine: str,
+    data_dir: str,
 }
 
 priv fn watch_local_transcribe(
@@ -2375,7 +2410,7 @@ priv fn watch_local_transcribe(
     argv.push(wav_path)
     argv.push(request.endpoint.clone())
     argv.push(body_path)
-    let cmd = std.sys.command(watch_python_binary())
+    let cmd = std.sys.command(watch_python_binary(request.data_dir))
     for i in 0..argv.len() {
         std.sys.arg(mut cmd, argv.get_cloned(i) ?? "")
     }
@@ -2472,9 +2507,10 @@ pub layer LocalWatchSpeechToText: WatchSpeechToText needs { std.sys.Process, std
         endpoint: str,
         model: str,
         engine: str,
+        data_dir: str,
     ) -> Transcript fails { VoiceError } {
         watch_local_transcribe(
-            WatchSpeechRequest { opts: opts.clone(), endpoint: endpoint.clone(), model: model.clone(), engine: engine.clone() },
+            WatchSpeechRequest { opts: opts.clone(), endpoint: endpoint.clone(), model: model.clone(), engine: engine.clone(), data_dir: data_dir.clone() },
             frame,
             lang,
             cancel,
@@ -2518,43 +2554,94 @@ priv fn watch_stop(
     }
 }
 
-/// Runs one session with a concurrent microphone stop watcher. The watcher
-/// lives in this module so its fork does not capture the CLI's full Host bundle.
-/// Loops in a separate process, watching for a spoken emergency stop while
-/// the parent runs inference and desktop actions.
-pub fn watch_loop(cfg: blooddrive.config.AppConfig) needs { blooddrive.audio.Audio, SpeechToText, blooddrive.desktop.Backend, std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Process } {
+priv fn watch_pid_alive(pid: u64) -> bool needs { std.sys.Fs } {
+    if pid == 0 { return false }
+    let path = "/proc/$pid"
+    let exists = std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => true }
+    if !exists { return false }
+    let status = std.sys.Fs.read_text("/proc/$pid/status") catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => return true,
+    }
+    for line in status.lines() {
+        if line.starts_with("State:") {
+            return !line.contains("Z (zombie)") && !line.contains("X (dead)")
+        }
+    }
+    true
+}
+
+/// The process-backed watcher returns false on a microphone or STT failure so
+/// the CLI can report a real worker failure instead of spinning forever.
+priv fn watch_loop_impl(cfg: blooddrive.config.AppConfig, daemon_pid: Option<u64>) -> bool needs { blooddrive.audio.Audio, SpeechToText, blooddrive.desktop.Backend, std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let _ = cfg
     let control_path: Option<str> = match blooddrive.telemetry.runtime_dir() {
         Option.Some(d) => Option.Some("$d/run/control"),
         Option.None => Option.None,
     }
     loop {
-        let stopped = poll_emergency_stop(5) catch { e => { let _ = dbg(e); false } }
+        // The daemon wrapper's watchdog usually signals the group first. This
+        // check is a fallback if the wrapper cannot run its watchdog.
+        if daemon_pid is .Some(pid) && !watch_pid_alive(pid) { return true }
+        let stopped = if daemon_pid is .Some(_) {
+            try { poll_emergency_stop(5)? } catch {
+                e => {
+                    let _ = dbg(e)
+                    return false
+                },
+            }
+        } else {
+            poll_emergency_stop(5) catch { e => { let _ = dbg(e); false } }
+        }
         if stopped {
             if control_path is .Some(path) {
                 blooddrive.policy.write_control_command(.Some(path), blooddrive.policy.ControlCommand.Stop) catch { e => { let _ = dbg(e); () } }
             }
             blooddrive.desktop.Backend.release_all_inputs() catch { e => { let _ = dbg(e); () } }
-            // Interrupt the parent's active playback/capture child as well.
-            let me = std.os.current_pid().to_u64()
-            let ps = std.sys.command("ps")
-            std.sys.arg(mut ps, "-o")
-            std.sys.arg(mut ps, "ppid=")
-            std.sys.arg(mut ps, "-p")
-            std.sys.arg(mut ps, "$me")
-            let parent_out = std.sys.Process.run(ps) catch {
-                _e => { let _ = dbg("process inspection failed"); std.sys.Output { status: std.sys.Exit.Code { code: 0 }, stdout: "", stderr: "" } },
+            let _ = blooddrive.audio.Audio.cancel() catch { e => { let _ = dbg(e); () } }
+            if daemon_pid is .None {
+                // Preserve the standalone voice-session behavior: interrupt the
+                // parent's active playback/capture child. A resident daemon has
+                // independent task supervisors, so it must not pkill them all.
+                let me = std.os.current_pid().to_u64()
+                let ps = std.sys.command("ps")
+                std.sys.arg(mut ps, "-o")
+                std.sys.arg(mut ps, "ppid=")
+                std.sys.arg(mut ps, "-p")
+                std.sys.arg(mut ps, "$me")
+                let parent_out = std.sys.Process.run(ps) catch {
+                    _e => { let _ = dbg("process inspection failed"); std.sys.Output { status: std.sys.Exit.Code { code: 0 }, stdout: "", stderr: "" } },
+                }
+                let parent_pid = parent_out.stdout.trim()
+                if parent_pid.len() > 0 {
+                    let kill = std.sys.command("pkill")
+                    std.sys.arg(mut kill, "-P")
+                    std.sys.arg(mut kill, parent_pid)
+                    let _ = try { std.sys.Process.run(kill)?; true } catch { _e => { let _ = dbg("voice watcher kill failed"); false } }
+                }
             }
-            let parent_pid = parent_out.stdout.trim()
-            if parent_pid.len() > 0 {
-                let kill = std.sys.command("pkill")
-                std.sys.arg(mut kill, "-P")
-                std.sys.arg(mut kill, parent_pid)
-                let _ = try { std.sys.Process.run(kill)?; true } catch { _e => { let _ = dbg("voice watcher kill failed"); false } }
-            }
-            return
+            return true
         }
         std.time.sleep(std.time.millis(50))
     }
+}
+
+/// Runs the original standalone concurrent microphone stop watcher.
+pub fn watch_loop(cfg: blooddrive.config.AppConfig) needs { blooddrive.audio.Audio, SpeechToText, blooddrive.desktop.Backend, std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let _ = watch_loop_impl(cfg, .None)
+}
+
+/// Resident entry used by the daemon's `voice-watch` process. Readiness is
+/// published before the first microphone/model operation; the daemon waits only
+/// for this file and process liveness, never for capture or transcription.
+pub fn resident_watch_loop(cfg: blooddrive.config.AppConfig, daemon_pid: u64) -> bool needs { blooddrive.audio.Audio, SpeechToText, blooddrive.desktop.Backend, std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Process } {
+    match std.sys.Env.var("BLOODDRIVE_VOICE_WATCH_READY") {
+        .Some(path) => {
+            let pid = std.os.current_pid().to_u64()
+            std.sys.write_text(path, "${pid}") catch { e => { let _ = dbg(e); return false } }
+        },
+        .None => (),
+    }
+    watch_loop_impl(cfg, .Some(daemon_pid))
 }
 
 /// A stopped streaming request is a normal user interruption, not a provider
@@ -2594,6 +2681,7 @@ priv fn run_session_with_watch_using(opts: blooddrive.control.SessionOptions, cf
         endpoint: voice_settings.stt_endpoint.clone(),
         model: voice_settings.stt_model.clone(),
         engine: voice_settings.stt_engine.clone(),
+        data_dir: voice_data_dir() ?? "",
     }
     let prior_history = opts.history.clone()
     let result = scope(max_concurrency = 2) {
@@ -2706,6 +2794,7 @@ priv fn speak_response_using(mut p: VoicePipeline, text: str) needs { TextToSpee
             .Some(d) => .Some("$d/run/control"),
             .None => .None,
         }
+        let watch_data_dir = voice_data_dir() ?? ""
         let result: std.Result<(), VoiceError> = scope(max_concurrency = 2) {
             let watcher = fork {
                 scope {
@@ -2722,6 +2811,7 @@ priv fn speak_response_using(mut p: VoicePipeline, text: str) needs { TextToSpee
                             endpoint: p.settings.stt_endpoint.clone(),
                             model: p.settings.stt_model.clone(),
                             engine: p.settings.stt_engine.clone(),
+                            data_dir: watch_data_dir.clone(),
                         },
                         u64.MAX,
                     )

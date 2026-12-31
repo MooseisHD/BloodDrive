@@ -17,9 +17,23 @@
 //       XWayland EWMH: the _NET_ACTIVE_WINDOW window id (0 when none).
 //   blooddrive_wl_window_title(win, dst, cap)
 //       _NET_WM_NAME / WM_NAME of a window as NUL-terminated UTF-8.
+//   blooddrive_wl_overlay_create(output, x, y, click_through)
+//       Opaque persistent xdg-toplevel overlay. output NULL/empty selects the
+//       output containing (x,y), or the first output. xdg-toplevel cannot move
+//       a window, so (x,y) is an output-selection/placement hint only.
+//   blooddrive_wl_overlay_show(handle, width, height)
+//       Show a fixed-size canvas; update() may be called before or after show.
+//   blooddrive_wl_overlay_update(handle, rgba, len, width, height, src_stride)
+//       Queue straight RGBA8 rows. src_stride 0 means width*4; padding is
+//       skipped. Returns 0 when queued/presented, negative on error.
+//   blooddrive_wl_overlay_hide/poll/destroy(handle, ...)
+//       Hide detaches and cancels the outstanding frame callback. poll returns
+//       0 on success/timeout, 1 when the compositor requested close, -1 error.
+//       destroy(NULL) is a no-op; destroy each live handle once to release it.
 //
-// One Wayland/X11 connection per call (mirrors desktop_x11.blood's phase-1
-// pattern; persistent connections land with the daemon phase). The capture
+// Output/capture/foreground calls use one Wayland/X11 connection per call
+// (mirrors desktop_x11.blood's phase-1 pattern). Overlay handles instead own a
+// persistent connection and are driven by their poll function. The capture
 // path is the wlroots zwlr_screencopy shm pool — the protocol `grim` speaks,
 // with no external binary: Sway, Hyprland and Niri implement it. GNOME/Mutter
 // and KWin do not, so the Blood layer falls back to the documented ScreenCast
@@ -177,6 +191,97 @@ static struct wl_interface zwlr_screencopy_manager_iface = {
     "zwlr_screencopy_manager_v1", 3, 3, zwlr_screencopy_manager_methods, 0, NULL,
 };
 
+// --- xdg-shell stable (xdg-shell) ---
+// The overlay binds version 1 deliberately: this is sufficient for toplevel
+// configure/close events and keeps the hand-described event table small.
+static struct wl_interface xdg_positioner_iface;
+static struct wl_interface xdg_popup_iface;
+static struct wl_interface xdg_surface_iface;
+static struct wl_interface xdg_toplevel_iface;
+
+static const struct wl_interface *xdg_wm_create_positioner_types[] = {
+    &xdg_positioner_iface,
+};
+static const struct wl_interface *xdg_wm_get_surface_types[] = {
+    &xdg_surface_iface, &wl_surface_interface,
+};
+static const struct wl_message xdg_wm_base_methods[] = {
+    { "destroy", "", NULL },
+    { "create_positioner", "n", xdg_wm_create_positioner_types },
+    { "get_xdg_surface", "no", xdg_wm_get_surface_types },
+    { "pong", "u", NULL },
+};
+static const struct wl_interface *xdg_wm_base_event_types[] = {
+    NULL, // ping (uint serial)
+};
+static const struct wl_message xdg_wm_base_events[] = {
+    { "ping", "u", xdg_wm_base_event_types },
+};
+static struct wl_interface xdg_wm_base_iface = {
+    "xdg_wm_base", 1, 4, xdg_wm_base_methods, 1, xdg_wm_base_events,
+};
+
+static const struct wl_interface *xdg_surface_get_toplevel_types[] = {
+    &xdg_toplevel_iface,
+};
+static const struct wl_interface *xdg_surface_get_popup_types[] = {
+    &xdg_popup_iface, &xdg_surface_iface, &xdg_positioner_iface,
+};
+static const struct wl_message xdg_surface_methods[] = {
+    { "destroy", "", NULL },
+    { "get_toplevel", "n", xdg_surface_get_toplevel_types },
+    { "get_popup", "noo", xdg_surface_get_popup_types },
+    { "set_window_geometry", "iiii", NULL },
+    { "ack_configure", "u", NULL },
+};
+static const struct wl_message xdg_surface_events[] = {
+    { "configure", "u", NULL },
+};
+static struct wl_interface xdg_surface_iface = {
+    "xdg_surface", 1, 5, xdg_surface_methods, 1, xdg_surface_events,
+};
+
+static const struct wl_interface *xdg_toplevel_set_parent_types[] = {
+    &xdg_toplevel_iface,
+};
+static const struct wl_interface *xdg_toplevel_seat_types[] = {
+    &wl_seat_interface,
+};
+static const struct wl_interface *xdg_toplevel_output_types[] = {
+    &wl_output_interface,
+};
+static const struct wl_message xdg_toplevel_methods[] = {
+    { "destroy", "", NULL },
+    { "set_parent", "?o", xdg_toplevel_set_parent_types },
+    { "set_title", "s", NULL },
+    { "set_app_id", "s", NULL },
+    { "show_window_menu", "ouii", xdg_toplevel_seat_types },
+    { "move", "ouii", xdg_toplevel_seat_types },
+    { "resize", "ouu", xdg_toplevel_seat_types },
+    { "set_max_size", "ii", NULL },
+    { "set_min_size", "ii", NULL },
+    { "set_maximized", "", NULL },
+    { "unset_maximized", "", NULL },
+    { "set_fullscreen", "?o", xdg_toplevel_output_types },
+    { "unset_fullscreen", "", NULL },
+    { "set_minimized", "", NULL },
+};
+static const struct wl_message xdg_toplevel_events[] = {
+    { "configure", "iia", NULL },
+    { "close", "", NULL },
+};
+static struct wl_interface xdg_toplevel_iface = {
+    "xdg_toplevel", 1, 14, xdg_toplevel_methods, 2, xdg_toplevel_events,
+};
+
+// Type-only placeholders are sufficient for requests the overlay never makes.
+static struct wl_interface xdg_positioner_iface = {
+    "xdg_positioner", 1, 0, NULL, 0, NULL,
+};
+static struct wl_interface xdg_popup_iface = {
+    "xdg_popup", 1, 0, NULL, 0, NULL,
+};
+
 // =====================================================================
 // Connection context.
 // =====================================================================
@@ -207,6 +312,8 @@ struct bd_ctx {
     int nglobals;
     struct bd_output outs[BD_MAX_OUTPUTS];
     int nouts;
+    struct wl_proxy *xdg_output_mgr;
+    struct wl_proxy *screencopy_mgr;
 };
 
 // --- listeners ---
@@ -454,10 +561,29 @@ static void bd_ctx_free(struct bd_ctx *ctx) {
         return;
     for (int i = 0; i < ctx->nouts; i++) {
         if (ctx->outs[i].xdg)
-            wl_proxy_marshal((struct wl_proxy *)ctx->outs[i].xdg, 0, NULL); // destroy
-        if (ctx->outs[i].output)
-            wl_proxy_marshal((struct wl_proxy *)ctx->outs[i].output, 0, NULL); // release
+            wl_proxy_marshal_flags(ctx->outs[i].xdg, 0, NULL,
+                                   wl_proxy_get_version(ctx->outs[i].xdg),
+                                   WL_MARSHAL_FLAG_DESTROY); // zxdg_output_v1.destroy
+        if (ctx->outs[i].output) {
+            // wl_output.release was added in version 3. Older bindings only
+            // need their client proxy destroyed.
+            if (wl_proxy_get_version((struct wl_proxy *)ctx->outs[i].output) >= 3)
+                wl_proxy_marshal_flags((struct wl_proxy *)ctx->outs[i].output, 0, NULL,
+                                       wl_proxy_get_version((struct wl_proxy *)ctx->outs[i].output),
+                                       WL_MARSHAL_FLAG_DESTROY);
+            else
+                wl_proxy_destroy((struct wl_proxy *)ctx->outs[i].output);
+        }
     }
+    if (ctx->xdg_output_mgr)
+        wl_proxy_marshal_flags(ctx->xdg_output_mgr, 0, NULL,
+                               wl_proxy_get_version(ctx->xdg_output_mgr),
+                               WL_MARSHAL_FLAG_DESTROY);
+    if (ctx->screencopy_mgr)
+        wl_proxy_marshal_flags(ctx->screencopy_mgr, 2, NULL,
+                               wl_proxy_get_version(ctx->screencopy_mgr),
+                               WL_MARSHAL_FLAG_DESTROY);
+    if (ctx->registry) wl_proxy_destroy((struct wl_proxy *)ctx->registry);
     if (ctx->display)
         wl_display_disconnect(ctx->display);
     free(ctx);
@@ -471,15 +597,17 @@ static struct bd_global *bd_find_global(struct bd_ctx *ctx, const char *iface) {
 }
 
 static struct wl_proxy *bd_bind_xdg_manager(struct bd_ctx *ctx) {
+    if (ctx->xdg_output_mgr)
+        return ctx->xdg_output_mgr;
     struct bd_global *g = bd_find_global(ctx, "zxdg_output_manager_v1");
     if (!g)
         return NULL;
     zxdg_output_manager_iface.version = g->version < 3 ? g->version : 3;
-    return wl_proxy_marshal_constructor((struct wl_proxy *)ctx->registry,
-                                        0 /* wl_registry.bind */,
-                                        &zxdg_output_manager_iface,
-                                        g->name, "zxdg_output_manager_v1",
-                                        zxdg_output_manager_iface.version, NULL);
+    ctx->xdg_output_mgr = wl_proxy_marshal_constructor(
+        (struct wl_proxy *)ctx->registry, 0 /* wl_registry.bind */,
+        &zxdg_output_manager_iface, g->name, "zxdg_output_manager_v1",
+        zxdg_output_manager_iface.version, NULL);
+    return ctx->xdg_output_mgr;
 }
 
 // Bind every wl_output global (no xdg attach yet).
@@ -1148,6 +1276,778 @@ long blooddrive_wl_capabilities(void) {
 }
 
 // =====================================================================
+// Native xdg-toplevel overlay presentation.
+//
+// An overlay owns a persistent connection, unlike the one-shot capture APIs.
+// Callers drive it with blooddrive_wl_overlay_poll(); show/update only queue
+// requests and flush the display. Two shm buffers are kept so a frame being
+// read by the compositor never has to be overwritten. If both are busy, the
+// newest RGBA frame replaces the queued frame and is presented on release or
+// frame-callback completion.
+// =====================================================================
+
+struct bd_overlay;
+
+struct bd_overlay_buffer {
+    struct bd_overlay *overlay;
+    struct wl_buffer *buffer;
+    struct wl_shm_pool *pool;
+    unsigned char *mem;
+    int fd;
+    int32_t width, height, stride;
+    int busy;
+    int retired;
+    struct bd_overlay_buffer *next;
+};
+
+struct bd_overlay {
+    struct bd_ctx *ctx;
+    struct wl_compositor *compositor;
+    struct wl_shm *shm;
+    struct wl_proxy *wm_base;
+    struct wl_proxy *xdg_surface;
+    struct wl_proxy *xdg_toplevel;
+    struct wl_surface *surface;
+    struct bd_output *output;
+
+    uint32_t format;
+    int have_argb, have_xrgb;
+    int configured;
+    int visible;
+    int click_through;
+    int close_requested;
+    int needs_flush;
+
+    int32_t width, height;
+    int32_t request_x, request_y;
+    int32_t placed_x, placed_y; // logical hint only; xdg_toplevel cannot move
+
+    struct bd_overlay_buffer *buffers[2];
+    struct bd_overlay_buffer *all_buffers;
+    struct wl_callback *frame_callback;
+    int frame_pending;
+    int present_queued;
+    int callback_error;
+    unsigned char *pending;
+    size_t pending_len;
+    unsigned char *last_rgba;
+    size_t last_len;
+};
+
+static void bd_overlay_buffer_release(void *data, struct wl_buffer *buffer);
+static int bd_overlay_present(struct bd_overlay *ov);
+static const struct wl_callback_listener bd_overlay_frame_listener;
+
+static const struct wl_buffer_listener bd_overlay_buffer_listener = {
+    .release = bd_overlay_buffer_release,
+};
+
+static void bd_overlay_shm_format(void *data, struct wl_shm *shm, uint32_t format) {
+    (void)shm;
+    struct bd_overlay *ov = data;
+    if (format == WL_SHM_FORMAT_ARGB8888) ov->have_argb = 1;
+    if (format == WL_SHM_FORMAT_XRGB8888) ov->have_xrgb = 1;
+}
+
+static const struct wl_shm_listener bd_overlay_shm_listener = {
+    .format = bd_overlay_shm_format,
+};
+
+static void bd_overlay_xdg_ping(void *data, struct wl_proxy *wm, uint32_t serial) {
+    struct bd_overlay *ov = data;
+    wl_proxy_marshal_flags(wm, 3 /* pong */, NULL, wl_proxy_get_version(wm), 0, serial);
+    (void)ov;
+}
+
+struct bd_xdg_wm_listener {
+    void (*ping)(void *, struct wl_proxy *, uint32_t);
+};
+static const struct bd_xdg_wm_listener bd_xdg_wm_listener = {
+    .ping = bd_overlay_xdg_ping,
+};
+
+static void bd_overlay_xdg_configure(void *data, struct wl_proxy *surface,
+                                     uint32_t serial) {
+    struct bd_overlay *ov = data;
+    ov->configured = 1;
+    wl_proxy_marshal_flags(surface, 4 /* ack_configure */, NULL,
+                           wl_proxy_get_version(surface), 0, serial);
+    ov->needs_flush = 1;
+    // A later configure must be acknowledged with a commit. During initial
+    // creation visible is false; show() supplies the first buffer commit.
+    if (ov->visible && ov->surface)
+        wl_surface_commit(ov->surface);
+}
+
+struct bd_xdg_surface_listener {
+    void (*configure)(void *, struct wl_proxy *, uint32_t);
+};
+static const struct bd_xdg_surface_listener bd_xdg_surface_listener = {
+    .configure = bd_overlay_xdg_configure,
+};
+
+static void bd_overlay_toplevel_configure(void *data, struct wl_proxy *toplevel,
+                                          int32_t width, int32_t height,
+                                          struct wl_array *states) {
+    (void)data; (void)toplevel; (void)width; (void)height; (void)states;
+    // The overlay requests fixed min/max sizes; compositor suggestions do not
+    // silently change the RGBA canvas geometry.
+}
+
+static void bd_overlay_toplevel_close(void *data, struct wl_proxy *toplevel) {
+    (void)toplevel;
+    struct bd_overlay *ov = data;
+    ov->close_requested = 1;
+    ov->visible = 0;
+    if (ov->frame_callback) {
+        wl_callback_destroy(ov->frame_callback);
+        ov->frame_callback = NULL;
+    }
+    ov->frame_pending = 0;
+    ov->present_queued = 0;
+    free(ov->pending);
+    ov->pending = NULL;
+    ov->pending_len = 0;
+    if (ov->surface) {
+        wl_surface_attach(ov->surface, NULL, 0, 0);
+        wl_surface_commit(ov->surface);
+    }
+    ov->needs_flush = 1;
+}
+
+struct bd_xdg_toplevel_listener {
+    void (*configure)(void *, struct wl_proxy *, int32_t, int32_t,
+                      struct wl_array *);
+    void (*close)(void *, struct wl_proxy *);
+};
+static const struct bd_xdg_toplevel_listener bd_xdg_toplevel_listener = {
+    .configure = bd_overlay_toplevel_configure,
+    .close = bd_overlay_toplevel_close,
+};
+
+static int bd_overlay_frame_layout(int32_t width, int32_t height,
+                                   int32_t src_stride, size_t src_len,
+                                   size_t *frame_bytes, int32_t *tight_stride) {
+    if (width <= 0 || height <= 0 ||
+        (uint64_t)(uint32_t)width * (uint32_t)height > BD_MAX_PIXELS) {
+        bd_set_error("overlay geometry %dx%d is invalid or too large", width, height);
+        return -1;
+    }
+    int64_t row = (int64_t)width * 4;
+    if (row > INT32_MAX) {
+        bd_set_error("overlay row stride is too large");
+        return -1;
+    }
+    if (src_stride == 0) src_stride = (int32_t)row;
+    if (src_stride < row) {
+        bd_set_error("overlay source stride %d is smaller than %lld", src_stride,
+                     (long long)row);
+        return -1;
+    }
+    size_t bytes = (size_t)width * (size_t)height * 4u;
+    if (bytes > INT32_MAX) {
+        bd_set_error("overlay shm allocation exceeds wl_shm pool limits");
+        return -1;
+    }
+    size_t needed = (size_t)(height - 1) * (size_t)src_stride + (size_t)row;
+    if (needed > src_len) {
+        bd_set_error("RGBA frame is too small: %zu bytes, need %zu for %dx%d stride %d",
+                     src_len, needed, width, height, src_stride);
+        return -1;
+    }
+    if (frame_bytes) *frame_bytes = bytes;
+    if (tight_stride) *tight_stride = (int32_t)row;
+    return 0;
+}
+
+// Convert straight RGBA8 rows to native-endian wl_shm ARGB8888/XRGB8888.
+// Both source and destination strides are explicit; padding is left intact.
+static int bd_overlay_rgba_to_shm(unsigned char *dst, int32_t dst_stride,
+                                  const unsigned char *src, int32_t src_stride,
+                                  int32_t width, int32_t height, uint32_t format) {
+    if (!dst || !src || width <= 0 || height <= 0 ||
+        (format != WL_SHM_FORMAT_ARGB8888 && format != WL_SHM_FORMAT_XRGB8888))
+        return -1;
+    if (width > INT32_MAX / 4) return -1;
+    int32_t row = width * 4;
+    if (dst_stride < row || src_stride < row)
+        return -1;
+    for (int32_t y = 0; y < height; y++) {
+        const unsigned char *s = src + (size_t)y * (size_t)src_stride;
+        unsigned char *d = dst + (size_t)y * (size_t)dst_stride;
+        for (int32_t x = 0; x < width; x++) {
+            uint32_t r = s[x * 4 + 0];
+            uint32_t g = s[x * 4 + 1];
+            uint32_t b = s[x * 4 + 2];
+            uint32_t a = format == WL_SHM_FORMAT_XRGB8888 ? 255u : s[x * 4 + 3];
+            uint32_t pixel = (a << 24) | (r << 16) | (g << 8) | b;
+            memcpy(d + x * 4, &pixel, sizeof(pixel));
+        }
+    }
+    return 0;
+}
+
+// xdg-toplevel has no move request. This computes the logical position hint
+// used for output-local placement; the compositor still chooses the final
+// toplevel position. Oversized windows stay anchored at the output origin.
+static void bd_overlay_clamp_position(int32_t output_x, int32_t output_y,
+                                      int32_t output_w, int32_t output_h,
+                                      int32_t requested_x, int32_t requested_y,
+                                      uint32_t width, uint32_t height,
+                                      int32_t *x, int32_t *y) {
+    int64_t px = requested_x, py = requested_y;
+    if (output_w > 0 && output_h > 0) {
+        int64_t max_x = (int64_t)output_x + output_w - width;
+        int64_t max_y = (int64_t)output_y + output_h - height;
+        if (width >= (uint32_t)output_w) px = output_x;
+        else {
+            if (px < output_x) px = output_x;
+            if (px > max_x) px = max_x;
+        }
+        if (height >= (uint32_t)output_h) py = output_y;
+        else {
+            if (py < output_y) py = output_y;
+            if (py > max_y) py = max_y;
+        }
+    }
+    *x = (int32_t)px;
+    *y = (int32_t)py;
+}
+
+static struct bd_output *bd_overlay_output_at(struct bd_ctx *ctx, int32_t x, int32_t y) {
+    for (int i = 0; i < ctx->nouts; i++) {
+        struct bd_output *out = &ctx->outs[i];
+        if (out->lw <= 0 || out->lh <= 0) continue;
+        int64_t right = (int64_t)out->lx + out->lw;
+        int64_t bottom = (int64_t)out->ly + out->lh;
+        if (x >= out->lx && x < right && y >= out->ly && y < bottom)
+            return out;
+    }
+    return NULL;
+}
+
+static int bd_overlay_flush(struct bd_overlay *ov) {
+    errno = 0;
+    if (wl_display_flush(ov->ctx->display) < 0) {
+        if (errno == EAGAIN) {
+            ov->needs_flush = 1;
+            return 0;
+        }
+        bd_set_error("Wayland overlay flush: %s", strerror(errno));
+        return -1;
+    }
+    ov->needs_flush = 0;
+    return 0;
+}
+
+static void bd_overlay_buffer_resources_free(struct bd_overlay_buffer *b) {
+    if (b->buffer) wl_buffer_destroy(b->buffer);
+    if (b->pool) wl_shm_pool_destroy(b->pool);
+    if (b->mem) munmap(b->mem, (size_t)b->stride * (size_t)b->height);
+    if (b->fd >= 0) close(b->fd);
+    b->buffer = NULL;
+    b->pool = NULL;
+    b->mem = NULL;
+    b->fd = -1;
+}
+
+static void bd_overlay_buffer_free(struct bd_overlay *ov,
+                                   struct bd_overlay_buffer *b) {
+    struct bd_overlay_buffer **link = &ov->all_buffers;
+    while (*link && *link != b) link = &(*link)->next;
+    if (*link == b) *link = b->next;
+    if (ov->buffers[0] == b) ov->buffers[0] = NULL;
+    if (ov->buffers[1] == b) ov->buffers[1] = NULL;
+    bd_overlay_buffer_resources_free(b);
+    free(b);
+}
+
+static struct bd_overlay_buffer *bd_overlay_buffer_new(struct bd_overlay *ov,
+                                                        int32_t width, int32_t height) {
+    size_t bytes = (size_t)width * (size_t)height * 4u;
+    struct bd_overlay_buffer *b = calloc(1, sizeof(*b));
+    if (!b) {
+        bd_set_error("out of memory allocating overlay buffer");
+        return NULL;
+    }
+    b->overlay = ov;
+    b->fd = -1;
+    b->width = width;
+    b->height = height;
+    b->stride = width * 4;
+    b->fd = memfd_create("blooddrive-overlay", 0);
+    if (b->fd < 0) {
+        bd_set_error("memfd_create for overlay: %s", strerror(errno));
+        free(b);
+        return NULL;
+    }
+    if (ftruncate(b->fd, (off_t)bytes) != 0) {
+        bd_set_error("ftruncate for overlay: %s", strerror(errno));
+        bd_overlay_buffer_resources_free(b);
+        free(b);
+        return NULL;
+    }
+    b->mem = mmap(NULL, bytes, PROT_READ | PROT_WRITE, MAP_SHARED, b->fd, 0);
+    if (b->mem == MAP_FAILED) {
+        b->mem = NULL;
+        bd_set_error("mmap for overlay: %s", strerror(errno));
+        bd_overlay_buffer_resources_free(b);
+        free(b);
+        return NULL;
+    }
+    b->pool = wl_shm_create_pool(ov->shm, b->fd, (int32_t)bytes);
+    if (b->pool)
+        b->buffer = wl_shm_pool_create_buffer(b->pool, 0, width, height,
+                                               b->stride, ov->format);
+    if (!b->pool || !b->buffer ||
+        wl_buffer_add_listener(b->buffer, &bd_overlay_buffer_listener, b) != 0) {
+        bd_set_error("wl_shm overlay buffer creation failed");
+        bd_overlay_buffer_resources_free(b);
+        free(b);
+        return NULL;
+    }
+    b->next = ov->all_buffers;
+    ov->all_buffers = b;
+    return b;
+}
+
+static int bd_overlay_ensure_buffers(struct bd_overlay *ov, int32_t width, int32_t height) {
+    if (ov->buffers[0] && ov->buffers[1] &&
+        ov->buffers[0]->width == width && ov->buffers[0]->height == height)
+        return 0;
+    struct bd_overlay_buffer *fresh[2] = {
+        bd_overlay_buffer_new(ov, width, height),
+        bd_overlay_buffer_new(ov, width, height),
+    };
+    if (!fresh[0] || !fresh[1]) {
+        if (fresh[0]) bd_overlay_buffer_free(ov, fresh[0]);
+        if (fresh[1]) bd_overlay_buffer_free(ov, fresh[1]);
+        return -1;
+    }
+    struct bd_overlay_buffer *old[2] = { ov->buffers[0], ov->buffers[1] };
+    ov->buffers[0] = fresh[0];
+    ov->buffers[1] = fresh[1];
+    for (int i = 0; i < 2; i++) {
+        if (!old[i]) continue;
+        old[i]->retired = 1;
+        if (!old[i]->busy) bd_overlay_buffer_free(ov, old[i]);
+    }
+    return 0;
+}
+
+static int bd_overlay_input_region(struct bd_overlay *ov) {
+    struct wl_region *region = wl_compositor_create_region(ov->compositor);
+    if (!region) {
+        bd_set_error("wl_compositor_create_region failed");
+        return -1;
+    }
+    // An empty input region is Wayland's click-through contract. For a normal
+    // HUD, the complete current canvas is the input region.
+    if (!ov->click_through && ov->width > 0 && ov->height > 0)
+        wl_region_add(region, 0, 0, ov->width, ov->height);
+    wl_surface_set_input_region(ov->surface, region);
+    wl_region_destroy(region);
+    return 0;
+}
+
+static void bd_overlay_apply_geometry(struct bd_overlay *ov) {
+    bd_overlay_clamp_position(ov->output->lx, ov->output->ly,
+                              ov->output->lw, ov->output->lh,
+                              ov->request_x, ov->request_y,
+                              (uint32_t)ov->width, (uint32_t)ov->height,
+                              &ov->placed_x, &ov->placed_y);
+    wl_proxy_marshal_flags(ov->xdg_toplevel, 8 /* set_min_size */, NULL,
+                           wl_proxy_get_version(ov->xdg_toplevel), 0,
+                           ov->width, ov->height);
+    wl_proxy_marshal_flags(ov->xdg_toplevel, 7 /* set_max_size */, NULL,
+                           wl_proxy_get_version(ov->xdg_toplevel), 0,
+                           ov->width, ov->height);
+    wl_proxy_marshal_flags(ov->xdg_surface, 3 /* set_window_geometry */, NULL,
+                           wl_proxy_get_version(ov->xdg_surface), 0,
+                           0, 0, ov->width, ov->height);
+}
+
+static int bd_overlay_present(struct bd_overlay *ov) {
+    if (!ov->visible || !ov->configured || !ov->present_queued ||
+        ov->frame_pending)
+        return 0;
+    if (bd_overlay_ensure_buffers(ov, ov->width, ov->height) != 0)
+        return -1;
+    struct bd_overlay_buffer *b = NULL;
+    for (int i = 0; i < 2; i++) {
+        if (ov->buffers[i] && !ov->buffers[i]->busy) {
+            b = ov->buffers[i];
+            break;
+        }
+    }
+    // Keep the newest pending frame. A release or frame callback retries this.
+    if (!b) return 0;
+    size_t bytes = (size_t)ov->width * (size_t)ov->height * 4u;
+    int had_pending = ov->pending != NULL;
+    const unsigned char *frame = had_pending ? ov->pending : ov->last_rgba;
+    size_t frame_len = had_pending ? ov->pending_len : ov->last_len;
+    if (frame && frame_len == bytes) {
+        if (bd_overlay_rgba_to_shm(b->mem, b->stride, frame, b->stride,
+                                   ov->width, ov->height, ov->format) != 0) {
+            bd_set_error("queued overlay RGBA frame does not match its geometry");
+            return -1;
+        }
+    } else {
+        if (had_pending) {
+            bd_set_error("queued overlay RGBA frame does not match its geometry");
+            return -1;
+        }
+        // Showing a new geometry without a new update starts with a clear
+        // canvas; the retained old-sized frame is not a valid source row set.
+        memset(b->mem, 0, bytes);
+    }
+    if (bd_overlay_input_region(ov) != 0)
+        return -1;
+    wl_surface_attach(ov->surface, b->buffer, 0, 0);
+    struct wl_callback *cb = wl_surface_frame(ov->surface);
+    if (!cb) {
+        bd_set_error("wl_surface_frame failed");
+        return -1;
+    }
+    if (wl_callback_add_listener(cb, &bd_overlay_frame_listener, ov) != 0) {
+        wl_callback_destroy(cb);
+        bd_set_error("wl_callback_add_listener failed");
+        return -1;
+    }
+    if (had_pending) {
+        free(ov->pending);
+        ov->pending = NULL;
+        ov->pending_len = 0;
+    }
+    ov->frame_callback = cb;
+    ov->frame_pending = 1;
+    ov->present_queued = 0;
+    b->busy = 1;
+    wl_surface_damage(ov->surface, 0, 0, ov->width, ov->height);
+    wl_surface_commit(ov->surface);
+    return bd_overlay_flush(ov);
+}
+
+static void bd_overlay_retry_present(struct bd_overlay *ov) {
+    if (ov->visible && !ov->frame_pending && ov->present_queued &&
+        bd_overlay_present(ov) != 0)
+        ov->callback_error = 1;
+}
+
+static void bd_overlay_frame_done(void *data, struct wl_callback *cb, uint32_t time) {
+    (void)time;
+    struct bd_overlay *ov = data;
+    if (ov->frame_callback != cb) {
+        // A cancelled callback from an earlier show/hide generation may already
+        // be queued. Never let it clear a newer callback's state.
+        wl_callback_destroy(cb);
+        return;
+    }
+    ov->frame_callback = NULL;
+    ov->frame_pending = 0;
+    wl_callback_destroy(cb);
+    bd_overlay_retry_present(ov);
+}
+
+static const struct wl_callback_listener bd_overlay_frame_listener = {
+    .done = bd_overlay_frame_done,
+};
+
+static void bd_overlay_buffer_release(void *data, struct wl_buffer *buffer) {
+    (void)buffer;
+    struct bd_overlay_buffer *b = data;
+    struct bd_overlay *ov = b->overlay;
+    b->busy = 0;
+    int active = ov->buffers[0] == b || ov->buffers[1] == b;
+    if (b->retired || !active)
+        bd_overlay_buffer_free(ov, b);
+    bd_overlay_retry_present(ov);
+}
+
+static void bd_overlay_dispose(struct bd_overlay *ov) {
+    if (!ov) return;
+    if (ov->frame_callback) {
+        wl_callback_destroy(ov->frame_callback);
+        ov->frame_callback = NULL;
+    }
+    ov->frame_pending = 0;
+    if (ov->surface) {
+        wl_surface_attach(ov->surface, NULL, 0, 0);
+        wl_surface_commit(ov->surface);
+    }
+    if (ov->xdg_toplevel)
+        wl_proxy_marshal_flags(ov->xdg_toplevel, 0, NULL,
+                               wl_proxy_get_version(ov->xdg_toplevel),
+                               WL_MARSHAL_FLAG_DESTROY);
+    if (ov->xdg_surface)
+        wl_proxy_marshal_flags(ov->xdg_surface, 0, NULL,
+                               wl_proxy_get_version(ov->xdg_surface),
+                               WL_MARSHAL_FLAG_DESTROY);
+    if (ov->surface) wl_surface_destroy(ov->surface);
+    while (ov->all_buffers)
+        bd_overlay_buffer_free(ov, ov->all_buffers);
+    free(ov->pending);
+    free(ov->last_rgba);
+    if (ov->shm) wl_shm_release(ov->shm);
+    if (ov->compositor) wl_compositor_destroy(ov->compositor);
+    if (ov->wm_base)
+        wl_proxy_marshal_flags(ov->wm_base, 0, NULL,
+                               wl_proxy_get_version(ov->wm_base),
+                               WL_MARSHAL_FLAG_DESTROY);
+    if (ov->ctx && ov->ctx->display)
+        (void)wl_display_flush(ov->ctx->display);
+    if (ov->ctx) bd_ctx_free(ov->ctx);
+    free(ov);
+}
+
+static struct bd_overlay *bd_overlay_create(const char *output_name,
+                                             int32_t x, int32_t y,
+                                             int32_t click_through) {
+    struct bd_overlay *ov = calloc(1, sizeof(*ov));
+    if (!ov) {
+        bd_set_error("out of memory creating Wayland overlay");
+        return NULL;
+    }
+    ov->click_through = click_through != 0;
+    ov->request_x = x;
+    ov->request_y = y;
+    ov->ctx = bd_ctx_new();
+    if (!ov->ctx) goto fail;
+    if (bd_roundtrip(ov->ctx, BD_ROUNDTRIP_MS) != 0) goto fail;
+
+    struct bd_global *wm_g = bd_find_global(ov->ctx, "xdg_wm_base");
+    if (!wm_g) {
+        bd_set_error("xdg-shell is unavailable; native Wayland overlay cannot be created");
+        goto fail;
+    }
+    struct bd_global *shm_g = bd_find_global(ov->ctx, "wl_shm");
+    if (!shm_g) {
+        bd_set_error("wl_shm is unavailable; native Wayland overlay cannot be created");
+        goto fail;
+    }
+    struct bd_global *comp_g = bd_find_global(ov->ctx, "wl_compositor");
+    if (!comp_g) {
+        bd_set_error("wl_compositor is unavailable; native Wayland overlay cannot be created");
+        goto fail;
+    }
+    if (!bd_find_global(ov->ctx, "zxdg_output_manager_v1")) {
+        bd_set_error("xdg-output is unavailable; overlay monitor selection cannot be resolved");
+        goto fail;
+    }
+
+    ov->wm_base = wl_registry_bind(ov->ctx->registry, wm_g->name,
+                                   &xdg_wm_base_iface, 1);
+    ov->shm = wl_registry_bind(ov->ctx->registry, shm_g->name,
+                               &wl_shm_interface, 1);
+    ov->compositor = wl_registry_bind(ov->ctx->registry, comp_g->name,
+                                      &wl_compositor_interface, 1);
+    if (!ov->wm_base || !ov->shm || !ov->compositor) {
+        bd_set_error("failed to bind xdg-shell/wl_shm/wl_compositor for overlay");
+        goto fail;
+    }
+    wl_proxy_add_listener(ov->wm_base, (void (**)(void))&bd_xdg_wm_listener, ov);
+    wl_shm_add_listener(ov->shm, &bd_overlay_shm_listener, ov);
+
+    struct wl_proxy *output_mgr = bd_bind_xdg_manager(ov->ctx);
+    bd_bind_outputs(ov->ctx);
+    if (bd_roundtrip(ov->ctx, BD_ROUNDTRIP_MS) != 0) goto fail;
+    bd_attach_xdg_outputs(ov->ctx, output_mgr);
+    if (bd_roundtrip(ov->ctx, BD_ROUNDTRIP_MS) != 0) goto fail;
+    if (ov->ctx->nouts == 0) {
+        bd_set_error("compositor exposed no wl_output for overlay");
+        goto fail;
+    }
+    if (!ov->have_argb && !ov->have_xrgb) {
+        bd_set_error("wl_shm exposes neither ARGB8888 nor XRGB8888");
+        goto fail;
+    }
+    ov->format = ov->have_argb ? WL_SHM_FORMAT_ARGB8888 : WL_SHM_FORMAT_XRGB8888;
+
+    if (output_name && output_name[0]) {
+        for (int i = 0; i < ov->ctx->nouts; i++) {
+            if (strcmp(ov->ctx->outs[i].name, output_name) == 0) {
+                ov->output = &ov->ctx->outs[i];
+                break;
+            }
+        }
+        if (!ov->output) {
+            bd_set_error("no Wayland output named '%s' for overlay", output_name);
+            goto fail;
+        }
+    } else {
+        ov->output = bd_overlay_output_at(ov->ctx, x, y);
+        if (!ov->output) ov->output = &ov->ctx->outs[0];
+    }
+
+    ov->surface = wl_compositor_create_surface(ov->compositor);
+    if (ov->surface)
+        ov->xdg_surface = wl_proxy_marshal_constructor(
+            ov->wm_base, 2 /* get_xdg_surface */, &xdg_surface_iface,
+            NULL, ov->surface, NULL);
+    if (ov->xdg_surface)
+        ov->xdg_toplevel = wl_proxy_marshal_constructor(
+            ov->xdg_surface, 1 /* get_toplevel */, &xdg_toplevel_iface, NULL, NULL);
+    if (!ov->surface || !ov->xdg_surface || !ov->xdg_toplevel) {
+        bd_set_error("failed to create wl_surface/xdg_surface/xdg_toplevel");
+        goto fail;
+    }
+    wl_proxy_add_listener(ov->xdg_surface,
+                          (void (**)(void))&bd_xdg_surface_listener, ov);
+    wl_proxy_add_listener(ov->xdg_toplevel,
+                          (void (**)(void))&bd_xdg_toplevel_listener, ov);
+    wl_proxy_marshal_flags(ov->xdg_toplevel, 2 /* set_title */, NULL,
+                           wl_proxy_get_version(ov->xdg_toplevel), 0, "BloodDrive");
+    wl_proxy_marshal_flags(ov->xdg_toplevel, 3 /* set_app_id */, NULL,
+                           wl_proxy_get_version(ov->xdg_toplevel), 0,
+                           "blooddrive.overlay");
+    if (ov->click_through && bd_overlay_input_region(ov) != 0) goto fail;
+
+    // The first null commit elicits the mandatory initial xdg configure.
+    wl_surface_commit(ov->surface);
+    if (bd_overlay_flush(ov) != 0) goto fail;
+    if (bd_wait_flag(ov->ctx, &ov->configured, BD_ROUNDTRIP_MS) != 0) {
+        bd_set_error("xdg_surface did not send initial configure within %dms",
+                     BD_ROUNDTRIP_MS);
+        goto fail;
+    }
+    return ov;
+
+fail:
+    bd_overlay_dispose(ov);
+    return NULL;
+}
+
+static int bd_overlay_show(void *handle, int32_t width, int32_t height) {
+    struct bd_overlay *ov = handle;
+    if (!ov || !ov->ctx || !ov->surface) {
+        bd_set_error("Wayland overlay handle is invalid");
+        return -1;
+    }
+    size_t bytes = 0;
+    if (bd_overlay_frame_layout(width, height, 0, SIZE_MAX, &bytes, NULL) != 0)
+        return -1;
+    ov->width = width;
+    ov->height = height;
+    ov->visible = 1;
+    ov->close_requested = 0;
+    ov->callback_error = 0;
+    ov->present_queued = 1;
+    bd_overlay_apply_geometry(ov);
+    if (bd_overlay_ensure_buffers(ov, width, height) != 0) return -1;
+    return bd_overlay_present(ov);
+}
+
+static int bd_overlay_update(void *handle, const unsigned char *rgba,
+                             size_t rgba_len, int32_t width, int32_t height,
+                             int32_t src_stride) {
+    struct bd_overlay *ov = handle;
+    if (!ov || !ov->ctx || !ov->surface || !rgba) {
+        bd_set_error("Wayland overlay update handle or RGBA frame is invalid");
+        return -1;
+    }
+    size_t bytes = 0;
+    int32_t tight = 0;
+    if (bd_overlay_frame_layout(width, height, src_stride, rgba_len,
+                                &bytes, &tight) != 0)
+        return -1;
+    unsigned char *copy = malloc(bytes);
+    if (!copy) {
+        bd_set_error("out of memory queueing overlay RGBA frame");
+        return -1;
+    }
+    if (src_stride == 0) src_stride = tight;
+    for (int32_t y = 0; y < height; y++)
+        memcpy(copy + (size_t)y * (size_t)tight,
+               rgba + (size_t)y * (size_t)src_stride, (size_t)tight);
+    unsigned char *last = malloc(bytes);
+    if (!last) {
+        free(copy);
+        bd_set_error("out of memory retaining overlay RGBA frame");
+        return -1;
+    }
+    memcpy(last, copy, bytes);
+    free(ov->last_rgba);
+    ov->last_rgba = last;
+    ov->last_len = bytes;
+    free(ov->pending);
+    ov->pending = copy;
+    ov->pending_len = bytes;
+    ov->width = width;
+    ov->height = height;
+    if (!ov->visible) return 0;
+    ov->callback_error = 0;
+    ov->present_queued = 1;
+    bd_overlay_apply_geometry(ov);
+    if (bd_overlay_ensure_buffers(ov, width, height) != 0) return -1;
+    return bd_overlay_present(ov);
+}
+
+static int bd_overlay_hide(void *handle) {
+    struct bd_overlay *ov = handle;
+    if (!ov || !ov->ctx || !ov->surface) {
+        bd_set_error("Wayland overlay handle is invalid");
+        return -1;
+    }
+    ov->visible = 0;
+    ov->callback_error = 0;
+    if (ov->frame_callback) {
+        wl_callback_destroy(ov->frame_callback);
+        ov->frame_callback = NULL;
+    }
+    ov->frame_pending = 0;
+    ov->present_queued = 0;
+    free(ov->pending);
+    ov->pending = NULL;
+    ov->pending_len = 0;
+    wl_surface_attach(ov->surface, NULL, 0, 0);
+    wl_surface_commit(ov->surface);
+    return bd_overlay_flush(ov);
+}
+
+static int bd_overlay_poll(void *handle, int32_t timeout_ms) {
+    struct bd_overlay *ov = handle;
+    if (!ov || !ov->ctx || !ov->ctx->display) {
+        bd_set_error("Wayland overlay poll handle is invalid");
+        return -1;
+    }
+    if (wl_display_dispatch_pending(ov->ctx->display) < 0) {
+        bd_set_error("Wayland overlay dispatch failed");
+        return -1;
+    }
+    if (ov->callback_error) return -1;
+    if (ov->needs_flush && bd_overlay_flush(ov) != 0) return -1;
+    struct pollfd pfd = {
+        .fd = wl_display_get_fd(ov->ctx->display),
+        .events = POLLIN | (ov->needs_flush ? POLLOUT : 0),
+        .revents = 0,
+    };
+    int ready = poll(&pfd, 1, timeout_ms);
+    if (ready < 0) {
+        if (errno == EINTR) return 0;
+        bd_set_error("Wayland overlay poll: %s", strerror(errno));
+        return -1;
+    }
+    if (ready > 0 && (pfd.revents & POLLIN)) {
+        if (wl_display_dispatch(ov->ctx->display) < 0) {
+            bd_set_error("Wayland overlay event dispatch failed");
+            return -1;
+        }
+    } else if (ready > 0 && (pfd.revents & POLLOUT)) {
+        if (bd_overlay_flush(ov) != 0) return -1;
+    } else if (ready > 0 && (pfd.revents & (POLLERR | POLLHUP | POLLNVAL))) {
+        bd_set_error("Wayland overlay display socket failed");
+        return -1;
+    }
+    if (wl_display_dispatch_pending(ov->ctx->display) < 0) {
+        bd_set_error("Wayland overlay pending dispatch failed");
+        return -1;
+    }
+    if (ov->needs_flush && bd_overlay_flush(ov) != 0) return -1;
+    if (ov->callback_error) return -1;
+    return ov->close_requested ? 1 : 0;
+}
+
+// =====================================================================
 // AT-SPI through native libatspi (dynamically loaded; no new link dependency).
 // =====================================================================
 
@@ -1737,6 +2637,7 @@ long blooddrive_wl_capture_output(const char *name, unsigned char *dst, size_t d
         bd_ctx_free(ctx);
         return -1;
     }
+    ctx->screencopy_mgr = mgr;
     // Bind outputs (+ xdg names when present) in their own batches.
     struct wl_proxy *xdg_mgr = bd_bind_xdg_manager(ctx);
     bd_bind_outputs(ctx);
@@ -1926,6 +2827,89 @@ unsigned long blooddrive_wl_foreground(void) {
         XFree(data);
     XCloseDisplay(dpy);
     return win;
+}
+
+// ---------------------------------------------------------------------------
+// Persistent native overlay ABI (opaque handle; single-threaded event loop).
+
+void *blooddrive_wl_overlay_create(const char *output_name,
+                                   int32_t x, int32_t y,
+                                   int32_t click_through) {
+    return bd_overlay_create(output_name, x, y, click_through);
+}
+
+int32_t blooddrive_wl_overlay_show(void *handle, int32_t width, int32_t height) {
+    return bd_overlay_show(handle, width, height);
+}
+
+int32_t blooddrive_wl_overlay_update(void *handle, const unsigned char *rgba,
+                                     size_t rgba_len, int32_t width, int32_t height,
+                                     int32_t src_stride) {
+    return bd_overlay_update(handle, rgba, rgba_len, width, height, src_stride);
+}
+
+int32_t blooddrive_wl_overlay_hide(void *handle) {
+    return bd_overlay_hide(handle);
+}
+
+int32_t blooddrive_wl_overlay_poll(void *handle, int32_t timeout_ms) {
+    return bd_overlay_poll(handle, timeout_ms);
+}
+
+void blooddrive_wl_overlay_destroy(void *handle) {
+    bd_overlay_dispose(handle);
+}
+
+// Two fixed slots let the Blood HUD keep a pill and a Guide canvas without
+// exposing opaque pointers through the FFI. Slot zero is the pill; slot one is
+// the click-through annotation canvas. Creation is idempotent until destroy.
+static void *bd_overlay_slots[2] = { NULL, NULL };
+
+static int bd_overlay_slot_index(int32_t slot) {
+    return slot >= 0 && slot < 2 ? slot : -1;
+}
+
+int32_t blooddrive_wl_overlay_slot_create(int32_t slot, const char *output_name,
+                                           int32_t x, int32_t y,
+                                           int32_t click_through) {
+    int32_t index = bd_overlay_slot_index(slot);
+    if (index < 0) return -1;
+    if (bd_overlay_slots[index]) return 0;
+    bd_overlay_slots[index] = bd_overlay_create(output_name, x, y, click_through);
+    return bd_overlay_slots[index] ? 0 : -1;
+}
+
+int32_t blooddrive_wl_overlay_slot_show(int32_t slot, int32_t width, int32_t height) {
+    int32_t index = bd_overlay_slot_index(slot);
+    if (index < 0 || !bd_overlay_slots[index]) return -1;
+    return bd_overlay_show(bd_overlay_slots[index], width, height);
+}
+
+int32_t blooddrive_wl_overlay_slot_update(int32_t slot, const unsigned char *rgba,
+                                           size_t rgba_len, int32_t width,
+                                           int32_t height, int32_t src_stride) {
+    int32_t index = bd_overlay_slot_index(slot);
+    if (index < 0 || !bd_overlay_slots[index]) return -1;
+    return bd_overlay_update(bd_overlay_slots[index], rgba, rgba_len, width, height, src_stride);
+}
+
+int32_t blooddrive_wl_overlay_slot_hide(int32_t slot) {
+    int32_t index = bd_overlay_slot_index(slot);
+    if (index < 0 || !bd_overlay_slots[index]) return -1;
+    return bd_overlay_hide(bd_overlay_slots[index]);
+}
+
+int32_t blooddrive_wl_overlay_slot_poll(int32_t slot, int32_t timeout_ms) {
+    int32_t index = bd_overlay_slot_index(slot);
+    if (index < 0 || !bd_overlay_slots[index]) return -1;
+    return bd_overlay_poll(bd_overlay_slots[index], timeout_ms);
+}
+
+void blooddrive_wl_overlay_slot_destroy(int32_t slot) {
+    int32_t index = bd_overlay_slot_index(slot);
+    if (index < 0 || !bd_overlay_slots[index]) return;
+    bd_overlay_dispose(bd_overlay_slots[index]);
+    bd_overlay_slots[index] = NULL;
 }
 
 long blooddrive_wl_window_title(unsigned long win, char *dst, size_t dst_cap) {

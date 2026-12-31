@@ -1,0 +1,32 @@
+/// Focused process-output and scheduler tests for HUD model discovery.
+namespace blooddrive
+
+test "detached discovery output preserves model identifiers" {
+    let (model, status, models) = hud_discovery_models_from_output("model: alpha\nmodel: beta model\nignored\n", "beta model")
+    assert model == "beta model"
+    assert status == "Ready"
+    assert models.len() == 2
+    assert models[0] == "alpha"
+    assert models[1] == "beta model"
+}
+
+test "disabled brain provider completes discovery without spawning" {
+    let env: std.sys.EnvMap = std.sys.EnvMap.from([("HOME", "/home/hud-discovery-disabled")])?
+    provide { std.sys.Env.Fixed(move env), std.sys.MemFs(), std.sys.Process.Test, std.sys.Clock.Fixed } {
+        let cfg = config.default_config()
+        cfg.routing.brain.provider = "disabled"
+        let state = hud_discovery_state_new()
+        hud_discovery_schedule(mut state, cfg, .Some("/cfg"), "/runtime", .None)
+        assert !state.running
+        let (_, _, result, status) = hud_discovery_poll(mut state)
+        assert status == "Ready — no brain model configured"
+        match result {
+            .Some((model, result_status, models)) => {
+                assert model.len() == 0
+                assert result_status == "Ready — no brain model configured"
+                assert models.len() == 0
+            },
+            .None => assert false,
+        }
+    }
+}

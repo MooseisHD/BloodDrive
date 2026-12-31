@@ -1,11 +1,11 @@
 # BloodDrive handoff: current state and next work
 
-Current integration handoff: 2026-12-30, verified Blood 0.0.28 release; see [TUTORIAL.md](TUTORIAL.md)
+Current integration handoff: 2026-12-31, integrated Blood 0.0.28 candidate; see [TUTORIAL.md](TUTORIAL.md)
 for the quickstart and [README.md](README.md) for build/release commands. GitHub milestones `b5a697c`
-and `da29177` were pushed to `origin/main`; this handoff records the final verified release evidence.
-The previous code milestones `56c46f1` and `617e1a7` were committed locally before those pushes.
+and `da29177` were pushed to `origin/main`; later audit and integration milestones are committed locally
+without pushing. The previous code milestones `56c46f1` and `617e1a7` were committed locally before those pushes.
 
-## Blood 0.0.28 migration — verified
+## Blood 0.0.28 migration — previous release verified
 
 - The optional Jarvis port was stopped for this review. Its untracked files were preserved in
   `/tmp/opencode/blooddrive-jarvis-pause` and are not part of the BloodDrive changes.
@@ -17,7 +17,7 @@ The previous code milestones `56c46f1` and `617e1a7` were committed locally befo
 - The 0.0.28 manifest migration adds the required grant sources and a direct TLS dependency.
   The root HTTP provider now provides `tls.Unaudited`; a live HTTPS handshake/request still
   needs verification before claiming HTTPS compatibility.
-- Final 0.0.28 verification passed: `blood check --all-errors`, **535/535** uncached tests, and
+- Previous 0.0.28 release verification passed: `blood check --all-errors`, **535/535** uncached tests, and
   `blood lint` with **0 findings**. The release build and user installation also passed. Native
   C/event, Xvfb, and installer checks pass. The source and installed binary have matching SHA-256
   `845978663a7ab83caed450663ebdfaa016234ef0ad19debb8ac3af33da475243`; the installed self-check
@@ -25,18 +25,87 @@ The previous code milestones `56c46f1` and `617e1a7` were committed locally befo
   production-readiness claims remain pending. The **524/524** result below is retained as the last
   fully verified 0.0.26 integrated run.
 
+## External audit and reliability evidence — 2026-12-31
+
+- Audit patch `b37fa3a6…` applied to all 16 files at base `f6c8754` and was committed locally as
+  `42084d3`. That revision passed compiler checks, **540/540** uncached tests (including both Unix
+  IPC tests), lint, native composition/event tests, ASan/UBSan, Valgrind, installer smoke tests,
+  release build, and live Wayland self-check/doctor. The CI config-permission test now uses an owned
+  `/tmp` directory with deferred cleanup.
+- The integrated candidate then passed **550/550** uncached tests and **0 lint findings** after the
+  daemon acceptance harness was fixed to prefer the repository binary. Further HUD, screenshot,
+  streaming, and MCP edits are being validated separately before the final release claim.
+- The reusable capture benchmark is `/tmp/opencode/blooddrive_capture_benchmark.py`. Its 100-sample
+  baseline for binary `02cce43d…` reported primary p50 **886.609 ms**, p95 **1181.849 ms**, max
+  **2335.908 ms**; three-monitor full desktop p50 **1982.288 ms**, p95 **2760.122 ms**, max
+  **3109.588 ms**; selected region p50 **1596.448 ms**, p95 **2110.753 ms**, max **2892.650 ms**.
+  All 300 final frames were non-empty/non-black with zero final-run errors. GNOME exposed DP-2, DP-3,
+  and transformed HDMI-2 during this run, so DP-4 requests exercised fallback behavior; this is not
+  acceptance evidence for the named DP-4/DP-5/HDMI-3 arrangement.
+- `tests/daemon_recovery_stress.sh` passed **50/50** SIGKILL recovery cycles with no stale marker or
+  surviving worker. `tests/stop_stress.py` passed **100/100** disposable-X11 stop/resume cycles and
+  refused **500/500** post-Stop mutations. Idle stop acknowledgement was approximately **31 ms p50 /
+  49 ms p95**; under deliberate CPU load it was **49 ms p50 / 81 ms p95 / 154 ms max**, so the 50 ms
+  loaded p95 goal remains open.
+- Focused integrated suites pass: model streaming **46/46**, MCP observation/tools **38/38**, portable
+  voice **62/62**, and atomic screenshot publication **5/5**. The full workspace gate is rerun after
+  the remaining HUD discovery ownership fix.
+- Streaming provider recovery now retries transport/status/body-read failures only before the first
+  delta, with ordered failover and deterministic partial-delivery guards. Voice model and virtualenv
+  paths resolve from `BLOODDRIVE_DATA`, XDG data home, or HOME; watcher processes receive the resolved
+  directory explicitly. Physical audio and live provider acceptance remain hardware-pending.
+- Screenshot export now stages mode-0600 siblings, reads back and validates the PNG, commits durably,
+  preserves replacement behavior, cleans temporary files on errors/cancellation, and checks directory
+  identity. Five focused publication tests and lint pass; resident recording/audio-mux acceptance is
+  still separate.
+- The private SNI/DBusMenu tray tests pass with a real private bus, watcher, menu, cleanup, and
+  unavailable paths. The native Wayland overlay tests pass pixel/stride/geometry/lifecycle checks;
+  an earlier unlocked GNOME smoke passed create/configure/show/update/coalesce/resize/hide/destroy on
+  DP-2. A later rerun was blocked by GNOME's locked screen (`GetActive=true`); the lock was not
+  toggled. Visual placement, target-monitor capture exclusion, and hardware acceptance remain open.
+
+## Integrated candidate — final local validation
+
+- Full workspace validation passed `blood check --all-errors`, **562/562** uncached tests, and
+  `blood lint` with **0 findings**. The release build succeeded. Native C syntax, HUD event,
+  20,000-case composition, private tray, and deterministic Wayland overlay checks pass. ASan/UBSan
+  and standard Valgrind checks report zero errors; libdbus still-reachable allocations are documented.
+- The acceptance/platform harness passes **52/52** cases. Item 29 executes a real isolated daemon
+  start/status/logs/stop and SIGKILL recovery cycle; item 30 remains the intentional Windows/macOS
+  failure, and items 31–35 remain hardware-pending.
+- The final stress run passed **50/50** SIGKILL recovery cycles and **100/100** disposable-X11
+  stop/resume cycles with **500/500** post-Stop mutations refused. Stop acknowledgement in that run
+  was **27.935 ms p50 / 29.214 ms p95 / 30.663 ms max**. The earlier deliberate-load run remains the
+  performance blocker: **49 ms p50 / 81 ms p95 / 154 ms max**.
+- The installed release and source binary both have SHA-256
+  `3f0c1730ffdf18606ac256ee2f5cbbc15f8704f14843275ddab45f428214b6c9`. Installer install/uninstall
+  smoke tests preserve configuration. The real profile installation also preserves the active config
+  hash `7b8deaa04c2d34ff77969c55f4eaafce50947f87504e3eb7cabba0ff6fbf6831`.
+- Real resident `ListeningStart` returned `active=true` with a worker PID, and `ListeningStop` returned
+  `active=false`; no voice worker remained. OpenCode reports both `blooddrive` and `rea` connected.
+  Basalt and OpenCode/REA processes remain running with the original **1,048,576-token** configuration.
+- The installed HUD started and remained alive until the supervised timeout. Visual screenshot
+  verification is still pending. The final self-check/doctor ran while GNOME was locked and failed
+  capture after three attempts; the lock was not toggled. Earlier unlocked Wayland capture and native
+  overlay protocol smoke results remain separately scoped.
+- Process-backed HUD model discovery, resident task/voice IPC, observation-bound MCP receipts,
+  streaming provider recovery, atomic screenshot publication, and portable voice paths are integrated.
+  Native `wl_surface` presentation and the private SNI/DBusMenu tray have focused tests; target-monitor
+  visuals, capture exclusion, physical audio, portal lifecycle, and sustained soak remain open.
+
 **BloodDrive is not production ready.** The last fully verified 0.0.26 workspace passed
 `blood check --all-errors`, **524/524** uncached tests, a release build, and `blood lint` with
 **0 findings** under the documented allowances in `blood-lint.json`. The targeted acceptance/platform run passes
-**52/52 harness cases**, but its baseline explicitly contains two failures and five hardware-pending
-workflows.
+**52/52 harness cases**. Item 29 now passes through a real isolated daemon lifecycle; the baseline
+retains one intentional Windows/macOS failure (item 30) and five hardware-pending workflows.
 
-The rebuilt binary's self-check and doctor now capture a real **1920x1080** frame successfully;
-three consecutive self-check/doctor cycles also passed on the first attempt. Real MCP full-desktop
-captures were **7680x2920** and changed between calls; DP-4, DP-5, and rotated HDMI-3 observations
-were captured with correct labels. Doctor still reports `config_ok:true` but no configured brain
-provider. The 36-byte portal restore token remains mode `0600` with unchanged SHA-256. GNOME lock
-state was not toggled. DP-4 pointer movement and AT-SPI editor-buffer text insertion remain verified
+Earlier unlocked self-check/doctor cycles captured a real **1920x1080** frame successfully; three
+consecutive cycles passed on the first attempt. Real MCP full-desktop captures were **7680x2920**
+and changed between calls; DP-4, DP-5, and rotated HDMI-3 observations were captured with correct
+labels. Those are historical results, not the final locked-run result. The active profile routes
+Basalt/`mistral`; doctor continues to report its loopback probe as `credential=missing probe=404`.
+The 36-byte portal restore token remains mode `0600` with unchanged SHA-256. GNOME lock state was
+not toggled. DP-4 pointer movement and AT-SPI editor-buffer text insertion remain verified
 historically; on-disk editor save, physical audio, Windows/macOS native backends, and the remaining
 hardware workflows are not verified.
 
@@ -64,8 +133,8 @@ hardware workflows are not verified.
   rename preserves routes, `keyless` survives edits, and bound providers cannot be removed.
 - Daemon IPC v2 adds typed task, voice, configuration, activity, recording, diagnostics, provider,
   and local-approval operations while preserving stalled-client isolation, instance-scoped replay,
-  request watermarks, and crash recovery. Start/listening operations remain explicitly unsupported
-  until a resident executor owns them.
+  request watermarks, and crash recovery. The later integrated candidate adds resident task and
+  ListeningStart/ListeningStop ownership.
 - The native confirmation gate publishes the exact pending prompt and accepts only a single-use,
   prompt-scoped local answer. Stop, Pause, timeout, stale answers, and missing runtime state refuse.
 - Final validation: `blood check --all-errors` PASS, **524/524** uncached tests PASS, **0 lint

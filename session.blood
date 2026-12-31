@@ -1026,6 +1026,122 @@ priv fn crop_rgba(source: image.Image, x: u32, y: u32, width: u32, height: u32) 
     image.Image { w: width, h: height, pixels: move pixels }
 }
 
+/// Publication failures are kept separate until the sibling staging file has
+/// been aborted, so every pre-publication error path removes the temporary.
+priv enum ExportPublishError {
+    Io { detail: str },
+    InvalidPng { detail: str },
+    Cancelled,
+}
+
+priv fn export_publish_io(error: std.sys.IoError, detail: str) -> ExportPublishError {
+    if error.is_interrupted() { return .Cancelled }
+    .Io { detail: "$detail: ${error.path}" }
+}
+
+/// Decodes the bytes actually staged on disk, rather than trusting the encoder.
+/// The dimension and pixel-budget checks also bound decoder allocation.
+priv fn validate_export_png(encoded: [u8], width: u32, height: u32) -> Result<(), ExportPublishError> fails { ExportPublishError } {
+    if width == 0 || height == 0 {
+        fail ExportPublishError.InvalidPng { detail: "export PNG has empty dimensions" }
+    }
+    let pixels = width.to_u64() * height.to_u64()
+    if pixels > MAX_CAPTURE_PIXEL_BYTES / 4 {
+        fail ExportPublishError.InvalidPng { detail: "export PNG exceeds the capture pixel ceiling" }
+    }
+    let caps = image.Caps { max_pixels: pixels, max_chunks: image.DEFAULT_MAX_CHUNKS }
+    let decoded = image.png_decode(encoded, caps, .Libpng) catch {
+        e => fail ExportPublishError.InvalidPng { detail: "encoded export is not a valid PNG: ${std.text.show(e)}" },
+    }
+    if decoded.w != width || decoded.h != height || decoded.pixels.len() != pixels * 4 {
+        fail ExportPublishError.InvalidPng { detail: "decoded export PNG does not match the cropped frame" }
+    }
+    .Ok { value: () }
+}
+
+/// FileId is unavailable on some virtual filesystems. Fall back to the raw
+/// device/inode fields, and only skip the comparison when neither is present.
+priv fn export_file_id(st: std.sys.Stat) -> Option<std.sys.FileId> {
+    if st.file_id() is .Some(id) { return .Some(id) }
+    if st.dev != 0 || st.inode != 0 || st.inode_hi != 0 {
+        return .Some(std.sys.FileId { dev: st.dev, low: st.inode, high: st.inode_hi })
+    }
+    .None
+}
+
+/// Verifies that the destination and the staging file's parent are still the
+/// same directory immediately before publication. AtomicFile creates its temp
+/// beside the target; this extra check catches a directory swap while writing.
+priv fn verify_export_directory(output: str, temp_dir: str, expected: std.sys.Stat) -> Result<(), ExportPublishError> needs { std.sys.Fs } fails { ExportPublishError } {
+    let current = std.sys.Fs.lstat(output) catch {
+        e => fail export_publish_io(e, "cannot recheck the export directory"),
+    }
+    let staged_dir = std.sys.Fs.lstat(temp_dir) catch {
+        e => fail export_publish_io(e, "cannot inspect the export staging directory"),
+    }
+    if current.kind != std.sys.FileKind.Dir || staged_dir.kind != std.sys.FileKind.Dir {
+        fail ExportPublishError.Io { detail: "the export destination is not a directory" }
+    }
+    let same = match (export_file_id(expected), export_file_id(current), export_file_id(staged_dir)) {
+        (.Some(want), .Some(got), .Some(staged)) => want == got && want == staged,
+        _ => true,
+    }
+    if !same {
+        fail ExportPublishError.Io { detail: "the export destination directory changed during publication" }
+    }
+    .Ok { value: () }
+}
+
+/// Stages and validates a complete PNG beside its destination, flushes the file
+/// and parent directory, then atomically replaces the target. Replacement is
+/// deliberate: it preserves the existing screenshot filename/overwrite policy.
+/// Any pre-rename error aborts and removes the sibling temporary file.
+priv fn publish_export_png(path: str, encoded: [u8], width: u32, height: u32) needs { std.sys.Fs } fails { blooddrive.telemetry.TelemetryError, blooddrive.desktop.DesktopError } {
+    let output = std.path.parent(path) catch { std.NotFound { .. } => "." }
+    let expected = std.sys.Fs.lstat(output) catch {
+        e => fail blooddrive.telemetry.TelemetryError.Io { detail: "cannot inspect the export directory: ${e.path}" },
+    }
+    if expected.kind != std.sys.FileKind.Dir {
+        fail blooddrive.telemetry.TelemetryError.Io { detail: "the export destination is not a directory" }
+    }
+    let staged: std.sys.AtomicFile = std.sys.AtomicFile.create(path, 0o600) catch {
+        e => fail blooddrive.telemetry.TelemetryError.Io { detail: "cannot stage the export PNG: ${e.path}" },
+    }
+    let failure: Option<ExportPublishError> = try {
+        std.sys.AtomicFile.write_all(staged, encoded) catch {
+            e => fail export_publish_io(e, "cannot write the staged export PNG"),
+        }
+        let temp = std.sys.AtomicFile.temp_path(staged)
+        let temp_name = temp.to_str_lossy()
+        let staged_bytes = std.sys.Fs.read_regular_bounded_nofollow(temp_name, encoded.len()) catch {
+            e => fail export_publish_io(e, "cannot read the staged export PNG"),
+        }
+        validate_export_png(staged_bytes, width, height)?
+        let temp_dir = std.path.parent(temp_name) catch { std.NotFound { .. } => "." }
+        verify_export_directory(output, temp_dir, expected)?
+        .None
+    } catch {
+        e => .Some(e),
+    }
+    if failure is .Some(error) {
+        std.sys.AtomicFile.abort(move staged)
+        match error {
+            .Cancelled => fail blooddrive.desktop.DesktopError.Cancelled,
+            .InvalidPng { detail } => fail blooddrive.telemetry.TelemetryError.Bad { detail: detail },
+            .Io { detail } => fail blooddrive.telemetry.TelemetryError.Io { detail: detail },
+        }
+    }
+    std.sys.AtomicFile.commit_durable_staged(move staged, .Stable) catch { e => {
+        let published = std.sys.AtomicCommitError.is_published(e)
+        let io = std.sys.AtomicCommitError.into_io_error(move e)
+        if io.is_interrupted() { fail blooddrive.desktop.DesktopError.Cancelled }
+        if published {
+            fail blooddrive.telemetry.TelemetryError.Io { detail: "the export PNG was published, but its destination directory could not be flushed: ${io.path}" }
+        }
+        fail blooddrive.telemetry.TelemetryError.Io { detail: "cannot atomically publish the export PNG: ${io.path}" }
+    } }
+}
+
 /// Captures and publishes one PNG. The full desktop is captured first so a
 /// region/window is an exact crop, never a resampled or fabricated frame.
 /// Blocked regions are masked when `redact` is true; private apps always fail
@@ -1091,9 +1207,7 @@ pub fn export_screenshot(request: ExportRequest, cfg: blooddrive.config.AppConfi
     let stamp = if wall < 0 { 0 } else { wall.to_u64() }
     let path = "$output/screenshot-$stamp-${std.os.current_pid()}.png"
     let bytes = encoded.len()
-    std.sys.Fs.write(path, encoded) catch {
-        std.sys.IoError { .. } => fail blooddrive.telemetry.TelemetryError.Io { detail: "cannot write the export PNG" },
-    }
+    publish_export_png(path, encoded, selected.width, selected.height)?
     let window_hash = if window is .Some(w) { export_hash(w.id) } else { 0 }
     let record = ExportRecord {
         ts: blooddrive.telemetry.now_rfc3339(),

@@ -55,9 +55,10 @@ blooddrive hud
 ```
 
 The pill supports dragging, microphone input, pause/resume, and Stop. Expand it for the 11-tab
-control panel. The expanded prompt editor takes keyboard focus; other panel content remains
-click-through. Use **Ctrl+Alt+S** for the global emergency stop. Stop exits the HUD and stops the
-user service; it does not stop the Basalt inference server.
+control panel. The private SNI/DBusMenu tray provides Activate, Show, Hide, and Quit; native Wayland
+presentation is used as a fallback when X11 is unavailable. The expanded prompt editor takes keyboard
+focus; other panel content remains click-through. Use **Ctrl+Alt+S** for the global emergency stop.
+Stop exits the HUD and stops the user service; it does not stop the Basalt inference server.
 
 ## 4. Run a desktop task
 
@@ -100,8 +101,10 @@ blooddrive run --voice --transcript
 ```
 
 Speak a task, or say `stop`, `quit`, or `exit` to end the session. Conversation history is retained
-across turns, and playback uses a persistent ALSA process where supported. Physical microphone,
-speaker quality, reconnects, and spoken barge-in still require hardware acceptance.
+across turns, and playback uses a persistent ALSA process where supported. Set `BLOODDRIVE_DATA` to
+override the profile data directory; otherwise XDG data home and HOME are used for models and the
+offline virtual environment. Physical microphone, speaker quality, reconnects, and spoken barge-in
+still require hardware acceptance.
 
 ## 7. Configure providers without losing Basalt
 
@@ -125,9 +128,10 @@ Model downloads are never implicit; select and test a provider before routing wo
 - `systemctl --user status blooddrive.service` shows the resident daemon.
 - `journalctl --user -u blooddrive.service -b` shows daemon logs.
 
-The final 0.0.28 review passed `blood check --all-errors`, **535/535** uncached tests, and **0 lint
-findings**. The release binary was installed with matching source/installed SHA-256
-`845978663a7ab83caed450663ebdfaa016234ef0ad19debb8ac3af33da475243`; its self-check captured
-**1920x1080**, and doctor confirmed Wayland capture. Native C/event, Xvfb, and installer checks pass.
-Hardware-specific acceptance and production-readiness claims remain pending; see
-[HANDOFF.md](HANDOFF.md) for the complete evidence and remaining hardware blockers.
+The integrated 0.0.28 candidate passed `blood check --all-errors`, **562/562** uncached tests, and
+**0 lint findings**. The release binary was installed with matching source/installed SHA-256
+`3f0c1730ffdf18606ac256ee2f5cbbc15f8704f14843275ddab45f428214b6c9`. Earlier unlocked self-check
+captured **1920x1080**; the final locked run failed capture after three attempts, and the lock was not
+toggled. Native C/event, Xvfb, and installer checks pass. Real resident ListeningStart/Stop and
+OpenCode/REA connections also passed. Hardware-specific acceptance and production-readiness claims
+remain pending; see [HANDOFF.md](HANDOFF.md) for the complete evidence and remaining blockers.

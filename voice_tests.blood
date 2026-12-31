@@ -147,9 +147,10 @@ pub layer PipelineWatchSTT(text: str): WatchSpeechToText {
         endpoint: str,
         model: str,
         engine: str,
+        data_dir: str,
     ) -> Transcript fails { VoiceError } {
         let _ = cancel.is_cancelled()
-        let _ = (frame.clone(), opts.clone(), endpoint.clone(), model.clone(), engine.clone())
+        let _ = (frame.clone(), opts.clone(), endpoint.clone(), model.clone(), engine.clone(), data_dir.clone())
         Transcript { text: text.clone(), final: true, language: lang.clone() }
     }
 }
@@ -281,9 +282,10 @@ pub layer RequestWatchSTT: WatchSpeechToText needs { http.ClientStubCtrl, std.sy
         endpoint: str,
         model: str,
         engine: str,
+        data_dir: str,
     ) -> Transcript fails { VoiceError } {
         let _ = cancel.is_cancelled()
-        let _ = (frame.clone(), opts.clone(), endpoint.clone(), model.clone(), engine.clone())
+        let _ = (frame.clone(), opts.clone(), endpoint.clone(), model.clone(), engine.clone(), data_dir.clone())
         for _i in 0..5000 {
             if http.ClientStubCtrl.request_count() > 0 {
                 break
@@ -307,9 +309,10 @@ pub layer StateWatchSTT(
         endpoint: str,
         model: str,
         engine: str,
+        data_dir: str,
     ) -> Transcript fails { VoiceError } {
         let _ = cancel.is_cancelled()
-        let _ = (frame.clone(), opts.clone(), endpoint.clone(), model.clone(), engine.clone())
+        let _ = (frame.clone(), opts.clone(), endpoint.clone(), model.clone(), engine.clone(), data_dir.clone())
         watch_wait_started(state)
         Transcript { text: text.clone(), final: true, language: lang.clone() }
     }
@@ -669,6 +672,15 @@ test "pcm rate comes from the content type" {
 }
 
 // --- PiperTts / FliteFallback argv seams ---
+
+test "Piper model paths resolve from the profile data directory" {
+    let env: std.sys.EnvMap = std.sys.EnvMap.from([("BLOODDRIVE_DATA", "/profiles/voice")])?
+    provide { std.sys.Env.Fixed(move env) } {
+        assert resolve_piper_model("models/test.onnx") == "/profiles/voice/models/test.onnx"
+        assert resolve_piper_model("/absolute/test.onnx") == "/absolute/test.onnx"
+        assert resolve_piper_model("hexgrad/Kokoro-82M") == "hexgrad/Kokoro-82M"
+    }
+}
 
 test "piper argv carries model, output file and length scale" {
     let argv = piper_argv("en_US-lessac-medium.onnx", default_voice_options(), "/tmp/p.wav")

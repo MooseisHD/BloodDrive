@@ -44,6 +44,25 @@ shareable extern service HudSys {
     /// 1 = excluded by an actual X11 root-capture probe, 0 = present in the
     /// probe, -1 = unknown (including Wayland/XWayland and translucent frames).
     fn blooddrive_hud_capture_exclusion() -> i32 = "blooddrive_hud_capture_exclusion";
+    /// Private KDE StatusNotifierItem/DBusMenu lifecycle and event pump.
+    fn blooddrive_tray_initialize() -> i64 = "blooddrive_tray_initialize";
+    fn blooddrive_tray_show(visible: i64) -> i64 = "blooddrive_tray_show";
+    fn blooddrive_tray_hide() -> i64 = "blooddrive_tray_hide";
+    fn blooddrive_tray_poll(timeout_ms: i64) -> i64 = "blooddrive_tray_poll";
+    fn blooddrive_tray_shutdown() -> i64 = "blooddrive_tray_shutdown";
+    fn blooddrive_tray_status(mut dst: [u8], cap: i64) -> i64 = "blooddrive_tray_status";
+    fn blooddrive_tray_error(mut dst: [u8], cap: i64) -> i64 = "blooddrive_tray_error";
+}
+
+/// Native Wayland xdg-toplevel fallback. Fixed slots keep pill/canvas handles
+/// out of the Blood FFI; slot 0 is the pill and slot 1 is the Guide canvas.
+shareable extern service WaylandOverlaySys {
+    fn blooddrive_wl_overlay_slot_create(slot: i32, output: Option<std.ffi.CStr>, x: i32, y: i32, click_through: i32) -> i32 = "blooddrive_wl_overlay_slot_create";
+    fn blooddrive_wl_overlay_slot_show(slot: i32, width: i32, height: i32) -> i32 = "blooddrive_wl_overlay_slot_show";
+    fn blooddrive_wl_overlay_slot_update(slot: i32, rgba: [u8], rgba_len: u64, width: i32, height: i32, src_stride: i32) -> i32 = "blooddrive_wl_overlay_slot_update";
+    fn blooddrive_wl_overlay_slot_hide(slot: i32) -> i32 = "blooddrive_wl_overlay_slot_hide";
+    fn blooddrive_wl_overlay_slot_poll(slot: i32, timeout_ms: i32) -> i32 = "blooddrive_wl_overlay_slot_poll";
+    fn blooddrive_wl_overlay_slot_destroy(slot: i32) -> () = "blooddrive_wl_overlay_slot_destroy";
 }
 
 // --- Anchors, styles, skins ---
@@ -762,17 +781,45 @@ pub fn hud_native_event_from_code(code: i32, x: i32, y: i32, move text: str) -> 
     .Some(HudNativeEvent { code, intent: hud_intent_from_code(code), x, y, text })
 }
 
-/// Nonblocking native event drain. Each call drains pending X11 events and
-/// returns at most one queued intent. No backend action is executed here.
-pub fn hud_poll_event() -> Option<HudNativeEvent> needs { HudSys } {
-    let code = HudSys.blooddrive_hud_poll_event()
+priv fn tray_native_event() -> Option<HudNativeEvent> needs { HudSys } {
+    let events = HudSys.blooddrive_tray_poll(0)
+    if events < 0 { return .None }
+    let code: i32 = if (events & 16) != 0 { 6 }
+        else if (events & 8) != 0 { 8 }
+        else if (events & 1) != 0 || (events & 4) != 0 { 1 }
+        else if (events & 32) != 0 { -2 }
+        else { 0 }
     if code == 0 { return .None }
-    let x = HudSys.blooddrive_hud_event_x()
-    let y = HudSys.blooddrive_hud_event_y()
-    let buf = Vec.filled<u8>(1024, 0)
-    let n = HudSys.blooddrive_hud_event_text(mut buf)
-    let text = if n > 0 && n <= 1024 { std.text.from_utf8(buf.slice(0, n.to_u64())) ?? "" } else { "" }
-    hud_native_event_from_code(code, x, y, move text)
+    hud_native_event_from_code(code, 0, 0, "")
+}
+
+/// Nonblocking native event drain. Each call drains pending X11 and private
+/// tray events and returns at most one queued intent. No backend action is
+/// executed here.
+pub fn hud_poll_event() -> Option<HudNativeEvent> needs { HudSys, WaylandOverlaySys } {
+    let code = HudSys.blooddrive_hud_poll_event()
+    if code != 0 {
+        let x = HudSys.blooddrive_hud_event_x()
+        let y = HudSys.blooddrive_hud_event_y()
+        let buf = Vec.filled<u8>(1024, 0)
+        let n = HudSys.blooddrive_hud_event_text(mut buf)
+        let text = if n > 0 && n <= 1024 { std.text.from_utf8(buf.slice(0, n.to_u64())) ?? "" } else { "" }
+        return hud_native_event_from_code(code, x, y, move text)
+    }
+    let tray_event = tray_native_event()
+    if tray_event is .Some(_) { return tray_event }
+    if WaylandOverlaySys.blooddrive_wl_overlay_slot_poll(0, 0) == 1 {
+        return hud_native_event_from_code(-1, 0, 0, "")
+    }
+    .None
+}
+
+/// Reads the actual private-tray status without inventing a fallback.
+pub fn tray_status() -> str needs { HudSys } {
+    let buf = Vec.filled<u8>(256, 0)
+    let n = HudSys.blooddrive_tray_status(mut buf, 256)
+    if n <= 0 { return "unavailable" }
+    std.text.from_utf8(buf.slice(0, n.to_u64())) ?? "unavailable"
 }
 
 /// A local control rectangle in the collapsed pill's coordinate space.
@@ -1183,6 +1230,10 @@ pub service Hud {
     fn set_opacity(value: f64) fails { OverlayError };
     /// Grabs the global emergency-stop shortcut when the native host supports it.
     fn grab_emergency_stop() fails { OverlayError } { () }
+    /// Releases native tray and Wayland resources at application teardown.
+    fn shutdown();
+    /// Reports the actual tray host state for connection diagnostics.
+    fn tray_status() -> str;
 }
 
 /// The stateless test/headless HUD: every method succeeds and does nothing
@@ -1234,6 +1285,9 @@ pub layer NullHud: Hud {
     fn set_opacity(value: f64) fails { OverlayError } {
         let _ = value
     }
+
+    fn shutdown() { () }
+    fn tray_status() -> str { "unavailable" }
 }
 
 /// Converts owned HUD text to the arena-backed C string used by the shim.
@@ -1272,7 +1326,7 @@ priv fn sync_native_content(move content: HudContent) needs { HudSys, std.mem.Ar
 /// independent of the host-provided extern service. The native fallback keeps
 /// non-button/Guide pixels click-through and redraws state/content through the
 /// C shim. Use `hud_poll_event` to drain intent events without blocking.
-pub layer NativeHud: Hud needs { HudSys, std.mem.Arena } {
+pub layer NativeHud: Hud needs { HudSys, WaylandOverlaySys, std.mem.Arena } {
     fn show(opts: HudOptions) fails { OverlayError } {
         let recorder = hud_for_options(opts.clone())
         if !present_hud(recorder) {
@@ -1304,6 +1358,9 @@ pub layer NativeHud: Hud needs { HudSys, std.mem.Arena } {
     }
     fn poll_event() -> Option<HudNativeEvent> { hud_poll_event() }
     fn hide() fails { OverlayError } {
+        let _ = HudSys.blooddrive_tray_hide()
+        let _ = WaylandOverlaySys.blooddrive_wl_overlay_slot_hide(0)
+        let _ = WaylandOverlaySys.blooddrive_wl_overlay_slot_hide(1)
         if HudSys.blooddrive_hud_hide() < 0 || HudSys.blooddrive_hud_hide_canvas() < 0 {
             fail OverlayError.Unavailable { detail: "cannot hide the native HUD" }
         }
@@ -1363,6 +1420,11 @@ pub layer NativeHud: Hud needs { HudSys, std.mem.Arena } {
             fail OverlayError.Unavailable { detail: "cannot grab the global emergency-stop shortcut" }
         }
     }
+    fn shutdown() {
+        shutdown_native_tray()
+        shutdown_native_wayland()
+    }
+    fn tray_status() -> str { blooddrive.overlay.tray_status() }
 }
 
 /// The system tray/control contract (mirrors `tray::TrayHost`).  This file
@@ -2255,27 +2317,60 @@ pub fn HudRecorder.render(r: HudRecorder) -> Option<HudFrame> {
     render_hud(r)
 }
 
-/// Uploads the retained pill and Guide canvas to the native click-through
-/// windows.  An empty annotation canvas is explicitly hidden.
-pub fn present_hud(r: HudRecorder) -> bool needs { HudSys } {
+priv fn wayland_present(slot: i32, x: i32, y: i32, width: u32, height: u32, pixels: Vec<u8>, click_through: i32) -> bool needs { WaylandOverlaySys } {
+    let w = width.to_i32()
+    let h = height.to_i32()
+    if WaylandOverlaySys.blooddrive_wl_overlay_slot_create(slot, .None, x, y, click_through) != 0 { return false }
+    if WaylandOverlaySys.blooddrive_wl_overlay_slot_show(slot, w, h) != 0 { return false }
+    let len = pixels.len()
+    WaylandOverlaySys.blooddrive_wl_overlay_slot_update(slot, pixels, len, w, h, w * 4) == 0
+}
+
+/// Uploads the retained pill and Guide canvas to native X11 windows, falling
+/// back to native Wayland xdg-toplevel surfaces when X11 is unavailable.
+pub fn present_hud(r: HudRecorder) -> bool needs { HudSys, WaylandOverlaySys } {
     if render_hud_native(r) is .Some(frame) {
         let b = frame.pill.bounds
-        if HudSys.blooddrive_hud_show(b.x, b.y, b.width, b.height, frame.pill.pixels) <= 0 {
-            return false
+        if HudSys.blooddrive_hud_show(b.x, b.y, b.width, b.height, frame.pill.pixels.clone()) <= 0 {
+            if !wayland_present(0, b.x, b.y, b.width, b.height, frame.pill.pixels, 0) { return false }
+        } else {
+            let _ = WaylandOverlaySys.blooddrive_wl_overlay_slot_hide(0)
         }
+        let _ = HudSys.blooddrive_tray_initialize()
+        let _ = HudSys.blooddrive_tray_show(1)
         if frame.canvas is .Some(canvas) {
             let c = canvas.bounds
-            return HudSys.blooddrive_hud_show_canvas(c.x, c.y, c.width, c.height, canvas.pixels) > 0
+            if HudSys.blooddrive_hud_show_canvas(c.x, c.y, c.width, c.height, canvas.pixels.clone()) <= 0 {
+                if !wayland_present(1, c.x, c.y, c.width, c.height, canvas.pixels, 1) { return false }
+            } else {
+                let _ = WaylandOverlaySys.blooddrive_wl_overlay_slot_hide(1)
+            }
+            return true
         }
+        let _ = WaylandOverlaySys.blooddrive_wl_overlay_slot_hide(1)
         return HudSys.blooddrive_hud_hide_canvas() >= 0
     }
     false
 }
 
-/// Hides both native surfaces without destroying retained state.
-pub fn hide_hud() needs { HudSys } {
+/// Hides both native surface families without destroying retained state.
+pub fn hide_hud() needs { HudSys, WaylandOverlaySys } {
     let _ = HudSys.blooddrive_hud_hide()
     let _ = HudSys.blooddrive_hud_hide_canvas()
+    let _ = HudSys.blooddrive_tray_hide()
+    let _ = WaylandOverlaySys.blooddrive_wl_overlay_slot_hide(0)
+    let _ = WaylandOverlaySys.blooddrive_wl_overlay_slot_hide(1)
+}
+
+/// Releases the private tray connection during application teardown.
+pub fn shutdown_native_tray() needs { HudSys } {
+    let _ = HudSys.blooddrive_tray_shutdown()
+}
+
+/// Destroys both native Wayland slots during application teardown.
+pub fn shutdown_native_wayland() needs { WaylandOverlaySys } {
+    WaylandOverlaySys.blooddrive_wl_overlay_slot_destroy(0)
+    WaylandOverlaySys.blooddrive_wl_overlay_slot_destroy(1)
 }
 
 /// Hit-tests only the collapsed pill's rounded control bounds in physical

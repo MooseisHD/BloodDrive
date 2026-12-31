@@ -14,14 +14,16 @@ with small C shims for the native desktop APIs.
 
 ## Current verification snapshot
 
-The current Blood 0.0.28 integrated run passed `blood check --all-errors`, **535/535** uncached
-project tests, completed a release build, and reported **0 lint findings**. The verified binary was
+The current Blood 0.0.28 integrated candidate passed `blood check --all-errors`, **562/562** uncached
+project tests, completed a release build, and reported **0 lint findings**. The release binary was
 installed at `/home/gumbyj/.local/bin/blooddrive` with matching source/installed SHA-256
-`845978663a7ab83caed450663ebdfaa016234ef0ad19debb8ac3af33da475243`; its self-check captured
-**1920x1080** and doctor confirmed Wayland capture. The earlier 0.0.26 run for commit `617e1a7`
-passed **524/524** tests and remains historical evidence.
-The acceptance/platform harness remains **52/52** with its documented two explicit failures and
-five hardware-pending entries. Native pill/panel controls, persistent dragging, focus restoration,
+`3f0c1730ffdf18606ac256ee2f5cbbc15f8704f14843275ddab45f428214b6c9`. The earlier audit self-check
+captured **1920x1080**; the final run occurred while GNOME was locked and capture failed after three
+attempts. The lock was not toggled. The earlier 0.0.26 run for commit `617e1a7` passed **524/524**
+tests and remains historical evidence.
+The acceptance/platform harness remains **52/52**: item 29 passes through a real isolated daemon
+lifecycle, item 30 is the intentional Windows/macOS failure, and items 31–35 are hardware-pending.
+Native pill/panel controls, persistent dragging, focus restoration,
 Basalt discovery/setup, and a real panel Plan task were also verified on GNOME. Emergency Stop now
 exits the HUD and service cleanly, and persistent ALSA playback plus retained conversation history
 support multi-turn voice interaction. These results do
@@ -36,10 +38,11 @@ The following native/integration results were also recorded in the verification 
 - Offline voice produced a real Piper synthesis and faster-whisper transcription of
   `Hello Blood Drive`.
 
-**GNOME portal inhibition is still a hardware blocker.** Region-origin capture and cropping,
-pointer-stream selection, and independent per-monitor input remain unverified after the region
-refactor. Microphone/speaker acceptance and mid-task voice interruption also remain open. No
-BloodDrive subsystem is marked production ready.
+**GNOME portal and hardware acceptance remain blockers.** The final self-check/doctor run was locked
+and failed capture after three attempts; earlier unlocked captures passed. Region-origin capture and
+cropping, pointer-stream selection, independent per-monitor input, physical microphone/speaker
+reconnect, and mid-task voice interruption remain unverified. No BloodDrive subsystem is marked
+production ready.
 
 ## Implemented areas
 
@@ -52,10 +55,10 @@ separately in the progress documents; no area is currently marked production-rea
 | Configuration and privacy | `config.blood`, `credentials.blood`, `policy.blood` | Complete migration, unknown-key, and fail-closed policy review |
 | CLI and dispatch | `cli.blood`, `main.blood`, `doctor.blood` | Re-run integration checks against the current workspace |
 | Control engine | `control.blood`, `engine.blood` | Connect all execution paths and complete end-to-end acceptance |
-| Models | `models.blood` | Finish role routing, streaming use, failover, and verification |
-| MCP, daemon, and hosts | `mcp_server.blood`, `daemon.blood`, `host.blood`, `connect.blood` | Complete protocol parity, multi-client recovery, and live discovery |
-| Audio and voice | `audio.blood`, `voice.blood` | Verify real microphone/speaker operation and mid-task interruption |
-| HUD, TUI, and i18n | `overlay.blood`, `tui.blood`, `i18n.blood` | Native X11/XWayland HUD is verified; tray/native `wl_surface`, visible Guide annotations, and full interactive acceptance remain |
+| Models | `models.blood` | Streaming retry/failover is implemented; complete live provider and incremental-stream acceptance |
+| MCP, daemon, and hosts | `mcp_server.blood`, `daemon.blood`, `host.blood`, `connect.blood` | Observation-bound receipts and resident voice are implemented; finish workflow parity and sustained multi-client recovery |
+| Audio and voice | `audio.blood`, `voice.blood` | Profile-aware offline paths and resident ListeningStart/Stop are implemented; verify physical microphone/speaker reconnect and barge-in |
+| HUD, TUI, and i18n | `overlay.blood`, `tui.blood`, `i18n.blood` | X11 HUD, private SNI/DBusMenu tray, and native Wayland overlay are integrated; target-monitor visuals, capture exclusion, and full interactive acceptance remain |
 | Installation and packaging | `install.sh`, `blooddrive.service`, release commands below | Review packaged dependencies, notices, and end-to-end acceptance |
 
 ## Build, check, and release
@@ -105,8 +108,9 @@ production-ready release.
 
 Run `blooddrive hud` to open the persistent floating PC-control pill. It provides microphone,
 pause/resume, emergency stop, dragging, and an expanded 11-tab control panel. The pill is draggable
-from any surface and restores its dropped monitor on restart. The expanded panel keeps other
-content click-through and preserves the previous application's keyboard focus.
+from any surface and restores its dropped monitor on restart. The private SNI/DBusMenu tray provides
+Activate, Show, Hide, and Quit, with native Wayland presentation as a fallback. The expanded panel
+keeps other content click-through and preserves the previous application's keyboard focus.
 
 The installer adds `blooddrive.desktop` and `blooddrive.svg` under the user's XDG applications and
 icon directories. The desktop entry executes the installed binary as `blooddrive hud`, so the
@@ -245,12 +249,11 @@ resident locally after the downloads. A real Piper → faster-whisper round trip
 `Hello Blood Drive` during verification. Microphone/speaker and mid-task interruption still require
 device-level acceptance.
 
-If your home is not `/home/gumbyj`, set an absolute Piper model path in the `[control]` section of
-`~/.config/blooddrive/blooddrive.toml` (or the equivalent `$XDG_CONFIG_HOME` location):
-
-```toml
-piper_model = "/home/your-user/.local/share/blooddrive/models/en_US-lessac-medium.onnx"
-```
+Voice runtime paths are profile-aware: set `BLOODDRIVE_DATA` to override the data directory, or use
+`XDG_DATA_HOME`/`HOME` normally. Relative Piper model paths resolve under that directory's `models/`
+folder, and the offline virtual environment is looked up under `voice-venv/`. An absolute
+`piper_model` in `[control]` remains supported for a custom model location; no cloud inference is
+selected implicitly.
 
 The service adds the voice virtual environment to `PATH`. For a foreground shell, export the same
 `PATH` shown above.

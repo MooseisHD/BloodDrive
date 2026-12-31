@@ -20,20 +20,21 @@ hardware verification, and hardware verification is not production readiness.
 
 ## Verification evidence ledger
 
-The current Blood 0.0.28 integrated run reports (final compiler, test, lint, release, and installation
+The current Blood 0.0.28 integrated candidate reports (compiler, test, lint, release, and installation
 gates passed):
 
 - `blood check --all-errors` passed;
-- uncached `blood test` passed **535/535** project tests;
+- uncached `blood test` passed **562/562** project tests;
 - the release build and user installation succeeded; source and installed SHA-256
-  `845978663a7ab83caed450663ebdfaa016234ef0ad19debb8ac3af33da475243` match;
-- targeted acceptance/platform tests passed **52/52 harness cases**, including two expected explicit
-  failures and five hardware-pending results;
+  `3f0c1730ffdf18606ac256ee2f5cbbc15f8704f14843275ddab45f428214b6c9` match;
+- targeted acceptance/platform tests passed **52/52 harness cases**. Item 29 passes through a real
+  isolated daemon lifecycle; item 30 remains the intentional Windows/macOS failure and items 31–35
+  remain hardware-pending;
 - `blood lint` **passed with 0 findings** under the documented allowances in `blood-lint.json`;
-- the installed self-check captured **1920x1080** successfully, and doctor confirmed Wayland capture.
-  Earlier real MCP full-desktop captures were **7680x2920** and changed between calls; DP-4, DP-5,
-  and rotated HDMI-3 observations were captured with correct labels. Other hardware workflows remain
-  pending.
+- earlier unlocked self-check captured **1920x1080** successfully, and doctor confirmed Wayland capture.
+  The final locked run failed capture after three attempts; the lock was not toggled. Earlier real MCP
+  full-desktop captures were **7680x2920** and changed between calls; DP-4, DP-5, and rotated HDMI-3
+  observations were captured with correct labels. Other hardware workflows remain pending.
 
 The earlier `7dd0be3` run reported 383/383 tests and a successful build; it remains historical
 evidence, not proof for the current workspace. The packaging pass separately records shell syntax,
@@ -41,6 +42,11 @@ installer, and unit-file checks in `HANDOFF.md`.
 
 Additional named integration/hardware evidence from the verification log:
 
+- the integrated candidate passed **562/562** uncached tests and **0 lint findings**, installed the
+  checksum-identical release, and verified real resident ListeningStart/Stop plus OpenCode/REA
+  connections. Final stress passed **50/50** recovery and **100/100** stop cycles with **500/500**
+  post-Stop refusals; the final stop p95 was **29.214 ms**, while the earlier loaded p95 remained
+  **81 ms** and is still a performance blocker.
 - at `56c46f1` / `617e1a7`, Stop exits the HUD and service without a shutdown crash. Persistent
   ALSA playback removes per-chunk gaps, and voice turns retain conversation history with a longer
   idle window. Live speech was transcribed and multiple desktop turns completed before a clean stop.
@@ -96,6 +102,19 @@ Additional named integration/hardware evidence from the verification log:
 - at `b659647`, a temporary DP-4 editor received a normalized click at physical pointer `(5500,899)`
   and AT-SPI text insertion of `BloodDrive X11 acceptance`; the on-disk save remains unverified.
 
+- MCP observation/tools tests passed **38/38**, including observation correlation, stale rejection,
+  fresh action receipts, and metadata-only behavior. Atomic screenshot publication passed **5/5**;
+  portable voice tests passed **62/62**, and model streaming tests passed **46/46**.
+- the private KDE SNI/DBusMenu tray passed real private-bus watcher, menu, cleanup, and unavailable-path
+  tests; the native Wayland overlay passed pixel/stride/geometry/lifecycle tests and an earlier unlocked
+  GNOME create/configure/show/update/coalesce/resize/hide/destroy smoke on DP-2. A later smoke was
+  blocked by GNOME's locked screen, which was not toggled; visual placement and capture exclusion remain
+  hardware-pending.
+- the 100-sample capture baseline for binary `02cce43d…` measured primary p50 **886.609 ms**/p95
+  **1181.849 ms**, full desktop p50 **1982.288 ms**/p95 **2760.122 ms**, and region p50 **1596.448 ms**/
+  p95 **2110.753 ms**, with zero final-run errors. GNOME exposed DP-2/DP-3/transformed HDMI-2, so DP-4
+  requests used fallback behavior; the named DP-4/DP-5/HDMI-3 acceptance remains pending.
+
 The latest self-check before the input fix returned `capture_ok:false` after three attempts;
 the 36-byte mode-`0600` portal token was preserved. GNOME was left unlocked at the user's request
 after acceptance testing. GNOME portal
@@ -139,9 +158,9 @@ claim is made from the tests or smoke tests above.
 |---|---|---|---|
 | Provider resolution and five routing roles | `models.blood`, `config.blood` | Implemented; historical unit tests | Decide/motor/verify use in the actual loop and failover |
 | OpenAI-compatible, DeepSeek, Ollama, Gemini kinds | `models.blood` | Implemented; historical stub/unit coverage | Live provider acceptance beyond Basalt |
-| Basalt loopback chat, SSE, vision, discovery | `models.blood` | Implemented; historical hardware smoke tests reported | Re-run after current model-loop integration |
+| Basalt loopback chat, SSE, vision, discovery | `models.blood` | Implemented; deterministic streaming retry/failover and historical hardware smoke tests reported | Live provider acceptance and incremental-stream retry remain |
 | Vision resizing | `models.blood` | Implemented image/PNG helpers and outgoing-request application | Production latency and coordinate acceptance |
-| Resident local STT/TTS and cancellation seams | `voice.blood`, `audio.blood` | Implemented; offline Piper/faster-whisper round trip, physical microphone transcription, and live Basalt spoken-response workflow verified | Microphone reconnect and mid-task interruption acceptance remain |
+| Resident local STT/TTS and cancellation seams | `voice.blood`, `audio.blood`, `daemon.blood` | Implemented; offline Piper/faster-whisper round trip, real resident ListeningStart/Stop, and historical live Basalt workflow verified | Physical microphone reconnect and mid-task interruption acceptance remain |
 | Echo STT/TTS | `voice.blood` | Test stand-in only | Must not be presented as speech recognition or synthesis |
 | VAD, wake words, push-to-talk, emergency phrases | `voice.blood` | Implemented; historical synthetic/unit coverage | Real spoken barge-in and mid-task stop |
 | Realtime and additional provider adapters | — | Missing | Responses, Anthropic, decisions, Gemini Live, OpenAI Realtime, Qwen Omni |
@@ -151,9 +170,9 @@ claim is made from the tests or smoke tests above.
 
 | Feature | Blood home | Current status and evidence | Remaining gap |
 |---|---|---|---|
-| Stdio MCP server and desktop tools | `mcp_server.blood` | Implemented; historical `tools/list` and capture smoke tests | Full response-envelope and workflow parity |
+| Stdio MCP server and desktop tools | `mcp_server.blood` | Implemented; 14-tool catalog, observation-bound receipts, and **38/38** focused tests pass | Full response-envelope and workflow parity remain |
 | Host registration | `connect.blood` | Implemented; OpenCode now shows `blooddrive` and `rea` connected using `/home/gumbyj/.local/bin/blooddrive`; installed MCP capture passed | App-level MCP Apps permission remains disabled; remaining host presets/backup rollback need verification |
-| Resident daemon start/stop/status/logs | `daemon.blood`, `main.blood` | Implemented; historical isolated-data-directory smoke test | Current integration and sustained-session testing |
+| Resident daemon start/stop/status/logs | `daemon.blood`, `main.blood` | Implemented; real acceptance item 29 start/status/logs/stop and SIGKILL recovery pass | Sustained-session and eight-hour soak acceptance remain |
 | Unix-socket IPC and multi-client behavior | `daemon.blood`, `host.blood` | IPC v2, stalled-client isolation, instance-scoped replay, request watermarks, and invalid-scope regressions pass | Sustained multi-client soak, sleep/wake reconnect, and runtime-lock acceptance remain |
 | Foreground agent shell and subprocess supervision | `host.blood`, `main.blood` | Implemented ACP/Codex/custom presets, supervision and handoff; host and live ACP tests reported | Sustained CLI selection and multi-agent acceptance remain |
 | Session events and persistent memory | `telemetry.blood`, `credentials.blood` | Partial scaffolding | Event projection, retention, pricing, and live event streaming |
@@ -162,11 +181,11 @@ claim is made from the tests or smoke tests above.
 
 | Feature | Blood home | Current status | Remaining gap |
 |---|---|---|---|
-| HUD domain and layout | `overlay.blood`, `blooddrive_hud.c`, `tui.blood` | Interactive pill/panel, drag persistence, Xft text, real model/task/settings, and focus restoration hardware-verified; 524/524 project and native event tests pass | KDE tray, native `wl_surface`, and Wayland capture exclusion remain unverified |
-| Guide annotations and visible HUD states | `overlay.blood` | Domain implemented; visible rendering missing | Hardware-verified annotations and exclusion |
+| HUD domain and layout | `overlay.blood`, `blooddrive_hud.c`, `tui.blood` | Interactive pill/panel, drag persistence, Xft text, real model/task/settings, focus restoration, private SNI/DBusMenu tray, and native Wayland overlay are integrated | Target-monitor visuals and Wayland capture exclusion remain unverified |
+| Guide annotations and visible HUD states | `overlay.blood` | Domain and native second-canvas rendering implemented; MCP publishing and shape fidelity are incomplete | Publish/clear through `Hud.update`, complete circle/label fidelity, and verify capture exclusion on target hardware |
 | Interactive TUI console | `tui.blood` | Persistent first-run discovery/setup and reload verified on the real profile; 524/524 tests pass | Full daemon-backed terminal loop and remaining settings acceptance |
 | i18n catalog | `i18n.blood` | Implemented catalog; historical unit tests | Complete translations and localized CLI output |
-| Recording, screenshot export, external surfaces | `session.blood`, recording helpers | Implemented/partial; scripted exports pass and an explicit X11 recording produced a valid 0.5 s MP4 | Companion signals and sustained recording acceptance remain |
+| Recording, screenshot export, external surfaces | `session.blood`, recording helpers | Implemented/partial; atomic mode-0600 staged PNG publication, read-back validation, durable commit, replacement, cleanup, and directory-identity tests pass; an explicit X11 recording produced a valid 0.5 s MP4 | Resident recording/audio-mux and sustained recording acceptance remain |
 | Windows and macOS backends | `desktop_platform.blood` | Contracts and unavailable layers implemented; native backends missing | Native backend implementations and hardware tests |
 | Installation and release packaging | `install.sh`, `blooddrive.service`, `README.md` | User install/uninstall, config backup, dependency detection, release/check commands, and service unit added; shell/installer smoke checks passed | Packaged third-party notice review and end-to-end acceptance remain; not production ready |
 | Cross-platform acceptance | — | Linux-first; Windows/macOS missing | Target-hardware and release acceptance |

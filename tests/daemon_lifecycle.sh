@@ -3,11 +3,18 @@
 # Builds a temporary binary from this workspace unless BLOODDRIVE_TEST_BINARY
 # explicitly names a freshly built executable. All state is isolated.
 set -eu
+if [ -n "${BLOODDRIVE_ACCEPTANCE_LOG:-}" ]; then
+    exec 2>>"$BLOODDRIVE_ACCEPTANCE_LOG"
+    set -x
+fi
 
 repo=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)
 cd "$repo"
 root=$(mktemp -d "${TMPDIR:-/tmp}/blooddrive-daemon-acceptance.XXXXXX")
 bin=${BLOODDRIVE_TEST_BINARY:-}
+if [ -z "$bin" ] && [ -x "$repo/blooddrive" ]; then
+    bin="$repo/blooddrive"
+fi
 
 cleanup() {
     if [ -n "$bin" ] && [ -x "$bin" ]; then

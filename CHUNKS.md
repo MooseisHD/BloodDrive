@@ -43,6 +43,23 @@ Updated 2026-12-30 by the integration lead. Status levels: 0 missing, 1 designed
 
 ## Verification log
 
+- `42084d3`: integrated the 16-file external Linux audit. Compiler checks, **540/540** uncached
+  tests (including both Unix IPC tests), lint, native composition/HUD tests, sanitizers, Valgrind,
+  installer smoke tests, release build, and live Wayland self-check/doctor passed. The CI config
+  permission test now uses an owned `/tmp` directory with deferred cleanup.
+- `34b75d0`: added real resident-daemon acceptance item 29 plus repeatable 50-cycle SIGKILL recovery
+  and 100-cycle disposable-X11 emergency-stop stress harnesses. Acceptance item 29 now executes a
+  real isolated start/status/logs/stop and crash-recovery cycle.
+- Focused integration suites pass: model streaming **46/46**, MCP observation/tools **38/38**, portable
+  voice **62/62**, and atomic screenshot publication **5/5**. The full workspace gate is rerun after
+  the HUD discovery ownership fix.
+- Integrated candidate: `blood check --all-errors` **PASS**, uncached tests **562/562 PASS**, lint
+  **0 findings**, release build **PASS**, and installer/native checks **PASS**. Source and installed
+  SHA-256 match at `3f0c1730ffdf18606ac256ee2f5cbbc15f8704f14843275ddab45f428214b6c9`; active config
+  hash `7b8deaa04c2d34ff77969c55f4eaafce50947f87504e3eb7cabba0ff6fbf6831` is unchanged. Final stress:
+  **50/50** recovery cycles and **100/100** stop cycles with **500/500** refusals. Real
+  ListeningStart/Stop and OpenCode/REA connections pass. The final locked GNOME self-check/doctor
+  failed capture after three attempts; the lock was not toggled.
 - Blood 0.0.28 final verification: `blood check --all-errors` **PASS**, uncached tests
   **535/535 PASS**, lint **0 findings**, release build **PASS**, and native event, Xvfb, and
   installer checks **PASS**. The source and installed binary SHA-256 match at

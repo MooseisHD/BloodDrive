@@ -1,0 +1,234 @@
+/// Focused resident-daemon voice watcher supervision tests.
+namespace blooddrive.daemon
+
+fn voice_desktop_payload(response: IpcResponse) -> DesktopResponse {
+    let decoded = decode_desktop_result_payload(response)
+    if decoded is .Some(payload) {
+        payload
+    } else {
+        assert false
+        DesktopResponse.Error { detail: "missing typed voice payload" }
+    }
+}
+
+fn voice_test_record(instance_id: str, pid: u64, start_ticks: u64) -> VoiceWatchRecord {
+    VoiceWatchRecord { instance_id: instance_id.clone(), pid, start_ticks }
+}
+
+fn voice_test_write_record(record: VoiceWatchRecord) needs { std.sys.Fs, std.sys.Env } {
+    let .Some(path) = voice_watch_state_path() else { assert false; return }
+    let .Some(d) = daemon_dir() else { assert false; return }
+    std.sys.Fs.make_dir_all("$d/ipc") catch { std.sys.IoError { .. } => assert false }
+    assert write_private_text_atomic(path, std.json.encode(record))
+}
+
+/// Writes a minimal Linux proc row. After the command name, field 3 is index
+/// zero and the synthetic starttime is field 22 (index 19).
+fn voice_test_proc(pid: u64, state: str, start_ticks: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("/proc/$pid")?
+    let status_state = if state == "Z" { "Z (zombie)" } else { "$state (test)" }
+    std.sys.write_text("/proc/$pid/status", "State:\t$status_state\n")?
+    let stat = "123 (voice watch) $state 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 $start_ticks\n"
+    std.sys.write_text("/proc/$pid/stat", stat)?
+}
+
+fn voice_make_executable(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd: std.os.Fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .ReadWriteCreateNoFollow, 0o700)?
+    defer std.sys.Fs.close_quiet(move fd)
+    if std.sys.Fs.native_fd(fd) is .Some(_) { std.sys.set_file_mode(fd, 0o700)? }
+    ()
+}
+
+test "voice watch process identity, idempotency and stale state are deterministic" {
+    let env: std.sys.EnvMap = std.sys.EnvMap.from([("HOME", "/home/voice-watch-state")])?
+    provide { std.sys.Env.Fixed(move env), std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Process.Test, blooddrive.desktop.Fake } {
+        let run = "/home/voice-watch-state/.local/share/blooddrive/run"
+        std.sys.Fs.make_dir_all("$run/ipc")?
+        std.sys.write_text("$run/ipc/auth.token", "stale-instance")?
+        assert voice_desktop_payload(handle_request(IpcRequest.ListeningStart)) is .Unsupported { operation: "listening.start", .. }
+        assert voice_desktop_payload(handle_request(IpcRequest.ListeningStop)) is .Unsupported { operation: "listening.stop", .. }
+        assert process_start_ticks(42) == .None
+        voice_test_proc(42, "S", 123456)?
+        assert process_start_ticks(42) == .Some(123456)
+        voice_test_write_record(voice_test_record("instance-a", 42, 123456))
+
+        let first = voice_desktop_payload(handle_request_scoped(IpcRequest.ListeningStart, "instance-a"))
+        if first is .Listening { active, pid: .Some(pid), .. } {
+            assert active && pid == 42
+        } else {
+            assert false
+        }
+        // A second start is an idempotent observation, not another spawn.
+        let second = voice_desktop_payload(handle_request_scoped(IpcRequest.ListeningStart, "instance-a"))
+        assert second is .Listening { active: true, pid: .Some(42), .. }
+
+        // A dead worker is reconciled without being replayed. Stop is then
+        // idempotent when no record remains.
+        voice_test_proc(42, "Z", 123456)?
+        let stopped = voice_desktop_payload(handle_request_scoped(IpcRequest.ListeningStop, "instance-a"))
+        assert stopped is .Listening { active: false, pid: .None, .. }
+        assert !voice_watch_state_present()
+        let stopped_again = voice_desktop_payload(handle_request_scoped(IpcRequest.ListeningStop, "instance-a"))
+        assert stopped_again is .Listening { active: false, pid: .None, .. }
+
+        // A previous daemon generation's dead row is stale and never causes a
+        // new worker to appear during supervision.
+        voice_test_write_record(voice_test_record("instance-old", 43, 999))
+        supervise_voice_watch("instance-a")
+        assert !voice_watch_state_present()
+
+        // Damage cannot be mistaken for permission to spawn a duplicate.
+        let .Some(path) = voice_watch_state_path() else { assert false; return }
+        std.sys.write_text(path, "{not-json")?
+        let malformed = voice_desktop_payload(handle_request_scoped(IpcRequest.ListeningStart, "instance-a"))
+        assert malformed is .Error { .. }
+        assert voice_watch_state_present()
+    }
+}
+
+@target(os: "linux")
+test "resident voice worker cancels cleanly and fails without replay" {
+    let root = "/tmp/opencode/dd-voice-daemon-${std.os.current_pid().to_u64()}"
+    let script = "$root/fake voice.sh"
+    let env: std.sys.EnvMap = std.sys.EnvMap.from([("HOME", root.clone()), ("BLOODDRIVE_DAEMON_EXECUTABLE", script.clone())])?
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Env.Fixed(move env), std.sys.Clock.Live, blooddrive.desktop.Fake } {
+        let _ = std.sys.Fs.remove_tree(root) catch { e => { let _ = dbg(e); () } }
+        defer {
+            let _ = std.sys.write_text("$root/fail", "go") catch { e => { let _ = dbg(e); () } }
+            let _ = stop_voice_watch_any()
+            let _ = std.sys.Fs.remove_tree(root) catch { e => { let _ = dbg(e); () } }
+        }
+        std.sys.Fs.make_dir_all(root)?
+        let body = "#!/bin/sh\nprintf 'start\\n' >> '$root/starts'\nprintf '%s\\n' \"$$$$\" > \"$$BLOODDRIVE_VOICE_WATCH_READY\"\ntrap 'exit 0' TERM INT\nwhile [ ! -f '$root/fail' ]; do sleep 0.02; done\nexit 7\n"
+        std.sys.write_text(script, body)?
+        voice_make_executable(script)?
+        let run = "$root/.local/share/blooddrive/run"
+        std.sys.Fs.make_dir_all("$run/ipc")?
+        std.sys.write_text("$run/ipc/auth.token", "instance-a")?
+        std.sys.write_text("$run/daemon.json", std.json.encode(DaemonProcess { pid: std.os.current_pid().to_u64(), started_ns: 1, state: "running" }))?
+
+        let started = voice_desktop_payload(handle_request(IpcRequest.ListeningStart))
+        let worker_pid: u64 = if started is .Listening { active, pid: .Some(pid), .. } {
+            assert active
+            pid
+        } else {
+            assert false
+            0
+        }
+        assert worker_pid > 0
+        let duplicate = voice_desktop_payload(handle_request(IpcRequest.ListeningStart))
+        if duplicate is .Listening { active, pid, .. } {
+            assert active && pid == .Some(worker_pid)
+        } else {
+            assert false
+        }
+        let starts_after_duplicate = std.sys.Fs.read_text("$root/starts")?
+        assert starts_after_duplicate.lines().len() == 1
+
+        // Cancel, EmergencyStop and Shutdown all converge on the same bounded
+        // process-group stop while preserving their existing control latch.
+        assert handle_request(IpcRequest.Cancel) is .Ok
+        assert !voice_watch_state_present()
+
+        let emergency_start = voice_desktop_payload(handle_request_scoped(IpcRequest.ListeningStart, "instance-a"))
+        assert emergency_start is .Listening { active: true, .. }
+        assert handle_request_scoped(IpcRequest.EmergencyStop, "instance-a") is .Ok
+        assert !voice_watch_state_present()
+
+        let shutdown_start = voice_desktop_payload(handle_request_scoped(IpcRequest.ListeningStart, "instance-a"))
+        assert shutdown_start is .Listening { active: true, .. }
+        assert handle_request_scoped(IpcRequest.Shutdown, "instance-a") is .Ok
+        assert !voice_watch_state_present()
+        assert std.sys.Fs.read_text("$run/control")? == "stop"
+
+        // Let the fourth worker fail after a successful start. Supervision
+        // reaps it once and never automatically starts a replacement.
+        let failure_start = voice_desktop_payload(handle_request_scoped(IpcRequest.ListeningStart, "instance-a"))
+        assert failure_start is .Listening { active: true, .. }
+        std.sys.write_text("$root/fail", "go")?
+        let failed = false
+        for _ in 0..500 {
+            supervise_voice_watch("instance-a")
+            if !voice_watch_state_present() { failed = true; break }
+            std.time.sleep(std.time.millis(10))
+        }
+        assert failed
+        supervise_voice_watch("instance-a")
+        let starts_after_failure = std.sys.Fs.read_text("$root/starts")?
+        assert starts_after_failure.lines().len() == 4
+        assert voice_desktop_payload(handle_request_scoped(IpcRequest.ListeningStop, "instance-a")) is .Listening { active: false, .. }
+    }
+}
+
+@target(os: "linux")
+test "daemon crash watchdog terminates the voice process group" {
+    let root = "/tmp/opencode/dd-voice-crash-${std.os.current_pid().to_u64()}"
+    let script = "$root/fake voice.sh"
+    let env: std.sys.EnvMap = std.sys.EnvMap.from([("HOME", root.clone()), ("BLOODDRIVE_DAEMON_EXECUTABLE", script.clone())])?
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Env.Fixed(move env), std.sys.Clock.Live, blooddrive.desktop.Fake } {
+        let _ = std.sys.Fs.remove_tree(root) catch { e => { let _ = dbg(e); () } }
+        defer {
+            let _ = stop_voice_watch_any()
+            let _ = std.sys.Fs.remove_tree(root) catch { e => { let _ = dbg(e); () } }
+        }
+        std.sys.Fs.make_dir_all(root)?
+        let body = "#!/bin/sh\nprintf 'start\\n' >> '$root/starts'\nprintf '%s\\n' \"$$$$\" > '$root/worker-child.pid'\nprintf '%s\\n' \"$$$$\" > \"$$BLOODDRIVE_VOICE_WATCH_READY\"\ntrap 'exit 0' TERM INT\nwhile :; do sleep 0.02; done\n"
+        std.sys.write_text(script, body)?
+        voice_make_executable(script)?
+
+        let sleeper = std.sys.command("/bin/sh")
+        std.sys.arg(mut sleeper, "-c")
+        std.sys.arg(mut sleeper, "sleep 30")
+        let options = std.sys.SpawnOptions {
+            stdin: std.sys.StdinMode.Null,
+            stdout: std.sys.Stream.Null,
+            stderr: std.sys.Stream.Null,
+            own_group: true,
+            reset_sigpipe: true,
+            detached: false,
+        }
+        let daemon_child = std.sys.spawn_io(sleeper, options)?
+        defer std.sys.IoChild.abort(move daemon_child)
+        let daemon_pid = std.sys.IoChild.pid(daemon_child).to_u64()
+        assert daemon_pid > 0
+
+        let started = listening_start_response_for_daemon("instance-crash", daemon_pid)
+        let worker_pid: u64 = if started is .Listening { active, pid: .Some(pid), .. } {
+            assert active
+            pid
+        } else {
+            assert false
+            0
+        }
+        assert worker_pid > 0
+        let child_pid = std.num.parse_u64(std.sys.Fs.read_text("$root/worker-child.pid")?.trim())?
+
+        std.sys.Process.kill(daemon_pid, 9)?
+        let reaped = false
+        for _ in 0..200 {
+            let exited = std.sys.IoChild.try_wait(mut daemon_child)?
+            if exited is .Some(_) { reaped = true; break }
+            std.time.sleep(std.time.millis(10))
+        }
+        assert reaped
+
+        let stopped = false
+        for _ in 0..500 {
+            supervise_voice_watch("instance-crash")
+            if !voice_watch_state_present() && !pid_alive(worker_pid) && !pid_alive(child_pid) {
+                stopped = true
+                break
+            }
+            std.time.sleep(std.time.millis(10))
+        }
+        if !stopped {
+            let state = voice_watch_state_path().map { move path => std.sys.Fs.read_text(path) ?? "<unreadable>" } ?? "<no path>"
+            dbg("voice crash state=$state worker=$worker_pid child=$child_pid worker_alive=${pid_alive(worker_pid)} child_alive=${pid_alive(child_pid)}")
+        }
+        assert stopped
+        // Crash recovery never replays listening by itself.
+        supervise_voice_watch("instance-crash")
+        let starts = std.sys.Fs.read_text("$root/starts")?
+        assert starts.lines().len() == 1
+    }
+}

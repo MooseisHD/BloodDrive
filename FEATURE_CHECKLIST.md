@@ -8,12 +8,14 @@ BloodDrive is an **in-progress** port of [lymvista/DeskDive](https://github.com/
 `hardware verified` require the named evidence; `production ready` requires all acceptance gates.
 No subsystem is currently production ready.
 
-The current Blood 0.0.28 integrated run passed `blood check --all-errors`, **535/535** uncached
+The current Blood 0.0.28 integrated candidate passed `blood check --all-errors`, **562/562** uncached
 project tests, completed a release build and user installation, and reported **0 lint findings**
 under the documented allowances in `blood-lint.json`. The source and installed binary SHA-256 match
-at `845978663a7ab83caed450663ebdfaa016234ef0ad19debb8ac3af33da475243`; the installed self-check
-captured **1920x1080**, and doctor confirmed Wayland capture. Targeted acceptance/platform tests
-passed **52/52 harness cases**, including expected explicit failures and hardware-pending results.
+at `3f0c1730ffdf18606ac256ee2f5cbbc15f8704f14843275ddab45f428214b6c9`. Earlier unlocked self-check
+captured **1920x1080**; the final locked run failed capture after three attempts and the lock was not
+toggled. Targeted acceptance/platform tests
+passed **52/52 harness cases**. Item 29 passes through a real isolated daemon lifecycle; item 30
+remains the intentional Windows/macOS failure and items 31–35 remain hardware-pending.
 The earlier 0.0.26 run for commit `617e1a7` passed **524/524** tests and the `7dd0be3` run (383/383)
 remain historical evidence only. Packaging shell and installer checks are recorded in
 [HANDOFF.md](HANDOFF.md).
@@ -61,10 +63,10 @@ remain historical evidence only. Packaging shell and installer checks are record
 
 | DeskDive module | BloodDrive home | Implementation state | Verification / remaining work |
 |---|---|---|---|
-| `overlay/` | `overlay.blood`, `blooddrive_hud.c`, `tui.blood` | Interactive pill/panel, persistent dragging, Xft text, live settings, and focus restoration hardware-verified; 524/524 tests pass | KDE tray, native `wl_surface`, and Wayland capture exclusion remain unverified |
+| `overlay/` | `overlay.blood`, `blooddrive_hud.c`, `tui.blood` | Interactive pill/panel, persistent dragging, Xft text, live settings, focus restoration, and native Guide canvas rendering implemented; native tray/Wayland slices have focused tests | MCP annotation publishing/shape fidelity and target-hardware capture exclusion remain unverified |
 | `tui/` | `tui.blood` | Persistent Basalt discovery, first-run setup, atomic save, and reload verified on the real profile | Full daemon-backed terminal loop and remaining settings acceptance remain |
 | `audio/` | `audio.blood`, `voice.blood` | Implemented/partial | Real offline Piper synthesis and faster-whisper transcription were verified; physical microphone/speaker and mid-task interruption acceptance remain |
-| `mcp/`, `mcp.rs` | `mcp_server.blood` | Implemented/partial | 14-tool catalog, IPC/idempotency tests, and stop refusal regression pass; full protocol parity remains |
+| `mcp/`, `mcp.rs` | `mcp_server.blood` | Implemented/partial; 14-tool catalog, IPC/idempotency, stop refusal, and **38/38** observation/tools tests pass | Workflow/schema compatibility and remaining host protocol parity remain |
 | `connect/` | `connect.blood` | Implemented/partial | OpenCode 2.7.0 showed live registration/discovery; backup/rollback and remaining host presets need verification |
 | Linux session detection | `session.blood` | Implemented | Current X11/Wayland/headless integration check pending |
 
@@ -79,7 +81,7 @@ remain historical evidence only. Packaging shell and installer checks are record
 | `desktop/semantic/` | `desktop_wayland.blood` / native desktop support | Parser and tests reported; live semantic discovery pending | AT-SPI tree and focused-entry acceptance |
 | `desktop/preflight/` | `desktop.blood` types only | Missing workflow | Target stability checks before dispatch |
 | `surface/` | — | Missing | Surface bindings and gestures |
-| `recording/` | `session.blood`, recording helpers | Implemented/partial | Recording/export tests reported; live recording acceptance remains |
+| `recording/` | `session.blood`, recording helpers | Implemented/partial; atomic staged PNG publication and directory-identity tests pass | Resident recording/audio-mux and sustained live recording acceptance remain |
 | `telemetry/`, `session_events/` | `telemetry.blood` | Partial | Event projection, retention, pricing, and live stream |
 | `shell/`, `subprocess/` | Process support in `main.blood` | Implemented/partial | Foreground agents and historical ACP test reported; CLI selection and sustained supervision remain |
 | `i18n/` | `i18n.blood` | Catalog implemented | Complete translations and localized CLI output |
@@ -149,7 +151,18 @@ These are release gates, not claims that the current workspace has passed them:
 
 ## Current integration handoff
 
-- Current integrated code is committed locally as `6a174fc`; nothing has been pushed.
+- Acceptance item 29 is implemented by `tests/daemon_lifecycle.sh`: a real isolated daemon
+  start/status/logs/stop and SIGKILL recovery cycle passes. Item 30 remains intentionally deferred;
+  items 31–35 remain hardware-pending.
+- `tests/daemon_recovery_stress.sh` passes **50/50** SIGKILL recovery cycles. `tests/stop_stress.py`
+  passes **100/100** disposable-X11 stop/resume cycles with **500/500** post-Stop mutations refused.
+  Loaded stop p95 remains above the 50 ms goal and is tracked as a performance blocker.
+- The private SNI/DBusMenu tray and native Wayland overlay slices have focused native tests and an
+  earlier unlocked GNOME protocol smoke. Visual placement, target-monitor capture exclusion, and
+  hardware acceptance remain open.
+- The current integrated candidate is committed locally; nothing has been pushed. It includes
+  process-backed HUD discovery, resident task/voice IPC, observation-bound MCP receipts, streaming
+  recovery, atomic screenshot publication, and portable voice paths.
 - Control, cancellation, permissions, configuration, voice, daemon, MCP, and OpenCode workstreams
   have integrated changes; the hardware gates below remain open. Lint passes with the documented allowances.
 - Commit `6a174fc` fixes ALSA sample-count bounds and raw-pipe capture diagnostics. A fresh physical
@@ -173,13 +186,13 @@ These are release gates, not claims that the current workspace has passed them:
   full-desktop MCP captures passed; DP-4, DP-5, and rotated HDMI-3 were captured with correct labels.
 - Commit `d3c4c61` propagates the shared control latch into MCP primitive execution and waits;
   `open_url` also enforces the exact `xdg-open` shell allowlist.
-- The OpenCode executable still needs the installed `/home/gumbyj/.local/bin/blooddrive` path after
-  the release installation gate; existing providers, model settings, permissions, REA configuration,
-  and other MCP servers must be preserved.
+- The installed `/home/gumbyj/.local/bin/blooddrive` path is verified; OpenCode reports both
+  `blooddrive` and `rea` connected. Existing providers, model settings, permissions, REA configuration,
+  and other MCP servers were preserved.
 - EchoSTT/EchoTTS are test stand-ins, not real speech recognition or synthesis.
-- The native X11/XWayland HUD, OpenCode connection/tool calls, and offline Piper/faster-whisper
-  round trip are named verified results. Tray/native `wl_surface` and full Guide annotation rendering
-  remain open.
+- The native X11/XWayland HUD, private SNI/DBusMenu tray, native Wayland overlay, OpenCode
+  connection/tool calls, and offline Piper/faster-whisper round trip are named verified results.
+  Target-monitor visuals, capture exclusion, and full Guide annotation acceptance remain open.
 - Earlier `done`, `live-verified`, and test-count claims in older document revisions were not
   treated as current evidence.
 - Licensing and attribution files are present; upstream links and positional-prompt examples are

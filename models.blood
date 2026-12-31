@@ -1788,26 +1788,6 @@ pub fn verify_chat(bundle: ModelBundle, messages: Vec<BrainMessage>) -> BrainRep
 
 // --- Streaming (wave 3 seam) ---
 
-/// Parses a full SSE body into its non-empty `data` payloads with the http
-/// package's WHATWG parser. LIMITATION: `http.Client.execute` buffers the
-/// whole response body, so this runs after completion — `on_delta` fires per
-/// event but not incrementally; true incremental streaming would use
-/// `Client.open` + `Client.read_body` (the seam where that lands later).
-priv fn parse_sse_data(body: str) -> Vec<str> fails { ModelError } {
-    let bytes: std.bytes.Bytes = std.bytes.Bytes.from_vec(std.bytes.of_str(body))
-    let parser: http.SseParser = http.SseParser.new()
-    let data: Vec<str> = Vec.new()
-    let _ = parser.feed(bytes, 0, bytes.len(), |ev: http.SseEvent| -> bool {
-        if ev.data.len() > 0 {
-            data.push(ev.data.clone())
-        }
-        true
-    }) catch {
-        http.BadReply { at: a } => fail ModelError.BadResponse { detail: "SSE parse error at byte $a" },
-    }
-    data
-}
-
 /// Mutable state accumulated while decoding one SSE response.
 priv struct StreamState {
     deltas: Vec<str>,
@@ -1969,92 +1949,90 @@ priv fn stream_state_reply(state: StreamState, p: ResolvedProvider) -> BrainRepl
     }
 }
 
-/// Streaming chat completion: sends `"stream": true` with
-/// `Accept: text/event-stream`, parses the SSE `data: {...}` lines (OpenAI
-/// style: `choices[0].delta.content`, falling back to `message`), accumulates
-/// the deltas into a `BrainReply`, and takes `usage` from the final chunk
-/// when the server sends it. `on_delta` receives each delta text; returning
-/// false stops further delta callbacks (the reply keeps what arrived).
-/// `data: [DONE]` and empty payloads are skipped. Same timeout/retry policy
-/// as `brain_chat` (buffered-body limitation documented on `parse_sse_data`).
-pub fn brain_chat_stream(p: ResolvedProvider, messages: Vec<BrainMessage>, on_delta: |str| -> bool) -> BrainReply needs { http.Client, std.tasks.Tasks } fails { ModelError } {
-    let adapter = provider_adapter(p)
-    let req = stream_chat_request(p, messages)?
-    let attempt: u64 = 0
-    loop {
-        let outcome = send_attempt(p, req)
-        match outcome {
-            .Sent { resp: r } => {
-                let body = r.text() catch {
-                    e => fail ModelError.BadResponse { detail: e.describe() },
-                }
-                let chunks = parse_sse_data(body)?
-                let state = stream_state_new()
-                for data in chunks {
-                    if !absorb_stream_data(mut state, adapter, data, on_delta)? {
-                        break
-                    }
-                }
-                let reply = stream_state_reply(state, p)?
-                return finalize_reply(p, reply)
-            },
-            .Transient { timeout: to, detail: d } => {
-                if attempt >= 2 {
-                    if to {
-                        fail ModelError.Timeout { role: p.name.clone() }
-                    }
-                    fail ModelError.Http { detail: d }
-                }
-                attempt = attempt + 1
-                sleep_backoff(attempt)?
-            },
-            .Permanent { err: e } => fail e,
-        }
+/// The classified result of one incremental streaming attempt. Parse and
+/// callback-stop outcomes are values so transport retries never hide malformed
+/// SSE as a retryable transport error.
+@derive(std.Eq)
+priv enum StreamAttemptOutcome {
+    Complete { reply: BrainReply },
+    Transient { timeout: bool, detail: str },
+    Permanent { err: ModelError },
+}
+
+priv fn stream_client_outcome(e: http.ClientError) -> StreamAttemptOutcome {
+    match classify_client_error(e) {
+        .Transient { timeout: to, detail: d } => .Transient { timeout: to, detail: d },
+        .Permanent { err: err } => .Permanent { err: err },
+        .Sent { .. } => .Permanent { err: ModelError.Http { detail: "unexpected successful HTTP attempt" } },
     }
 }
 
-/// Converts an HTTP client failure to the public model error without hiding
-/// timeout classification.
-priv fn client_error_model(e: http.ClientError, p: ResolvedProvider) -> ModelError {
-    match classify_client_error(e) {
+priv fn stream_outcome_error(move outcome: StreamAttemptOutcome, p: ResolvedProvider) -> ModelError {
+    match outcome {
+        .Complete { .. } => ModelError.Http { detail: "unexpected complete streaming attempt" },
         .Transient { timeout: true, .. } => ModelError.Timeout { role: p.name.clone() },
         .Transient { detail: d, .. } => ModelError.Http { detail: d.clone() },
         .Permanent { err: err } => err.clone(),
-        .Sent { .. } => ModelError.Http { detail: "unexpected successful HTTP attempt" },
     }
 }
 
-/// Reads and parses an SSE body incrementally. The body handle is always
-/// closed, including callback cancellation and malformed-event exits.
-priv fn read_stream_body(p: ResolvedProvider, req: http.ClientRequest, mut state: StreamState, on_delta: |str| -> bool, cancel: std.tasks.CancelToken) -> BrainReply needs { http.Client, std.tasks.Tasks } fails { ModelError } {
+/// Opens and reads one SSE response. The body handle is always closed,
+/// including callback cancellation, status failures and malformed events.
+/// Only open/read failures and retryable statuses are transient; malformed
+/// SSE and all other model errors are permanent.
+priv fn read_stream_attempt(
+    p: ResolvedProvider,
+    req: http.ClientRequest,
+    mut state: StreamState,
+    on_delta: |str| -> bool,
+    cancel: Option<std.tasks.CancelToken>,
+) -> StreamAttemptOutcome needs { http.Client, std.tasks.Tasks } {
     let adapter = provider_adapter(p)
     let opened = http.Client.open(req) catch {
-        e => fail client_error_model(e, p),
+        e => return stream_client_outcome(e),
     }
     let (status, _headers, body) = http.OpenedResponse.into_parts(move opened)
     defer http.Client.close_body_quiet(move body)
     if status < 200 || status >= 300 {
-        fail ModelError.Http { detail: "HTTP $status from provider" }
+        if retryable_status(status) {
+            return .Transient { timeout: false, detail: "HTTP $status from provider" }
+        }
+        return .Permanent { err: ModelError.Http { detail: "HTTP $status from provider" } }
     }
     let parser: http.SseParser = http.SseParser.new()
     loop {
-        if cancel.is_cancelled() {
-            fail ModelError.Http { detail: "model stream cancelled" }
+        let cancelled = match cancel {
+            .Some(token) => token.is_cancelled(),
+            .None => false,
+        }
+        if cancelled {
+            return .Permanent { err: ModelError.Http { detail: "model stream cancelled" } }
         }
         let chunk = http.Client.read_body(mut body, 16384) catch {
-            e => fail client_error_model(e, p),
+            e => return stream_client_outcome(e),
         }
         let done = chunk.done
         let bytes: std.bytes.Bytes = std.bytes.Bytes.from_vec(chunk.data)
         let at: u64 = 0
         loop {
             let next = parser.step(bytes.view_of(), mut at) catch {
-                http.BadReply { at: a } => fail ModelError.BadResponse { detail: "SSE parse error at byte $a" },
+                http.BadReply { at: a } => return .Permanent { err: ModelError.BadResponse { detail: "SSE parse error at byte $a" } },
             }
             match next {
                 .Some(event) => {
-                    if event.data.len() > 0 && !absorb_stream_data(mut state, adapter, event.data, on_delta)? {
-                        break
+                    if event.data.len() > 0 {
+                        let absorbed: Result<bool, ModelError> = try {
+                            Result.Ok(absorb_stream_data(mut state, adapter, event.data, on_delta)?)
+                        } catch {
+                            e => Result.Err(e),
+                        }
+                        let keep_going = match absorbed {
+                            .Ok(value) => value,
+                            .Err(err) => return .Permanent { err: err },
+                        }
+                        if !keep_going {
+                            break
+                        }
                     }
                 },
                 .None => break,
@@ -2064,13 +2042,237 @@ priv fn read_stream_body(p: ResolvedProvider, req: http.ClientRequest, mut state
             break
         }
     }
-    stream_state_reply(state, p)?
+    let reply = stream_state_reply(state, p) catch {
+        e => return .Permanent { err: e },
+    }
+    .Complete { reply: reply }
 }
 
-/// Cancellation-aware incremental streaming. Unlike `brain_chat_stream`, this
-/// emits deltas as each HTTP body chunk arrives and checks the token between
-/// reads and SSE events. The HTTP package still requires task-scope cancellation
-/// for preemption while a single transport read is blocked.
+/// Runs a stateful attempt behind a mutex so a task-level timeout may preempt
+/// the transport read without moving the mutable SSE accumulator into the task.
+priv fn read_stream_attempt_shared(
+    p: ResolvedProvider,
+    req: http.ClientRequest,
+    state: std.sync.Shared<std.sync.Mutex<StreamState>>,
+    on_delta: |str| -> bool,
+) -> StreamAttemptOutcome needs { http.Client, std.tasks.Tasks } {
+    std.sync.Shared.with_mutex<StreamState, StreamAttemptOutcome>(state, |mut state: StreamState| {
+        read_stream_attempt(p, req, mut state, on_delta, .None)
+    })
+}
+
+/// Reads and parses an SSE body incrementally with the existing cancellation
+/// token. This remains the single-attempt seam used by the cancellable API.
+priv fn read_stream_body(p: ResolvedProvider, req: http.ClientRequest, mut state: StreamState, on_delta: |str| -> bool, cancel: std.tasks.CancelToken) -> BrainReply needs { http.Client, std.tasks.Tasks } fails { ModelError } {
+    let outcome = read_stream_attempt(p, req, mut state, on_delta, .Some(cancel))
+    match outcome {
+        .Complete { reply: reply } => reply,
+        other => fail stream_outcome_error(other, p),
+    }
+}
+
+/// Marks the first caller-visible delta before invoking the callback. The
+/// shared flag survives retries and provider failover, preventing a replay
+/// after partial delivery.
+priv fn stream_delivery_mark(
+    delivery: std.sync.Shared<std.sync.Mutex<bool>>,
+    on_delta: |str| -> bool,
+    text: str,
+) -> bool {
+    std.sync.Shared.with_mutex<bool, ()>(delivery, |mut delivered: bool| {
+        delivered = true
+    })
+    on_delta(text)
+}
+
+priv fn stream_delivery_seen(delivery: std.sync.Shared<std.sync.Mutex<bool>>) -> bool {
+    std.sync.Shared.with_mutex<bool, bool>(delivery, |mut delivered: bool| delivered)
+}
+
+/// Buffers one delta inside the timeout worker. The generic caller callback
+/// stays on the caller side and is invoked only by `stream_delivery_flush`.
+priv fn stream_buffer_delta(
+    pending: std.sync.Shared<std.sync.Mutex<Vec<str>>>,
+    text: str,
+) -> bool {
+    std.sync.Shared.with_mutex<Vec<str>, bool>(pending, |mut deltas: Vec<str>| {
+        deltas.push(text.clone())
+        true
+    })
+}
+
+priv fn read_stream_attempt_buffered(
+    p: ResolvedProvider,
+    req: http.ClientRequest,
+    state: std.sync.Shared<std.sync.Mutex<StreamState>>,
+    pending: std.sync.Shared<std.sync.Mutex<Vec<str>>>,
+) -> StreamAttemptOutcome needs { http.Client, std.tasks.Tasks } {
+    read_stream_attempt_shared(
+        p,
+        req,
+        state,
+        |text: str| -> bool { stream_buffer_delta(pending, text) },
+    )
+}
+
+/// Flushes one attempt in order and reports whether every buffered delta was
+/// accepted. A short flush also lets the reply drop deltas beyond an early stop.
+priv fn stream_delivery_flush(
+    pending: std.sync.Shared<std.sync.Mutex<Vec<str>>>,
+    delivery: std.sync.Shared<std.sync.Mutex<bool>>,
+    on_delta: |str| -> bool,
+) -> (Vec<str>, bool) {
+    let buffered = std.sync.Shared.with_mutex<Vec<str>, Vec<str>>(pending, |mut deltas: Vec<str>| deltas.clone())
+    let delivered: Vec<str> = Vec.new()
+    let all_delivered: bool = true
+    for text in buffered {
+        delivered.push(text.clone())
+        if !stream_delivery_mark(delivery, on_delta, text) {
+            return (delivered, false)
+        }
+    }
+    (delivered, all_delivered)
+}
+
+priv fn stream_cancelled_error(e: ModelError) -> bool {
+    match e {
+        ModelError.Http { detail: d } => d.contains("cancelled"),
+        _ => false,
+    }
+}
+
+/// One provider's bounded streaming retry recursion. Only an empty delta buffer
+/// is replayable; the caller flushes a partial buffer before handling the error.
+priv fn brain_chat_stream_retry(
+    p: ResolvedProvider,
+    req: http.ClientRequest,
+    attempt: u64,
+) -> (StreamAttemptOutcome, std.sync.Shared<std.sync.Mutex<Vec<str>>>) needs { http.Client, std.tasks.Tasks } fails { ModelError } {
+    let state: std.sync.Shared<std.sync.Mutex<StreamState>> = std.sync.Shared.new_mutex(stream_state_new())
+    let pending: std.sync.Shared<std.sync.Mutex<Vec<str>>> = std.sync.Shared.new_mutex(Vec.new())
+    let outcome: StreamAttemptOutcome = if p.timeout_secs is .Some(secs) {
+        try {
+            with_timeout(std.time.seconds(secs.to_i64())) {
+                read_stream_attempt_buffered(
+                    p,
+                    req,
+                    state,
+                    pending,
+                )
+            }
+        } catch {
+            std.tasks.Timeout {} => .Transient { timeout: true, detail: "provider request timed out" },
+        }
+    } else {
+        read_stream_attempt_buffered(
+            p,
+            req,
+            state,
+            pending,
+        )
+    }
+    std.sync.Shared.release_mutex(move state)
+    let empty = std.sync.Shared.with_mutex<Vec<str>, bool>(pending, |mut deltas: Vec<str>| deltas.is_empty())
+    if empty && outcome is .Transient { .. } && attempt < 2 {
+        std.sync.Shared.release_mutex(move pending)
+        let next = attempt + 1
+        sleep_backoff(next)?
+        return brain_chat_stream_retry(p, req, next)?
+    }
+    (outcome, pending)
+}
+
+priv fn brain_chat_stream_single(
+    p: ResolvedProvider,
+    messages: Vec<BrainMessage>,
+    on_delta: |str| -> bool,
+    delivery: std.sync.Shared<std.sync.Mutex<bool>>,
+) -> BrainReply needs { http.Client, std.tasks.Tasks } fails { ModelError } {
+    let req = stream_chat_request(p, messages)?
+    let (outcome, pending) = brain_chat_stream_retry(p, req, 0)?
+    let (delivered, all_delivered) = stream_delivery_flush(pending, delivery, on_delta)
+    std.sync.Shared.release_mutex(move pending)
+    match outcome {
+        .Complete { reply: reply } => {
+            let reply = reply
+            if !all_delivered {
+                reply.text = std.text.join(delivered, "")
+            }
+            finalize_reply(p, reply)
+        },
+        .Transient { timeout: to, detail: d } => {
+            if to {
+                fail ModelError.Timeout { role: p.name.clone() }
+            }
+            fail ModelError.Http { detail: d }
+        },
+        .Permanent { err: e } => fail e,
+    }
+}
+
+/// Tries streaming candidates in order. Each candidate retains its own retry
+/// budget, while failover is allowed only before the first visible delta and
+/// for errors accepted by the shared provider failover policy.
+priv fn stream_candidates(candidates: Vec<ResolvedProvider>, messages: Vec<BrainMessage>, on_delta: |str| -> bool) -> BrainReply needs { http.Client, std.tasks.Tasks } fails { ModelError } {
+    if candidates.len() == 0 {
+        fail ModelError.NoProvider { role: "brain" }
+    }
+    let delivery: std.sync.Shared<std.sync.Mutex<bool>> = std.sync.Shared.new_mutex(false)
+    defer std.sync.Shared.release_mutex(move delivery)
+    let last_error: Option<ModelError> = .None
+    for candidate in candidates {
+        let outcome: Result<BrainReply, ModelError> = try {
+            Result.Ok(brain_chat_stream_single(
+                candidate,
+                messages,
+                on_delta,
+                delivery,
+            )?)
+        } catch {
+            e => Result.Err(e),
+        }
+        match outcome {
+            Result.Ok(reply) => return reply,
+            Result.Err(e) => {
+                if stream_delivery_seen(delivery) || stream_cancelled_error(e) || !failover_error(e) {
+                    fail e
+                }
+                last_error = .Some(e)
+            },
+        }
+    }
+    match last_error {
+        .Some(e) => fail e,
+        .None => fail ModelError.NoProvider { role: "brain" },
+    }
+}
+
+/// Streaming chat completion with the same ordered provider failover as
+/// `brain_chat`. Sends `"stream": true` with `Accept: text/event-stream` and
+/// parses OpenAI-style `choices[0].delta.content` (with `message` fallback),
+/// final-chunk usage, and `data: [DONE]`. Each attempt buffers deltas and
+/// flushes them in order; returning false stops callbacks and truncates the
+/// reply to the delivered text. Transport, status and body-read failures retry
+/// at most twice only before the first buffered delta; malformed SSE never
+/// retries, and partial delivery prevents both replay and backup failover.
+pub fn brain_chat_stream(p: ResolvedProvider, messages: Vec<BrainMessage>, on_delta: |str| -> bool) -> BrainReply needs { http.Client, std.tasks.Tasks } fails { ModelError } {
+    let candidates = Vec.new<ResolvedProvider>()
+    candidates.push(p.clone())
+    for backup in p.fallbacks {
+        candidates.push(backup.clone())
+    }
+    stream_candidates(candidates, messages, on_delta)?
+}
+
+/// Explicit streaming failover entry point for callers constructing a role
+/// chain. The callback is never replayed after partial delivery.
+pub fn brain_chat_stream_failover(candidates: Vec<ResolvedProvider>, messages: Vec<BrainMessage>, on_delta: |str| -> bool) -> BrainReply needs { http.Client, std.tasks.Tasks } fails { ModelError } {
+    stream_candidates(candidates, messages, on_delta)?
+}
+
+/// Cancellation-aware incremental streaming. This remains single-attempt and
+/// checks the token between reads and SSE events. The HTTP package still
+/// requires task-scope cancellation for preemption while a read is blocked.
 pub fn brain_chat_stream_cancellable(p: ResolvedProvider, messages: Vec<BrainMessage>, on_delta: |str| -> bool, cancel: std.tasks.CancelToken) -> BrainReply needs { http.Client, std.tasks.Tasks } fails { ModelError } {
     let req = stream_chat_request(p, messages)?
     let state = stream_state_new()

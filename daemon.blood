@@ -94,8 +94,8 @@ pub enum IpcRequest {
     /// Persist speech settings. Optional STT fields are unchanged when `.None`;
     /// TTS voice is set to `.None` to clear the override.
     SetVoice { engine: str, voice: Option<str>, stt_engine: Option<str>, stt_model: Option<str>, stt_language: Option<str> },
-    /// Listening requires a resident voice watch loop; no such loop is owned by
-    /// this daemon yet, so both operations return `Unsupported`.
+    /// Listening is backed by the one process-group worker owned by this
+    /// resident daemon. Calls without a resident generation remain Unsupported.
     ListeningStart,
     ListeningStop,
     /// Remote confirmation relay. A genuine token must first be issued by the
@@ -155,6 +155,8 @@ pub enum DesktopResponse {
     RecordingHistory { records: Vec<blooddrive.session.RecordingHistoryRecord> },
     Diagnostics { self_check: blooddrive.doctor.SelfCheckResult, recording: blooddrive.session.RecordingStatus, daemon: str },
     Confirmation { confirmation_id: str, approved: bool, trusted_local: bool },
+    /// The resident daemon's single voice watcher, or an honest stopped state.
+    Listening { active: bool, pid: Option<u64>, detail: str },
     /// Returned only by the direct trusted-local issuance API, never by a
     /// remote request or a log message.
     ApprovalToken { token: str },
@@ -405,8 +407,16 @@ priv fn cleanup_orphans_locked() -> bool needs { std.sys.Fs, std.sys.Env } {
     cleaned
 }
 
+/// Resident recovery also terminates the old voice generation. It never
+/// replays listening automatically after a crash or daemon restart.
+priv fn cleanup_orphans_resident_locked() -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    let voice_cleaned = stop_voice_watch_any()
+    cleanup_orphans_locked() && voice_cleaned
+}
+
 /// Removes socket/auth/legacy-slot/marker orphans only when the runtime lock
 /// is free. A locked runtime, or a live legacy marker, is never unlinked.
+/// This compatibility entry point deliberately has no process dependency.
 pub fn cleanup_orphans() -> bool needs { std.sys.Fs, std.sys.Env } {
     let .Some(_lock) = acquire_runtime_lock() else { return false }
     defer _lock.release()
@@ -415,6 +425,16 @@ pub fn cleanup_orphans() -> bool needs { std.sys.Fs, std.sys.Env } {
         .None => (),
     }
     cleanup_orphans_locked()
+}
+
+priv fn cleanup_orphans_resident() -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    let .Some(_lock) = acquire_runtime_lock() else { return false }
+    defer _lock.release()
+    match read_daemon_process() {
+        .Some(dp) => if pid_alive(dp.pid) { return false },
+        .None => (),
+    }
+    cleanup_orphans_resident_locked()
 }
 
 /// Creates a fresh per-daemon bearer token from OS entropy.
@@ -2047,6 +2067,413 @@ priv fn diagnostics_response() -> DesktopResponse needs { std.sys.Fs, std.sys.En
     DesktopResponse.Diagnostics { self_check: check, recording, daemon }
 }
 
+// --- Resident voice watcher supervision ---
+
+/// The process identity is part of the durable record. The instance id prevents
+/// a previous daemon generation from being mistaken for this one; the Linux
+/// start tick prevents a recycled pid from being signalled or accepted as the
+/// original worker.
+@derive(std.Json)
+priv struct VoiceWatchRecord {
+    instance_id: str,
+    pid: u64,
+    start_ticks: u64,
+}
+
+priv fn voice_watch_state_path() -> Option<str> needs { std.sys.Env } {
+    match daemon_dir() { .Some(d) => .Some("$d/ipc/voice-watch.json"), .None => .None }
+}
+
+priv fn voice_watch_ready_path() -> Option<str> needs { std.sys.Env } {
+    match daemon_dir() { .Some(d) => .Some("$d/ipc/voice-watch.ready"), .None => .None }
+}
+
+priv fn voice_watch_lock_target() -> Option<str> needs { std.sys.Env } {
+    match daemon_dir() { .Some(d) => .Some("$d/ipc/voice-watch"), .None => .None }
+}
+
+priv fn voice_watch_lock_sentinel() -> Option<str> needs { std.sys.Env } {
+    match daemon_dir() { .Some(d) => .Some("$d/ipc/.voice-watch.lock"), .None => .None }
+}
+
+priv fn voice_watch_log_path() -> Option<str> needs { std.sys.Env } {
+    match daemon_dir() { .Some(d) => .Some("$d/logs/voice-watch.log"), .None => .None }
+}
+
+priv fn acquire_voice_watch_lock() -> Option<std.sys.Fs.Lock> needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    // Bound dispatcher waits as well as process waits. Two hundred 10 ms
+    // attempts cover a short competing start/stop without wedging IPC shutdown.
+    for _ in 0..200 {
+        let attempt = try_acquire_voice_watch_lock()
+        match move attempt {
+            .Some(lock) => return .Some(lock),
+            .None => (),
+        }
+        std.time.sleep(std.time.millis(10))
+    }
+    .None
+}
+
+priv fn try_acquire_voice_watch_lock() -> Option<std.sys.Fs.Lock> needs { std.sys.Fs, std.sys.Env } {
+    let .Some(target) = voice_watch_lock_target() else { return .None }
+    let .Some(sentinel) = voice_watch_lock_sentinel() else { return .None }
+    if daemon_dir() is .Some(d) {
+        std.sys.Fs.make_dir_all("$d/ipc") catch { std.sys.IoError { .. } => return .None }
+    }
+    if !prepare_private_file(sentinel) { return .None }
+    let attempt = try { std.sys.Fs.try_lock_path(target)? } catch { std.sys.IoError { .. } => return .None }
+    match move attempt {
+        .Some(guard) => {
+            if !prepare_private_file(sentinel) {
+                guard.release()
+                return .None
+            }
+            .Some(guard)
+        },
+        .None => .None,
+    }
+}
+
+priv fn voice_watch_state_present() -> bool needs { std.sys.Fs, std.sys.Env } {
+    let .Some(path) = voice_watch_state_path() else { return false }
+    std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => false }
+}
+
+priv fn read_voice_watch_record() -> Option<VoiceWatchRecord> needs { std.sys.Fs, std.sys.Env } {
+    let .Some(path) = voice_watch_state_path() else { return .None }
+    let text = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => return .None,
+    }
+    if text.len() == 0 || text.len() > 4096 { return .None }
+    let record = std.json.decode<VoiceWatchRecord>(text) catch { std.json.Bad { .. } => return .None }
+    if record.instance_id.len() == 0 || record.pid == 0 || record.start_ticks == 0 { return .None }
+    .Some(record)
+}
+
+/// Linux `/proc/<pid>/stat` field 22 (starttime), after the parenthesized
+/// command name. Field 3 is index zero in the remaining whitespace fields, so
+/// starttime is index 19. A malformed row never authorizes a process signal.
+priv fn process_start_ticks(pid: u64) -> Option<u64> needs { std.sys.Fs } {
+    if pid == 0 { return .None }
+    let text = std.sys.Fs.read_text("/proc/$pid/stat") catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => return .None,
+    }
+    let found = false
+    let close = text.len()
+    while close > 0 {
+        close = close - 1
+        if text.byte(close) == ')' {
+            found = true
+            break
+        }
+    }
+    if !found { return .None }
+    let rest = text[(close + 1)..].trim()
+    let fields = rest.split(" ")
+    let index = 0u64
+    for field in fields {
+        if field.len() == 0 { continue }
+        if index == 19 {
+            let ticks = try { std.num.parse_u64(field)? } catch {
+                std.Malformed { .. } | std.Overflow { .. } => return .None,
+            }
+            if ticks == 0 { return .None }
+            return .Some(ticks)
+        }
+        index = index + 1
+    }
+    .None
+}
+
+priv fn voice_record_alive(record: VoiceWatchRecord) -> bool needs { std.sys.Fs } {
+    pid_alive(record.pid) && process_start_ticks(record.pid) == .Some(record.start_ticks)
+}
+
+priv fn clear_voice_watch_record(record: VoiceWatchRecord) needs { std.sys.Fs, std.sys.Env } {
+    let current = read_voice_watch_record()
+    if current is .Some(saved)
+        && saved.instance_id == record.instance_id
+        && saved.pid == record.pid
+        && saved.start_ticks == record.start_ticks
+    {
+        if voice_watch_state_path() is .Some(path) { let _ = remove_path(path) }
+        if voice_watch_ready_path() is .Some(path) { let _ = remove_path(path) }
+    }
+}
+
+/// The wrapper exports the resident-only environment to the real `voice-watch`
+/// command. Its watchdog terminates the whole group when the daemon dies; the
+/// shell reaps the watchdog after an ordinary worker exit. No task executor
+/// process is a member of this group.
+priv fn voice_watch_command(binary: str, daemon_pid: u64, ready_path: str) -> std.sys.Command {
+    let cmd = std.sys.command("/bin/sh")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "BLOODDRIVE_DAEMON_PID=$$1\nexport BLOODDRIVE_DAEMON_PID\nBLOODDRIVE_VOICE_WATCH_READY=$$2\nexport BLOODDRIVE_VOICE_WATCH_READY\ndaemon_pid=$$1\nshift 2\n\"$$@\" &\nworker=$$!\n(\n while kill -0 \"$$daemon_pid\" 2>/dev/null; do sleep 0.05; done\n kill -TERM \"-$$$$\" 2>/dev/null\n) &\nwatchdog=$$!\nwait \"$$worker\"\ncode=$$?\nkill \"$$watchdog\" 2>/dev/null\nwait \"$$watchdog\" 2>/dev/null\nexit \"$$code\"\n")
+    std.sys.arg(mut cmd, "blooddrive-voice-watch")
+    std.sys.arg(mut cmd, "${daemon_pid}")
+    std.sys.arg(mut cmd, ready_path)
+    std.sys.arg(mut cmd, binary)
+    std.sys.arg(mut cmd, "voice-watch")
+    cmd
+}
+
+/// Signals the detached worker's process group, with a leader-only fallback for
+/// platforms without `/bin/kill`. A missing group is already a stopped worker.
+priv fn signal_voice_watch_group(pid: u64, sig: i32) -> bool needs { std.sys.Process } {
+    if pid == 0 { return true }
+    let group = std.sys.command("/bin/kill")
+    std.sys.arg(mut group, "-$sig")
+    std.sys.arg(mut group, "--")
+    std.sys.arg(mut group, "-${pid}")
+    let signalled = try { std.sys.Process.run(group)?; true } catch {
+        std.sys.IoError { .. } | std.sys.Nonzero { .. } => false,
+    }
+    if signalled { return true }
+    try { std.sys.Process.kill(pid, sig)?; true } catch {
+        std.os.Errno { code } => code == std.os.ESRCH,
+    }
+}
+
+fn wait_voice_watch_exit(record: VoiceWatchRecord, timeout_ns: u64) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let began = std.perf.now_ns()
+    loop {
+        if !voice_record_alive(record) { return true }
+        if std.perf.now_ns().saturating_sub(began) >= timeout_ns { return false }
+        std.time.sleep(std.time.millis(10))
+    }
+}
+
+/// Stops only the recorded process identity. A stale or recycled pid is never
+/// signalled. Both waits are bounded so IPC shutdown cannot wedge on a worker.
+priv fn stop_voice_watch_record(record: VoiceWatchRecord) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    if !voice_record_alive(record) {
+        // The group leader can exit before its watchdog's final sleep child.
+        // Reap that remainder only while the pid is gone or still has the
+        // recorded identity; a recycled live pid is never signalled.
+        let ticks = process_start_ticks(record.pid)
+        if !pid_alive(record.pid) && (ticks is .None || ticks == .Some(record.start_ticks)) {
+            let _ = signal_voice_watch_group(record.pid, 9)
+        }
+        clear_voice_watch_record(record)
+        return true
+    }
+    let _ = signal_voice_watch_group(record.pid, std.os.SIGTERM)
+    if !wait_voice_watch_exit(record, 500_000_000u64) {
+        let _ = signal_voice_watch_group(record.pid, 9)
+        if !wait_voice_watch_exit(record, 500_000_000u64) {
+            return false
+        }
+    }
+    if !pid_alive(record.pid) {
+        let _ = signal_voice_watch_group(record.pid, 9)
+    }
+    clear_voice_watch_record(record)
+    true
+}
+
+/// Stops any recorded generation. Runtime-lock owners call this during orphan
+/// recovery and shutdown; no new worker is spawned here.
+priv fn stop_voice_watch_any() -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    let .Some(_lock) = acquire_voice_watch_lock() else { return false }
+    defer _lock.release()
+    if !voice_watch_state_present() {
+        if voice_watch_ready_path() is .Some(path) { let _ = remove_path(path) }
+        return true
+    }
+    let record = match read_voice_watch_record() {
+        .Some(record) => record,
+        .None => return false,
+    }
+    stop_voice_watch_record(record)
+}
+
+/// Shutdown has no subsequent dispatcher, so it may reap the recorded group
+/// even if a competing dispatcher holds the lock. Recovery/startup does not use
+/// this fallback and therefore remains fail-closed against duplicates.
+priv fn stop_voice_watch_for_shutdown() -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    if stop_voice_watch_any() { return true }
+    if !voice_watch_state_present() {
+        if voice_watch_ready_path() is .Some(path) { let _ = remove_path(path) }
+        return true
+    }
+    let record = match read_voice_watch_record() {
+        .Some(record) => record,
+        .None => return false,
+    }
+    stop_voice_watch_record(record)
+}
+
+/// Reconciles a failed or stale worker without replaying it. Explicit
+/// ListeningStart is the only operation that can create a replacement.
+priv fn supervise_voice_watch(instance_id: str) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    let .Some(_lock) = try_acquire_voice_watch_lock() else { return }
+    defer _lock.release()
+    if !voice_watch_state_present() { return }
+    let record = match read_voice_watch_record() {
+        .Some(record) => record,
+        // A malformed row is retained: starting could otherwise duplicate a
+        // worker whose pid is no longer recoverable from the damaged state.
+        .None => return,
+    }
+    if record.instance_id == instance_id && voice_record_alive(record) { return }
+    let _ = stop_voice_watch_record(record)
+}
+
+priv fn abort_voice_watch_start(move child: std.sys.IoChild, state_path: str, ready_path: str) needs { std.sys.Process, std.sys.Fs } {
+    std.sys.IoChild.abort(move child)
+    let _ = remove_path(state_path)
+    let _ = remove_path(ready_path)
+}
+
+priv fn listening_start_response_for_daemon(instance_id: str, daemon_pid: u64) -> DesktopResponse needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } {
+    if instance_id.len() == 0 {
+        return DesktopResponse.Unsupported { operation: "listening.start", detail: "no resident daemon voice watch loop is available" }
+    }
+    let .Some(state_path) = voice_watch_state_path() else {
+        return DesktopResponse.Error { detail: "voice watch state path unavailable (HOME unset)" }
+    }
+    let .Some(ready_path) = voice_watch_ready_path() else {
+        return DesktopResponse.Error { detail: "voice watch readiness path unavailable (HOME unset)" }
+    }
+    let .Some(log_path) = voice_watch_log_path() else {
+        return DesktopResponse.Error { detail: "voice watch log path unavailable (HOME unset)" }
+    }
+    let .Some(_lock) = acquire_voice_watch_lock() else {
+        return DesktopResponse.Error { detail: "voice watch supervisor is busy with another dispatcher" }
+    }
+    defer _lock.release()
+    if voice_watch_state_present() {
+        let record = match read_voice_watch_record() {
+            .Some(record) => record,
+            .None => return DesktopResponse.Error { detail: "voice watch state is malformed; refusing to start a duplicate worker" },
+        }
+        if voice_record_alive(record) {
+            if record.instance_id == instance_id {
+                return DesktopResponse.Listening { active: true, pid: .Some(record.pid), detail: "voice listening is already active" }
+            }
+            return DesktopResponse.Error { detail: "a previous daemon generation still owns the voice watch worker" }
+        }
+        if !stop_voice_watch_record(record) {
+            return DesktopResponse.Error { detail: "stale voice watch process group could not be reaped" }
+        }
+    }
+    let binary = task_executable() ?? ""
+    if binary.len() == 0 {
+        return DesktopResponse.Error { detail: "blooddrive executable is unavailable for the voice watch worker" }
+    }
+    if daemon_dir() is .Some(d) {
+        std.sys.Fs.make_dir_all("$d/ipc") catch { std.sys.IoError { .. } => return DesktopResponse.Error { detail: "cannot create the voice watch IPC directory" } }
+        let parent = std.path.parent(log_path) catch { std.NotFound { .. } => "." }
+        if parent.len() > 0 {
+            std.sys.Fs.make_dir_all(parent) catch { std.sys.IoError { .. } => return DesktopResponse.Error { detail: "cannot create the voice watch log directory" } }
+        }
+    }
+    let _ = remove_path(ready_path)
+    let cmd = voice_watch_command(binary, daemon_pid, ready_path)
+    let options = std.sys.SpawnOptions {
+        stdin: std.sys.StdinMode.Null,
+        stdout: std.sys.Stream.File { path: log_path, append: true },
+        stderr: std.sys.Stream.MergeStdout,
+        own_group: true,
+        reset_sigpipe: true,
+        detached: false,
+    }
+    let child = std.sys.spawn_io(cmd, options) catch {
+        e => return DesktopResponse.Error { detail: "cannot start the resident voice watch worker: ${std.text.show(e)}" },
+    }
+    let pid = std.sys.IoChild.pid(child).to_u64()
+    if pid == 0 {
+        abort_voice_watch_start(move child, state_path, ready_path)
+        return DesktopResponse.Error { detail: "voice watch worker exited during spawn" }
+    }
+    let start_ticks = match process_start_ticks(pid) {
+        .Some(ticks) => ticks,
+        .None => {
+            abort_voice_watch_start(move child, state_path, ready_path)
+            return DesktopResponse.Error { detail: "cannot verify the voice watch worker process identity" }
+        },
+    }
+    let record = VoiceWatchRecord { instance_id: instance_id.clone(), pid, start_ticks }
+    if !write_private_text_atomic(state_path, std.json.encode(record)) {
+        abort_voice_watch_start(move child, state_path, ready_path)
+        return DesktopResponse.Error { detail: "voice watch state could not be persisted; worker aborted" }
+    }
+    let began = std.perf.now_ns()
+    loop {
+        let ready_text = std.sys.Fs.read_text(ready_path) ?? ""
+        if ready_text.trim().len() > 0 { break }
+        let exited = std.sys.IoChild.try_wait(mut child) catch {
+            e => {
+                abort_voice_watch_start(move child, state_path, ready_path)
+                return DesktopResponse.Error { detail: "voice watch readiness wait failed: ${std.text.show(e)}" }
+            }
+        }
+        if exited is .Some(_) {
+            abort_voice_watch_start(move child, state_path, ready_path)
+            return DesktopResponse.Error { detail: "voice watch worker exited before becoming ready" }
+        }
+        if std.perf.now_ns().saturating_sub(began) >= 2_000_000_000u64 {
+            abort_voice_watch_start(move child, state_path, ready_path)
+            return DesktopResponse.Error { detail: "voice watch worker did not become ready within two seconds; process group aborted" }
+        }
+        std.time.sleep(std.time.millis(10))
+    }
+    match std.sys.IoChild.detach(move child) {
+        .Ok(detached_pid) => {
+            if detached_pid == 0 {
+                let _ = signal_voice_watch_group(pid, 9)
+                let _ = remove_path(state_path)
+                let _ = remove_path(ready_path)
+                DesktopResponse.Error { detail: "voice watch worker exited before it could be detached" }
+            } else {
+                DesktopResponse.Listening { active: true, pid: .Some(pid), detail: "resident voice listening started" }
+            }
+        },
+        .Err(std.sys.IoDetachError { child, .. }) => {
+            abort_voice_watch_start(move child, state_path, ready_path)
+            DesktopResponse.Error { detail: "cannot detach the resident voice watch worker" }
+        },
+    }
+}
+
+priv fn listening_start_response(instance_id: str) -> DesktopResponse needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } {
+    listening_start_response_for_daemon(instance_id, std.os.current_pid().to_u64())
+}
+
+priv fn listening_stop_response(instance_id: str) -> DesktopResponse needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } {
+    if instance_id.len() == 0 {
+        return DesktopResponse.Unsupported { operation: "listening.stop", detail: "no resident daemon voice watch loop is available" }
+    }
+    let .Some(_lock) = acquire_voice_watch_lock() else {
+        return DesktopResponse.Error { detail: "voice watch supervisor is busy with another dispatcher" }
+    }
+    defer _lock.release()
+    if !voice_watch_state_present() {
+        if voice_watch_ready_path() is .Some(path) { let _ = remove_path(path) }
+        return DesktopResponse.Listening { active: false, pid: .None, detail: "voice listening is already stopped" }
+    }
+    let record = match read_voice_watch_record() {
+        .Some(record) => record,
+        .None => return DesktopResponse.Error { detail: "voice watch state is malformed; stop could not identify the worker" },
+    }
+    if record.instance_id != instance_id && voice_record_alive(record) {
+        return DesktopResponse.Error { detail: "voice watch state belongs to a different daemon generation" }
+    }
+    if stop_voice_watch_record(record) {
+        DesktopResponse.Listening { active: false, pid: .None, detail: "resident voice listening stopped" }
+    } else {
+        DesktopResponse.Error { detail: "voice watch worker did not exit within the bounded process-group stop" }
+    }
+}
+
+/// Lifecycle requests best-effort stop listening even when another part of the
+/// request fails. The option is an error detail; None means no error.
+priv fn lifecycle_voice_error(instance_id: str) -> Option<str> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } {
+    if instance_id.len() == 0 { return .None }
+    let response = listening_stop_response(instance_id)
+    if response is .Error { detail } { .Some(detail) } else { .None }
+}
+
 // --- Request handling ---
 
 /// Handles one IPC request: the session lifecycle writes control commands,
@@ -2054,7 +2481,21 @@ priv fn diagnostics_response() -> DesktopResponse needs { std.sys.Fs, std.sys.En
 /// stub until phase 10 lands.
 pub fn handle_request(req: IpcRequest) -> IpcResponse needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, blooddrive.desktop.Backend } {
     let instance_id = read_ipc_auth() ?? ""
-    handle_request_scoped(req, instance_id)
+    let listening_request = req is .ListeningStart || req is .ListeningStop
+    let lifecycle_request = req is .Cancel || req is .EmergencyStop || req is .Stop || req is .Shutdown
+    let resident = if listening_request || lifecycle_request {
+        match read_daemon_process() {
+            .Some(process) => pid_alive(process.pid),
+            .None => false,
+        }
+    } else {
+        true
+    }
+    // A stale auth file is not proof of a resident loop. Other requests keep
+    // their existing instance-scoped behavior; listening and voice cancellation
+    // need this gate. Lifecycle requests use no other instance-scoped data.
+    let scoped_instance = if (listening_request || lifecycle_request) && !resident { "" } else { instance_id }
+    handle_request_scoped(req, scoped_instance)
 }
 
 /// Instance-scoped request dispatch used by authenticated socket connections.
@@ -2083,23 +2524,31 @@ fn handle_request_scoped(req: IpcRequest, instance_id: str) -> IpcResponse needs
             }
         }
         .Cancel => {
+            let voice_error = lifecycle_voice_error(instance_id)
             if write_control(blooddrive.policy.ControlCommand.Stop) {
                 let (_, turns, summary) = read_session_state()
                 let _ = write_session_state("stopped", turns, summary)
-                IpcResponse.Ok { detail: "cancel requested; active session stopped at the next control boundary" }
+                if voice_error is .Some(detail) {
+                    IpcResponse.Error { detail: "cancel requested, but the voice watch worker could not stop: $detail" }
+                } else {
+                    IpcResponse.Ok { detail: "cancel requested; active session and voice listening stopped" }
+                }
             } else {
                 IpcResponse.Error { detail: "cannot write the cancel control command" }
             }
         }
         .EmergencyStop => {
+            let voice_error = lifecycle_voice_error(instance_id)
             let controlled = write_control(blooddrive.policy.ControlCommand.Stop)
             let released = try { blooddrive.desktop.Backend.release_all_inputs()?; true } catch {
                 e => { let _ = dbg(e); false },
             }
             let (_, turns, summary) = read_session_state()
             let _ = write_session_state("stopped", turns, summary)
-            if controlled && released {
-                IpcResponse.Ok { detail: "emergency stop requested; all held desktop inputs released" }
+            if voice_error is .Some(detail) {
+                IpcResponse.Error { detail: "emergency stop requested, but the voice watch worker could not stop: $detail" }
+            } else if controlled && released {
+                IpcResponse.Ok { detail: "emergency stop requested; voice listening stopped and all held desktop inputs released" }
             } else if !controlled && !released {
                 IpcResponse.Error { detail: "emergency stop failed to write the control latch and release held inputs" }
             } else if !controlled {
@@ -2109,12 +2558,17 @@ fn handle_request_scoped(req: IpcRequest, instance_id: str) -> IpcResponse needs
             }
         }
         .Stop | .Shutdown => {
+            let voice_error = lifecycle_voice_error(instance_id)
             if write_control(blooddrive.policy.ControlCommand.Stop) {
                 let (turns, summary) = match read_session_state() {
                     (_, turns, summary) => (turns, summary),
                 }
                 let _ = write_session_state("stopped", turns, summary)
-                IpcResponse.Ok { detail: "stop requested; held inputs will be released by the active session" }
+                if voice_error is .Some(detail) {
+                    IpcResponse.Error { detail: "stop requested, but the voice watch worker could not stop: $detail" }
+                } else {
+                    IpcResponse.Ok { detail: "stop requested; voice listening stopped and held inputs will be released by the active session" }
+                }
             } else {
                 IpcResponse.Error { detail: "cannot write the control file" }
             }
@@ -2130,8 +2584,8 @@ fn handle_request_scoped(req: IpcRequest, instance_id: str) -> IpcResponse needs
         }
         .StartTask { task_id, prompt, mode } => desktop_ipc_response("task.start", start_task_response(task_id, prompt, mode)),
         .SubmitPrompt { task_id, prompt } => desktop_ipc_response("task.submit_prompt", submit_prompt_response(task_id, prompt)),
-        .ListeningStart => desktop_ipc_response("listening.start", DesktopResponse.Unsupported { operation: "listening.start", detail: "the resident daemon does not own a voice watch loop" }),
-        .ListeningStop => desktop_ipc_response("listening.stop", DesktopResponse.Unsupported { operation: "listening.stop", detail: "the resident daemon does not own a voice watch loop" }),
+        .ListeningStart => desktop_ipc_response("listening.start", listening_start_response(instance_id)),
+        .ListeningStop => desktop_ipc_response("listening.stop", listening_stop_response(instance_id)),
         .SetExecutionMode { mode } => desktop_ipc_response("settings.execution_mode", set_execution_mode_response(mode)),
         .SetModel { provider, model } => desktop_ipc_response("settings.model", set_model_response(provider, model)),
         .SetVoice { engine, voice, stt_engine, stt_model, stt_language } => desktop_ipc_response("settings.voice", set_voice_response(engine, voice, stt_engine, stt_model, stt_language)),
@@ -2300,6 +2754,13 @@ priv fn shutdown_session() needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, blood
     }
 }
 
+priv fn shutdown_session_resident() needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock, blooddrive.desktop.Backend } {
+    if !stop_voice_watch_for_shutdown() {
+        std.sys.Stdio.eprintln("warning: voice watch worker could not be stopped during daemon shutdown")
+    }
+    shutdown_session()
+}
+
 /// Writes the compatibility request slot. This deliberately targets
 /// `requests/request.json`; writing the response slot can never be served.
 priv fn write_legacy_request(req: blooddrive.daemon.IpcRequest) -> bool needs { std.sys.Fs, std.sys.Env } {
@@ -2414,7 +2875,7 @@ priv fn daemon_run_signalled() needs { std.sys.Fs, std.sys.Env, std.sys.Clock, s
             return
         }
     }
-    if !cleanup_orphans_locked() {
+    if !cleanup_orphans_resident_locked() {
         daemon_log("cannot start: cannot remove stale daemon IPC files")
         runtime.release()
         return
@@ -2515,9 +2976,12 @@ priv fn daemon_run_signalled() needs { std.sys.Fs, std.sys.Env, std.sys.Clock, s
             running = false
             continue
         }
+        // Reap a failed worker without replaying it. ListeningStart alone can
+        // explicitly create a new generation of the resident watch loop.
+        supervise_voice_watch(token)
         std.time.sleep(std.time.millis(5))
     }
-    shutdown_session()
+    shutdown_session_resident()
     connections.drain_with({ move connection => std.sys.Net.close_quiet(move connection.fd) })
     std.sys.Net.close_quiet(move listener)
     let _ = remove_path(socket)
@@ -2607,7 +3071,7 @@ pub fn daemon_start(binary: str) -> IpcResponse needs { std.sys.Process, std.sys
                     return IpcResponse.Ok { detail: "daemon already responding on its IPC socket" }
                 }
             }
-            let cleaned = cleanup_orphans_locked()
+            let cleaned = cleanup_orphans_resident_locked()
             runtime.release()
             if !cleaned { return IpcResponse.Error { detail: "cannot remove stale daemon IPC files" } }
         },
@@ -2629,20 +3093,20 @@ pub fn daemon_start(binary: str) -> IpcResponse needs { std.sys.Process, std.sys
     let pid = std.sys.IoChild.pid(child).to_u64()
     if pid == 0 {
         std.sys.IoChild.abort(move child)
-        let _ = cleanup_orphans()
+        let _ = cleanup_orphans_resident()
         return IpcResponse.Error { detail: "daemon process exited during spawn" }
     }
     match wait_for_daemon_start(mut child, pid) {
         DaemonStartWait.Ready { pid: ready_pid } => {
             if ready_pid != pid {
                 std.sys.IoChild.abort(move child)
-                let _ = cleanup_orphans()
+                let _ = cleanup_orphans_resident()
                 return IpcResponse.Ok { detail: "daemon already running (pid $ready_pid)" }
             }
             match std.sys.IoChild.detach(move child) {
                 .Ok(detached_pid) => {
                     if detached_pid == 0 {
-                        let _ = cleanup_orphans()
+                        let _ = cleanup_orphans_resident()
                         IpcResponse.Error { detail: "daemon exited before it could be detached" }
                     } else {
                         IpcResponse.Ok { detail: "daemon started (detached pid $detached_pid)" }
@@ -2650,14 +3114,14 @@ pub fn daemon_start(binary: str) -> IpcResponse needs { std.sys.Process, std.sys
                 },
                 .Err(std.sys.IoDetachError { child, .. }) => {
                     std.sys.IoChild.abort(move child)
-                    let _ = cleanup_orphans()
+                    let _ = cleanup_orphans_resident()
                     IpcResponse.Error { detail: "cannot detach the daemon process" }
                 },
             }
         },
         DaemonStartWait.Exited => {
             std.sys.IoChild.abort(move child)
-            let cleaned = cleanup_orphans()
+            let cleaned = cleanup_orphans_resident()
             if cleaned {
                 IpcResponse.Error { detail: "daemon exited before becoming ready; IPC orphans cleaned" }
             } else {
@@ -2666,7 +3130,7 @@ pub fn daemon_start(binary: str) -> IpcResponse needs { std.sys.Process, std.sys
         },
         DaemonStartWait.TimedOut => {
             std.sys.IoChild.abort(move child)
-            let _ = cleanup_orphans()
+            let _ = cleanup_orphans_resident()
             IpcResponse.Error { detail: "daemon did not become ready within five seconds; process group aborted" }
         },
     }
@@ -2727,7 +3191,7 @@ pub fn daemon_stop() -> IpcResponse needs { std.sys.Process, std.sys.Fs, std.sys
             let legacy_delivered = if socket_delivered { false } else { write_legacy_request(IpcRequest.Shutdown) }
             if socket_delivered || legacy_delivered {
                 if wait_runtime_lock_free(2_000_000_000u64) {
-                    if cleanup_orphans() {
+                    if cleanup_orphans_resident() {
                         return IpcResponse.Ok { detail: "daemon stopped gracefully" }
                     }
                     return IpcResponse.Error { detail: "daemon exited but its IPC orphans could not be cleaned" }
@@ -2741,14 +3205,14 @@ pub fn daemon_stop() -> IpcResponse needs { std.sys.Process, std.sys.Fs, std.sys
                     },
                     .None => (),
                 }
-                let _ = cleanup_orphans()
+                let _ = cleanup_orphans_resident()
                 return IpcResponse.Ok { detail: "daemon not running" }
             }
             IpcResponse.Error { detail: "cannot deliver stop: daemon runtime is locked but IPC is unavailable" }
         },
         .Some(dp) => {
             if !pid_alive(dp.pid) {
-                if cleanup_orphans() {
+                if cleanup_orphans_resident() {
                     return IpcResponse.Ok { detail: "daemon was dead; cleared stale IPC orphans" }
                 }
                 return IpcResponse.Error { detail: "dead daemon marker remains locked by another process" }
@@ -2757,7 +3221,7 @@ pub fn daemon_stop() -> IpcResponse needs { std.sys.Process, std.sys.Fs, std.sys
             let socket_response = ipc_request(client_id, IpcRequest.Shutdown)
             if socket_response is .Error { let _ = write_legacy_request(IpcRequest.Shutdown) }
             if wait_daemon_exit(dp.pid, dp.started_ns, 2_000_000_000u64, true) {
-                if cleanup_orphans() {
+                if cleanup_orphans_resident() {
                     return IpcResponse.Ok { detail: "daemon stopped gracefully (pid ${dp.pid})" }
                 }
                 return IpcResponse.Error { detail: "daemon exited but its IPC orphans could not be cleaned" }
@@ -2766,13 +3230,13 @@ pub fn daemon_stop() -> IpcResponse needs { std.sys.Process, std.sys.Fs, std.sys
             // succeeded. Escalate if the resident loop is stuck or unresponsive.
             let _ = signal_daemon(dp.pid, dp.started_ns, std.os.SIGTERM)
             if wait_daemon_exit(dp.pid, dp.started_ns, 1_000_000_000u64, true) {
-                if cleanup_orphans() {
+                if cleanup_orphans_resident() {
                     return IpcResponse.Ok { detail: "daemon stopped after SIGTERM (pid ${dp.pid})" }
                 }
             }
             // Blood 0.0.26 exposes SIGTERM but not the SIGKILL constant.
             let _ = signal_daemon(dp.pid, dp.started_ns, 9)
-            if wait_daemon_exit(dp.pid, dp.started_ns, 1_000_000_000u64, false) && cleanup_orphans() {
+            if wait_daemon_exit(dp.pid, dp.started_ns, 1_000_000_000u64, false) && cleanup_orphans_resident() {
                 return IpcResponse.Ok { detail: "daemon stopped after SIGKILL (pid ${dp.pid})" }
             }
             IpcResponse.Error { detail: "daemon did not exit and release its IPC files (pid ${dp.pid})" }

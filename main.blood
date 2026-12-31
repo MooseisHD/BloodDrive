@@ -225,10 +225,25 @@ pub fn run_cli(c: cli.Cli, detected: session.Session) -> u8 needs { std.sys.Env,
         .Hud => hud_command(c.config, cfg, detected, dir, .Some(config_dir))?,
         .VoiceWatch => {
             let whisper = voice.WhisperOptions { engine: "faster-whisper", model: cfg.control.stt_model.clone() ?? "small.en", language: cfg.control.stt_language.clone(), gpu: false, compute_type: "int8" }
-            provide { voice.ResidentSpeechToText(whisper, voice.default_stt_endpoint(), voice.default_stt_model()) } {
-                voice.watch_loop(cfg)
+            let resident_pid: Option<u64> = match std.sys.Env.var("BLOODDRIVE_DAEMON_PID") {
+                .Some(text) => {
+                    let parsed: Option<u64> = try { .Some(std.num.parse_u64(text.trim())?) } catch {
+                        std.Malformed { .. } | std.Overflow { .. } => .None,
+                    }
+                    let pid = parsed ?? 0
+                    if pid == 0 { .None } else { .Some(pid) }
+                },
+                .None => .None,
             }
-            EXIT_OK
+            let watch_ok = provide { voice.ResidentSpeechToText(whisper, voice.default_stt_endpoint(), voice.default_stt_model()) } {
+                if resident_pid is .Some(pid) {
+                    voice.resident_watch_loop(cfg, pid)
+                } else {
+                    voice.watch_loop(cfg)
+                    true
+                }
+            }
+            if watch_ok { EXIT_OK } else { EXIT_UNAVAILABLE }
         },
         .SelfCheck => selfcheck_command(detected, c.json)?,
         .Doctor { auth, all_routes, list_microphones, test_microphone } => doctor_command(c.json, cfg, detected, auth, all_routes, list_microphones, test_microphone)?,
@@ -1368,7 +1383,9 @@ priv fn push_provider(list: Vec<(str, config.ProviderConfig)>, name: str, pc: co
 
 // --- Persistent floating controller ---
 
-priv fn hud_model_context(cfg: config.AppConfig, config_dir: Option<str>) -> (str, str) needs { std.sys.Env, std.sys.Fs, http.Client, std.tasks.Tasks } {
+/// Resolves the configured model without network I/O so the first native frame
+/// never waits for Basalt or another inference server.
+priv fn hud_configured_model_context(cfg: config.AppConfig, config_dir: Option<str>) -> (str, str) needs { std.sys.Env, std.sys.Fs } {
     let provider = cfg.routing.brain.provider.clone()
     if provider == "disabled" || provider == "local" || provider == "direct" || provider == "os" || provider == "passthrough" {
         return ("", "Ready — no brain model configured")
@@ -1376,14 +1393,323 @@ priv fn hud_model_context(cfg: config.AppConfig, config_dir: Option<str>) -> (st
     let resolved = resolve_named_provider(cfg, provider, "brain", config_dir) catch {
         models.ModelError.NoProvider { .. } | models.ModelError.MissingCredential { .. } | models.ModelError.Http { .. } | models.ModelError.BadResponse { .. } | models.ModelError.Timeout { .. } | models.ModelError.Unsupported { .. } => return ("", "Ready — brain model unavailable")
     }
-    let discovered = models.list_models(resolved) catch {
-        models.ModelError.NoProvider { .. } | models.ModelError.MissingCredential { .. } | models.ModelError.Http { .. } | models.ModelError.BadResponse { .. } | models.ModelError.Timeout { .. } | models.ModelError.Unsupported { .. } => return ("", "Ready — model discovery failed")
+    if resolved.model.len() > 0 { (resolved.model.clone(), "Ready") }
+    else { ("", "Ready — select a brain model") }
+}
+
+/// Provider resolution touches environment, credentials and config files. It
+/// stays on the HUD thread; the detached CLI receives only the resolved name.
+priv fn hud_discovery_provider(cfg: config.AppConfig, config_dir: Option<str>) -> (Option<models.ResolvedProvider>, str) needs { std.sys.Env, std.sys.Fs } {
+    let provider = cfg.routing.brain.provider.clone()
+    if provider == "disabled" || provider == "local" || provider == "direct" || provider == "os" || provider == "passthrough" {
+        return (.None, "Ready — no brain model configured")
     }
-    if discovered.contains(resolved.model.clone()) {
-        (resolved.model.clone(), "Ready")
+    let resolved = resolve_named_provider(cfg, provider, "brain", config_dir) catch {
+        models.ModelError.NoProvider { .. } | models.ModelError.MissingCredential { .. } | models.ModelError.Http { .. } | models.ModelError.BadResponse { .. } | models.ModelError.Timeout { .. } | models.ModelError.Unsupported { .. } => return (.None, "Ready — brain model unavailable")
+    }
+    (.Some(resolved), "Ready")
+}
+
+priv fn hud_discovery_models_from_output(output: str, selected_model: str) -> (str, str, Vec<str>) {
+    let discovered = Vec.new<str>()
+    for line in output.lines() {
+        if line.starts_with("model: ") {
+            let id = line["model: ".len()..].trim()
+            if id.len() > 0 && !discovered.contains(id.clone()) { discovered.push(id.clone()) }
+        }
+    }
+    if selected_model.len() > 0 && discovered.contains(selected_model.clone()) {
+        (selected_model.clone(), "Ready", discovered)
     } else {
-        ("", "Ready — selected model unavailable")
+        ("", "Ready — selected model unavailable", discovered)
     }
+}
+
+priv struct HudDiscoveryState {
+    instance_id: str,
+    generation: u64,
+    active_generation: u64,
+    running: bool,
+    refresh: bool,
+    result: Option<(str, str, Vec<str>)>,
+    status: str,
+    provider_name: str,
+    selected_model: str,
+    provider_status: str,
+    request_provider_name: str,
+    request_selected_model: str,
+    request_provider_status: str,
+    pid: u64,
+    start_ticks: u64,
+    started_ns: u64,
+    output_path: str,
+    exit_path: str,
+}
+
+priv fn hud_discovery_state_new() -> HudDiscoveryState {
+    HudDiscoveryState {
+        instance_id: "${std.os.current_pid().to_u64()}-${std.perf.now_ns()}",
+        generation: 0,
+        active_generation: 0,
+        running: false,
+        refresh: false,
+        result: .None,
+        status: "not started",
+        provider_name: "",
+        selected_model: "",
+        provider_status: "not started",
+        request_provider_name: "",
+        request_selected_model: "",
+        request_provider_status: "not started",
+        pid: 0,
+        start_ticks: 0,
+        started_ns: 0,
+        output_path: "",
+        exit_path: "",
+    }
+}
+
+priv fn hud_process_start_ticks(pid: u64) -> Option<u64> needs { std.sys.Fs } {
+    if pid == 0 { return .None }
+    let text = std.sys.Fs.read_text("/proc/$pid/stat") catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => return .None,
+    }
+    let found = false
+    let close = text.len()
+    while close > 0 {
+        close = close - 1
+        if text.byte(close) == ')' {
+            found = true
+            break
+        }
+    }
+    if !found { return .None }
+    let fields = text[(close + 1)..].trim().split(" ")
+    let index = 0u64
+    for field in fields {
+        if field.len() == 0 { continue }
+        if index == 19 {
+            let ticks = try { std.num.parse_u64(field)? } catch {
+                std.Malformed { .. } | std.Overflow { .. } => return .None,
+            }
+            if ticks == 0 { return .None }
+            return .Some(ticks)
+        }
+        index = index + 1
+    }
+    .None
+}
+
+priv fn hud_discovery_process_alive(pid: u64, start_ticks: u64) -> bool needs { std.sys.Fs } {
+    blooddrive.daemon.pid_alive(pid) && hud_process_start_ticks(pid) == .Some(start_ticks)
+}
+
+priv fn hud_signal_discovery_group(pid: u64, sig: i32) -> bool needs { std.sys.Process } {
+    if pid == 0 { return true }
+    let cmd = std.sys.command("/bin/kill")
+    std.sys.arg(mut cmd, "-$sig")
+    std.sys.arg(mut cmd, "--")
+    std.sys.arg(mut cmd, "-$pid")
+    let signalled = try { let _ = std.sys.Process.run(cmd)?; true } catch {
+        std.sys.IoError { .. } | std.sys.Nonzero { .. } => false,
+    }
+    if signalled { return true }
+    try { std.sys.Process.kill(pid, sig)?; true } catch {
+        std.os.Errno { code } => code == std.os.ESRCH,
+    }
+}
+
+priv fn hud_cleanup_discovery_files(mut state: HudDiscoveryState) needs { std.sys.Fs } {
+    if state.output_path.len() > 0 {
+        let _ = try {
+            std.sys.Fs.remove(state.output_path)?
+            true
+        } catch {
+            std.sys.IoError { kind: .NotFound, .. } => false,
+            e => { let _ = dbg(e); false },
+        }
+    }
+    if state.exit_path.len() > 0 {
+        let _ = try {
+            std.sys.Fs.remove(state.exit_path)?
+            true
+        } catch {
+            std.sys.IoError { kind: .NotFound, .. } => false,
+            e => { let _ = dbg(e); false },
+        }
+    }
+    state.output_path = ""
+    state.exit_path = ""
+}
+
+priv fn hud_stop_discovery_process(mut state: HudDiscoveryState) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    if state.running && state.pid > 0 && hud_discovery_process_alive(state.pid, state.start_ticks) {
+        let _ = hud_signal_discovery_group(state.pid, 9)
+        let began = std.perf.now_ns()
+        while hud_discovery_process_alive(state.pid, state.start_ticks) {
+            if std.perf.now_ns().saturating_sub(began) >= 500_000_000u64 { break }
+            std.time.sleep(std.time.millis(10))
+        }
+    }
+    state.running = false
+    state.pid = 0
+    state.start_ticks = 0
+    hud_cleanup_discovery_files(mut state)
+}
+
+priv fn hud_discovery_fail(mut state: HudDiscoveryState, detail: str) needs { std.sys.Fs } {
+    state.running = false
+    state.pid = 0
+    state.status = detail.clone()
+    state.result = .Some(("", detail.clone(), Vec.new()))
+    hud_cleanup_discovery_files(mut state)
+}
+
+priv fn hud_discovery_finish(mut state: HudDiscoveryState, result: (str, str, Vec<str>)) needs { std.sys.Fs } {
+    state.running = false
+    state.pid = 0
+    state.start_ticks = 0
+    if state.generation == state.active_generation {
+        state.status = result.1.clone()
+        state.result = .Some(result.clone())
+    }
+    hud_cleanup_discovery_files(mut state)
+}
+
+priv fn hud_read_discovery_result(state: HudDiscoveryState) -> Option<(str, str, Vec<str>)> needs { std.sys.Fs } {
+    let exit_bytes = std.sys.Fs.read_regular_bounded(state.exit_path, 64) catch {
+        std.sys.IoError { .. } => return .None,
+    }
+    let exit_text = std.text.from_utf8_lossy(exit_bytes.view_of())
+    let code = std.num.parse_i64(exit_text.trim()) catch {
+        std.Malformed { .. } | std.Overflow { .. } => -1,
+    }
+    let output_bytes = std.sys.Fs.read_regular_bounded(state.output_path, 1_048_576) catch {
+        std.sys.IoError { .. } => std.bytes.Bytes.new(),
+    }
+    let output = std.text.from_utf8_lossy(output_bytes.view_of())
+    if code == 0 {
+        .Some(hud_discovery_models_from_output(output, state.request_selected_model))
+    } else {
+        .Some(("", "Ready — model discovery failed", Vec.new()))
+    }
+}
+
+/// Schedules at most one detached discovery process. Provider resolution stays
+/// on the HUD thread; only the existing provider-models CLI runs in the child.
+priv fn hud_discovery_schedule(mut state: HudDiscoveryState, cfg: config.AppConfig, config_dir: Option<str>, runtime: str, config_path: Option<str>) needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let (provider, provider_status) = hud_discovery_provider(cfg, config_dir)
+    let (provider_name, selected_model, can_discover) = match provider {
+        .Some(resolved) => (resolved.name.clone(), resolved.model.clone(), true),
+        .None => ("", "", false),
+    }
+    state.provider_name = provider_name.clone()
+    state.selected_model = selected_model.clone()
+    state.provider_status = provider_status.clone()
+    state.generation = state.generation + 1
+    if state.running {
+        state.refresh = true
+        state.status = "discovery refresh queued"
+        return
+    }
+    state.active_generation = state.generation
+    state.request_provider_name = provider_name.clone()
+    state.request_selected_model = selected_model.clone()
+    state.request_provider_status = provider_status.clone()
+    state.refresh = false
+    state.result = .None
+    if !can_discover {
+        state.running = false
+        state.status = provider_status.clone()
+        state.result = .Some(("", provider_status, Vec.new()))
+        return
+    }
+    state.output_path = "$runtime/run/hud-discovery-${state.instance_id}-${state.generation}.out"
+    state.exit_path = "$runtime/run/hud-discovery-${state.instance_id}-${state.generation}.exit"
+    std.sys.Fs.make_dir_all("$runtime/run") catch {
+        std.sys.IoError { .. } => {
+            hud_discovery_fail(mut state, "Ready — model discovery failed")
+            return
+        },
+    }
+    let binary = std.sys.Process.self_path() catch {
+        std.sys.IoError { .. } => {
+            hud_discovery_fail(mut state, "Ready — model discovery failed")
+            return
+        },
+    }
+    let cmd = std.sys.command("/bin/sh")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "status=$$1; shift; \"$$@\"; code=$$?; printf '%s\\n' \"$$code\" > \"$$status\"; exit \"$$code\"\n")
+    std.sys.arg(mut cmd, "blooddrive-discovery")
+    std.sys.arg(mut cmd, state.exit_path.clone())
+    std.sys.arg(mut cmd, binary)
+    if config_path is .Some(path) {
+        std.sys.arg(mut cmd, "--config")
+        std.sys.arg(mut cmd, path)
+    }
+    std.sys.arg(mut cmd, "provider")
+    std.sys.arg(mut cmd, "models")
+    std.sys.arg(mut cmd, state.request_provider_name.clone())
+    let options = std.sys.SpawnOptions {
+        stdin: std.sys.StdinMode.Null,
+        stdout: std.sys.Stream.File { path: state.output_path.clone(), append: false },
+        stderr: std.sys.Stream.MergeStdout,
+        own_group: true,
+        reset_sigpipe: true,
+        detached: true,
+    }
+    let child = std.sys.spawn_io(cmd, options) catch {
+        std.sys.IoError { .. } => {
+            hud_discovery_fail(mut state, "Ready — model discovery failed")
+            return
+        },
+    }
+    let pid = std.sys.IoChild.pid(child).to_u64()
+    let start_ticks = hud_process_start_ticks(pid)
+    if pid == 0 || start_ticks is .None {
+        std.sys.IoChild.abort(move child)
+        hud_discovery_fail(mut state, "Ready — model discovery failed")
+        return
+    }
+    match std.sys.IoChild.detach(move child) {
+        .Ok(detached_pid) => {
+            if detached_pid == 0 {
+                hud_discovery_fail(mut state, "Ready — model discovery failed")
+            } else {
+                state.pid = pid
+                state.start_ticks = start_ticks ?? 0
+                state.started_ns = std.perf.now_ns()
+                state.running = true
+                state.status = "discovery started"
+            }
+        },
+        .Err(std.sys.IoDetachError { child, .. }) => {
+            std.sys.IoChild.abort(move child)
+            hud_discovery_fail(mut state, "Ready — model discovery failed")
+        },
+    }
+}
+
+priv fn hud_discovery_poll(mut state: HudDiscoveryState) -> (bool, bool, Option<(str, str, Vec<str>)>, str) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    if state.running {
+        let exit_exists = std.sys.Fs.exists(state.exit_path) catch { std.sys.IoError { .. } => false }
+        if exit_exists {
+            let result = hud_read_discovery_result(state) ?? ("", "Ready — model discovery failed", Vec.new())
+            hud_discovery_finish(mut state, result)
+        } else if !hud_discovery_process_alive(state.pid, state.start_ticks) {
+            hud_discovery_finish(mut state, ("", "Ready — model discovery failed", Vec.new()))
+        } else if std.perf.now_ns().saturating_sub(state.started_ns) >= 2_000_000_000u64 {
+            hud_stop_discovery_process(mut state)
+            if state.generation == state.active_generation {
+                state.status = "Ready — model discovery timed out"
+                state.result = .Some(("", "Ready — model discovery timed out", Vec.new()))
+            }
+        }
+    }
+    let result = state.result.clone()
+    state.result = .None
+    (state.running, state.refresh, result, state.status.clone())
 }
 
 priv fn hud_position_path(dir: Option<str>) -> Option<str> {
@@ -1411,110 +1737,155 @@ priv fn write_hud_position(path: Option<str>, x: i32, y: i32) -> bool needs { st
     try { std.sys.write_text(p, "${x} ${y}")?; true } catch { std.sys.IoError { .. } => false }
 }
 
-/// Starts the existing offline voice loop without a second HUD. No microphone
-/// is opened until the user presses the native microphone control.
-priv fn hud_spawn_voice(config_path: Option<str>, runtime: str) -> u64 needs { std.sys.Process, std.sys.Fs } {
-    let binary = std.sys.Process.self_path() catch { std.sys.IoError { .. } => "blooddrive" }
-    let cmd = std.sys.command(binary)
-    if config_path is .Some(path) {
-        std.sys.arg(mut cmd, "--config")
-        std.sys.arg(mut cmd, path)
+/// The HUD retains durable daemon task identity, never a borrowed process PID.
+/// A queued task therefore cannot be mistaken for a running worker.
+@derive(std.Eq)
+priv struct HudTaskProgress {
+    task_id: str,
+    prompt: str,
+    mode: blooddrive.daemon.ExecutionMode,
+    status: str,
+    turns: u64,
+    summary: str,
+    queued: u64,
+}
+
+@derive(std.Eq)
+priv enum HudTaskUpdate {
+    Progress { progress: HudTaskProgress },
+    Error { detail: str },
+}
+
+@derive(std.Eq)
+priv enum HudListeningUpdate {
+    Listening { active: bool },
+    Error { detail: str },
+}
+
+priv fn hud_execution_mode(kind: str) -> blooddrive.daemon.ExecutionMode {
+    if kind == "plan" { .Plan }
+    else if kind == "guide" { .Guide }
+    else { .Run }
+}
+
+priv fn hud_task_active(status: str) -> bool {
+    status == "queued" || status == "running"
+}
+
+priv fn hud_task_id(instance_id: str, generation: u64) -> str {
+    "hud-${instance_id}-${generation}"
+}
+
+priv fn hud_task_update(expected_id: str, prompt: str, mode: blooddrive.daemon.ExecutionMode, response: blooddrive.daemon.IpcResponse) -> HudTaskUpdate {
+    if response is .Error { detail } {
+        return HudTaskUpdate.Error { detail: detail.clone() }
     }
-    std.sys.arg(mut cmd, "run")
-    std.sys.arg(mut cmd, "--voice")
-    std.sys.arg(mut cmd, "--headless")
-    let log_dir = "$runtime/logs"
-    std.sys.Fs.make_dir_all(log_dir) catch { std.sys.IoError { .. } => return 0 }
-    let options = std.sys.SpawnOptions {
-        stdin: std.sys.StdinMode.Null,
-        stdout: std.sys.Stream.File { path: "$log_dir/hud-voice.log", append: true },
-        stderr: std.sys.Stream.MergeStdout,
-        own_group: true,
-        reset_sigpipe: true,
-        detached: true,
+    let decoded = blooddrive.daemon.decode_desktop_result_payload(response)
+    let .Some(payload) = decoded else {
+        return HudTaskUpdate.Error { detail: "daemon returned no typed task result" }
     }
-    let child = std.sys.spawn_io(cmd, options) catch { std.sys.IoError { .. } => return 0 }
-    let pid = std.sys.IoChild.pid(child).to_u64()
-    if pid == 0 {
-        std.sys.IoChild.abort(move child)
-        return 0
-    }
-    match std.sys.IoChild.detach(move child) {
-        .Ok(detached_pid) => detached_pid.to_u64(),
-        .Err(std.sys.IoDetachError { child, .. }) => {
-            std.sys.IoChild.abort(move child)
-            0
+    match payload {
+        .TaskResult { task_id, status, turns, summary, queued, .. } => {
+            if task_id != expected_id {
+                return HudTaskUpdate.Error { detail: "daemon returned task '$task_id' instead of '$expected_id'" }
+            }
+            HudTaskUpdate.Progress { progress: HudTaskProgress {
+                task_id,
+                prompt: prompt.clone(),
+                mode,
+                status,
+                turns,
+                summary,
+                queued,
+            } }
         },
+        .Error { detail } | .Unsupported { detail, .. } => HudTaskUpdate.Error { detail },
+        _ => HudTaskUpdate.Error { detail: "daemon returned an unexpected task response" },
     }
 }
 
-/// Starts one real desktop-agent task without opening a second HUD or terminal.
-priv fn hud_spawn_task(config_path: Option<str>, runtime: str, prompt: str) -> u64 needs { std.sys.Process, std.sys.Fs } {
-    if prompt.trim().len() == 0 { return 0 }
+priv fn hud_task_status_text(progress: HudTaskProgress) -> str {
+    if progress.status == "queued" {
+        if progress.queued > 0 {
+            "Queued (${progress.queued} prompt(s) waiting): ${progress.prompt}"
+        } else {
+            "Queued: ${progress.prompt}"
+        }
+    } else if progress.status == "running" {
+        if progress.queued > 0 {
+            "Working (${progress.turns} turn(s), ${progress.queued} queued): ${progress.prompt}"
+        } else {
+            "Working (${progress.turns} turn(s)): ${progress.prompt}"
+        }
+    } else if progress.summary.trim().len() > 0 {
+        progress.summary
+    } else if progress.status == "completed" {
+        "Task completed (${progress.turns} turn(s)); inspect History"
+    } else if progress.status == "failed" {
+        "Task failed; inspect History"
+    } else {
+        "Task ${progress.status}; inspect History"
+    }
+}
+
+priv fn hud_task_hud_state(status: str) -> overlay.HudState {
+    if status == "running" { .Thinking } else { .Idle }
+}
+
+priv fn hud_listening_update(response: blooddrive.daemon.IpcResponse) -> HudListeningUpdate {
+    if response is .Error { detail } { return HudListeningUpdate.Error { detail: detail.clone() } }
+    let decoded = blooddrive.daemon.decode_desktop_result_payload(response)
+    let .Some(payload) = decoded else {
+        return HudListeningUpdate.Error { detail: "daemon returned no typed listening result" }
+    }
+    match payload {
+        .Listening { active, .. } => HudListeningUpdate.Listening { active },
+        .Error { detail } | .Unsupported { detail, .. } => HudListeningUpdate.Error { detail },
+        _ => HudListeningUpdate.Error { detail: "daemon returned an unexpected listening response" },
+    }
+}
+
+/// Every request uses a fresh authenticated socket connection. Startup and the
+/// IPC implementation bound their waits; no unbounded model call is made here.
+priv fn hud_ipc(operation: str, req: blooddrive.daemon.IpcRequest) -> blooddrive.daemon.IpcResponse needs { std.sys.Unix, std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    let client_id = "hud-${operation}-${std.os.current_pid().to_u64()}"
+    blooddrive.daemon.ipc_request(client_id, req)
+}
+
+priv fn hud_ensure_daemon() -> blooddrive.daemon.IpcResponse needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Unix, std.sys.Net, std.sys.Clock } {
+    let probe = hud_ipc("probe", blooddrive.daemon.IpcRequest.StatusCurrent)
+    if !(probe is .Error) { return probe }
     let binary = std.sys.Process.self_path() catch { std.sys.IoError { .. } => "blooddrive" }
-    let cmd = std.sys.command(binary)
-    if config_path is .Some(path) {
-        std.sys.arg(mut cmd, "--config")
-        std.sys.arg(mut cmd, path)
+    let started = blooddrive.daemon.daemon_start(binary)
+    if started is .Error { detail } { return started }
+    hud_ipc("ready", blooddrive.daemon.IpcRequest.StatusCurrent)
+}
+
+priv fn hud_request(operation: str, req: blooddrive.daemon.IpcRequest) -> blooddrive.daemon.IpcResponse needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Unix, std.sys.Net, std.sys.Clock } {
+    let ready = hud_ensure_daemon()
+    if ready is .Error { detail } {
+        return blooddrive.daemon.IpcResponse.Error { detail: "daemon unavailable: $detail" }
     }
-    std.sys.arg(mut cmd, "run")
-    std.sys.arg(mut cmd, "--headless")
-    std.sys.arg(mut cmd, "--text-only")
-    std.sys.arg(mut cmd, "--")
-    std.sys.arg(mut cmd, prompt)
-    let log_dir = "$runtime/logs"
-    std.sys.Fs.make_dir_all(log_dir) catch { std.sys.IoError { .. } => return 0 }
-    let options = std.sys.SpawnOptions {
-        stdin: std.sys.StdinMode.Null,
-        stdout: std.sys.Stream.File { path: "$log_dir/hud-task.log", append: true },
-        stderr: std.sys.Stream.MergeStdout,
-        own_group: true,
-        reset_sigpipe: true,
-        detached: true,
-    }
-    let child = std.sys.spawn_io(cmd, options) catch { std.sys.IoError { .. } => return 0 }
-    let pid = std.sys.IoChild.pid(child).to_u64()
-    if pid == 0 {
-        std.sys.IoChild.abort(move child)
-        return 0
-    }
-    match std.sys.IoChild.detach(move child) {
-        .Ok(detached_pid) => detached_pid.to_u64(),
-        .Err(std.sys.IoDetachError { child, .. }) => {
-            std.sys.IoChild.abort(move child)
-            0
-        },
+    hud_ipc(operation, req)
+}
+
+/// Stops the resident session and then its daemon. Shutdown releases held
+/// inputs and reaps daemon-owned voice/task work without signalling a recycled
+/// PID or stopping the external Basalt inference server.
+priv fn hud_shutdown_daemon(emergency: bool) -> bool needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Unix, std.sys.Net, std.sys.Clock, std.sys.Stdio } {
+    let lifecycle = if emergency { blooddrive.daemon.IpcRequest.EmergencyStop } else { blooddrive.daemon.IpcRequest.Cancel }
+    let _ = hud_ipc(if emergency { "emergency" } else { "cancel" }, lifecycle)
+    let stopped = blooddrive.daemon.daemon_stop()
+    if stopped is .Error { detail } {
+        std.sys.Stdio.eprintln("warning: resident daemon shutdown failed: $detail")
+        false
+    } else {
+        true
     }
 }
 
-priv fn hud_stop_service() needs { std.sys.Process, std.sys.Stdio } {
-    let cmd = std.sys.command("systemctl")
-    std.sys.arg(mut cmd, "--user")
-    std.sys.arg(mut cmd, "stop")
-    std.sys.arg(mut cmd, "blooddrive.service")
-    try {
-        let _ = std.sys.Process.run(cmd)?
-        ()
-    } catch {
-        std.sys.IoError { .. } | std.sys.Nonzero { .. } => std.sys.Stdio.eprintln("warning: could not stop BloodDrive service")
-    }
-}
-
-priv fn hud_kill_voice(pid: u64) -> bool needs { std.sys.Process } {
-    if pid == 0 { return true }
-    try { std.sys.Process.kill(pid, 9)?; true } catch { std.os.Errno { .. } => false }
-}
-
-priv fn hud_models_status(cfg: config.AppConfig, config_dir: Option<str>) -> str needs { std.sys.Env, std.sys.Fs, http.Client, std.tasks.Tasks } {
-    let provider = cfg.routing.brain.provider.clone()
-    if provider == "disabled" { return "Models: no brain provider configured" }
-    let resolved = resolve_named_provider(cfg, provider, "brain", config_dir) catch {
-        models.ModelError.NoProvider { .. } | models.ModelError.MissingCredential { .. } | models.ModelError.Http { .. } | models.ModelError.BadResponse { .. } | models.ModelError.Timeout { .. } | models.ModelError.Unsupported { .. } => return "Models: provider unavailable"
-    }
-    let discovered = models.list_models(resolved) catch {
-        models.ModelError.NoProvider { .. } | models.ModelError.MissingCredential { .. } | models.ModelError.Http { .. } | models.ModelError.BadResponse { .. } | models.ModelError.Timeout { .. } | models.ModelError.Unsupported { .. } => return "Models: discovery failed"
-    }
-    if discovered.len() == 0 { return "Models: server returned no models" }
+priv fn hud_models_status(discovered: Vec<str>, discovery_status: str) -> str {
+    if discovered.len() == 0 { return "Models: ${discovery_status}" }
     "Models: ${std.text.join(discovered, ", ")}"
 }
 
@@ -1708,7 +2079,7 @@ priv fn hud_present_layout(cfg: config.AppConfig, monitor: desktop.Rect, expande
 /// Runs the persistent native pill. Intents are dispatched to the same control
 /// plane used by CLI, daemon and MCP; native presentation never approves a
 /// sensitive action by itself.
-pub fn hud_command(config_path: Option<str>, move cfg: config.AppConfig, detected: session.Session, dir: Option<str>, config_dir: Option<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Unix, std.sys.Net, http.Client, desktop.Backend, std.tasks.Tasks, overlay.Hud } fails { std.sys.IoError } {
+pub fn hud_command(config_path: Option<str>, move cfg: config.AppConfig, detected: session.Session, dir: Option<str>, config_dir: Option<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Unix, std.sys.Net, desktop.Backend, overlay.Hud } fails { std.sys.IoError } {
     if detected is session.Session.Headless {
         std.sys.Stdio.eprintln("error: the floating controller requires X11 or Wayland")
         return EXIT_UNAVAILABLE
@@ -1741,71 +2112,106 @@ pub fn hud_command(config_path: Option<str>, move cfg: config.AppConfig, detecte
         .Some((x, y)) => hud_monitor_at(monitors, x, y) ?? selected_monitor,
         .None => selected_monitor,
     }
-    let (model, initial_status) = hud_model_context(cfg, config_dir)
+    let (model, initial_status) = hud_configured_model_context(cfg, config_dir)
     let panel_tab = "home"
     if !hud_present_layout(cfg, monitor, false, model, initial_status, panel_tab, saved_position) {
         std.sys.Stdio.eprintln("error: cannot present the floating controller on X11/XWayland")
         return EXIT_UNAVAILABLE
     }
     overlay.Hud.grab_emergency_stop() catch { e => { let _ = dbg(e); () } }
-    defer overlay.Hud.hide() catch { e => { let _ = dbg(e); () } }
 
-    let voice_pid: u64 = 0
-    let task_pid: u64 = 0
+    let voice_active = false
+    let daemon_stopped = false
+    let hud_paused = false
     let panel_open = false
     let hud_status = initial_status.clone()
     let model_name = model.clone()
-    defer { let _ = hud_kill_voice(voice_pid) }
-    defer { let _ = hud_kill_voice(task_pid) }
+    let model_options = Vec.new<str>()
+    let discovery_status = initial_status.clone()
+    let discovery_state = hud_discovery_state_new()
+    let discovery_active = false
+    let hud_instance = "${std.os.current_pid().to_u64()}-${std.perf.now_ns()}"
+    let task_generation: u64 = 0
+    let hud_task: Option<HudTaskProgress> = .None
+    let last_task_poll: u64 = 0
     let close_requested = false
     let displayed: Option<blooddrive.confirm_ui.PendingConfirmation> = .None
-    loop {
+    defer {
+        hud_stop_discovery_process(mut discovery_state)
+        if !daemon_stopped { let _ = hud_shutdown_daemon(false) }
+        overlay.Hud.hide() catch { e => { let _ = dbg(e); () } }
+        overlay.Hud.shutdown()
+    }
+    let hud_exit: u8 = 0
+    hud_discovery_schedule(mut discovery_state, cfg, config_dir, runtime, config_path)
+    discovery_active = discovery_state.running
+    discovery_status = discovery_state.status.clone()
+    hud_exit = loop {
         if overlay.Hud.poll_event() is .Some(event) {
             if event.code == -1 { close_requested = true }
+            if event.code == -2 {
+                hud_status = "Tray watcher unavailable; floating HUD remains active"
+                let _ = overlay.Hud.set_status(hud_status) catch { e => { let _ = dbg(e); () } }
+            }
             match event.intent {
                 .Some(.Stop) => {
-                    blooddrive.policy.write_control_command(control_file_path(dir), blooddrive.policy.ControlCommand.Stop)?
-                    let _ = hud_kill_voice(voice_pid)
-                    voice_pid = 0
-                    let _ = hud_kill_voice(task_pid)
-                    task_pid = 0
-                    let _ = desktop.Backend.release_all_inputs() catch { e => { let _ = dbg(e); () } }
-                    hud_status = "Stopped — local Resume required"
-                    hud_stop_service()
+                    daemon_stopped = hud_shutdown_daemon(true)
+                    voice_active = false
+                    hud_paused = false
+                    hud_status = if daemon_stopped { "Stopped — local Resume required" } else { "Stopped; daemon shutdown incomplete" }
                     close_requested = true
                     let _ = overlay.Hud.set_state(overlay.HudState.Stopped) catch { e => { let _ = dbg(e); () } }
                     let _ = overlay.Hud.set_status(hud_status) catch { e => { let _ = dbg(e); () } }
                 },
                 .Some(.Pause) => {
-                    blooddrive.policy.write_control_command(control_file_path(dir), blooddrive.policy.ControlCommand.Pause)?
-                    hud_status = "Paused"
-                    let _ = overlay.Hud.set_state(overlay.HudState.Paused) catch { e => { let _ = dbg(e); () } }
+                    match hud_request("pause", blooddrive.daemon.IpcRequest.Pause) {
+                        blooddrive.daemon.IpcResponse.Ok { .. } => {
+                            hud_paused = true
+                            hud_status = "Paused"
+                        },
+                        blooddrive.daemon.IpcResponse.Error { detail } => hud_status = "Pause failed: $detail",
+                        _ => hud_status = "Pause failed: unexpected daemon response",
+                    }
+                    let _ = overlay.Hud.set_state(if hud_paused { overlay.HudState.Paused } else { overlay.HudState.Idle }) catch { e => { let _ = dbg(e); () } }
                     let _ = overlay.Hud.set_status(hud_status) catch { e => { let _ = dbg(e); () } }
                 },
                 .Some(.Resume) => {
-                    blooddrive.policy.write_control_command(control_file_path(dir), blooddrive.policy.ControlCommand.Resume)?
-                    hud_status = "Ready"
-                    let _ = overlay.Hud.set_state(overlay.HudState.Idle) catch { e => { let _ = dbg(e); () } }
+                    match hud_request("resume", blooddrive.daemon.IpcRequest.Resume) {
+                        blooddrive.daemon.IpcResponse.Ok { .. } => {
+                            hud_paused = false
+                            hud_status = "Ready"
+                        },
+                        blooddrive.daemon.IpcResponse.Error { detail } => hud_status = "Resume failed: $detail",
+                        _ => hud_status = "Resume failed: unexpected daemon response",
+                    }
+                    let _ = overlay.Hud.set_state(if hud_paused { overlay.HudState.Paused } else { overlay.HudState.Idle }) catch { e => { let _ = dbg(e); () } }
                     let _ = overlay.Hud.set_status(hud_status) catch { e => { let _ = dbg(e); () } }
                 },
                 .Some(.MicrophoneOn) => {
-                    if voice_pid == 0 {
-                        voice_pid = hud_spawn_voice(config_path, runtime)
+                    let response = hud_request("listen-start", blooddrive.daemon.IpcRequest.ListeningStart)
+                    match hud_listening_update(response) {
+                        HudListeningUpdate.Listening { active } => {
+                            voice_active = active
+                            hud_status = if active { "Listening" } else { "Microphone stopped" }
+                            let _ = overlay.Hud.set_state(if active { overlay.HudState.Listening } else { overlay.HudState.Idle }) catch { e => { let _ = dbg(e); () } }
+                        },
+                        HudListeningUpdate.Error { detail } => {
+                            hud_status = "Microphone unavailable: $detail"
+                            let _ = overlay.Hud.set_status(hud_status) catch { e => { let _ = dbg(e); () } }
+                        },
                     }
-                    if voice_pid > 0 {
-                        hud_status = "Listening"
-                        let _ = overlay.Hud.set_state(overlay.HudState.Listening) catch { e => { let _ = dbg(e); () } }
-                        let _ = overlay.Hud.set_status(hud_status) catch { e => { let _ = dbg(e); () } }
-                    } else {
-                        hud_status = "Microphone unavailable"
-                        let _ = overlay.Hud.set_status(hud_status) catch { e => { let _ = dbg(e); () } }
-                    }
+                    let _ = overlay.Hud.set_status(hud_status) catch { e => { let _ = dbg(e); () } }
                 },
                 .Some(.MicrophoneOff) => {
-                    let _ = hud_kill_voice(voice_pid)
-                    voice_pid = 0
-                    hud_status = "Ready"
-                    let _ = overlay.Hud.set_state(overlay.HudState.Idle) catch { e => { let _ = dbg(e); () } }
+                    let response = hud_request("listen-stop", blooddrive.daemon.IpcRequest.ListeningStop)
+                    match hud_listening_update(response) {
+                        HudListeningUpdate.Listening { active } => {
+                            voice_active = active
+                            hud_status = if active { "Microphone still active" } else { "Ready" }
+                            let _ = overlay.Hud.set_state(if active { overlay.HudState.Listening } else { overlay.HudState.Idle }) catch { e => { let _ = dbg(e); () } }
+                        },
+                        HudListeningUpdate.Error { detail } => hud_status = "Microphone stop failed: $detail",
+                    }
                     let _ = overlay.Hud.set_status(hud_status) catch { e => { let _ = dbg(e); () } }
                 },
                 .Some(.Expand) => {
@@ -1835,8 +2241,19 @@ pub fn hud_command(config_path: Option<str>, move cfg: config.AppConfig, detecte
                     } else {
                         panel_tab = tab.clone()
                         hud_status = match tab {
-                            "models" => hud_models_status(cfg, config_dir),
-                            "voice" => "Voice: stt=${cfg.control.stt_engine} tts=${cfg.control.tts_engine} microphone=${if voice_pid > 0 { "listening" } else { "stopped" }}",
+                            "models" => {
+                                if discovery_active {
+                                    "Models: discovery in progress"
+                                } else if model_options.len() > 0 {
+                                    hud_models_status(model_options, discovery_status)
+                                } else {
+                                    hud_discovery_schedule(mut discovery_state, cfg, config_dir, runtime, config_path)
+                                    discovery_active = discovery_state.running
+                                    discovery_status = discovery_state.status.clone()
+                                    "Models: ${discovery_state.status}"
+                                }
+                            },
+                            "voice" => "Voice: stt=${cfg.control.stt_engine} tts=${cfg.control.tts_engine} microphone=${if voice_active { "listening" } else { "stopped" }}",
                             "desktop" => "Desktop: ${desktop.Backend.name()} ${monitor.width}x${monitor.height} at (${monitor.x},${monitor.y})",
                             "automation" => "Automation: mode=${cfg.control.task_kind} confirm_destructive=${cfg.control.confirm_destructive ?? true}",
                             "memory" => hud_memory_status(config_dir),
@@ -1851,7 +2268,7 @@ pub fn hud_command(config_path: Option<str>, move cfg: config.AppConfig, detecte
                                     blooddrive.daemon.IpcResponse.Status { daemon, .. } => daemon,
                                     _ => "unavailable",
                                 }
-                                "BloodDrive MCP: ${daemon}; OpenCode/REA: not queried"
+                                "BloodDrive MCP: ${daemon}; tray=${overlay.Hud.tray_status()}; OpenCode/REA: not queried"
                             },
                             _ => hud_status,
                         }
@@ -1872,33 +2289,60 @@ pub fn hud_command(config_path: Option<str>, move cfg: config.AppConfig, detecte
                             hud_status = "Cannot redraw the panel"
                         }
                     } else if panel_tab == "settings" || panel_tab == "models" || panel_tab == "voice" || panel_tab == "automation" {
+                        let previous_provider = cfg.routing.brain.provider.clone()
+                        let previous_model = cfg.routing.brain.model.clone()
                         let (updated, save_status) = hud_apply_setting(move cfg, config_path, prompt)
                         cfg = updated
                         hud_status = save_status
                         if hud_current_monitor(cfg) is .Some(fresh_monitor) { monitor = fresh_monitor }
-                        let (live_model, model_status) = hud_model_context(cfg, config_dir)
-                        model_name = live_model
-                        if hud_status.starts_with("Saved") && model_status != "Ready" {
-                            hud_status = "${hud_status}; ${model_status}"
+                        let model_route_changed = previous_provider != cfg.routing.brain.provider || previous_model != cfg.routing.brain.model
+                        if model_route_changed {
+                            let (live_model, model_status) = hud_configured_model_context(cfg, config_dir)
+                            model_name = live_model
+                            model_options = Vec.new()
+                            discovery_status = model_status.clone()
+                            hud_discovery_schedule(mut discovery_state, cfg, config_dir, runtime, config_path)
+                            discovery_active = discovery_state.running
+                            discovery_status = discovery_state.status.clone()
+                            if hud_status.starts_with("Saved") && model_status != "Ready" {
+                                hud_status = "${hud_status}; ${model_status}"
+                            }
                         }
                         if panel_open && !hud_present_layout(cfg, monitor, true, model_name, hud_status, panel_tab, read_hud_position(hud_position_path(dir))) {
                             hud_status = "Setting saved but panel redraw failed"
                         }
                     } else if panel_tab == "home" || panel_tab == "task" {
-                        if task_pid > 0 {
-                            let _ = hud_kill_voice(task_pid)
-                            let _ = desktop.Backend.release_all_inputs() catch { e => { let _ = dbg(e); () } }
+                        if voice_active {
+                            let stopped = hud_request("listen-stop", blooddrive.daemon.IpcRequest.ListeningStop)
+                            match hud_listening_update(stopped) {
+                                HudListeningUpdate.Listening { active } => voice_active = active,
+                                HudListeningUpdate.Error { .. } => (),
+                            }
                         }
-                        if voice_pid > 0 {
-                            let _ = hud_kill_voice(voice_pid)
-                            voice_pid = 0
+                        let mode = hud_execution_mode(cfg.control.task_kind)
+                        let (task_id, operation, request, continue_task) = match hud_task.clone() {
+                            .Some(current) if hud_task_active(current.status) && current.mode == mode => {
+                                (current.task_id.clone(), "task-submit", blooddrive.daemon.IpcRequest.SubmitPrompt { task_id: current.task_id.clone(), prompt: prompt.clone() }, true)
+                            },
+                            _ => {
+                                task_generation = task_generation + 1
+                                let task_id = hud_task_id(hud_instance, task_generation)
+                                (task_id.clone(), "task-start", blooddrive.daemon.IpcRequest.StartTask { task_id, prompt: prompt.clone(), mode }, false)
+                            },
                         }
-                        task_pid = hud_spawn_task(config_path, runtime, prompt)
-                        if task_pid > 0 {
-                            hud_status = "Thinking: ${prompt}"
-                            let _ = overlay.Hud.set_state(overlay.HudState.Thinking) catch { e => { let _ = dbg(e); () } }
-                        } else {
-                            hud_status = "Task could not start"
+                        let response = hud_request(operation, request)
+                        match hud_task_update(task_id, prompt, mode, response) {
+                            HudTaskUpdate.Progress { progress } => {
+                                hud_status = hud_task_status_text(progress)
+                                hud_task = .Some(progress.clone())
+                                last_task_poll = std.perf.now_ns()
+                                let task_state = if hud_paused { overlay.HudState.Paused } else { hud_task_hud_state(progress.status) }
+                                let _ = overlay.Hud.set_state(task_state) catch { e => { let _ = dbg(e); () } }
+                                if hud_paused { hud_status = "Paused — ${hud_status}" }
+                            },
+                            HudTaskUpdate.Error { detail } => {
+                                hud_status = if continue_task { "Prompt could not be queued: $detail" } else { "Task could not start: $detail" }
+                            },
                         }
                     } else {
                         hud_status = "Switch to Home to submit a desktop task"
@@ -1924,6 +2368,28 @@ pub fn hud_command(config_path: Option<str>, move cfg: config.AppConfig, detecte
             }
         }
         if close_requested { break EXIT_OK }
+        let (discovery_running, discovery_refresh, finished_discovery, latest_discovery_status) = hud_discovery_poll(mut discovery_state)
+        discovery_active = discovery_running
+        discovery_status = latest_discovery_status
+        if !discovery_running && discovery_refresh {
+            hud_discovery_schedule(mut discovery_state, cfg, config_dir, runtime, config_path)
+            discovery_active = discovery_state.running
+            discovery_status = discovery_state.status.clone()
+        }
+        if finished_discovery is .Some((live_model, model_status, models)) {
+            model_name = live_model
+            model_options = models
+            discovery_status = model_status.clone()
+            if panel_tab == "models" {
+                hud_status = hud_models_status(model_options, model_status)
+            } else if model_status != "Ready" {
+                hud_status = model_status
+            }
+            if !hud_present_layout(cfg, monitor, panel_open, model_name, hud_status, panel_tab, read_hud_position(hud_position_path(dir))) {
+                hud_status = "Model discovered but HUD redraw failed"
+            }
+            let _ = overlay.Hud.set_status(hud_status) catch { e => { let _ = dbg(e); () } }
+        }
         // Consume input for the previous frame before replacing its request.
         let pending = blooddrive.confirm_ui.pending_for_hud()
         if pending != displayed {
@@ -1936,34 +2402,32 @@ pub fn hud_command(config_path: Option<str>, move cfg: config.AppConfig, detecte
             }
             displayed = if presented { pending.clone() } else { .None }
         }
-        if voice_pid > 0 {
-            let alive = std.sys.Fs.exists("/proc/$voice_pid") catch { std.sys.IoError { .. } => true }
-            if !alive {
-                voice_pid = 0
-                hud_status = "Ready"
-                let _ = overlay.Hud.set_state(overlay.HudState.Idle) catch { e => { let _ = dbg(e); () } }
-                let _ = overlay.Hud.set_status(hud_status) catch { e => { let _ = dbg(e); () } }
-            }
-        }
-        if task_pid > 0 {
-            let alive = std.sys.Fs.exists("/proc/$task_pid") catch { std.sys.IoError { .. } => true }
-            if !alive {
-                task_pid = 0
-                let _ = desktop.Backend.release_all_inputs() catch { e => { let _ = dbg(e); () } }
-                let final_state = read_run_state(state_file_path(dir)) catch {
-                    std.sys.IoError { .. } | std.Malformed { .. } | std.json.Bad { .. } => .None
+        if !hud_paused && hud_task_active(match hud_task.clone() { .Some(current) => current.status, .None => "" }) {
+            let now = std.perf.now_ns()
+            if now.saturating_sub(last_task_poll) >= 500_000_000u64 {
+                last_task_poll = now
+                let .Some(current) = hud_task.clone() else { continue }
+                let response = hud_request("task-result", blooddrive.daemon.IpcRequest.TaskResult { task_id: current.task_id.clone() })
+                match hud_task_update(current.task_id, current.prompt, current.mode, response) {
+                    HudTaskUpdate.Progress { progress } => {
+                        hud_task = .Some(progress.clone())
+                        hud_status = hud_task_status_text(progress)
+                        if hud_task_active(current.status) && !hud_task_active(progress.status) {
+                            let _ = desktop.Backend.release_all_inputs() catch { e => { let _ = dbg(e); () } }
+                        }
+                        let _ = overlay.Hud.set_state(hud_task_hud_state(progress.status)) catch { e => { let _ = dbg(e); () } }
+                        let _ = overlay.Hud.set_status(hud_status) catch { e => { let _ = dbg(e); () } }
+                    },
+                    HudTaskUpdate.Error { detail } => {
+                        hud_status = "Task status unavailable: $detail"
+                        let _ = overlay.Hud.set_status(hud_status) catch { e => { let _ = dbg(e); () } }
+                    },
                 }
-                if final_state is .Some(state) {
-                    hud_status = if state.summary.trim().len() > 0 { state.summary.clone() } else { "Task ${state.status}; inspect History" }
-                } else {
-                    hud_status = "Task process ended; inspect History"
-                }
-                let _ = overlay.Hud.set_state(overlay.HudState.Idle) catch { e => { let _ = dbg(e); () } }
-                let _ = overlay.Hud.set_status(hud_status) catch { e => { let _ = dbg(e); () } }
             }
         }
         std.time.sleep(std.time.millis(20))
     }
+    hud_exit
 }
 
 // --- Credentials ---
