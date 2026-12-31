@@ -69,6 +69,28 @@ pub struct AudioFrame {
     sample_rate: u64,
 }
 
+/// Canonical playback-tap rate used by the recording mixer.
+pub const PLAYBACK_TAP_RATE_HZ: u64 = 24000
+/// Maximum queued playback packets while a recorder is behind. Excess packets
+/// are counted as drops rather than growing without bound.
+pub const PLAYBACK_TAP_CAPACITY: u64 = 64
+
+/// One accepted playback packet at [[PLAYBACK_TAP_RATE_HZ]]. Timestamps are
+/// monotonic session-relative nanoseconds; pipe acceptance is not a confirmed
+/// hardware-render cursor.
+@derive(std.Eq, std.Show)
+pub struct PlaybackTapSample {
+    timestamp_ns: u64,
+    samples: Vec<i16>,
+}
+
+/// Identity and monotonic origin of one explicitly activated recording tap.
+@derive(Copy, std.Eq, std.Show)
+pub struct PlaybackTapSession {
+    generation: u64,
+    origin_ns: u64,
+}
+
 // --- Wake settings ---
 
 /// Wake-word gating settings. Defaults mirror the Rust `ControlSettings`
@@ -428,17 +450,31 @@ priv fn frame_mono_f32(samples: Vec<f64>, from: u64, to: u64) -> Vec<f32> {
     if from == to || clamped.len() == 0 {
         return clamped
     }
-    let expected = audio.resampled_frames(clamped.len(), from.to_u32(), to.to_u32())
-    if expected == 0 {
-        return Vec.new<f32>()
-    }
     let r = audio.MonoResampler.new(from.to_u32(), to.to_u32())
-    let out = Vec.filled<f32>(expected, 0.0)
-    let counts = audio.MonoResampler.process(mut r, clamped.view_of(), mut out)
-    if counts.written == expected {
-        return out
+    let input = clamped.view_of()
+    let out = Vec.new<f32>()
+    let scratch = Vec.filled<f32>(4096, 0.0)
+    let pos = 0u64
+    while pos < input.len() {
+        let counts = audio.MonoResampler.process(mut r, input[pos..], mut scratch)
+        for i in 0..counts.written {
+            out.push(scratch[i])
+        }
+        if counts.consumed == 0 && counts.written == 0 {
+            break
+        }
+        pos = pos + counts.consumed
     }
-    out.slice(0, counts.written)
+    loop {
+        let written = audio.MonoResampler.flush(mut r, mut scratch)
+        for i in 0..written {
+            out.push(scratch[i])
+        }
+        if written == 0 {
+            break
+        }
+    }
+    out
 }
 
 /// Runs `<program> -L` and returns its stdout text (mirrors the Rust ALSA
@@ -527,8 +563,23 @@ pub service Audio {
         fail AudioError.Unavailable { detail: "this audio backend does not support output selection" }
     }
     fn default_input() -> Option<str> fails { AudioError };
-    /// Interrupts the active capture/playback child, if the layer supports it.
-    /// The default is a no-op for deterministic and simple test layers.
+    /// Registers a local voice-engine child so [[cancel]] can interrupt it too.
+    /// Simple backends have no shared worker registry and retain a no-op default.
+    fn register_worker(pid: u64) fails { AudioError } {
+        let _ = pid
+    }
+    /// Unregisters a finished voice-engine child. Cleanup is idempotent.
+    fn unregister_worker(pid: u64) fails { AudioError } {
+        let _ = pid
+    }
+    /// Whether [[cancel]] signalled this specific engine worker. Backends
+    /// without worker tracking report false rather than guessing.
+    fn worker_cancelled(pid: u64) -> bool {
+        let _ = pid
+        false
+    }
+    /// Interrupts every active capture/playback/engine child, if the layer
+    /// supports it. The default is a no-op for deterministic test layers.
     fn cancel() fails { AudioError } { () }
 }
 
@@ -541,18 +592,45 @@ pub service Audio {
 @derive(std.Eq, std.Show)
 pub struct AudioControl {
     epoch: u64,
-    capture_pid: u64,
-    playback_pid: u64,
+    /// Every active child is tracked. A single pid slot loses earlier workers
+    /// when capture/playback/engine operations overlap.
+    capture_pids: Vec<u64>,
+    playback_pids: Vec<u64>,
+    worker_pids: Vec<u64>,
+    cancelled_workers: Vec<u64>,
     /// Empty means the ALSA system default. Non-empty values are validated
     /// ALSA device ids and are re-read for every operation, so reconnects do
     /// not leave a stale selection behind.
     input_device: str,
     output_device: str,
+    /// The tap is opt-in: no recording subscription means no queue growth.
+    playback_tap_active: bool,
+    playback_tap_generation: u64,
+    playback_tap_origin_ns: u64,
+    playback_tap_next_ns: u64,
+    playback_tap_remainder_ns: u64,
+    playback_tap_samples: Vec<PlaybackTapSample>,
+    playback_tap_dropped: u64,
 }
 
 /// Creates the shared cancellation state for [[CancellableLive]].
 pub fn new_audio_control() -> std.sync.Shared<std.sync.Mutex<AudioControl>> {
-    std.sync.Shared.new_mutex<AudioControl>(AudioControl { epoch: 0, capture_pid: 0, playback_pid: 0, input_device: "", output_device: "" })
+    std.sync.Shared.new_mutex<AudioControl>(AudioControl {
+        epoch: 0,
+        capture_pids: Vec.new<u64>(),
+        playback_pids: Vec.new<u64>(),
+        worker_pids: Vec.new<u64>(),
+        cancelled_workers: Vec.new<u64>(),
+        input_device: "",
+        output_device: "",
+        playback_tap_active: false,
+        playback_tap_generation: 0,
+        playback_tap_origin_ns: 0,
+        playback_tap_next_ns: 0,
+        playback_tap_remainder_ns: 0,
+        playback_tap_samples: Vec.new<PlaybackTapSample>(),
+        playback_tap_dropped: 0,
+    })
 }
 
 priv fn audio_epoch(control: view std.sync.Shared<std.sync.Mutex<AudioControl>>) -> u64 {
@@ -567,13 +645,78 @@ priv fn audio_cancelled(control: view std.sync.Shared<std.sync.Mutex<AudioContro
 
 priv fn audio_set_capture_pid(control: view std.sync.Shared<std.sync.Mutex<AudioControl>>, pid: u64) {
     std.sync.Shared.with_mutex<AudioControl, ()>(control, |mut c: AudioControl| {
-        c.capture_pid = pid
+        if pid == 0 {
+            c.capture_pids.clear()
+        } else if !c.capture_pids.contains(pid) {
+            c.capture_pids.push(pid)
+        }
+    })
+}
+
+priv fn audio_clear_capture_pid(control: view std.sync.Shared<std.sync.Mutex<AudioControl>>, pid: u64) {
+    std.sync.Shared.with_mutex<AudioControl, ()>(control, |mut c: AudioControl| {
+        let kept = Vec.new<u64>()
+        for active in c.capture_pids {
+            if active != pid {
+                kept.push(active)
+            }
+        }
+        c.capture_pids = kept
     })
 }
 
 priv fn audio_set_playback_pid(control: view std.sync.Shared<std.sync.Mutex<AudioControl>>, pid: u64) {
     std.sync.Shared.with_mutex<AudioControl, ()>(control, |mut c: AudioControl| {
-        c.playback_pid = pid
+        if pid == 0 {
+            c.playback_pids.clear()
+        } else if !c.playback_pids.contains(pid) {
+            c.playback_pids.push(pid)
+        }
+    })
+}
+
+priv fn audio_clear_playback_pid(control: view std.sync.Shared<std.sync.Mutex<AudioControl>>, pid: u64) {
+    std.sync.Shared.with_mutex<AudioControl, ()>(control, |mut c: AudioControl| {
+        let kept = Vec.new<u64>()
+        for active in c.playback_pids {
+            if active != pid {
+                kept.push(active)
+            }
+        }
+        c.playback_pids = kept
+    })
+}
+
+priv fn audio_set_worker_pid(control: view std.sync.Shared<std.sync.Mutex<AudioControl>>, pid: u64) {
+    std.sync.Shared.with_mutex<AudioControl, ()>(control, |mut c: AudioControl| {
+        if !c.worker_pids.contains(pid) {
+            c.worker_pids.push(pid)
+        }
+    })
+}
+
+priv fn audio_clear_worker_pid(control: view std.sync.Shared<std.sync.Mutex<AudioControl>>, pid: u64) {
+    std.sync.Shared.with_mutex<AudioControl, ()>(control, |mut c: AudioControl| {
+        let kept = Vec.new<u64>()
+        for active in c.worker_pids {
+            if active != pid {
+                kept.push(active)
+            }
+        }
+        c.worker_pids = kept
+        let cancelled_kept = Vec.new<u64>()
+        for active in c.cancelled_workers {
+            if active != pid {
+                cancelled_kept.push(active)
+            }
+        }
+        c.cancelled_workers = cancelled_kept
+    })
+}
+
+priv fn audio_worker_cancelled(control: view std.sync.Shared<std.sync.Mutex<AudioControl>>, pid: u64) -> bool {
+    std.sync.Shared.with_mutex<AudioControl, bool>(control, |mut c: AudioControl| {
+        c.cancelled_workers.contains(pid)
     })
 }
 
@@ -603,6 +746,116 @@ priv fn audio_select_output(control: view std.sync.Shared<std.sync.Mutex<AudioCo
     })
 }
 
+/// Explicitly starts a playback-tap recording session. The returned generation
+/// must be supplied to drain/deactivate so an old recorder cannot consume a
+/// newer session's packets. Activation resets the sample cursor; it does not
+/// start capture or recording by itself.
+pub fn activate_playback_tap(control: view std.sync.Shared<std.sync.Mutex<AudioControl>>) -> PlaybackTapSession {
+    let origin = std.perf.now_ns()
+    let identity: (u64, u64) = std.sync.Shared.with_mutex<AudioControl, (u64, u64)>(control, |mut c: AudioControl| {
+        c.playback_tap_generation = c.playback_tap_generation + 1
+        c.playback_tap_active = true
+        c.playback_tap_origin_ns = origin
+        c.playback_tap_next_ns = 0
+        c.playback_tap_remainder_ns = 0
+        c.playback_tap_samples.clear()
+        c.playback_tap_dropped = 0
+        (c.playback_tap_generation, origin)
+    })
+    PlaybackTapSession { generation: identity.0, origin_ns: identity.1 }
+}
+
+/// Stops one tap session. Stale generations are ignored, and queued audio is
+/// discarded so it cannot leak into the next explicitly started recording.
+pub fn deactivate_playback_tap(control: view std.sync.Shared<std.sync.Mutex<AudioControl>>, session: PlaybackTapSession) {
+    std.sync.Shared.with_mutex<AudioControl, ()>(control, |mut c: AudioControl| {
+        if c.playback_tap_active && c.playback_tap_generation == session.generation {
+            c.playback_tap_active = false
+            c.playback_tap_samples.clear()
+            c.playback_tap_next_ns = 0
+            c.playback_tap_remainder_ns = 0
+        }
+    })
+}
+
+/// Drains packets whose start is before `until_ns` (session-relative). Future
+/// playback remains queued for a later drain. An inactive or stale session
+/// returns no samples rather than silently adopting another recording origin.
+pub fn drain_playback_tap(
+    control: view std.sync.Shared<std.sync.Mutex<AudioControl>>,
+    session: PlaybackTapSession,
+    until_ns: u64,
+) -> Vec<PlaybackTapSample> {
+    std.sync.Shared.with_mutex<AudioControl, Vec<PlaybackTapSample>>(control, |mut c: AudioControl| {
+        let out = Vec.new<PlaybackTapSample>()
+        if !c.playback_tap_active || c.playback_tap_generation != session.generation {
+            return out
+        }
+        while c.playback_tap_samples.len() > 0 && c.playback_tap_samples[0].timestamp_ns < until_ns {
+            let sample = c.playback_tap_samples[0].clone()
+            c.playback_tap_samples.drop_front(1)
+            out.push(sample)
+        }
+        out
+    })
+}
+
+/// Number of packets dropped because the bounded tap queue was full. Stale or
+/// inactive sessions report zero rather than another session's counter.
+pub fn playback_tap_dropped(
+    control: view std.sync.Shared<std.sync.Mutex<AudioControl>>,
+    session: PlaybackTapSession,
+) -> u64 {
+    std.sync.Shared.with_mutex<AudioControl, u64>(control, |mut c: AudioControl| {
+        if c.playback_tap_active && c.playback_tap_generation == session.generation {
+            c.playback_tap_dropped
+        } else {
+            0
+        }
+    })
+}
+
+/// Publishes one fully accepted source frame as canonical 24 kHz signed PCM.
+/// `started_ns` is captured before the device write; the fractional cursor
+/// keeps adjacent packets contiguous without rounding their timestamps.
+priv fn record_playback_tap(
+    control: view std.sync.Shared<std.sync.Mutex<AudioControl>>,
+    frame: AudioFrame,
+    started_ns: u64,
+) {
+    let active: bool = std.sync.Shared.with_mutex<AudioControl, bool>(control, |mut c: AudioControl| {
+        c.playback_tap_active
+    })
+    if !active || frame.samples.len() == 0 {
+        return
+    }
+    let from = if frame.sample_rate == 0 { PLAYBACK_TAP_RATE_HZ } else { frame.sample_rate }
+    let mono = frame_mono_f32(frame.samples, from, PLAYBACK_TAP_RATE_HZ)
+    let samples = Vec.new<i16>()
+    for sample in mono {
+        let clamped = audio.clamp_f64(sample.to_f64(), -1.0, 1.0)
+        samples.push(std.f64.to_i16(clamped * 32767.0))
+    }
+    if samples.len() == 0 {
+        return
+    }
+    std.sync.Shared.with_mutex<AudioControl, ()>(control, |mut c: AudioControl| {
+        if !c.playback_tap_active {
+            return
+        }
+        let now = started_ns.saturating_sub(c.playback_tap_origin_ns)
+        let start = std.num.max(now, c.playback_tap_next_ns)
+        let duration = samples.len() * 1000000000 + c.playback_tap_remainder_ns
+        c.playback_tap_remainder_ns = duration % PLAYBACK_TAP_RATE_HZ
+        c.playback_tap_next_ns = start + duration / PLAYBACK_TAP_RATE_HZ
+        if c.playback_tap_samples.len() < PLAYBACK_TAP_CAPACITY {
+            c.playback_tap_samples.push(PlaybackTapSample { timestamp_ns: start, samples: samples.clone() })
+        } else {
+            c.playback_tap_dropped = c.playback_tap_dropped + 1
+        }
+    })
+}
+
 /// Signals both kinds of active child and advances the cancellation epoch.
 /// A new operation starts with the new epoch, so cancellation is not sticky.
 priv fn signal_audio_pid(pid: u64) needs { std.sys.Process } fails { AudioError } {
@@ -617,15 +870,54 @@ priv fn signal_audio_pid(pid: u64) needs { std.sys.Process } fails { AudioError 
 }
 
 priv fn audio_cancel(control: view std.sync.Shared<std.sync.Mutex<AudioControl>>) needs { std.sys.Process } fails { AudioError } {
-    let pids: (u64, u64) = std.sync.Shared.with_mutex<AudioControl, (u64, u64)>(control, |mut c: AudioControl| {
+    let pids: (Vec<u64>, Vec<u64>, Vec<u64>) = std.sync.Shared.with_mutex<AudioControl, (Vec<u64>, Vec<u64>, Vec<u64>)>(control, |mut c: AudioControl| {
         c.epoch = c.epoch + 1
-        (c.capture_pid, c.playback_pid)
+        let workers = c.worker_pids.clone()
+        for pid in workers {
+            if !c.cancelled_workers.contains(pid) {
+                c.cancelled_workers.push(pid)
+            }
+        }
+        (c.capture_pids.clone(), c.playback_pids.clone(), c.worker_pids.clone())
     })
-    if pids.0 > 0 {
-        signal_audio_pid(pids.0)?
+    // Signal every registered worker even if an earlier pid has already
+    // exited or cannot be signalled; one stale pid must not orphan the rest.
+    let failure: Option<str> = .None
+    for pid in pids.0 {
+        if pid > 0 {
+            signal_audio_pid(pid) catch {
+                e => {
+                    if failure is .None {
+                        failure = .Some(std.text.show(e))
+                    }
+                }
+            }
+        }
     }
-    if pids.1 > 0 {
-        signal_audio_pid(pids.1)?
+    for pid in pids.1 {
+        if pid > 0 {
+            signal_audio_pid(pid) catch {
+                e => {
+                    if failure is .None {
+                        failure = .Some(std.text.show(e))
+                    }
+                }
+            }
+        }
+    }
+    for pid in pids.2 {
+        if pid > 0 {
+            signal_audio_pid(pid) catch {
+                e => {
+                    if failure is .None {
+                        failure = .Some(std.text.show(e))
+                    }
+                }
+            }
+        }
+    }
+    if failure is .Some(detail) {
+        fail AudioError.Unavailable { detail: "cannot signal every audio/voice child: $detail" }
     }
 }
 
@@ -853,9 +1145,10 @@ priv fn capture_cancellable(control: view std.sync.Shared<std.sync.Mutex<AudioCo
     }
     let pid = std.sys.IoChild.pid(child).to_u64()
     audio_set_capture_pid(control, pid)
+    defer audio_clear_capture_pid(control, pid)
     if audio_cancelled(control, epoch) {
         std.sys.IoChild.abort(move child)
-        audio_set_capture_pid(control, 0)
+        audio_clear_capture_pid(control, pid)
         fail AudioError.Unavailable { detail: "microphone capture cancelled" }
     }
     std.sys.IoChild.close_stdin(mut child)
@@ -863,13 +1156,13 @@ priv fn capture_cancellable(control: view std.sync.Shared<std.sync.Mutex<AudioCo
     loop (waited: u64 = 0) {
         if audio_cancelled(control, epoch) {
             std.sys.IoChild.abort(move child)
-            audio_set_capture_pid(control, 0)
+            audio_clear_capture_pid(control, pid)
             fail AudioError.Unavailable { detail: "microphone capture cancelled" }
         }
         let exited = std.sys.IoChild.wait_within(mut child, 20000000) catch {
             e => {
                 std.sys.IoChild.abort(move child)
-                audio_set_capture_pid(control, 0)
+                audio_clear_capture_pid(control, pid)
                 fail AudioError.Unavailable { detail: "arecord: ${std.text.show(e)}" }
             }
         }
@@ -878,7 +1171,7 @@ priv fn capture_cancellable(control: view std.sync.Shared<std.sync.Mutex<AudioCo
         }
         if waited >= slices {
             std.sys.IoChild.abort(move child)
-            audio_set_capture_pid(control, 0)
+            audio_clear_capture_pid(control, pid)
             fail AudioError.Unavailable { detail: "microphone stalled" }
         }
         continue(waited + 1)
@@ -890,7 +1183,7 @@ priv fn capture_cancellable(control: view std.sync.Shared<std.sync.Mutex<AudioCo
         let n = std.sys.IoChild.read_stdout_within(mut child, mut out_bytes, 20000000) catch {
             e => {
                 std.sys.IoChild.abort(move child)
-                audio_set_capture_pid(control, 0)
+                audio_clear_capture_pid(control, pid)
                 fail AudioError.Unavailable { detail: "arecord stdout: ${std.text.show(e)}" }
             }
         }
@@ -903,7 +1196,7 @@ priv fn capture_cancellable(control: view std.sync.Shared<std.sync.Mutex<AudioCo
         let n = std.sys.IoChild.read_stderr_within(mut child, mut err_bytes, 20000000) catch {
             e => {
                 std.sys.IoChild.abort(move child)
-                audio_set_capture_pid(control, 0)
+                audio_clear_capture_pid(control, pid)
                 fail AudioError.Unavailable { detail: "arecord stderr: ${std.text.show(e)}" }
             }
         }
@@ -914,7 +1207,7 @@ priv fn capture_cancellable(control: view std.sync.Shared<std.sync.Mutex<AudioCo
     let closed = std.sys.IoChild.close(move child) catch {
         e => fail AudioError.Unavailable { detail: "arecord: ${std.text.show(e)}" }
     }
-    audio_set_capture_pid(control, 0)
+    audio_clear_capture_pid(control, pid)
     if audio_cancelled(control, epoch) {
         fail AudioError.Unavailable { detail: "microphone capture cancelled" }
     }
@@ -929,16 +1222,22 @@ priv fn capture_cancellable(control: view std.sync.Shared<std.sync.Mutex<AudioCo
     }
 }
 
-/// Cancellable ALSA playback core. The selected output is read for every
-/// chunk; cancellation still signals the active pid and advances the epoch.
-priv fn play_cancellable(control: view std.sync.Shared<std.sync.Mutex<AudioControl>>, fmt: AudioFormat, frame: AudioFrame) needs { std.sys.Process } fails { AudioError } {
-    // As with capture, cancellation during resampling/PCM encoding must be
-    // observed when the child is registered, not only after playback starts.
+/// One persistent ALSA playback process for a chunk burst. The source burst is
+/// joined before resampling to preserve resampler continuity. Tap packets are
+/// published only after a complete write and clean `aplay` close; failed writes
+/// and retries therefore never invent or duplicate accepted playback. The selected output is re-read
+/// for every reopen, and deferred pid cleanup covers close/write failures.
+priv fn play_cancellable_chunks(
+    control: view std.sync.Shared<std.sync.Mutex<AudioControl>>,
+    fmt: AudioFormat,
+    chunks: Vec<AudioFrame>,
+) needs { std.sys.Process } fails { AudioError } {
     let epoch = audio_epoch(control)
     let spec = validate_format(fmt)?
-    if frame.samples.len() > 0 {
-        let from = if frame.sample_rate == 0 { spec.sample_rate } else { frame.sample_rate }
-        let mono = frame_mono_f32(frame.samples, from, spec.sample_rate)
+    let joined = join_playback_frames(chunks)
+    if joined.samples.len() > 0 {
+        let from = if joined.sample_rate == 0 { spec.sample_rate } else { joined.sample_rate }
+        let mono = frame_mono_f32(joined.samples, from, spec.sample_rate)
         let back = Vec.filled<f64>(mono.len(), 0.0)
         for i in 0..mono.len() {
             back[i] = mono[i].to_f64()
@@ -965,11 +1264,12 @@ priv fn play_cancellable(control: view std.sync.Shared<std.sync.Mutex<AudioContr
         }
         let pid = std.sys.PipeChild.pid(child).to_u64()
         audio_set_playback_pid(control, pid)
+        defer audio_clear_playback_pid(control, pid)
         if audio_cancelled(control, epoch) {
             std.sys.PipeChild.abort(move child)
-            audio_set_playback_pid(control, 0)
             fail AudioError.Unavailable { detail: "playback cancelled" }
         }
+        let tap_started = std.perf.now_ns()
         let write_note: str = try {
             child.write_all(bytes.view_of())?
             ""
@@ -979,7 +1279,6 @@ priv fn play_cancellable(control: view std.sync.Shared<std.sync.Mutex<AudioContr
         let out = std.sys.PipeChild.close(move child) catch {
             e => fail AudioError.Unavailable { detail: "aplay: ${std.text.show(e)}" }
         }
-        audio_set_playback_pid(control, 0)
         if audio_cancelled(control, epoch) {
             fail AudioError.Unavailable { detail: "playback cancelled" }
         }
@@ -991,8 +1290,53 @@ priv fn play_cancellable(control: view std.sync.Shared<std.sync.Mutex<AudioContr
                 fail AudioError.Device { detail: "aplay exited ${std.text.show(out.status)}" }
             }
         }
+        for chunk in chunks {
+            record_playback_tap(control, chunk, tap_started)
+        }
     }
     ()
+}
+
+priv const PLAYBACK_REOPEN_ATTEMPTS: u64 = 3
+
+priv fn playback_should_retry(error: AudioError, cancelled: bool) -> bool {
+    if cancelled {
+        return false
+    }
+    error is .Unavailable { .. } || error is .Device { .. }
+}
+
+/// Reopens `aplay` up to three times after an unavailable/device failure. This
+/// is the Linux AudioServer restart path: every attempt constructs a fresh
+/// child and re-reads the selected output. Cancellation is never retried.
+priv fn play_cancellable(
+    control: view std.sync.Shared<std.sync.Mutex<AudioControl>>,
+    fmt: AudioFormat,
+    chunks: Vec<AudioFrame>,
+) needs { std.sys.Process } fails { AudioError } {
+    let epoch = audio_epoch(control)
+    let last_error: Option<AudioError> = .None
+    for _attempt in 0..PLAYBACK_REOPEN_ATTEMPTS {
+        let result: std.Result<(), AudioError> = try {
+            .Ok(play_cancellable_chunks(control, fmt, chunks)?)
+        } catch {
+            e => .Err(e),
+        }
+        if result is .Ok(_) {
+            return
+        }
+        let error: AudioError = if result is .Err(e) { e } else { AudioError.Unavailable { detail: "playback failed" } }
+        let cancelled = audio_cancelled(control, epoch)
+        if cancelled {
+            fail AudioError.Unavailable { detail: "playback cancelled" }
+        }
+        if !playback_should_retry(error, cancelled) {
+            fail error
+        }
+        last_error = .Some(error)
+    }
+    let error: AudioError = last_error ?? AudioError.Unavailable { detail: "playback could not be reopened" }
+    fail error
 }
 
 /// ALSA layer with immediate cancellation. Provide one shared control with
@@ -1012,7 +1356,8 @@ pub layer CancellableLive(move control: std.sync.Shared<std.sync.Mutex<AudioCont
     }
 
     fn play(fmt: AudioFormat, frame: AudioFrame) fails { AudioError } {
-        play_cancellable(control, fmt, frame)?
+        let owned = AudioFrame { samples: frame.samples.clone(), sample_rate: frame.sample_rate }
+        play_cancellable(control, fmt, [owned])?
     }
 
     fn default_input() -> Option<str> fails { AudioError } {
@@ -1037,19 +1382,19 @@ pub layer CancellableLive(move control: std.sync.Shared<std.sync.Mutex<AudioCont
     fn play_device(fmt: AudioFormat, frame: AudioFrame, device: str) fails { AudioError } {
         let id = validate_device_id(device)?
         audio_select_output(control, id)?
-        play_cancellable(control, fmt, frame)?
+        play_cancellable(control, fmt, [frame.clone()])?
     }
 
     fn persistent_playback() -> bool { true }
 
     fn play_chunks(fmt: AudioFormat, chunks: Vec<AudioFrame>) fails { AudioError } {
-        play_cancellable(control, fmt, join_playback_frames(chunks))?
+        play_cancellable(control, fmt, chunks)?
     }
 
     fn play_chunks_device(fmt: AudioFormat, chunks: Vec<AudioFrame>, device: str) fails { AudioError } {
         let id = validate_device_id(device)?
         audio_select_output(control, id)?
-        play_cancellable(control, fmt, join_playback_frames(chunks))?
+        play_cancellable(control, fmt, chunks)?
     }
 
     fn use_default_input() fails { AudioError } {
@@ -1066,6 +1411,21 @@ pub layer CancellableLive(move control: std.sync.Shared<std.sync.Mutex<AudioCont
 
     fn select_output(device: str) fails { AudioError } {
         audio_select_output(control, device)?
+    }
+
+    fn register_worker(pid: u64) fails { AudioError } {
+        if pid == 0 {
+            fail AudioError.Device { detail: "cannot register audio worker pid zero" }
+        }
+        audio_set_worker_pid(control, pid)
+    }
+
+    fn unregister_worker(pid: u64) fails { AudioError } {
+        audio_clear_worker_pid(control, pid)
+    }
+
+    fn worker_cancelled(pid: u64) -> bool {
+        audio_worker_cancelled(control, pid)
     }
 
     fn cancel() fails { AudioError } {

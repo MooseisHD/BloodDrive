@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Disposable-X11 emergency-stop stress for the current BloodDrive binary."""
+import hashlib
 import json
+import math
 import os
 import statistics
 import subprocess
@@ -179,7 +181,28 @@ def main():
         proc.stdin.close()
         proc.wait(timeout=10)
         ordered = sorted(latencies)
-        p95 = ordered[min(len(ordered) - 1, int(len(ordered) * 0.95))]
+        p95 = ordered[min(len(ordered) - 1, math.ceil(len(ordered) * 0.95) - 1)]
+        report_path = os.environ.get("BLOODDRIVE_STOP_REPORT")
+        if report_path:
+            revision = subprocess.check_output(
+                ["git", "rev-parse", "HEAD"],
+                cwd=os.path.abspath(os.path.join(os.path.dirname(__file__), "..")),
+                text=True,
+            ).strip()
+            report = {
+                "revision": revision,
+                "binary_sha256": hashlib.sha256(open(BIN, "rb").read()).hexdigest(),
+                "cycles": CYCLES,
+                "refused": refused,
+                "capture_cancel": capture_cancel,
+                "samples_ms": latencies,
+                "p50_ms": statistics.median(latencies),
+                "p95_ms": p95,
+                "max_ms": max(latencies),
+                "mean_ms": statistics.mean(latencies),
+            }
+            with open(report_path, "w", encoding="utf-8") as report_file:
+                json.dump(report, report_file, indent=2)
         print(
             f"PASS {CYCLES}/{CYCLES} stop/resume cycles; {refused}/{CYCLES * 5} mutations refused"
         )

@@ -759,6 +759,9 @@ pub enum HudIntent {
     PromptSubmit,
     Approve,
     Reject,
+    /// Explicit tray recording lifecycle requests.
+    RecordingStart,
+    RecordingStop,
 }
 
 /// Stable integer codes shared with `blooddrive_hud.c`.
@@ -776,6 +779,8 @@ pub fn hud_intent_code(intent: HudIntent) -> i32 {
         .PromptSubmit => 10,
         .Approve => 11,
         .Reject => 12,
+        .RecordingStart => 13,
+        .RecordingStop => 14,
     }
 }
 
@@ -795,6 +800,8 @@ pub fn hud_intent_from_code(code: i32) -> Option<HudIntent> {
         10 => .Some(.PromptSubmit),
         11 => .Some(.Approve),
         12 => .Some(.Reject),
+        13 => .Some(.RecordingStart),
+        14 => .Some(.RecordingStop),
         _ => .None,
     }
 }
@@ -835,6 +842,8 @@ priv fn tray_native_event() -> Option<HudNativeEvent> needs { HudSys } {
     if events < 0 { return .None }
     let code: i32 = if (events & 16) != 0 { 6 }
         else if (events & 8) != 0 { 8 }
+        else if (events & 64) != 0 { 13 }
+        else if (events & 128) != 0 { 14 }
         else if (events & 1) != 0 || (events & 4) != 0 { 1 }
         else if (events & 32) != 0 { -2 }
         else { 0 }
@@ -2671,6 +2680,7 @@ pub fn HudRecorder.click(move r: HudRecorder, x: i32, y: i32) -> HudRecorder {
             .PromptSubmit => r.calls.push("intent:prompt_submit"),
             .Approve => r.calls.push("intent:approve"),
             .Reject => r.calls.push("intent:reject"),
+            .RecordingStart | .RecordingStop => r.calls.push("intent:record"),
         }
     }
     r

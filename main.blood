@@ -109,13 +109,24 @@ pub fn config_output(cfg: config.AppConfig) -> ConfigOutput {
 // --- Entry ---
 
 pub fn main() -> u8 needs { std.sys.Host } {
-    let args = std.os.args()
+    let raw_args = std.os.args()
+    let attach_only = raw_args.contains("mcp-dispatch") && raw_args.contains("--attach-only")
+    let args: Vec<str> = []
+    for arg in raw_args {
+        if !attach_only || arg != "--attach-only" {
+            args.push(arg.clone())
+        }
+    }
     let c = cli.parse<cli.Cli>(args) catch { u => return cli.report(u) }
     // OpenCode discovery must not construct the desktop, audio or session
     // layers. The dispatcher owns only stdio and the one-shot process runner.
     if c.command is .McpDispatch { headless } {
-        return provide { std.mem.Arena, mcp_server.McpDispatchLive } {
-            mcp_dispatch_command(headless, c.config)
+        return provide { std.sys.Host, std.mem.Arena, mcp_server.McpDispatchLive } {
+            if attach_only {
+                mcp_dispatch_attach_only_command(headless, c.config)
+            } else {
+                mcp_dispatch_command(headless, c.config)
+            }
         }
     }
     // Session choice: --session wins, --forget-session clears the saved pick.
@@ -137,7 +148,7 @@ pub fn main() -> u8 needs { std.sys.Host } {
     // Local-first HTTP: plain http (Basalt/llama.cpp/ollama on the loopback)
     // and private addresses are allowed; every other http default stays
     // fail-closed.
-    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, std.mem.Arena, tls.Unaudited, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }), blooddrive.confirm_ui.UiConfirm, overlay.NativeHud, desktop.AtspiButtonOps.Native, session.FfmpegEncoder, session.FfmpegAudioMuxer, mcp_server.McpDispatchLive } {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, std.mem.Arena, tls.Unaudited, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }), blooddrive.confirm_ui.UiConfirm, overlay.NativeHud, desktop.AtspiButtonOps.Native, session.FfmpegEncoder, session.FfmpegAudioMuxer, mcp_server.McpDispatchLive, host.SocketHost, host.DaemonAgentPermissionGate } {
         // Backend selection (phase 4): a Wayland session gets the native
         // Wayland layer (wlr-screencopy capture with portal/KWin seams and
         // XTEST input through XWayland), an X11 session the X11 layer, and
@@ -225,7 +236,7 @@ pub fn record_worker_command(cfg: config.AppConfig) -> u8 needs { std.sys.Env, s
     }
 }
 
-pub fn run_cli(c: cli.Cli, detected: session.Session) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Unix, std.sys.Net, http.Client, audio.Audio, voice.WatchSpeechToText, desktop.Backend, std.tasks.Tasks, blooddrive.engine.ConfirmGate, blooddrive.engine.Engine, overlay.Hud, desktop.AtspiButtonOps, session.RecordingEncoder, session.RecordingAudioMuxer, mcp_server.McpDispatchRunner } fails { config.ConfigError, desktop.DesktopError, models.ModelError, control.ControlError, connect.ConnectError, mcp_server.McpError, telemetry.TelemetryError, std.sys.IoError, std.sys.Nonzero, std.json.Bad, std.Malformed } {
+pub fn run_cli(c: cli.Cli, detected: session.Session) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Unix, std.sys.Net, http.Client, audio.Audio, voice.WatchSpeechToText, desktop.Backend, std.tasks.Tasks, blooddrive.engine.ConfirmGate, blooddrive.engine.Engine, overlay.Hud, desktop.AtspiButtonOps, session.RecordingEncoder, session.RecordingAudioMuxer, mcp_server.McpDispatchRunner, host.IpcHost, host.AgentPermissionGate } fails { config.ConfigError, desktop.DesktopError, models.ModelError, control.ControlError, connect.ConnectError, mcp_server.McpError, telemetry.TelemetryError, std.sys.IoError, std.sys.Nonzero, std.json.Bad, std.Malformed } {
     // Logging: the --log spec and --log-format/--log-file flags override the
     // defaults (the config [logging] section lands with the config phase).
     let log_overrides = match c.log {
@@ -348,7 +359,7 @@ pub fn run_cli(c: cli.Cli, detected: session.Session) -> u8 needs { std.sys.Env,
 
 /// Runs one CLI command and maps every failure to a friendly stderr message
 /// plus the Rust `ExitStatusCode` contract.
-priv fn run_cli_mapped(c: cli.Cli, detected: session.Session) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Unix, std.sys.Net, http.Client, audio.Audio, voice.WatchSpeechToText, desktop.Backend, std.tasks.Tasks, blooddrive.engine.ConfirmGate, blooddrive.engine.Engine, overlay.Hud, desktop.AtspiButtonOps, session.RecordingEncoder, session.RecordingAudioMuxer, mcp_server.McpDispatchRunner } {
+priv fn run_cli_mapped(c: cli.Cli, detected: session.Session) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Unix, std.sys.Net, http.Client, audio.Audio, voice.WatchSpeechToText, desktop.Backend, std.tasks.Tasks, blooddrive.engine.ConfirmGate, blooddrive.engine.Engine, overlay.Hud, desktop.AtspiButtonOps, session.RecordingEncoder, session.RecordingAudioMuxer, mcp_server.McpDispatchRunner, host.IpcHost, host.AgentPermissionGate } {
     try {
         run_cli(c, detected)?
     } catch {
@@ -826,7 +837,7 @@ priv fn hud_current_monitor(cfg: config.AppConfig) -> Option<desktop.Rect> needs
 /// Daemon-reentered foreground-agent task. This path preserves the running /
 /// completed RunState and TaskOutput contracts used by task-result reconciliation,
 /// while bypassing local-brain model construction entirely.
-priv fn agent_shell_task_command(json: bool, cfg: config.AppConfig, detected: session.Session, dir: Option<str>, config_dir: str, opts: cli.TaskOptions) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.tasks.Tasks, blooddrive.engine.ConfirmGate, blooddrive.engine.Engine, overlay.Hud } fails { telemetry.TelemetryError, std.sys.IoError } {
+priv fn agent_shell_task_command(json: bool, cfg: config.AppConfig, detected: session.Session, dir: Option<str>, config_dir: str, opts: cli.TaskOptions) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Unix, std.sys.Net, std.tasks.Tasks, blooddrive.engine.ConfirmGate, blooddrive.engine.Engine, overlay.Hud, host.IpcHost, host.AgentPermissionGate } fails { telemetry.TelemetryError, std.sys.IoError } {
     let state_path = state_file_path(dir)
     let control_path = control_file_path(dir)
     write_control_file(control_path, "")?
@@ -844,20 +855,37 @@ priv fn agent_shell_task_command(json: bool, cfg: config.AppConfig, detected: se
     if task_backend_note(detected, opts.headless) is .Some(note) {
         if detected is session.Session.Headless { print_line(note)? } else { std.sys.Stdio.eprintln("error: $note") }
     }
-    let claim_result = try { blooddrive.engine.Engine.claim("agent-shell")? } catch {
-        e => { let _ = dbg(e); return EXIT_UNAVAILABLE }
-    }
-    let claim = match claim_result {
-        .Ok { value: claim } => claim,
-        .Err { error: refusal } => {
-            std.sys.Stdio.eprintln("error: cannot acquire agent-shell engine claim: ${blooddrive.engine.refusal_to_str(refusal)}")
-            write_run_state(state_path, "failed", 0, "engine claim refused")?
-            return EXIT_RUNTIME
-        },
-    }
-    defer blooddrive.engine.Engine.release(claim) catch { e => { let _ = dbg(e); () } }
     let pwd = std.sys.Env.var("PWD") ?? ""
     let cwd = if std.path.is_abs(pwd) { pwd.clone() } else if std.path.is_abs(config_dir) { config_dir.clone() } else { "/" }
+    // A managed MCP action must be able to acquire the cross-process execution
+    // lock while the foreground agent is running. The daemon admits exactly one
+    // managed invocation, so no second agent-shell claim is needed for it.
+    let managed_required = try {
+        let request = host.configured_shell_request(cfg.clone(), opts.prompt.clone() ?? "", cwd.clone())?
+        request.profile.desktop_required
+    } catch {
+        e => { let _ = dbg(e); false }
+    }
+    let claim: Option<blooddrive.engine.Claim> = if managed_required {
+        .None
+    } else {
+        let claim_result = try { blooddrive.engine.Engine.claim("agent-shell")? } catch {
+            e => { let _ = dbg(e); return EXIT_UNAVAILABLE }
+        }
+        match claim_result {
+            .Ok { value: claim } => .Some(claim),
+            .Err { error: refusal } => {
+                std.sys.Stdio.eprintln("error: cannot acquire agent-shell engine claim: ${blooddrive.engine.refusal_to_str(refusal)}")
+                write_run_state(state_path, "failed", 0, "engine claim refused")?
+                return EXIT_RUNTIME
+            },
+        }
+    }
+    defer {
+        if claim is .Some(value) {
+            blooddrive.engine.Engine.release(value) catch { e => { let _ = dbg(e); () } }
+        }
+    }
     let cancel = std.tasks.CancelSource.new()
     defer std.tasks.CancelSource.close(move cancel)
     let outcome: Result<host.AgentReply, host.AgentError> = try {
@@ -906,7 +934,7 @@ priv fn agent_shell_task_command(json: bool, cfg: config.AppConfig, detected: se
     EXIT_OK
 }
 
-priv fn task_command(json: bool, cfg: config.AppConfig, detected: session.Session, dir: Option<str>, config_dir: str, kind_override: Option<str>, opts: cli.TaskOptions, dev: bool) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, http.Client, audio.Audio, voice.WatchSpeechToText, desktop.Backend, std.tasks.Tasks, blooddrive.engine.ConfirmGate, blooddrive.engine.Engine, overlay.Hud } fails { config.ConfigError, models.ModelError, control.ControlError, desktop.DesktopError, telemetry.TelemetryError, std.sys.IoError } {
+priv fn task_command(json: bool, cfg: config.AppConfig, detected: session.Session, dir: Option<str>, config_dir: str, kind_override: Option<str>, opts: cli.TaskOptions, dev: bool) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Unix, std.sys.Net, http.Client, audio.Audio, voice.WatchSpeechToText, desktop.Backend, std.tasks.Tasks, blooddrive.engine.ConfirmGate, blooddrive.engine.Engine, overlay.Hud, host.IpcHost, host.AgentPermissionGate } fails { config.ConfigError, models.ModelError, control.ControlError, desktop.DesktopError, telemetry.TelemetryError, std.sys.IoError } {
     if cfg.routing.prompt_target == "agent_shell" {
         return agent_shell_task_command(json, cfg, detected, dir, config_dir, opts)?
     }
@@ -1130,6 +1158,25 @@ priv fn mcp_dispatch_command(headless: bool, config_path: Option<str>) -> u8 nee
     // stdout is the JSON-RPC transport; diagnostics belong on stderr.
     std.sys.Stdio.eprintln("mcp dispatch stopped")
     status
+}
+
+/// Attach-only startup authenticates the explicit Owner before reading ACP's
+/// MCP initialize frame. Discovery/status reuse the lightweight dispatcher and
+/// therefore do not construct desktop, audio, session or model resources.
+priv fn mcp_dispatch_attach_only_command(headless: bool, config_path: Option<str>) -> u8 needs { std.sys.Stdio, std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Unix, std.sys.Net, mcp_server.McpDispatchRunner } {
+    let .Some(binding) = blooddrive.daemon.attach_only_binding() else {
+        std.sys.Stdio.eprintln("error: mcp-dispatch --attach-only has no valid Owner binding")
+        return EXIT_UNAVAILABLE
+    }
+    let response = blooddrive.daemon.bind_attach_only(binding.clone())
+    if response is .Error { detail } {
+        std.sys.Stdio.eprintln("error: mcp attach-only: $detail")
+        return EXIT_UNAVAILABLE
+    }
+    defer {
+        let _ = blooddrive.daemon.retire_attach_only(binding.clone())
+    }
+    mcp_dispatch_command(headless, config_path)
 }
 
 priv fn mcp_command(detected: session.Session, print_config: bool, headless: bool, config_path: Option<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Unix, std.sys.Net, desktop.Backend, overlay.Hud, desktop.AtspiButtonOps, blooddrive.engine.ConfirmGate } fails { mcp_server.McpError, std.sys.IoError } {
@@ -3662,6 +3709,20 @@ pub fn hud_command(config_path: Option<str>, move cfg: config.AppConfig, detecte
                     }
                     let _ = write_hud_position(hud_position_path(dir), event.x, event.y)
                 },
+                .Some(.RecordingStart) => {
+                    match hud_recording_prompt(config_path, "record start") {
+                        .Some(text) => hud_status = text,
+                        .None => hud_status = "Recording request failed",
+                    }
+                    let _ = overlay.Hud.set_status(hud_status) catch { e => { let _ = dbg(e); () } }
+                },
+                .Some(.RecordingStop) => {
+                    match hud_recording_prompt(config_path, "record stop") {
+                        .Some(text) => hud_status = text,
+                        .None => hud_status = "Recording request failed",
+                    }
+                    let _ = overlay.Hud.set_status(hud_status) catch { e => { let _ = dbg(e); () } }
+                },
                 .None => (),
             }
         }
@@ -4149,7 +4210,7 @@ layer MainAtspiFake: desktop.AtspiButtonOps {
 /// prints annotations, and headless runs say the backend is simulated.
 test "regression 1/3/15: plan and guide dispatch, headless is explicit" {
     let env: std.sys.EnvMap = std.sys.EnvMap.from([("HOME", "/home/plan"), ("STUB_KEY", "sk-test")])?
-    provide { desktop.Fake, audio.Silent, http.Client.Stub(.empty()), voice.LocalWatchSpeechToText, std.tasks.Tasks.Deterministic, std.sys.Stdio.Capture, std.sys.Env.Fixed(move env), std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Process.Test, std.sys.Random.Fixed, std.sys.Unix.Live, std.sys.Net.Live, blooddrive.engine.ConsoleConfirm, blooddrive.engine.Permissive, overlay.NullHud, MainAtspiFake, session.FfmpegEncoder, session.FfmpegAudioMuxer, std.mem.Arena, mcp_server.McpDispatchLive } {
+    provide { desktop.Fake, audio.Silent, http.Client.Stub(.empty()), voice.LocalWatchSpeechToText, std.tasks.Tasks.Deterministic, std.sys.Stdio.Capture, std.sys.Env.Fixed(move env), std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Process.Test, std.sys.Random.Fixed, std.sys.Unix.Live, std.sys.Net.Live, blooddrive.engine.ConsoleConfirm, blooddrive.engine.Permissive, overlay.NullHud, MainAtspiFake, session.FfmpegEncoder, session.FfmpegAudioMuxer, std.mem.Arena, mcp_server.McpDispatchLive, host.SocketHost, host.DaemonAgentPermissionGate } {
         let cfg_text = """
 [providers.stub]
 kind = "openai-compatible"
@@ -4492,7 +4553,7 @@ input = 'argument'
         ..blooddrive.config.default_config()
     }
     let opts = cli.TaskOptions { prompt: .Some("production-agent".clone()), text_only: true, transcript: false, headless: true, voice: false }
-    provide { desktop.Fake, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live, std.tasks.PoolTasks, std.sys.Env.Fixed(move env), std.sys.Stdio.Capture, blooddrive.engine.ConsoleConfirm, blooddrive.engine.Permissive, overlay.NullHud } {
+    provide { desktop.Fake, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Random.Fixed, std.sys.Unix.Live, std.sys.Net.Live, std.tasks.PoolTasks, std.sys.Env.Fixed(move env), std.sys.Stdio.Capture, blooddrive.engine.ConsoleConfirm, blooddrive.engine.Permissive, overlay.NullHud, host.SocketHost, host.DaemonAgentPermissionGate } {
         defer { let _ = std.sys.Fs.remove_tree(root.clone()) catch { e => { let _ = dbg(e); () } } }
         let code = agent_shell_task_command(true, cfg, session.Session.Headless, .Some(root.clone()), root.clone(), opts)?
         assert code == EXIT_OK

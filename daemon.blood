@@ -55,6 +55,32 @@ pub struct LocalConfirmationRecord {
     instance_id: str,
 }
 
+/// Identity published by the foreground-agent Owner for one invocation. The
+/// ACP session id and the daemon's Owner session id are deliberately separate.
+@derive(std.Eq, std.Show, std.Json)
+pub struct ShellBinding {
+    run_id: str,
+    client_id: str,
+    session_id: str,
+    instance_id: str,
+}
+
+/// One ACP tool permission request. `changes_desktop` is derived from the
+/// validated tool name by the Owner; the remote caller cannot self-authorize it.
+@derive(std.Eq, std.Show, std.Json)
+pub struct ShellPermissionRequest {
+    binding: ShellBinding,
+    tool_call_id: str,
+    tool_name: str,
+    changes_desktop: bool,
+    /// Set only by the foreground agent's trusted UiConfirm relay. The Owner
+    /// still repeats the complete binding and tool checks before granting it.
+    local_approval: Option<bool> = .None,
+    /// Single-use token issued by `issue_local_approval_token` for the local
+    /// decision. Remote callers cannot forge this approval record.
+    confirmation_id: str = "",
+}
+
 /// A workflow checkpoint is evidence only and never grants action authority.
 @derive(std.Eq, std.Show, std.Json)
 pub struct WorkflowCheckpointReceipt {
@@ -165,6 +191,13 @@ pub enum IpcRequest {
     /// trusted local UI with `issue_local_approval_token`.
     Approve { confirmation_id: str, approval_token: Option<str> = .None },
     Reject { confirmation_id: str, approval_token: Option<str> = .None },
+    /// Bind one foreground invocation to this explicit daemon Owner. Binding is
+    /// idempotent for the attach-only MCP child and exclusive across runs.
+    ShellBind { binding: ShellBinding },
+    /// Retire the invocation when its MCP transport or agent supervisor ends.
+    ShellRetire { binding: ShellBinding },
+    /// Validate ACP run/client/session/tool identity before a local decision.
+    ShellPermission { request: ShellPermissionRequest },
     /// Update one scalar persistent setting. Unsupported keys and wrong value
     /// types fail without writing the configuration.
     ConfigUpdate { key: str, value: ConfigValue },
@@ -242,6 +275,7 @@ pub enum DesktopResponse {
     RecordingHistory { records: Vec<blooddrive.session.RecordingHistoryRecord> },
     Diagnostics { self_check: blooddrive.doctor.SelfCheckResult, recording: blooddrive.session.RecordingStatus, daemon: str },
     Confirmation { confirmation_id: str, approved: bool, trusted_local: bool },
+    ShellPermission { allowed: bool, confirmation_required: bool = false },
     /// The resident daemon's single voice watcher, or an honest stopped state.
     Listening { active: bool, pid: Option<u64>, detail: str },
     /// The resident daemon's single passive desktop Watch worker. Generation
@@ -334,6 +368,12 @@ priv fn local_confirmation_path(confirmation_id: str) -> Option<str> needs { std
     if !valid_result_client(confirmation_id) { return .None }
     let .Some(d) = daemon_dir() else { return .None }
     .Some("$d/confirmations/$confirmation_id.json")
+}
+
+/// The single foreground invocation admitted by this daemon generation. A
+/// fixed active slot prevents a second agent from attaching while one is live.
+priv fn shell_active_path() -> Option<str> needs { std.sys.Env } {
+    match daemon_dir() { .Some(d) => .Some("$d/shell/active.json"), .None => .None }
 }
 
 /// The persistent lock sentinels never get unlinked. `Fs.try_lock_path` locks
@@ -539,6 +579,7 @@ priv fn cleanup_orphans_locked() -> bool needs { std.sys.Fs, std.sys.Env } {
     if daemon_dir() is .Some(d) {
         if !remove_tree_quiet("$d/portal-leases") { cleaned = false }
         if !remove_tree_quiet("$d/portal-frames") { cleaned = false }
+        if !remove_tree_quiet("$d/shell") { cleaned = false }
     }
     cleaned
 }
@@ -677,6 +718,157 @@ pub fn read_local_confirmation(confirmation_id: str) -> Option<LocalConfirmation
     let .Some(instance_id) = read_ipc_auth() else { return .None }
     if record.confirmation_id != confirmation_id || record.instance_id != instance_id { return .None }
     .Some(record)
+}
+
+// --- Foreground-agent Owner attachments ---
+
+priv fn shell_binding_valid(binding: ShellBinding) -> bool {
+    valid_result_client(binding.run_id.clone()) && valid_result_client(binding.client_id.clone()) && valid_result_client(binding.session_id.clone()) && binding.instance_id.len() > 0 && binding.instance_id.len() <= 4096
+}
+
+/// Confirmation ids are derived from the complete invocation and tool identity,
+/// never accepted as an unrelated caller-chosen approval namespace.
+pub fn shell_confirmation_id(binding: ShellBinding, tool_call_id: str, tool_name: str) -> str {
+    let material: Vec<str> = [binding.run_id.clone(), binding.client_id.clone(), binding.session_id.clone(), binding.instance_id.clone(), tool_call_id.clone(), tool_name.clone()]
+    "shell-${std.text.show(blooddrive.models.fnv1a64(std.json.encode(material)))}"
+}
+
+priv fn read_shell_binding() -> Option<ShellBinding> needs { std.sys.Fs, std.sys.Env } {
+    let .Some(path) = shell_active_path() else { return .None }
+    let text = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => return .None,
+    }
+    if text.len() > 16_384 { return .None }
+    let binding = std.json.decode<ShellBinding>(text) catch { std.json.Bad { .. } => return .None }
+    if !shell_binding_valid(binding.clone()) { return .None }
+    .Some(binding)
+}
+
+/// Admits one run to the explicit Owner. Repeating the same bind is the
+/// attach-only child's idempotent handshake; every other active run is busy.
+priv fn bind_shell_invocation(binding: ShellBinding, instance_id: str) -> bool needs { std.sys.Fs, std.sys.Env } {
+    if !shell_binding_valid(binding.clone()) || binding.instance_id != instance_id || instance_id.len() == 0 {
+        return false
+    }
+    let .Some(process) = read_daemon_process() else { return false }
+    if std.text.show(process.started_ns) != binding.session_id || !pid_alive(process.pid) {
+        return false
+    }
+    if read_shell_binding() is .Some(active) {
+        return active == binding
+    }
+    let .Some(path) = shell_active_path() else { return false }
+    if daemon_dir() is .Some(d) {
+        std.sys.Fs.make_dir_all("$d/shell") catch { std.sys.IoError { .. } => return false }
+    }
+    write_private_text(path, std.json.encode(binding))
+}
+
+priv fn retire_shell_invocation(binding: ShellBinding, instance_id: str) -> bool needs { std.sys.Fs, std.sys.Env } {
+    if !shell_binding_valid(binding.clone()) || binding.instance_id != instance_id {
+        return false
+    }
+    let active = read_shell_binding()
+    if active is .None { return true }
+    if active != .Some(binding.clone()) { return false }
+    let .Some(path) = shell_active_path() else { return false }
+    remove_path(path)
+}
+
+/// Stop/reset and daemon recovery revoke the active run. Removing the trusted
+/// local pending row also releases a confirmation already displayed by UiConfirm.
+priv fn cancel_shell_invocation(instance_id: str) needs { std.sys.Fs, std.sys.Env } {
+    if read_shell_binding() is .Some(active) && active.instance_id == instance_id {
+        if shell_active_path() is .Some(path) { let _ = remove_path(path); }
+        if daemon_dir() is .Some(d) {
+            if local_approval_path() is .Some(path) { let _ = remove_path(path); }
+            let _ = remove_path("$d/confirmation.pending");
+            let _ = remove_path("$d/confirmation.answer");
+        }
+    }
+}
+
+priv fn shell_tool_allowed(tool_name: str, changes_desktop: bool) -> bool {
+    let read_only = tool_name == "desktop_observe" || tool_name == "session_status" || tool_name == "session_resume"
+    let changes = tool_name == "desktop_act" || tool_name == "overlay_annotate"
+    let stop = tool_name == "session_stop"
+    (read_only && !changes_desktop) || (changes && changes_desktop) || (stop && !changes_desktop)
+}
+
+/// The Owner repeats every ACP identity check before granting a tool. Reads
+/// are allowed only inside the bound invocation; desktop mutations first ask
+/// the foreground agent's trusted UiConfirm path, then return for Owner validation.
+priv fn shell_permission_response(request: ShellPermissionRequest, instance_id: str) -> DesktopResponse needs { std.sys.Fs, std.sys.Env } {
+    let binding = request.binding.clone()
+    if !shell_binding_valid(binding.clone()) || binding.instance_id != instance_id || read_shell_binding() != .Some(binding.clone()) {
+        return DesktopResponse.ShellPermission { allowed: false }
+    }
+    if request.tool_call_id.len() == 0 || request.tool_call_id.len() > 256 || !shell_tool_allowed(request.tool_name.clone(), request.changes_desktop) {
+        return DesktopResponse.ShellPermission { allowed: false }
+    }
+    if daemon_dir() is .Some(d) {
+        match blooddrive.policy.peek_control_command(.Some("$d/control")) {
+            .Some(blooddrive.policy.ControlCommand.Stop) | .Some(blooddrive.policy.ControlCommand.Pause) | .Some(blooddrive.policy.ControlCommand.Reset) => {
+                return DesktopResponse.ShellPermission { allowed: false }
+            },
+            _ => (),
+        }
+    }
+    if request.changes_desktop && request.local_approval is .None {
+        return DesktopResponse.ShellPermission { allowed: false, confirmation_required: true }
+    }
+    let approved = request.local_approval.clone() ?? false
+    if request.changes_desktop {
+        let expected_confirmation = shell_confirmation_id(binding.clone(), request.tool_call_id.clone(), request.tool_name.clone())
+        if request.confirmation_id.len() == 0 || request.confirmation_id != expected_confirmation {
+            return DesktopResponse.ShellPermission { allowed: false }
+        }
+        let .Some(record) = read_local_confirmation(request.confirmation_id.clone()) else {
+            return DesktopResponse.ShellPermission { allowed: false }
+        }
+        if record.instance_id != instance_id {
+            return DesktopResponse.ShellPermission { allowed: false }
+        }
+        // Consume the decision even when the relayed boolean disagrees. A
+        // caller cannot retry the same record with the other boolean value.
+        let .Some(path) = local_confirmation_path(request.confirmation_id.clone()) else {
+            return DesktopResponse.ShellPermission { allowed: false }
+        }
+        if !remove_path(path) {
+            return DesktopResponse.ShellPermission { allowed: false }
+        }
+        if record.approved != approved {
+            return DesktopResponse.ShellPermission { allowed: false }
+        }
+    }
+    let allowed = !request.changes_desktop || approved
+    DesktopResponse.ShellPermission { allowed }
+}
+
+/// Validates the invocation-local environment before the attach-only MCP child
+/// reads initialize. No desktop, audio, session or model layer is constructed.
+pub fn attach_only_binding() -> Option<ShellBinding> needs { std.sys.Fs, std.sys.Env } {
+    let instance_id = std.sys.Env.var("BLOODDRIVE_IPC_INSTANCE") ?? return .None
+    let run_id = std.sys.Env.var("BLOODDRIVE_SHELL_RUN_ID") ?? return .None
+    let client_id = std.sys.Env.var("BLOODDRIVE_SHELL_CLIENT_ID") ?? return .None
+    let session_id = std.sys.Env.var("BLOODDRIVE_SHELL_SESSION_ID") ?? return .None
+    let endpoint = std.sys.Env.var("BLOODDRIVE_IPC_ENDPOINT") ?? return .None
+    let .Some(actual_instance) = read_ipc_auth() else { return .None }
+    let .Some(process) = read_daemon_process() else { return .None }
+    let .Some(dir) = daemon_dir() else { return .None }
+    let binding = ShellBinding { run_id: run_id.clone(), client_id: client_id.clone(), session_id: session_id.clone(), instance_id: instance_id.clone() }
+    if !shell_binding_valid(binding.clone()) || instance_id != actual_instance || std.text.show(process.started_ns) != binding.session_id || endpoint != "$dir/ipc/daemon.sock" || !pid_alive(process.pid) {
+        return .None
+    }
+    .Some(binding)
+}
+
+pub fn bind_attach_only(binding: ShellBinding) -> IpcResponse needs { std.sys.Unix, std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    ipc_request("shell-attach-${std.os.current_pid().to_u64()}", IpcRequest.ShellBind { binding: binding.clone() })
+}
+
+pub fn retire_attach_only(binding: ShellBinding) -> IpcResponse needs { std.sys.Unix, std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    ipc_request("shell-attach-${std.os.current_pid().to_u64()}", IpcRequest.ShellRetire { binding: binding.clone() })
 }
 
 /// A settled response and the complete request fingerprint used for idempotency.
@@ -3695,7 +3887,8 @@ pub fn handle_request(req: IpcRequest) -> IpcResponse needs { std.sys.Fs, std.sy
     let recording_request = req is .RecordStart || req is .RecordStop || req is .RecordStatus || req is .RecordingStart || req is .RecordingStop || req is .RecordingStatus
     let lifecycle_request = req is .Cancel || req is .EmergencyStop || req is .Stop || req is .Shutdown
     let portal_request = req is .PortalLeaseAcquire || req is .PortalLeaseRelease || req is .PortalCapture || req is .PortalCaptureLeased || req is .PortalInput || req is .PortalInputLeased || req is .PortalClose
-    let resident = if listening_request || watch_request || recording_request || lifecycle_request || portal_request {
+    let shell_request = req is .ShellBind || req is .ShellRetire || req is .ShellPermission
+    let resident = if listening_request || watch_request || recording_request || lifecycle_request || portal_request || shell_request {
         match read_daemon_process() {
             .Some(process) => pid_alive(process.pid),
             .None => false,
@@ -3706,7 +3899,7 @@ pub fn handle_request(req: IpcRequest) -> IpcResponse needs { std.sys.Fs, std.sy
     // A stale auth file is not proof of a resident loop. Other requests keep
     // their existing instance-scoped behavior; listening and voice cancellation
     // need this gate. Lifecycle requests use no other instance-scoped data.
-    let scoped_instance = if (listening_request || watch_request || recording_request || lifecycle_request || portal_request) && !resident { "" } else { instance_id }
+    let scoped_instance = if (listening_request || watch_request || recording_request || lifecycle_request || portal_request || shell_request) && !resident { "" } else { instance_id }
     handle_request_scoped(req, scoped_instance)
 }
 
@@ -3736,6 +3929,7 @@ fn handle_request_scoped(req: IpcRequest, instance_id: str) -> IpcResponse needs
             }
         }
         .Cancel => {
+            cancel_shell_invocation(instance_id)
             let voice_error = lifecycle_voice_error(instance_id)
             let watch_error = lifecycle_desktop_watch_error(instance_id)
             let recording_error = lifecycle_recording_error(instance_id)
@@ -3756,6 +3950,7 @@ fn handle_request_scoped(req: IpcRequest, instance_id: str) -> IpcResponse needs
             }
         }
         .EmergencyStop => {
+            cancel_shell_invocation(instance_id)
             let voice_error = lifecycle_voice_error(instance_id)
             let watch_error = lifecycle_desktop_watch_error(instance_id)
             let recording_error = lifecycle_recording_error(instance_id)
@@ -3782,6 +3977,7 @@ fn handle_request_scoped(req: IpcRequest, instance_id: str) -> IpcResponse needs
             }
         }
         .Stop | .Shutdown => {
+            cancel_shell_invocation(instance_id)
             let voice_error = lifecycle_voice_error(instance_id)
             let watch_error = lifecycle_desktop_watch_error(instance_id)
             let recording_error = lifecycle_recording_error(instance_id)
@@ -3804,6 +4000,7 @@ fn handle_request_scoped(req: IpcRequest, instance_id: str) -> IpcResponse needs
             }
         }
         .ResetSession => {
+            cancel_shell_invocation(instance_id)
             let ok = write_control(blooddrive.policy.ControlCommand.Reset) && write_session_state("reset", 0, "")
             if ok {
                 let _ = clear_persistent_results()
@@ -3824,6 +4021,21 @@ fn handle_request_scoped(req: IpcRequest, instance_id: str) -> IpcResponse needs
         .SetVoice { engine, voice, stt_engine, stt_model, stt_language } => desktop_ipc_response("settings.voice", set_voice_response(engine, voice, stt_engine, stt_model, stt_language)),
         .Approve { confirmation_id, approval_token } => desktop_ipc_response("confirmation.approve", handle_local_confirmation(true, confirmation_id, approval_token, instance_id)),
         .Reject { confirmation_id, approval_token } => desktop_ipc_response("confirmation.reject", handle_local_confirmation(false, confirmation_id, approval_token, instance_id)),
+        .ShellBind { binding } => {
+            if bind_shell_invocation(binding, instance_id) {
+                IpcResponse.Ok { detail: "foreground invocation bound to the daemon Owner" }
+            } else {
+                IpcResponse.Error { detail: "shell attach failed: identity is stale or another invocation is active" }
+            }
+        },
+        .ShellRetire { binding } => {
+            if retire_shell_invocation(binding, instance_id) {
+                IpcResponse.Ok { detail: "foreground invocation retired" }
+            } else {
+                IpcResponse.Error { detail: "shell retirement identity does not match the active invocation" }
+            }
+        },
+        .ShellPermission { request } => desktop_ipc_response("shell.permission", shell_permission_response(request, instance_id)),
         .ConfigUpdate { key, value } => desktop_ipc_response("config.update", config_update_response(key, value)),
         .ConfigGet => desktop_ipc_response("config.get", config_get_response()),
         .ActivitySubscribe { session_id, after } => desktop_ipc_response("activity.subscribe", activity_response(session_id, after)),
@@ -4185,8 +4397,7 @@ priv fn daemon_idle_expired(last_activity_ns: u64) -> bool needs { std.sys.Fs, s
 /// Every owned daemon exit revokes the active session and releases synthetic
 /// inputs before the marker/lock disappears. Duplicate daemon launches return
 /// before calling this helper and therefore never stop the incumbent session.
-priv fn shutdown_session() needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, blooddrive.desktop.Backend, blooddrive.audio.Audio, blooddrive.overlay.Hud } {
-    let _ = write_control(blooddrive.policy.ControlCommand.Stop)
+priv fn shutdown_session_resources() needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, blooddrive.desktop.Backend, blooddrive.audio.Audio, blooddrive.overlay.Hud } {
     blooddrive.desktop.Backend.release_all_inputs() catch {
         e => std.sys.Stdio.eprintln("warning: cannot release held inputs during daemon shutdown: ${std.text.show(e)}")
     }
@@ -4203,6 +4414,14 @@ priv fn shutdown_session() needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, blood
         let _ = remove_tree_quiet("$d/portal-leases")
         let _ = remove_tree_quiet("$d/portal-frames")
     }
+}
+
+/// Direct shutdown callers retain the emergency-stop latch. The resident daemon
+/// uses the resource-only path below so an idle resume cannot overwrite a
+/// concurrent explicit stop or resume.
+priv fn shutdown_session() needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, blooddrive.desktop.Backend, blooddrive.audio.Audio, blooddrive.overlay.Hud } {
+    shutdown_session_resources()
+    let _ = write_control(blooddrive.policy.ControlCommand.Stop)
 }
 
 priv fn signal_task_process(pid: u64, sig: i32) -> bool needs { std.sys.Process } {
@@ -4258,11 +4477,24 @@ pub fn stop_resident_workers() -> bool needs { std.sys.Fs, std.sys.Env, std.sys.
     tasks && voice && desktop && recording
 }
 
-priv fn shutdown_session_resident() needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock, blooddrive.desktop.Backend, blooddrive.audio.Audio, blooddrive.overlay.Hud } {
+priv fn idle_cleanup_command(idle_resume: bool, final_control: str) -> blooddrive.policy.ControlCommand {
+    if idle_resume && final_control.trim() != "stop" {
+        blooddrive.policy.ControlCommand.Resume
+    } else {
+        blooddrive.policy.ControlCommand.Stop
+    }
+}
+
+priv fn shutdown_session_resident(idle_resume: bool) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock, blooddrive.desktop.Backend, blooddrive.audio.Audio, blooddrive.overlay.Hud } {
     if !stop_resident_workers() {
         std.sys.Stdio.eprintln("warning: resident workers could not be stopped during daemon shutdown")
     }
-    shutdown_session()
+    shutdown_session_resources()
+    let final_control = match daemon_dir() {
+        .Some(d) => std.sys.Fs.read_text("$d/control") ?? "",
+        .None => "",
+    }
+    let _ = write_control(idle_cleanup_command(idle_resume, final_control))
 }
 
 /// Writes the compatibility request slot. This deliberately targets
@@ -4514,12 +4746,7 @@ priv fn daemon_run_signalled() needs { std.sys.Fs, std.sys.Env, std.sys.Clock, s
         supervise_recording_worker(token)
         std.time.sleep(std.time.millis(5))
     }
-    shutdown_session_resident()
-    if idle_resume {
-        // Ordinary idle cleanup releases the latch for the next explicit
-        // on-demand session. An explicit Emergency Stop remains latched.
-        let _ = write_control(blooddrive.policy.ControlCommand.Resume)
-    }
+    shutdown_session_resident(idle_resume)
     connections.drain_with({ move connection => std.sys.Net.close_quiet(move connection.fd) })
     std.sys.Net.close_quiet(move listener)
     let _ = remove_path(socket)
@@ -5098,6 +5325,13 @@ test "legacy shutdown fallback writes the request slot" {
         assert std.sys.Fs.read_text("$run/ipc/requests/request.json")? == std.json.encode(IpcRequest.Shutdown)
         assert !std.sys.Fs.exists("$run/ipc/responses/response.json")?
     }
+}
+
+test "idle cleanup preserves an explicit stop race" {
+    assert idle_cleanup_command(true, "") == blooddrive.policy.ControlCommand.Resume
+    assert idle_cleanup_command(true, "resume") == blooddrive.policy.ControlCommand.Resume
+    assert idle_cleanup_command(true, "stop") == blooddrive.policy.ControlCommand.Stop
+    assert idle_cleanup_command(false, "resume") == blooddrive.policy.ControlCommand.Stop
 }
 
 test "daemon shutdown writes stop and releases every held input" {

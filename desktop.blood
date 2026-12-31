@@ -157,10 +157,40 @@ pub struct CaptureRequest {
     full_desktop: bool,
 }
 
+/// Stable opaque revision for a monitor topology. The derived Show representation
+/// includes every identity, origin, extent and scale field; an observation instant
+/// is deliberately excluded so fresh frames do not invalidate one another.
+pub fn monitor_topology_revision(monitors: Vec<MonitorInfo>) -> u64 {
+    if monitors.len() == 0 { return 0 }
+    let material = Vec.new<u8>()
+    for monitor in monitors {
+        material.push_str(std.text.show(monitor))
+    }
+    let digest = std.hash.blake3(material.view_of())
+    digest[0].to_u64() | (digest[1].to_u64() << 8) | (digest[2].to_u64() << 16) | (digest[3].to_u64() << 24) |
+        (digest[4].to_u64() << 32) | (digest[5].to_u64() << 40) | (digest[6].to_u64() << 48) | (digest[7].to_u64() << 56)
+}
+
 /// Picks the capture rectangle for a request against the monitor list:
-/// `full_desktop` unions every monitor, `monitor_id` selects one (falling
-/// back to the primary or the first), and an empty list means a headless
-/// 1280x720 default so tests and `--headless` runs still get a frame.
+/// `full_desktop` unions every monitor and `monitor_id` selects one. An unknown
+/// specific ID never substitutes another display: checked callers receive an
+/// error and legacy callers receive empty bounds. An empty monitor list retains
+/// the headless 1280x720 default for tests and `--headless` runs.
+pub fn capture_bounds_checked(req: CaptureRequest, monitors: Vec<MonitorInfo>) -> Result<Rect, DesktopError> {
+    if !req.full_desktop && req.monitor_id is .Some(want) {
+        for i in 0..monitors.len() {
+            if monitors[i].id == want { return .Ok { value: monitors[i].bounds } }
+        }
+        if monitors.len() > 0 {
+            return .Err { error: DesktopError.InvalidInput { detail: "unknown monitor '$want'" } }
+        }
+    }
+    .Ok { value: capture_bounds(req, monitors) }
+}
+
+/// Picks the capture rectangle for a request against the monitor list.
+/// `full_desktop` unions every monitor and `monitor_id` selects one. Unknown
+/// specific IDs return empty bounds here; checked callers receive an error.
 pub fn capture_bounds(req: CaptureRequest, monitors: Vec<MonitorInfo>) -> Rect {
     if req.full_desktop {
         if monitors.len() == 0 { return default_headless_rect() }
@@ -171,6 +201,9 @@ pub fn capture_bounds(req: CaptureRequest, monitors: Vec<MonitorInfo>) -> Rect {
     if req.monitor_id is .Some(want) {
         for i in 0..monitors.len() {
             if monitors[i].id == want { return monitors[i].bounds }
+        }
+        if monitors.len() > 0 {
+            return Rect { x: 0, y: 0, width: 0, height: 0 }
         }
     }
     for i in 0..monitors.len() {
@@ -227,6 +260,9 @@ pub service Backend {
     fn capabilities() -> Capabilities;
     /// Connected displays, in no particular order.
     fn monitors() -> Vec<MonitorInfo> fails { DesktopError };
+    /// Opaque monitor topology revision used to invalidate old observations.
+    /// Backends without topology tracking retain the historical zero value.
+    fn topology_revision() -> u64 { 0 }
     /// Captures `bounds` as RGBA8.
     fn capture(bounds: Rect) -> Frame fails { DesktopError };
     /// Optional native PNG fast path. Empty means the caller should use the
@@ -279,8 +315,12 @@ test "capture bounds picks the requested monitor" {
     let mons: Vec<MonitorInfo> = [m1, m2]
     assert capture_bounds(CaptureRequest { monitor_id: .None, max_size: .None, full_desktop: false }, mons) == Rect { x: 0, y: 0, width: 1920, height: 1080 }
     assert capture_bounds(CaptureRequest { monitor_id: .Some("HDMI-1"), max_size: .None, full_desktop: false }, mons) == Rect { x: 1920, y: 0, width: 1280, height: 720 }
-    let full = capture_bounds(CaptureRequest { monitor_id: .None, max_size: .None, full_desktop: true }, mons)
+    let full = capture_bounds(CaptureRequest { monitor_id: .None, max_size: .None, full_desktop: true }, mons.clone())
     assert full == Rect { x: 0, y: 0, width: 3200, height: 1080 }
+    let unknown = capture_bounds(CaptureRequest { monitor_id: .Some("missing"), max_size: .None, full_desktop: false }, mons.clone())
+    assert unknown == Rect { x: 0, y: 0, width: 0, height: 0 }
+    let checked = capture_bounds_checked(CaptureRequest { monitor_id: .Some("missing"), max_size: .None, full_desktop: false }, mons)
+    assert checked is .Err
 }
 
 test "capture bounds falls back headless" {

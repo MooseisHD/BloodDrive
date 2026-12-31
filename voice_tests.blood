@@ -152,6 +152,18 @@ pub layer PipelineSTT(text: str): SpeechToText {
     }
 }
 
+/// Returns a late transcript only after requesting cancellation, proving the
+/// pipeline discards rather than commits that stale result.
+pub layer CancellingSTT(move gate: std.sync.Shared<std.sync.Mutex<PlaybackGate>>): SpeechToText {
+    fn transcribe(frame: blooddrive.audio.AudioFrame, lang: Option<str>) -> Transcript fails { VoiceError } {
+        let _ = frame
+        std.sync.Shared.with_mutex<PlaybackGate, ()>(gate, |mut g: PlaybackGate| {
+            g = gate_cancel(g)
+        })
+        Transcript { text: "stale transcript", final: true, language: lang.clone() }
+    }
+}
+
 /// Deterministic watcher-only STT. It has no HTTP or environment dependency,
 /// matching the shareable service contract required by the in-process fork.
 pub layer PipelineWatchSTT(text: str): WatchSpeechToText {
@@ -270,6 +282,7 @@ priv struct WatchState {
     plays: u64 = 0,
     buttons: u64 = 0,
     releases: u64 = 0,
+    worker_pid: u64 = 0,
 }
 
 priv fn new_watch_state() -> std.sync.Shared<std.sync.Mutex<WatchState>> {
@@ -424,6 +437,27 @@ pub layer BlockingPersistentAudio(state: std.sync.Shared<std.sync.Mutex<WatchSta
     }
 
     fn default_input() -> Option<str> fails { blooddrive.audio.AudioError } { .None }
+
+    fn register_worker(pid: u64) fails { blooddrive.audio.AudioError } {
+        std.sync.Shared.with_mutex<WatchState, ()>(state, |mut s: WatchState| {
+            s.worker_pid = pid
+            s.cancelled = true
+        })
+    }
+
+    fn unregister_worker(pid: u64) fails { blooddrive.audio.AudioError } {
+        std.sync.Shared.with_mutex<WatchState, ()>(state, |mut s: WatchState| {
+            if s.worker_pid == pid {
+                s.worker_pid = 0
+            }
+        })
+    }
+
+    fn worker_cancelled(pid: u64) -> bool {
+        std.sync.Shared.with_mutex<WatchState, bool>(state, |mut s: WatchState| {
+            s.cancelled && s.worker_pid == pid
+        })
+    }
 
     fn cancel() fails { blooddrive.audio.AudioError } {
         std.sync.Shared.with_mutex<WatchState, ()>(state, |mut s: WatchState| {
@@ -594,7 +628,7 @@ test "bundled whisper argv construction" {
 
 test "bundled whisper reports unavailable when no engine binary exists" {
     let env: std.sys.EnvMap = std.sys.EnvMap.from([("TMPDIR", "/wt")])?
-    provide { BundledWhisper(default_whisper_options()), std.sys.Process.Test, std.sys.MemFs, std.sys.Env.Fixed(move env) } {
+    provide { BundledWhisper(default_whisper_options()), std.sys.Process.Test, std.sys.MemFs, std.sys.Env.Fixed(move env), blooddrive.audio.Silent } {
         // Process.Test answers every command with empty stdout: `which`
         // finds nothing, so the layer fails Unavailable honestly.
         let frame = blooddrive.audio.AudioFrame { samples: [0.1], sample_rate: 16000 }
@@ -612,7 +646,7 @@ test "bundled whisper reports unavailable when no engine binary exists" {
 test "bundled whisper rejects an unknown engine explicitly" {
     let env: std.sys.EnvMap = std.sys.EnvMap.from([("TMPDIR", "/wt")])?
     let opts = WhisperOptions { engine: "not-an-engine", ..default_whisper_options() }
-    provide { BundledWhisper(opts), std.sys.Process.Test, std.sys.MemFs, std.sys.Env.Fixed(move env) } {
+    provide { BundledWhisper(opts), std.sys.Process.Test, std.sys.MemFs, std.sys.Env.Fixed(move env), blooddrive.audio.Silent } {
         let result = try {
             let _ = SpeechToText.transcribe(blooddrive.audio.AudioFrame { samples: [0.1], sample_rate: 16000 }, .None)?
             "accepted"
@@ -1453,6 +1487,7 @@ test "resident STT falls back to the local service when bundled engines are miss
         std.sys.MemFs,
         std.sys.Env.Fixed(move env),
         http.Client.Stub(.empty()),
+        blooddrive.audio.Silent,
     } {
         http.ClientStubCtrl.on_post("/v1/audio/transcriptions", 200, "{\"text\":\"resident words\",\"language\":\"en\"}")
         let t = SpeechToText.transcribe(blooddrive.audio.AudioFrame { samples: [0.1], sample_rate: 16000 }, .None)?
@@ -1731,7 +1766,7 @@ test "watcher probe reconnects a selected microphone" {
 
 test "missing local TTS engines fail with installation details" {
     let env: std.sys.EnvMap = std.sys.EnvMap.from([("TMPDIR", "/wt")])?
-    provide { std.sys.Process.Test, std.sys.MemFs, std.sys.Env.Fixed(move env) } {
+    provide { std.sys.Process.Test, std.sys.MemFs, std.sys.Env.Fixed(move env), blooddrive.audio.Silent } {
         let piper = try {
             let _ = piper_synthesize("missing.onnx", "hello", default_voice_options(), "/wt/piper.wav")?
             "accepted"
@@ -1757,4 +1792,43 @@ test "missing local TTS engines fail with installation details" {
         }
         assert flite == "flite"
     }
+}
+
+test "transcription cancellation discards a late engine result" {
+    let gate = new_shared_gate()
+    defer std.sync.Shared.release_mutex<PlaybackGate>(move gate)
+    provide { CancellingSTT(std.sync.Shared.share(gate)) } {
+        let result = try {
+            let _ = transcribe_with_gate(blooddrive.audio.AudioFrame { samples: [0.1], sample_rate: 16000 }, .None, gate)?
+            "committed"
+        } catch {
+            VoiceError.Cancelled => "cancelled",
+            e => std.text.show(e),
+        }
+        assert result == "cancelled"
+    }
+}
+
+test "voice engine cancellation aborts and unregisters the child" {
+    let state = new_watch_state()
+    defer std.sync.Shared.release_mutex<WatchState>(move state)
+    let cmd = std.sys.command("/bin/sh")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "sleep 30")
+    cmd.timeout_ns = 1000000000
+    provide { BlockingPersistentAudio(state), std.sys.SystemProcess, std.sys.Clock.Live } {
+        let result = try {
+            let _ = run_voice_process(cmd, .None)?
+            "completed"
+        } catch {
+            VoiceError.Cancelled => "cancelled",
+            e => std.text.show(e),
+        }
+        assert result == "cancelled"
+    }
+    let snapshot: WatchState = std.sync.Shared.with_mutex<WatchState, WatchState>(state, |mut s: WatchState| {
+        s
+    })
+    assert snapshot.cancelled
+    assert snapshot.worker_pid == 0
 }

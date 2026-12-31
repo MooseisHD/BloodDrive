@@ -48,10 +48,12 @@
 //   BLOODDRIVE_TRAY_EVENT_MENU_SHOW  menu Show item clicked
 //   BLOODDRIVE_TRAY_EVENT_MENU_HIDE  menu Hide item clicked
 //   BLOODDRIVE_TRAY_EVENT_MENU_QUIT  menu Quit item clicked
+//   BLOODDRIVE_TRAY_EVENT_MENU_RECORD_START  Start Recording item clicked
+//   BLOODDRIVE_TRAY_EVENT_MENU_RECORD_STOP  Stop Recording item clicked
 //   BLOODDRIVE_TRAY_EVENT_WATCHER_LOST  watcher/name/connection went away
 //
-// The menu has four real, stable entries: Activate, Show, Hide, Quit.  The
-// Quit event is deliberately not an implicit shutdown; the Blood owner decides
+// The menu has six real, stable entries: Activate, Show, Hide, Record Start,
+// Record Stop and Quit. The Quit event is deliberately not an implicit shutdown; the Blood owner decides
 // when to tear down the rest of the application.
 
 #ifndef __linux__
@@ -89,6 +91,8 @@
 #define BLOODDRIVE_TRAY_MENU_SHOW 2
 #define BLOODDRIVE_TRAY_MENU_HIDE 3
 #define BLOODDRIVE_TRAY_MENU_QUIT 4
+#define BLOODDRIVE_TRAY_MENU_RECORD_START 5
+#define BLOODDRIVE_TRAY_MENU_RECORD_STOP 6
 
 #define BLOODDRIVE_TRAY_EVENT_ACTIVATED (1u << 0)
 #define BLOODDRIVE_TRAY_EVENT_MENU_OPEN (1u << 1)
@@ -96,6 +100,8 @@
 #define BLOODDRIVE_TRAY_EVENT_MENU_HIDE (1u << 3)
 #define BLOODDRIVE_TRAY_EVENT_MENU_QUIT (1u << 4)
 #define BLOODDRIVE_TRAY_EVENT_WATCHER_LOST (1u << 5)
+#define BLOODDRIVE_TRAY_EVENT_MENU_RECORD_START (1u << 6)
+#define BLOODDRIVE_TRAY_EVENT_MENU_RECORD_STOP (1u << 7)
 
 typedef struct {
     DBusConnection *conn;
@@ -171,6 +177,8 @@ static const BdMenuItem bd_menu_items[] = {
     { BLOODDRIVE_TRAY_MENU_ACTIVATE, "Activate BloodDrive" },
     { BLOODDRIVE_TRAY_MENU_SHOW, "Show BloodDrive" },
     { BLOODDRIVE_TRAY_MENU_HIDE, "Hide BloodDrive" },
+    { BLOODDRIVE_TRAY_MENU_RECORD_START, "Start BloodDrive Recording" },
+    { BLOODDRIVE_TRAY_MENU_RECORD_STOP, "Stop BloodDrive Recording" },
     { BLOODDRIVE_TRAY_MENU_QUIT, "Quit BloodDrive" },
 };
 
@@ -604,6 +612,12 @@ static int bd_menu_action(int32_t id) {
         case BLOODDRIVE_TRAY_MENU_HIDE:
             if (blooddrive_tray_show(0) != 0) return -1;
             bd_queue_event(BLOODDRIVE_TRAY_EVENT_MENU_HIDE);
+            return 0;
+        case BLOODDRIVE_TRAY_MENU_RECORD_START:
+            bd_queue_event(BLOODDRIVE_TRAY_EVENT_MENU_RECORD_START);
+            return 0;
+        case BLOODDRIVE_TRAY_MENU_RECORD_STOP:
+            bd_queue_event(BLOODDRIVE_TRAY_EVENT_MENU_RECORD_STOP);
             return 0;
         case BLOODDRIVE_TRAY_MENU_QUIT:
             bd_queue_event(BLOODDRIVE_TRAY_EVENT_MENU_QUIT);

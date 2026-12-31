@@ -35,12 +35,16 @@
 #define MENU_SHOW 2
 #define MENU_HIDE 3
 #define MENU_QUIT 4
+#define MENU_RECORD_START 5
+#define MENU_RECORD_STOP 6
 #define EVENT_ACTIVATED (1u << 0)
 #define EVENT_MENU_OPEN (1u << 1)
 #define EVENT_MENU_SHOW (1u << 2)
 #define EVENT_MENU_HIDE (1u << 3)
 #define EVENT_MENU_QUIT (1u << 4)
 #define EVENT_WATCHER_LOST (1u << 5)
+#define EVENT_MENU_RECORD_START (1u << 6)
+#define EVENT_MENU_RECORD_STOP (1u << 7)
 
 int64_t blooddrive_tray_initialize(void);
 int64_t blooddrive_tray_show(int64_t visible);
@@ -441,6 +445,8 @@ typedef enum {
     CLIENT_MENU_EVENT_SHOW,
     CLIENT_MENU_EVENT_HIDE,
     CLIENT_MENU_EVENT_QUIT,
+    CLIENT_MENU_EVENT_RECORD_START,
+    CLIENT_MENU_EVENT_RECORD_STOP,
     CLIENT_SNI_ACTIVATE,
     CLIENT_SNI_CONTEXT_MENU,
 } ClientOperation;
@@ -663,7 +669,7 @@ static void client_menu_introspect_and_layout(DBusConnection *conn, const char *
         int32_t id = 0;
         CLIENT_CHECK(dbus_message_iter_get_arg_type(&node) == DBUS_TYPE_INT32);
         dbus_message_iter_get_basic(&node, &id);
-        CLIENT_CHECK(id >= MENU_ACTIVATE && id <= MENU_QUIT);
+        CLIENT_CHECK(id >= MENU_ACTIVATE && id <= MENU_RECORD_STOP);
         seen |= 1u << id;
         count++;
         CLIENT_CHECK(dbus_message_iter_next(&node));
@@ -697,8 +703,9 @@ static void client_menu_introspect_and_layout(DBusConnection *conn, const char *
         CLIENT_CHECK(dbus_message_iter_get_arg_type(&no_children) != DBUS_TYPE_VARIANT);
         if (!dbus_message_iter_next(&children)) break;
     }
-    CLIENT_CHECK(count == 4 && seen == ((1u << MENU_ACTIVATE) | (1u << MENU_SHOW) |
-                                        (1u << MENU_HIDE) | (1u << MENU_QUIT)));
+    CLIENT_CHECK(count == 6 && seen == ((1u << MENU_ACTIVATE) | (1u << MENU_SHOW) |
+                                        (1u << MENU_HIDE) | (1u << MENU_QUIT) |
+                                        (1u << MENU_RECORD_START) | (1u << MENU_RECORD_STOP)));
     dbus_message_unref(reply);
 }
 
@@ -854,6 +861,8 @@ static int client_operation(ClientOperation operation, const char *argument) {
         case CLIENT_MENU_EVENT_SHOW: client_menu_event(conn, service, MENU_SHOW); break;
         case CLIENT_MENU_EVENT_HIDE: client_menu_event(conn, service, MENU_HIDE); break;
         case CLIENT_MENU_EVENT_QUIT: client_menu_event(conn, service, MENU_QUIT); break;
+        case CLIENT_MENU_EVENT_RECORD_START: client_menu_event(conn, service, MENU_RECORD_START); break;
+        case CLIENT_MENU_EVENT_RECORD_STOP: client_menu_event(conn, service, MENU_RECORD_STOP); break;
         case CLIENT_SNI_ACTIVATE: client_sni_activate(conn, service, 0); break;
         case CLIENT_SNI_CONTEXT_MENU: client_sni_activate(conn, service, 1); break;
     }
@@ -1026,6 +1035,12 @@ static void test_registered_host(void) {
     collected_events = 0;
     run_client(CLIENT_MENU_EVENT_QUIT, service);
     CHECK((collected_events & EVENT_MENU_QUIT) != 0);
+    collected_events = 0;
+    run_client(CLIENT_MENU_EVENT_RECORD_START, service);
+    CHECK((collected_events & EVENT_MENU_RECORD_START) != 0);
+    collected_events = 0;
+    run_client(CLIENT_MENU_EVENT_RECORD_STOP, service);
+    CHECK((collected_events & EVENT_MENU_RECORD_STOP) != 0);
 
     // The public menu ABI uses the same actions as the D-Bus Event method.
     collected_events = 0;
@@ -1033,6 +1048,14 @@ static void test_registered_host(void) {
     pump_tray(0);
     CHECK(blooddrive_tray_activation_count() == 3);
     CHECK((collected_events & EVENT_ACTIVATED) != 0);
+    collected_events = 0;
+    CHECK(blooddrive_tray_menu_event(MENU_RECORD_START) == 0);
+    pump_tray(0);
+    CHECK((collected_events & EVENT_MENU_RECORD_START) != 0);
+    collected_events = 0;
+    CHECK(blooddrive_tray_menu_event(MENU_RECORD_STOP) == 0);
+    pump_tray(0);
+    CHECK((collected_events & EVENT_MENU_RECORD_STOP) != 0);
     CHECK(blooddrive_tray_menu_event(999) == -1);
     CHECK(blooddrive_tray_activate() == 0);
     pump_tray(0);

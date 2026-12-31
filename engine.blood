@@ -452,6 +452,9 @@ pub struct ObservationEntry {
     /// Full SHA-256 of the policy-masked RGBA frame. The legacy u64 fingerprint
     /// remains for IPC compatibility; this value lets receipts verify content.
     frame_sha256: str = "",
+    /// Backend-specific monitor topology at observation time. Zero preserves
+    /// compatibility with older ledgers and backends without topology tracking.
+    topology_revision: u64 = 0,
 }
 
 pub fn ObservationEntry.captured_at_ns(entry: ObservationEntry) -> u64 { entry.issued_ns }
@@ -501,7 +504,7 @@ priv fn observation_frame_sha256(pixels: [u8]) -> str {
 
 priv fn store_observation_at(mut reg: ObservationLedger, id: u64, bounds: blooddrive.desktop.Rect, ttl_ns: u64, now_ns: u64, move expected_window: Option<blooddrive.desktop.WindowInfo>, frame_hash: u64, move frame_sha256: str) -> ObservationEntry {
     let actual_id = if id == 0 { reg.next_id } else { id }
-    let entry = ObservationEntry { id: actual_id, bounds: bounds, issued_ns: now_ns, ttl_ns: ttl_ns, expected_window: expected_window, frame_hash: frame_hash, frame_sha256 }
+    let entry = ObservationEntry { id: actual_id, bounds: bounds, issued_ns: now_ns, ttl_ns: ttl_ns, expected_window: expected_window, frame_hash: frame_hash, frame_sha256, topology_revision: 0 }
     let kept = Vec.new<ObservationEntry>()
     for e in reg.entries {
         if e.id != actual_id {
@@ -567,7 +570,11 @@ pub fn ObservationLedger.observe_at(mut reg: ObservationLedger, id: u64, cfg: bl
     }
     let hash = observation_frame_hash(masked.pixels.view_of())
     let sha256 = observation_frame_sha256(masked.pixels.view_of())
-    store_observation_at(mut reg, id, b, ttl_ns, std.perf.now_ns(), window, hash, sha256)
+    let entry = store_observation_at(mut reg, id, b, ttl_ns, std.perf.now_ns(), window, hash, sha256)
+    let revision = blooddrive.desktop.Backend.topology_revision()
+    ObservationLedger.set_topology_revision(mut reg, entry.id, revision)
+    entry.topology_revision = revision
+    entry
 }
 
 /// Captures, masks and ledgers the next observation in one operation.
@@ -605,6 +612,21 @@ pub fn ObservationLedger.entry(reg: ObservationLedger, id: u64) -> Option<Observ
     .None
 }
 
+pub fn ObservationLedger.set_topology_revision(mut reg: ObservationLedger, id: u64, revision: u64) {
+    for i in 0..reg.entries.len() {
+        if reg.entries[i].id == id {
+            reg.entries[i].topology_revision = revision
+        }
+    }
+}
+
+pub fn ObservationLedger.topology_revision(reg: ObservationLedger, id: u64) -> Option<u64> {
+    for e in reg.entries {
+        if e.id == id { return .Some(e.topology_revision) }
+    }
+    .None
+}
+
 pub fn ObservationLedger.generation(reg: ObservationLedger) -> u64 { reg.generation }
 pub fn ObservationLedger.next_id(reg: ObservationLedger) -> u64 { reg.next_id }
 
@@ -625,6 +647,11 @@ priv fn validate_action_target(reg: ObservationLedger, id: u64, now_ns: u64, foc
     let verdict = reg.check(id, now_ns)
     if verdict is .Stale || verdict is .Unknown {
         return .Err { error: Refusal.StaleObservation { id: id } }
+    }
+    if ObservationLedger.topology_revision(reg, id) is .Some(expected_topology) {
+        if blooddrive.desktop.Backend.topology_revision() != expected_topology {
+            return .Err { error: Refusal.StaleObservation { id: id } }
+        }
     }
     if ObservationLedger.expected_window(reg, id) is .Some(w) {
         let current = blooddrive.desktop.Backend.foreground_window()?

@@ -297,6 +297,17 @@ pub struct AgentContext {
     handoff: Option<AgentHandoff>,
 }
 
+/// Invocation-scoped identity shared by the ACP supervisor and the attach-only
+/// BloodDrive MCP process. `session_id` is the daemon Owner session, not the ACP
+/// conversation handle retained in `AgentContext`.
+@derive(std.Eq, std.Show)
+pub struct AgentMcpBinding {
+    run_id: str,
+    client_id: str,
+    session_id: str,
+    instance_id: str,
+}
+
 /// One foreground invocation. `mcp_servers_json` is an ACP `mcpServers` array;
 /// the default `[]` launches without a managed desktop server binding.
 @derive(std.Eq, std.Show)
@@ -307,6 +318,7 @@ pub struct AgentRequest {
     context: AgentContext,
     timeout_ms: u64,
     mcp_servers_json: str,
+    mcp_binding: Option<AgentMcpBinding> = .None,
     /// Optional daemon control latch polled by the live supervisor. Tests and
     /// embedders retain `.None`; no dedicated watcher thread is required.
     control_path: Option<str> = .None,
@@ -355,6 +367,94 @@ pub enum AgentError {
     Io { detail: str },
 }
 
+/// Fully validated ACP permission identity. The daemon Owner repeats these
+/// checks before consulting the trusted local confirmation gate.
+@derive(std.Eq, std.Show)
+pub struct AgentPermissionRequest {
+    run_id: str,
+    client_id: str,
+    session_id: str,
+    instance_id: str,
+    acp_session_id: str,
+    tool_call_id: str,
+    tool_name: str,
+    changes_desktop: bool,
+}
+
+/// Approval seam used by the incremental ACP parser. The default fails closed;
+/// production uses DaemonAgentPermissionGate and tests inject a fake gate.
+pub service AgentPermissionGate default DenyAgentPermission {
+    fn request(request: AgentPermissionRequest) -> bool;
+}
+
+pub layer DenyAgentPermission: AgentPermissionGate {
+    fn request(request: AgentPermissionRequest) -> bool {
+        let _ = request
+        false
+    }
+}
+
+priv fn decode_shell_permission(response: blooddrive.daemon.IpcResponse) -> Option<(bool, bool)> {
+    let decoded = blooddrive.daemon.decode_desktop_result_payload(response)
+    if decoded is .Some(blooddrive.daemon.DesktopResponse.ShellPermission { allowed, confirmation_required }) {
+        .Some((allowed, confirmation_required))
+    } else {
+        .None
+    }
+}
+
+/// Authenticated Owner permission relay. Desktop changes use the foreground
+/// agent's trusted UiConfirm, then return the decision to the Owner for a
+/// second identity check. Transport or payload failures never become approval.
+pub layer DaemonAgentPermissionGate: AgentPermissionGate needs { IpcHost, blooddrive.engine.ConfirmGate, std.sys.Random, std.sys.Fs, std.sys.Env } {
+    fn request(request: AgentPermissionRequest) -> bool {
+        let binding = blooddrive.daemon.ShellBinding {
+            run_id: request.run_id.clone(),
+            client_id: request.client_id.clone(),
+            session_id: request.session_id.clone(),
+            instance_id: request.instance_id.clone(),
+        }
+        let permission = blooddrive.daemon.ShellPermissionRequest {
+            binding,
+            tool_call_id: request.tool_call_id.clone(),
+            tool_name: request.tool_name.clone(),
+            changes_desktop: request.changes_desktop,
+            local_approval: .None,
+        }
+        let response = IpcHost.request(blooddrive.daemon.IpcRequest.ShellPermission { request: permission.clone() }) catch {
+            e => { let _ = dbg(e); return false }
+        }
+        let .Some((allowed, confirmation_required)) = decode_shell_permission(response) else { return false }
+        if allowed { return true }
+        if !confirmation_required { return false }
+        let confirmation_id = blooddrive.daemon.shell_confirmation_id(permission.binding.clone(), request.tool_call_id.clone(), request.tool_name.clone())
+        let issued = blooddrive.daemon.issue_local_approval_token(confirmation_id.clone())
+        let .ApprovalToken { token } = issued else { return false }
+        let approved = blooddrive.engine.ConfirmGate.confirm("Allow BloodDrive agent tool '${request.tool_name}' for invocation '${request.run_id}'?")
+        let decision = if approved {
+            blooddrive.daemon.IpcRequest.Approve { confirmation_id: confirmation_id.clone(), approval_token: .Some(token) }
+        } else {
+            blooddrive.daemon.IpcRequest.Reject { confirmation_id: confirmation_id.clone(), approval_token: .Some(token) }
+        }
+        let decision_response = IpcHost.request(decision) catch {
+            e => { let _ = dbg(e); return false }
+        }
+        let confirmed = blooddrive.daemon.decode_desktop_result_payload(decision_response)
+        if confirmed is .Some(blooddrive.daemon.DesktopResponse.Confirmation { confirmation_id: actual_id, approved: actual_decision, trusted_local }) {
+            if actual_id != confirmation_id || actual_decision != approved || !trusted_local { return false }
+        } else {
+            return false
+        }
+        permission.local_approval = .Some(approved)
+        permission.confirmation_id = confirmation_id
+        let response = IpcHost.request(blooddrive.daemon.IpcRequest.ShellPermission { request: permission }) catch {
+            e => { let _ = dbg(e); return false }
+        }
+        let .Some((allowed, confirmation_required)) = decode_shell_permission(response) else { return false }
+        allowed && !confirmation_required
+    }
+}
+
 /// Returns an empty context for a new conversation.
 pub fn empty_agent_context() -> AgentContext {
     AgentContext { conversation_id: .None, handoff: .None }
@@ -369,6 +469,7 @@ pub fn agent_request(profile: AgentProfile, prompt: str, cwd: str) -> AgentReque
         context: empty_agent_context(),
         timeout_ms: DEFAULT_AGENT_TIMEOUT_MS,
         mcp_servers_json: "[]",
+        mcp_binding: .None,
         control_path: .None,
     }
 }
@@ -621,9 +722,7 @@ pub fn configured_shell_request(cfg: blooddrive.config.AppConfig, prompt: str, c
     if desktop != "off" && desktop != "required" {
         fail shell_profile_error("${prefix}.desktop must be 'off' or 'required'")
     }
-    if desktop == "required" {
-        fail shell_profile_error("managed desktop shell attachment requires the daemon Owner integration")
-    }
+    let desktop_required = desktop == "required"
     let transport = shell_toml_optional_string(profile_value, "transport", prefix.clone())?
     let executable = shell_toml_optional_string(profile_value, "executable", prefix.clone())?
     let argv = shell_toml_optional_strings(profile_value, "argv", prefix.clone())?
@@ -632,13 +731,21 @@ pub fn configured_shell_request(cfg: blooddrive.config.AppConfig, prompt: str, c
         if transport is .Some(_) || executable is .Some(_) || argv is .Some(_) || input is .Some(_) {
             fail shell_profile_error("built-in agent profiles use fixed launch settings")
         }
+        if desktop_required && kind == "codex" {
+            fail shell_profile_error("only the OpenCode ACP preset can require a managed desktop")
+        }
         let .Some(profile) = agent_preset(kind) else {
             fail shell_profile_error("unsupported built-in agent '$kind'")
         }
+        profile.desktop_required = desktop_required
+        validate_agent_profile(profile.clone())?
         let request = agent_request(profile, prompt, cwd)
         request.timeout_ms = timeout_secs * 1000
         request
     } else if kind == "custom" {
+        if desktop_required {
+            fail shell_profile_error("only configured OpenCode ACP profiles can require a managed desktop")
+        }
         let .Some(transport) = transport else {
             fail shell_profile_error("custom agents require transport = 'text' or 'acp'")
         }
@@ -667,16 +774,145 @@ pub fn configured_shell_request(cfg: blooddrive.config.AppConfig, prompt: str, c
     }
 }
 
+@derive(std.Json)
+priv struct AgentMcpEnvVar {
+    name: str,
+    value: str,
+}
+
+@derive(std.Json)
+priv struct AgentMcpServer {
+    name: str,
+    command: str,
+    args: Vec<str>,
+    env: Vec<AgentMcpEnvVar>,
+}
+
+priv fn daemon_shell_binding(binding: AgentMcpBinding) -> blooddrive.daemon.ShellBinding {
+    blooddrive.daemon.ShellBinding {
+        run_id: binding.run_id.clone(),
+        client_id: binding.client_id.clone(),
+        session_id: binding.session_id.clone(),
+        instance_id: binding.instance_id.clone(),
+    }
+}
+
+priv fn managed_agent_binary() -> str needs { std.sys.Env, std.sys.Process } fails { AgentError } {
+    if std.sys.Env.var("BLOODDRIVE_DAEMON_EXECUTABLE") is .Some(path) {
+        if std.path.is_abs(path) && path.len() > 0 { return path.clone() }
+        fail AgentError.InvalidProfile { detail: "BLOODDRIVE_DAEMON_EXECUTABLE must be an absolute path" }
+    }
+    std.sys.Process.self_path() catch {
+        e => fail AgentError.Io { detail: "cannot resolve the BloodDrive executable: ${std.text.show(e)}" },
+    }
+}
+
+/// Adds exactly one attach-only ACP server while retaining validated manual
+/// entries. The Owner bind happens before OpenCode is launched.
+priv fn attach_managed_desktop(mut request: AgentRequest) -> AgentMcpBinding needs { IpcHost, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Unix, std.sys.Net, std.sys.Clock } fails { AgentError } {
+    if !request.profile.desktop_required || !(request.profile.preset is .OpenCode) || !(request.profile.transport is .Acp) {
+        fail AgentError.InvalidProfile { detail: "managed attachment requires an OpenCode ACP profile" }
+    }
+    if request.mcp_binding is .Some(_) {
+        fail AgentError.InvalidProfile { detail: "managed desktop is already bound" }
+    }
+    validate_mcp_server_array(request.mcp_servers_json.clone())?
+    let binary = managed_agent_binary()?
+    let running = match blooddrive.daemon.read_daemon_process() {
+        .Some(process) => blooddrive.daemon.pid_alive(process.pid),
+        .None => false,
+    }
+    if !running {
+        let started = blooddrive.daemon.daemon_start_persistent(binary.clone())
+        if started is .Error { detail } {
+            fail AgentError.Busy { detail: "cannot start the daemon Owner: $detail" }
+        }
+    }
+    let .Some(process) = blooddrive.daemon.read_daemon_process() else {
+        fail AgentError.Busy { detail: "daemon Owner did not publish a process identity" }
+    }
+    if !blooddrive.daemon.pid_alive(process.pid) {
+        fail AgentError.Busy { detail: "daemon Owner is not running" }
+    }
+    let .Some(dir) = blooddrive.daemon.daemon_dir() else {
+        fail AgentError.Busy { detail: "daemon Owner runtime directory is unavailable" }
+    }
+    let auth_path = "$dir/ipc/auth.token"
+    let instance_text = std.sys.Fs.read_text(auth_path) catch {
+        std.sys.IoError { .. } => fail AgentError.Io { detail: "cannot read daemon Owner authentication" },
+        std.Malformed { .. } => fail AgentError.Io { detail: "daemon Owner authentication is not valid UTF-8" },
+    }
+    let instance_id = instance_text.trim().clone()
+    if instance_id.len() == 0 {
+        fail AgentError.Busy { detail: "daemon Owner authentication token is empty" }
+    }
+    let run_uuid = std.Uuid.v4() catch {
+        e => fail AgentError.Busy { detail: "cannot allocate invocation identity: ${std.text.show(e)}" },
+    }
+    let run_id = std.Uuid.text(run_uuid)
+    let binding = AgentMcpBinding {
+        run_id: run_id.clone(),
+        client_id: "agent-$run_id".clone(),
+        session_id: std.text.show(process.started_ns),
+        instance_id: instance_id.clone(),
+    }
+    let response = IpcHost.request(blooddrive.daemon.IpcRequest.ShellBind { binding: daemon_shell_binding(binding.clone()) }) catch {
+        HostError.NotRunning => fail AgentError.Busy { detail: "daemon Owner is not running" },
+        HostError.Timeout => fail AgentError.Timeout { timeout_ms: request.timeout_ms },
+        HostError.Io { detail } => fail AgentError.Io { detail: "daemon Owner IPC failed: $detail" },
+    }
+    if response is .Error { detail } {
+        fail AgentError.Busy { detail: "daemon Owner refused managed attachment: $detail" }
+    }
+    let server = AgentMcpServer {
+        name: "blooddrive".clone(),
+        command: binary,
+        args: ["mcp-dispatch", "--attach-only"],
+        env: [
+            AgentMcpEnvVar { name: "BLOODDRIVE_IPC_ENDPOINT".clone(), value: "$dir/ipc/daemon.sock".clone() },
+            AgentMcpEnvVar { name: "BLOODDRIVE_IPC_INSTANCE".clone(), value: instance_id.clone() },
+            AgentMcpEnvVar { name: "BLOODDRIVE_SHELL_RUN_ID".clone(), value: run_id.clone() },
+            AgentMcpEnvVar { name: "BLOODDRIVE_SHELL_CLIENT_ID".clone(), value: binding.client_id.clone() },
+            AgentMcpEnvVar { name: "BLOODDRIVE_SHELL_SESSION_ID".clone(), value: binding.session_id.clone() },
+        ],
+    }
+    let servers: Vec<std.json.Value> = std.json.decode(request.mcp_servers_json.clone()) catch {
+        std.json.Bad { .. } => fail AgentError.InvalidProfile { detail: "mcp_servers_json must be an array" },
+    }
+    let managed = std.json.Value.parse(std.json.encode(server)) catch {
+        e => fail AgentError.Protocol { detail: "cannot encode managed MCP server: ${std.text.show(e)}" },
+    }
+    servers.push(managed)
+    request.mcp_servers_json = std.json.encode(servers)
+    request.mcp_binding = .Some(binding.clone())
+    binding
+}
+
 /// Runs one configured native shell profile with the live bounded supervisor.
 /// The durable sidecar is updated only after a complete, validated reply; a
 /// failed or cancelled invocation leaves the last committed conversation intact.
-pub fn run_configured_shell(cfg: blooddrive.config.AppConfig, prompt: str, cwd: str, cancel: std.tasks.CancelSource, control_path: Option<str>, config_dir: str) -> AgentReply needs { AgentProcessRunner, std.sys.Env, std.sys.Fs } fails { AgentError } {
+pub fn run_configured_shell(cfg: blooddrive.config.AppConfig, prompt: str, cwd: str, cancel: std.tasks.CancelSource, control_path: Option<str>, config_dir: str) -> AgentReply needs { AgentProcessRunner, AgentPermissionGate, IpcHost, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Unix, std.sys.Net, std.sys.Clock } fails { AgentError } {
     let prior = load_agent_context(config_dir)?
     let request = configured_shell_request(cfg, prompt, cwd)?
     request.control_path = control_path.clone()
     request.context = prior.clone()
+    let required = request.profile.desktop_required
+    if required {
+        let _ = attach_managed_desktop(mut request)?
+    }
+    let attached_binding: Option<AgentMcpBinding> = if required { request.mcp_binding.clone() } else { Option.None }
+    defer {
+        if attached_binding is .Some(binding) {
+            let _ = IpcHost.request(blooddrive.daemon.IpcRequest.ShellRetire { binding: daemon_shell_binding(binding.clone()) }) catch {
+                e => {
+                    let _ = dbg(e)
+                    blooddrive.daemon.IpcResponse.Error { detail: "managed agent binding retirement failed" }
+                }
+            }
+        }
+    }
     let original_prompt = request.prompt.clone()
-    let reply = run_foreground_agent(request, cancel)?
+    let reply = run_foreground_agent_with_gate(request, cancel)?
     let next = append_agent_context(prior, original_prompt, reply.clone())?
     save_agent_context(config_dir, next)?
     reply
@@ -837,6 +1073,139 @@ fn safe_agent_environment() -> Vec<str> needs { std.sys.Env } {
     out
 }
 
+fn mcp_server_name(value: std.json.Value) -> Option<str> {
+    json_field_text(value, "name")
+}
+
+/// Validates every manually supplied ACP entry without discarding extension
+/// fields. The managed server is appended only after this check succeeds.
+fn validate_mcp_server_array(raw: str) fails { AgentError } {
+    let parsed = std.json.Value.parse(raw) catch {
+        e => fail AgentError.InvalidProfile { detail: "mcp_servers_json is not valid JSON: ${std.text.show(e)}" },
+    }
+    if !(parsed is .List) {
+        fail AgentError.InvalidProfile { detail: "mcp_servers_json must be an array" }
+    }
+    let names: Vec<str> = []
+    if parsed is .List { items } {
+        let entry_index: u64 = 0
+        while entry_index < items.len() {
+            let entry = items[entry_index].clone()
+            if !(entry is .Object) {
+                fail AgentError.InvalidProfile { detail: "every ACP MCP server must be an object" }
+            }
+            let name = mcp_server_name(entry.clone()) ?? fail AgentError.InvalidProfile { detail: "ACP MCP server requires a name" }
+            if name.trim().len() == 0 || name.len() > 128 || agent_word_has_control(name.clone()) || names.contains(name.clone()) {
+                fail AgentError.InvalidProfile { detail: "ACP MCP server names must be non-empty, bounded and unique" }
+            }
+            names.push(name.clone())
+            let command = json_field_text(entry.clone(), "command") ?? fail AgentError.InvalidProfile { detail: "ACP MCP server '$name' requires a command" }
+            if command.trim().len() == 0 || agent_word_has_control(command.clone()) {
+                fail AgentError.InvalidProfile { detail: "ACP MCP server '$name' has an invalid command" }
+            }
+            if json_member(entry.clone(), "args") is .Some(args) {
+                if !(args is .List) {
+                    fail AgentError.InvalidProfile { detail: "ACP MCP server '$name' args must be an array" }
+                }
+                if args is .List { items: values } {
+                    let arg_index: u64 = 0
+                    while arg_index < values.len() {
+                        let arg = values[arg_index].clone()
+                        let text = json_text(arg) ?? fail AgentError.InvalidProfile { detail: "ACP MCP server '$name' args must contain only strings" }
+                        if agent_word_has_control(text.clone()) {
+                            fail AgentError.InvalidProfile { detail: "ACP MCP server '$name' args contain a control character" }
+                        }
+                        arg_index = arg_index + 1
+                    }
+                }
+            }
+            if json_member(entry.clone(), "env") is .Some(env) {
+                if !(env is .List) {
+                    fail AgentError.InvalidProfile { detail: "ACP MCP server '$name' env must be an array" }
+                }
+                if env is .List { items: values } {
+                    let env_index: u64 = 0
+                    while env_index < values.len() {
+                        let variable = values[env_index].clone()
+                        let var_name = json_field_text(variable.clone(), "name") ?? fail AgentError.InvalidProfile { detail: "ACP MCP environment entry requires a name" }
+                        let _ = json_field_text(variable, "value") ?? fail AgentError.InvalidProfile { detail: "ACP MCP environment entry requires a value" }
+                        if var_name.len() == 0 || agent_word_has_control(var_name.clone()) {
+                            fail AgentError.InvalidProfile { detail: "ACP MCP environment name is invalid" }
+                        }
+                        env_index = env_index + 1
+                    }
+                }
+            }
+            entry_index = entry_index + 1
+        }
+    }
+}
+
+fn mcp_env_value(server: std.json.Value, name: str) -> Option<str> {
+    let .Some(env) = json_member(server, "env") else { return .None }
+    if env is .List { items } {
+        let index: u64 = 0
+        while index < items.len() {
+            let variable = items[index].clone()
+            if json_field_text(variable.clone(), "name") == .Some(name.clone()) {
+                return json_field_text(variable, "value")
+            }
+            index = index + 1
+        }
+    }
+    .None
+}
+
+/// Extracts identity only from the exact managed attach-only shape. A manual
+/// server named blooddrive with any other shape is rejected rather than
+/// silently treating it as the invocation binding.
+fn agent_mcp_binding_from_servers(raw: str) -> Option<AgentMcpBinding> {
+    let parsed = std.json.Value.parse(raw) catch { std.json.Bad { .. } => return .None }
+    if !(parsed is .List) { return .None }
+    if parsed is .List { items } {
+        let server_index: u64 = 0
+        while server_index < items.len() {
+            let server = items[server_index].clone()
+            if mcp_server_name(server.clone()) != .Some("blooddrive".clone()) {
+                server_index = server_index + 1
+                continue
+            }
+            let args = json_member(server.clone(), "args")
+            let valid_args = if args is .Some(.List { items: values }) {
+                values.len() == 2 && json_text(values[0].clone()) == .Some("mcp-dispatch".clone()) && json_text(values[1].clone()) == .Some("--attach-only".clone())
+            } else {
+                false
+            }
+            if !valid_args { return .None }
+            let command = json_field_text(server.clone(), "command") ?? return .None
+            if !std.path.is_abs(command) { return .None }
+            let run_id = mcp_env_value(server.clone(), "BLOODDRIVE_SHELL_RUN_ID") ?? return .None
+            let client_id = mcp_env_value(server.clone(), "BLOODDRIVE_SHELL_CLIENT_ID") ?? return .None
+            let session_id = mcp_env_value(server.clone(), "BLOODDRIVE_SHELL_SESSION_ID") ?? return .None
+            let instance_id = mcp_env_value(server, "BLOODDRIVE_IPC_INSTANCE") ?? return .None
+            let endpoint = mcp_env_value(server, "BLOODDRIVE_IPC_ENDPOINT") ?? return .None
+            if run_id.len() == 0 || client_id.len() == 0 || session_id.len() == 0 || instance_id.len() == 0 || !std.path.is_abs(endpoint) {
+                return .None
+            }
+            return .Some(AgentMcpBinding { run_id, client_id, session_id, instance_id })
+            server_index = server_index + 1
+        }
+    }
+    .None
+}
+
+fn mcp_array_has_server(raw: str, expected: str) -> bool {
+    let parsed = std.json.Value.parse(raw) catch { std.json.Bad { .. } => return false }
+    if parsed is .List { items } {
+        let index: u64 = 0
+        while index < items.len() {
+            if mcp_server_name(items[index].clone()) == .Some(expected.clone()) { return true }
+            index = index + 1
+        }
+    }
+    false
+}
+
 /// Builds the exact argv/environment for a validated preset or custom command.
 /// Ambient permission, thread, session, and OpenCode config overlays are not
 /// forwarded; only the explicit safe environment whitelist crosses the boundary.
@@ -854,21 +1223,30 @@ pub fn agent_command(request: AgentRequest) -> std.sys.Command needs { std.sys.E
     if request.context.handoff is .Some(prior) {
         validate_handoff(prior)?
     }
-    let parsed = std.json.Value.parse(request.mcp_servers_json) catch {
+    validate_mcp_server_array(request.mcp_servers_json.clone())?
+    let parsed = std.json.Value.parse(request.mcp_servers_json.clone()) catch {
         e => fail AgentError.InvalidProfile { detail: "mcp_servers_json is not valid JSON: ${std.text.show(e)}" }
-    }
-    if !parsed.is_array() {
-        fail AgentError.InvalidProfile { detail: "mcp_servers_json must be an array" }
     }
     let mcp_empty = if parsed is .List { items } { items.len() == 0 } else { false }
     if !mcp_empty && !(request.profile.transport is .Acp) {
         fail AgentError.InvalidProfile { detail: "only ACP transport accepts a non-empty mcpServers array directly" }
     }
-    if request.profile.desktop_required && mcp_empty {
+    let managed = agent_mcp_binding_from_servers(request.mcp_servers_json.clone())
+    let has_managed_name = mcp_array_has_server(request.mcp_servers_json.clone(), "blooddrive")
+    if has_managed_name && managed is .None {
+        fail AgentError.InvalidProfile { detail: "blooddrive MCP server must use the attach-only command and complete identity environment" }
+    }
+    if request.profile.desktop_required && managed is .None {
         fail AgentError.InvalidProfile { detail: "desktop = 'required' requires a managed ACP server binding" }
     }
-    if !request.profile.desktop_required && !mcp_empty {
+    if !request.profile.desktop_required && managed is .Some(_) {
         fail AgentError.InvalidProfile { detail: "desktop = 'off' cannot carry a managed ACP server binding" }
+    }
+    if request.mcp_binding is .Some(_) && request.mcp_binding != managed {
+        fail AgentError.InvalidProfile { detail: "request identity does not match the managed ACP server environment" }
+    }
+    if request.mcp_binding is .Some(_) && !(request.profile.transport is .Acp) {
+        fail AgentError.InvalidProfile { detail: "only ACP transport can carry an invocation binding" }
     }
     let prompt = render_agent_prompt(request.prompt, request.context.handoff)?
     let cmd = std.sys.command(request.profile.executable)
@@ -1120,8 +1498,11 @@ priv struct AgentAcpParser {
     session_id: Option<str>,
     resumable: bool,
     mcp_servers_json: str,
+    mcp_binding: Option<AgentMcpBinding>,
     reply: std.text.Builder,
     terminal: bool,
+    refused: bool,
+    cancelling: bool,
 }
 
 fn json_field_number(obj: std.json.Value, key: str) -> Option<str> {
@@ -1147,6 +1528,10 @@ fn acp_raw_response(id_json: str, body_json: str) -> str {
 }
 
 fn new_agent_acp_parser(prompt: str, cwd: str, resume: Option<str>, mcp_servers_json: str) -> AgentAcpParser {
+    new_agent_acp_parser_bound(prompt, cwd, resume, mcp_servers_json, .None)
+}
+
+fn new_agent_acp_parser_bound(prompt: str, cwd: str, resume: Option<str>, mcp_servers_json: str, mcp_binding: Option<AgentMcpBinding>) -> AgentAcpParser {
     AgentAcpParser {
         phase: .Initializing,
         prompt: prompt.clone(),
@@ -1155,8 +1540,11 @@ fn new_agent_acp_parser(prompt: str, cwd: str, resume: Option<str>, mcp_servers_
         session_id: resume.clone(),
         resumable: false,
         mcp_servers_json: mcp_servers_json.clone(),
+        mcp_binding: mcp_binding.clone(),
         reply: std.text.Builder.new(),
         terminal: false,
+        refused: false,
+        cancelling: false,
     }
 }
 
@@ -1268,7 +1656,95 @@ fn agent_acp_prompt_ready(mut parser: AgentAcpParser, drained: bool) -> AgentAcp
     .Write(acp_request(3u64, "session/prompt", acp_prompt_params(parser)?))
 }
 
-fn agent_acp_incoming(mut parser: AgentAcpParser, method: str, frame: std.json.Value) -> AgentAcpEffect fails { AgentError } {
+/// Validates the complete ACP/MCP identity before asking the Owner. No tool
+/// name prefix, title or client-supplied approval flag is trusted on its own.
+fn agent_acp_allow_once(mut parser: AgentAcpParser, params: std.json.Value, cancel: std.tasks.CancelSource) -> Option<str> needs { AgentPermissionGate } {
+    if !(parser.phase is .Prompting) || parser.cancelling || parser.refused {
+        return .None
+    }
+    let acp_session_id = json_field_text(params.clone(), "sessionId") ?? return .None
+    let expected_acp = parser.session_id.clone() ?? return .None
+    if acp_session_id != expected_acp {
+        return .None
+    }
+    let call = json_member(params.clone(), "toolCall") ?? return .None
+    let tool_call_id = json_field_text(call.clone(), "toolCallId") ?? return .None
+    if tool_call_id.len() == 0 || tool_call_id.len() > 256 {
+        return .None
+    }
+    let meta = json_member(call.clone(), "_meta") ?? return .None
+    let identity = json_member(meta, "mcp") ?? return .None
+    let binding = parser.mcp_binding.clone() ?? return .None
+    let metadata_session = json_field_text(identity.clone(), "sessionId")
+    if metadata_session is .Some(value) && value != binding.session_id {
+        return .None
+    }
+    let metadata_instance = json_field_text(identity.clone(), "instanceId")
+    if metadata_instance is .Some(value) && value != binding.instance_id {
+        return .None
+    }
+    if json_field_text(identity.clone(), "serverName") != .Some("blooddrive".clone())
+        || json_field_text(identity.clone(), "runId") != .Some(binding.run_id.clone())
+        || json_field_text(identity.clone(), "clientScope") != .Some(binding.client_id.clone())
+    {
+        return .None
+    }
+    let tool_name = json_field_text(identity.clone(), "toolName") ?? return .None
+    let read_only = tool_name == "desktop_observe" || tool_name == "session_status" || tool_name == "session_resume"
+    let changes_desktop = tool_name == "desktop_act" || tool_name == "overlay_annotate"
+    let stop = tool_name == "session_stop"
+    if !(read_only || changes_desktop || stop) {
+        return .None
+    }
+    let options = json_member(params, "options") ?? return .None
+    if !(options is .List) { return .None }
+    if options is .List { items } {
+        let option_id: Option<str> = .None
+        let option_index: u64 = 0
+        while option_index < items.len() {
+            let option = items[option_index].clone()
+            if json_field_text(option.clone(), "kind") == .Some("allow_once".clone()) {
+                if option_id is .Some(_) { return .None }
+                option_id = json_field_text(option, "optionId")
+            }
+            option_index = option_index + 1
+        }
+        let .Some(option_id) = option_id else { return .None }
+        if option_id.len() == 0 { return .None }
+        let matches: u64 = 0
+        let candidate_index: u64 = 0
+        while candidate_index < items.len() {
+            if json_field_text(items[candidate_index].clone(), "optionId") == .Some(option_id.clone()) {
+                matches = matches + 1
+            }
+            candidate_index = candidate_index + 1
+        }
+        if matches != 1 { return .None }
+        let request = AgentPermissionRequest {
+            run_id: binding.run_id.clone(),
+            client_id: binding.client_id.clone(),
+            session_id: binding.session_id.clone(),
+            instance_id: binding.instance_id.clone(),
+            acp_session_id: acp_session_id.clone(),
+            tool_call_id: tool_call_id.clone(),
+            tool_name: tool_name.clone(),
+            changes_desktop,
+        }
+        if !AgentPermissionGate.request(request) {
+            return .None
+        }
+        if cancel.is_cancelled() {
+            return .None
+        }
+        if !(parser.phase is .Prompting) || parser.cancelling || parser.refused {
+            return .None
+        }
+        return .Some(option_id)
+    }
+    .None
+}
+
+fn agent_acp_incoming(mut parser: AgentAcpParser, method: str, frame: std.json.Value, cancel: std.tasks.CancelSource) -> AgentAcpEffect needs { AgentPermissionGate } fails { AgentError } {
     let id = json_member(frame, "id")
     if id is .Some(_) {
         let id_json = match id {
@@ -1276,11 +1752,31 @@ fn agent_acp_incoming(mut parser: AgentAcpParser, method: str, frame: std.json.V
             .None => return .None,
         }
         if method == "session/request_permission" {
-            return .Write(acp_raw_response(id_json, "\"result\":{\"outcome\":{\"outcome\":\"cancelled\"}}"))
+            let params = required_json_value(json_member(frame, "params"))?
+            if !parser.cancelling && !parser.refused {
+                if agent_acp_allow_once(mut parser, params.clone(), cancel) is .Some(option_id) {
+                    let selected = "\"result\":{\"outcome\":{\"outcome\":\"selected\",\"optionId\":${std.json.encode(option_id)}}}"
+                    return .Write(acp_raw_response(id_json, selected))
+                }
+            }
+            let already_cancelling = parser.cancelling
+            parser.refused = true
+            parser.cancelling = true
+            let response = acp_raw_response(id_json, "\"result\":{\"outcome\":{\"outcome\":\"cancelled\"}}")
+            if !already_cancelling {
+                if parser.session_id.clone() is .Some(session) {
+                    response.push("{\"jsonrpc\":\"2.0\",\"method\":\"session/cancel\",\"params\":{\"sessionId\":${std.json.encode(session)}}}\n")
+                }
+            }
+            return .Write(response)
         }
         return .Write(acp_raw_response(id_json, "\"error\":{\"code\":-32601,\"message\":\"Method not found\"}"))
     }
-    if method != "session/update" || !(parser.phase is .Prompting) {
+    agent_acp_session_update(mut parser, frame)?
+}
+
+fn agent_acp_session_update(mut parser: AgentAcpParser, frame: std.json.Value) -> AgentAcpEffect fails { AgentError } {
+    if json_field_text(frame, "method") != .Some("session/update".clone()) || !(parser.phase is .Prompting) || parser.cancelling || parser.refused {
         return .None
     }
     let params = required_json_value(json_member(frame, "params"))?
@@ -1303,7 +1799,45 @@ fn agent_acp_incoming(mut parser: AgentAcpParser, method: str, frame: std.json.V
     .None
 }
 
+/// Original transcript entry point: every permission request is cancelled and
+/// no Owner capability is required. Managed callers use `agent_acp_record_with_gate`.
+fn agent_acp_incoming_default(mut parser: AgentAcpParser, method: str, frame: std.json.Value) -> AgentAcpEffect fails { AgentError } {
+    let id = json_member(frame, "id")
+    if id is .Some(_) {
+        let id_json = match id {
+            .Some(value) => std.json.encode(value),
+            .None => return .None,
+        }
+        if method == "session/request_permission" {
+            let already_cancelling = parser.cancelling
+            parser.refused = true
+            parser.cancelling = true
+            let response = acp_raw_response(id_json, "\"result\":{\"outcome\":{\"outcome\":\"cancelled\"}}")
+            if !already_cancelling {
+                if parser.session_id.clone() is .Some(session) {
+                    response.push("{\"jsonrpc\":\"2.0\",\"method\":\"session/cancel\",\"params\":{\"sessionId\":${std.json.encode(session)}}}\n")
+                }
+            }
+            return .Write(response)
+        }
+        return .Write(acp_raw_response(id_json, "\"error\":{\"code\":-32601,\"message\":\"Method not found\"}"))
+    }
+    agent_acp_session_update(mut parser, frame)?
+}
+
 fn agent_acp_record(mut parser: AgentAcpParser, line: str) -> AgentAcpEffect fails { AgentError } {
+    let frame = parse_json_line(line)?
+    if (json_field_text(frame, "jsonrpc") ?? "") != "2.0" {
+        fail AgentError.Protocol { detail: "ACP frame does not use JSON-RPC 2.0" }
+    }
+    if json_field_text(frame, "method") is .Some(method) {
+        return agent_acp_incoming_default(mut parser, method, frame)?
+    }
+    agent_acp_record_response(mut parser, frame)?
+}
+
+fn agent_acp_record_with_gate(mut parser: AgentAcpParser, line: str, move cancel: std.tasks.CancelSource) -> AgentAcpEffect needs { AgentPermissionGate } fails { AgentError } {
+    defer std.tasks.CancelSource.close(move cancel)
     let frame = parse_json_line(line)?
     if (json_field_text(frame, "jsonrpc") ?? "") != "2.0" {
         fail AgentError.Protocol { detail: "ACP frame does not use JSON-RPC 2.0" }
@@ -1311,8 +1845,12 @@ fn agent_acp_record(mut parser: AgentAcpParser, line: str) -> AgentAcpEffect fai
     if json_field_text(frame, "method") is .Some(method) {
         // Requests can still arrive while the peer settles; answer them, but
         // do not treat late responses as a second terminal turn.
-        return agent_acp_incoming(mut parser, method, frame)?
+        return agent_acp_incoming(mut parser, method, frame, cancel)?
     }
+    agent_acp_record_response(mut parser, frame)?
+}
+
+fn agent_acp_record_response(mut parser: AgentAcpParser, frame: std.json.Value) -> AgentAcpEffect fails { AgentError } {
     if parser.terminal || parser.phase is .Settling {
         return .None
     }
@@ -1342,6 +1880,9 @@ fn agent_acp_record(mut parser: AgentAcpParser, line: str) -> AgentAcpEffect fai
         return agent_acp_session_opened(mut parser, result)?
     }
     if parser.phase is .Prompting {
+        if parser.refused || parser.cancelling {
+            fail AgentError.Cancelled
+        }
         if json_member(result, "sessionId") is .Some(_) {
             let id = required_json_text(json_field_text(result, "sessionId"))?
             let expected_session = match parser.session_id { .Some(value) => value, .None => fail AgentError.Protocol { detail: "ACP prompt has no session" } }
@@ -1364,6 +1905,9 @@ fn agent_acp_record(mut parser: AgentAcpParser, line: str) -> AgentAcpEffect fai
 }
 
 fn agent_acp_finish(parser: AgentAcpParser) -> AgentReply fails { AgentError } {
+    if parser.refused || parser.cancelling {
+        fail AgentError.Cancelled
+    }
     if !parser.terminal || !(parser.phase is .Settling) {
         fail AgentError.Protocol { detail: "ACP peer exited without a terminal prompt response" }
     }
@@ -1384,12 +1928,7 @@ pub fn parse_acp_agent_reply(stdout: str, resume: Option<str>) -> AgentReply fai
     let parser = new_agent_acp_parser("", "", resume, "[]")
     let _ = agent_acp_start(mut parser)
     for raw in stdout.lines() {
-        if raw.trim().len() == 0 {
-            continue
-        }
-        // A complete transcript has no live drain event. When its prompt
-        // response arrives, first close the load phase; history updates before
-        // this point remain excluded from the new reply.
+        if raw.trim().len() == 0 { continue }
         let parsed = parse_json_line(raw)?
         if parser.phase is .Loading && json_id_is(parsed, 3) {
             let _ = agent_acp_prompt_ready(mut parser, true)?
@@ -1403,11 +1942,50 @@ pub fn parse_acp_agent_reply(stdout: str, resume: Option<str>) -> AgentReply fai
     agent_acp_finish(parser)?
 }
 
+pub fn parse_acp_agent_reply_bound(stdout: str, resume: Option<str>, mcp_binding: Option<AgentMcpBinding>, move cancel: std.tasks.CancelSource) -> AgentReply needs { AgentPermissionGate } fails { AgentError } {
+    defer std.tasks.CancelSource.close(move cancel)
+    if resume is .Some(id) {
+        validate_resume_handle(id)?
+    }
+    let parser = new_agent_acp_parser_bound("", "", resume, "[]", mcp_binding)
+    let _ = agent_acp_start(mut parser)
+    for raw in stdout.lines() {
+        if raw.trim().len() == 0 {
+            continue
+        }
+        // A complete transcript has no live drain event. When its prompt
+        // response arrives, first close the load phase; history updates before
+        // this point remain excluded from the new reply.
+        let parsed = parse_json_line(raw)?
+        if parser.phase is .Loading && json_id_is(parsed, 3) {
+            let _ = agent_acp_prompt_ready(mut parser, true)?
+        }
+        let next_cancel = cancel.share()
+        let effect = agent_acp_record_with_gate(mut parser, raw, move next_cancel)?
+        match effect {
+            .None | .CloseStdin => (),
+            .Write(value) => { let _ = value },
+        }
+    }
+    agent_acp_finish(parser)?
+}
+
 /// Launches and supervises one foreground-agent turn. The returned handoff is
 /// ready to persist and supply as the next request's explicit context.
 pub fn run_foreground_agent(request: AgentRequest, cancel: std.tasks.CancelSource) -> AgentReply needs { AgentProcessRunner, std.sys.Env } fails { AgentError } {
+    provide { DenyAgentPermission } {
+        run_foreground_agent_with_gate(request, cancel)?
+    }
+}
+
+pub fn run_foreground_agent_with_gate(request: AgentRequest, cancel: std.tasks.CancelSource) -> AgentReply needs { AgentProcessRunner, AgentPermissionGate, std.sys.Env } fails { AgentError } {
     if cancel.is_cancelled() {
         fail AgentError.Cancelled
+    }
+    let mcp_binding = if request.mcp_binding is .Some(_) {
+        request.mcp_binding.clone()
+    } else {
+        agent_mcp_binding_from_servers(request.mcp_servers_json.clone())
     }
     let cmd = agent_command(request)?
     let prompt = render_agent_prompt(request.prompt, request.context.handoff)?
@@ -1436,7 +2014,7 @@ pub fn run_foreground_agent(request: AgentRequest, cancel: std.tasks.CancelSourc
     } else if request.profile.transport is .Ndjson {
         parse_codex_agent_reply(capture.stdout, request.context.conversation_id)?
     } else {
-        parse_acp_agent_reply(capture.stdout, request.context.conversation_id)?
+        parse_acp_agent_reply_bound(capture.stdout, request.context.conversation_id, mcp_binding, cancel.share())?
     }
     if reply.text.len() > MAX_AGENT_REPLY_BYTES {
         fail AgentError.OutputLimit { detail: "agent reply exceeds 256 KiB" }
@@ -1533,7 +2111,9 @@ fn consume_agent_stdout(
     mut pending: Vec<u8>,
     mut stdout_bytes: Vec<u8>,
     bytes: [u8],
-) needs { std.sys.Process } fails { AgentError } {
+    move cancel: std.tasks.CancelSource,
+) needs { std.sys.Process, AgentPermissionGate } fails { AgentError } {
+    defer std.tasks.CancelSource.close(move cancel)
     for byte in bytes {
         stdout_bytes.push(byte)
     }
@@ -1549,7 +2129,8 @@ fn consume_agent_stdout(
                 _ => fail AgentError.Protocol { detail: "ACP record is not UTF-8" },
             }
             pending.clear()
-            let effect = agent_acp_record(mut parser, line)?
+            let next_cancel = cancel.share()
+            let effect = agent_acp_record_with_gate(mut parser, line, move next_cancel)?
             match effect {
                 .None => (),
                 .CloseStdin => child.close_stdin(),
@@ -1652,7 +2233,7 @@ fn abort_agent_on_error(
 /// Live foreground-process runner. `SpawnOptions.piped()` starts a new process
 /// group; `abort` therefore terminates the leader and all descendants, including
 /// after cancellation, timeout, malformed protocol output, or spawn/write failure.
-pub layer Live: AgentProcessRunner needs { std.sys.Process, std.sys.Clock, std.sys.Fs } {
+pub layer Live: AgentProcessRunner needs { std.sys.Process, std.sys.Clock, std.sys.Fs, AgentPermissionGate } {
     fn run(
         cmd: std.sys.Command,
         transport: AgentTransport,
@@ -1685,7 +2266,7 @@ pub layer Live: AgentProcessRunner needs { std.sys.Process, std.sys.Clock, std.s
         }
         let child = spawn_agent_process(launch, program, timeout_ms)?
         let started = std.perf.now_ns()
-        let parser = new_agent_acp_parser(prompt, cwd, resume, mcp_servers_json)
+        let parser = new_agent_acp_parser_bound(prompt, cwd, resume, mcp_servers_json.clone(), agent_mcp_binding_from_servers(mcp_servers_json))
         errdefer abort_agent_on_error(move child, transport, parser)
         if transport is .Acp {
             let initial = agent_acp_start(mut parser)
@@ -1720,7 +2301,7 @@ pub layer Live: AgentProcessRunner needs { std.sys.Process, std.sys.Clock, std.s
             }
             let out = read_agent_stdout(mut child, program, timeout_ms, mut out_chunk)?
             if out.count > 0 {
-                consume_agent_stdout(mut child, transport, mut parser, mut pending, mut stdout_bytes, out_chunk.view_of())?
+                consume_agent_stdout(mut child, transport, mut parser, mut pending, mut stdout_bytes, out_chunk.view_of(), cancel.share())?
             }
             agent_acp_prompt_if_drained(mut child, transport, mut parser, out.eof, program)?
             let err = read_agent_stderr(mut child, program, timeout_ms, mut err_chunk)?
@@ -1741,7 +2322,7 @@ pub layer Live: AgentProcessRunner needs { std.sys.Process, std.sys.Clock, std.s
                     if draining_out {
                         let final_out = read_agent_stdout(mut child, program, timeout_ms, mut out_chunk)?
                         if final_out.count > 0 {
-                            consume_agent_stdout(mut child, transport, mut parser, mut pending, mut stdout_bytes, out_chunk.view_of())?
+                            consume_agent_stdout(mut child, transport, mut parser, mut pending, mut stdout_bytes, out_chunk.view_of(), cancel.share())?
                         } else {
                             draining_out = false
                         }

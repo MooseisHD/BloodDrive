@@ -49,10 +49,13 @@ fn mcp_detail(e: McpError) -> str {
 // --- Tool argument shapes (decoded from `tools/call` arguments) ---
 
 /// `screen_capture` arguments.
-@derive(Copy, std.Json)
+@derive(std.Json)
 pub struct CaptureArgs {
     /// Union every monitor instead of the configured one. Defaults to false.
-    full_desktop: bool = false
+    full_desktop: bool = false,
+    /// PNG remains the compatibility default; JPEG is explicitly selectable.
+    image_format: Option<str> = .None,
+    jpeg_quality: Option<u32> = .None,
 }
 
 /// A normalized point argument (`move_cursor`).
@@ -338,8 +341,8 @@ pub fn tool_catalog() -> Vec<mcp.Tool> fails { McpError } {
     [
         mcp.Tool.new(
             "desktop_observe",
-            "Observe the desktop: a policy-masked PNG capture plus honest metadata (observation_id, source bounds, viewport, request correlation, monitor, foreground app, pointer, and stable AT-SPI button bindings with honest discovery status). Optional monitor_id, full_desktop, max_size, normalized ROI crop and include_image=false for metadata only; metadata-only observations enter the same freshness ledger.",
-            parse_schema("{\"type\":\"object\",\"properties\":{\"monitor_id\":{\"type\":\"string\"},\"include_image\":{\"type\":\"boolean\"},\"full_desktop\":{\"type\":\"boolean\"},\"max_size\":{\"type\":\"integer\",\"minimum\":1},\"request_id\":{\"type\":\"string\"},\"roi\":{\"type\":\"object\",\"properties\":{\"x\":{\"type\":\"number\",\"minimum\":0,\"maximum\":1},\"y\":{\"type\":\"number\",\"minimum\":0,\"maximum\":1},\"width\":{\"type\":\"number\",\"minimum\":0,\"maximum\":1},\"height\":{\"type\":\"number\",\"minimum\":0,\"maximum\":1}},\"additionalProperties\":false}},\"additionalProperties\":false}")?
+            "Observe the desktop: a policy-masked PNG or JPEG capture plus honest metadata (observation_id, source bounds, viewport, request correlation, monitor, foreground app, pointer, and stable AT-SPI button bindings with honest discovery status). Optional monitor_id, full_desktop, max_size, normalized ROI crop, image_format and jpeg_quality. include_image=false performs semantic-only observation without capturing pixels and enters the same freshness ledger.",
+            parse_schema("{\"type\":\"object\",\"properties\":{\"monitor_id\":{\"type\":\"string\"},\"include_image\":{\"type\":\"boolean\"},\"image_format\":{\"type\":\"string\",\"enum\":[\"png\",\"jpeg\"]},\"jpeg_quality\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":100},\"full_desktop\":{\"type\":\"boolean\"},\"max_size\":{\"type\":\"integer\",\"minimum\":1},\"request_id\":{\"type\":\"string\"},\"roi\":{\"type\":\"object\",\"properties\":{\"x\":{\"type\":\"number\",\"minimum\":0,\"maximum\":1},\"y\":{\"type\":\"number\",\"minimum\":0,\"maximum\":1},\"width\":{\"type\":\"number\",\"minimum\":0,\"maximum\":1},\"height\":{\"type\":\"number\",\"minimum\":0,\"maximum\":1}},\"additionalProperties\":false}},\"additionalProperties\":false}")?
         ),
         mcp.Tool.new(
             "desktop_act",
@@ -403,8 +406,8 @@ pub fn tool_catalog() -> Vec<mcp.Tool> fails { McpError } {
         ),
         mcp.Tool.new(
             "screen_capture",
-            "Capture the desktop as a PNG image, returned as base64 image content. full_desktop unions every monitor; otherwise the configured monitor is used.",
-            parse_schema("{\"type\":\"object\",\"properties\":{\"full_desktop\":{\"type\":\"boolean\"}},\"additionalProperties\":false}")?,
+            "Capture the desktop as base64 PNG (default) or JPEG image content. full_desktop unions every monitor; image_format and jpeg_quality are optional.",
+            parse_schema("{\"type\":\"object\",\"properties\":{\"full_desktop\":{\"type\":\"boolean\"},\"image_format\":{\"type\":\"string\",\"enum\":[\"png\",\"jpeg\"]},\"jpeg_quality\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":100}},\"additionalProperties\":false}")?
         ),
         mcp.Tool.new(
             "click",
@@ -450,9 +453,13 @@ pub fn tool_catalog() -> Vec<mcp.Tool> fails { McpError } {
 /// regions are masked and private apps' frames are fully masked before the
 /// image is returned (defect 9: the same capture policy as sessions).
 pub fn capture_screen(full_desktop: bool, cfg: blooddrive.config.AppConfig) -> mcp.Tool.Result needs { blooddrive.desktop.Backend, blooddrive.desktop.AtspiButtonOps } fails { McpError } {
+    capture_screen_formatted(full_desktop, cfg, .None, .None)?
+}
+
+pub fn capture_screen_formatted(full_desktop: bool, cfg: blooddrive.config.AppConfig, image_format: Option<str>, jpeg_quality: Option<u32>) -> mcp.Tool.Result needs { blooddrive.desktop.Backend, blooddrive.desktop.AtspiButtonOps } fails { McpError } {
     let req = blooddrive.desktop.CaptureRequest { monitor_id: cfg.control.monitor_id.clone(), max_size: .None, full_desktop }
     let monitors = blooddrive.desktop.Backend.monitors() catch { e => fail McpError.Backend { detail: desktop_detail(e) } }
-    let bounds = blooddrive.desktop.capture_bounds(req, monitors)
+    let bounds = mcp_capture_bounds(req, monitors)?
     let frame = blooddrive.desktop.Backend.capture(bounds) catch { e => fail McpError.Backend { detail: desktop_detail(e) } }
     let snapshot_supported = blooddrive.desktop.AtspiButtonOps.observation_snapshot_available()
     let snapshot: Option<blooddrive.desktop.SemanticTree> = if snapshot_supported {
@@ -469,9 +476,9 @@ pub fn capture_screen(full_desktop: bool, cfg: blooddrive.config.AppConfig) -> m
         blooddrive.desktop.Backend.foreground_window() catch { e => fail McpError.Backend { detail: desktop_detail(e) } }
     }
     let masked = blooddrive.policy.apply_capture_policy(cfg, frame, bounds, .Some(display_for(cfg, monitors)), window)
-    let png = encode_observation_png(move masked, .None) catch { _ => fail McpError.Backend { detail: "screen capture PNG encode failed" } }
-    let b64 = std.enc.base64_str(png.view_of(), std.enc.Base64.Standard)
-    mcp.Tool.Result { content: [.Image { data_base64: b64, mime_type: "image/png" }] }
+    let (encoded, mime_type) = encode_observation_image(move masked, .None, image_format, jpeg_quality)?
+    let b64 = std.enc.base64_str(encoded.view_of(), std.enc.Base64.Standard)
+    mcp.Tool.Result { content: [.Image { data_base64: b64, mime_type }] }
 }
 
 /// Applies one MCP mutation through the authoritative engine. Plan and Guide
@@ -564,7 +571,7 @@ priv fn apply_mcp_primitive_at(p: blooddrive.desktop.Primitive, cfg: blooddrive.
 
 priv fn apply_mcp_primitive(p: blooddrive.desktop.Primitive, cfg: blooddrive.config.AppConfig) -> Result<(), str> needs { blooddrive.desktop.Backend, std.sys.Fs, std.sys.Env, blooddrive.engine.ConfirmGate } fails { McpError } {
     let monitors = blooddrive.desktop.Backend.monitors() catch { e => fail McpError.Backend { detail: desktop_detail(e) } }
-    let bounds = blooddrive.desktop.capture_bounds(blooddrive.desktop.CaptureRequest { monitor_id: cfg.control.monitor_id.clone(), max_size: .None, full_desktop: false }, monitors)
+    let bounds = mcp_capture_bounds(blooddrive.desktop.CaptureRequest { monitor_id: cfg.control.monitor_id.clone(), max_size: .None, full_desktop: false }, monitors)?
     let state = ServerState {}
     apply_mcp_primitive_at(p, cfg, bounds, display_for(cfg, monitors), mut state, .None, .None)?
 }
@@ -869,6 +876,8 @@ pub struct ObserveRoi {
 pub struct ObserveArgs {
     monitor_id: Option<str> = .None,
     include_image: Option<bool> = .Some(true),
+    image_format: Option<str> = .None,
+    jpeg_quality: Option<u32> = .None,
     full_desktop: Option<bool> = .Some(false),
     max_size: Option<u32> = .None,
     roi: Option<ObserveRoi> = .None,
@@ -1157,6 +1166,9 @@ pub fn crop_frame(f: blooddrive.desktop.Frame, roi: ObserveRoi) -> blooddrive.de
     let cy0 = std.num.max<i32>(0, std.num.min<i32>(h - 1, (fy * h.to_f64()).to_i32()))
     let cx1 = std.num.max<i32>(cx0 + 1, std.num.min<i32>(w, (clamp01(fx + fw) * w.to_f64()).to_i32()))
     let cy1 = std.num.max<i32>(cy0 + 1, std.num.min<i32>(h, (clamp01(fy + fh) * h.to_f64()).to_i32()))
+    if f.pixels.len() == 0 {
+        return blooddrive.desktop.Frame { bounds: blooddrive.desktop.Rect { x: f.bounds.x + cx0, y: f.bounds.y + cy0, width: (cx1 - cx0).to_u32(), height: (cy1 - cy0).to_u32() }, pixels: [] }
+    }
     let out = Vec.new<u8>()
     let y = cy0
     while y < cy1 {
@@ -1221,11 +1233,21 @@ priv fn bounds_json(rect: blooddrive.desktop.Rect) -> BoundsJson {
     BoundsJson { x: rect.x, y: rect.y, width: rect.width, height: rect.height }
 }
 
+priv fn mcp_capture_bounds(req: blooddrive.desktop.CaptureRequest, monitors: Vec<blooddrive.desktop.MonitorInfo>) -> blooddrive.desktop.Rect fails { McpError } {
+    blooddrive.desktop.capture_bounds_checked(req, monitors) catch {
+        e => fail McpError.Backend { detail: desktop_detail(e) },
+    }
+}
+
 /// Timestamped captured observation with the exact policy-masked RGBA hash.
 /// The explicit-time seam keeps freshness tests deterministic while using the
 /// same SHA-256 and legacy fingerprint as production capture paths.
-priv fn issue_captured_at(mut ledger: blooddrive.engine.ObservationLedger, frame: blooddrive.desktop.Frame, ttl_ns: u64, now_ns: u64, move expected_window: Option<blooddrive.desktop.WindowInfo>) -> blooddrive.engine.ObservationEntry fails { blooddrive.desktop.DesktopError } {
-    blooddrive.engine.ObservationLedger.issue_captured_at(mut ledger, frame, ttl_ns, now_ns, expected_window)?
+priv fn issue_captured_at(mut ledger: blooddrive.engine.ObservationLedger, frame: blooddrive.desktop.Frame, ttl_ns: u64, now_ns: u64, move expected_window: Option<blooddrive.desktop.WindowInfo>) -> blooddrive.engine.ObservationEntry needs { blooddrive.desktop.Backend } fails { blooddrive.desktop.DesktopError } {
+    let entry = blooddrive.engine.ObservationLedger.issue_captured_at(mut ledger, frame, ttl_ns, now_ns, expected_window)?
+    let revision = blooddrive.desktop.Backend.topology_revision()
+    blooddrive.engine.ObservationLedger.set_topology_revision(mut ledger, entry.id, revision)
+    entry.topology_revision = revision
+    entry
 }
 
 /// Records only delivery/correlation metadata. Observation identity and TTL
@@ -1376,16 +1398,47 @@ priv fn encode_observation_png(move frame: blooddrive.desktop.Frame, max_edge: O
     }
 }
 
-/// desktop_observe at an explicit monotonic instant. Metadata-only mode still
-/// captures and policy-masks a fresh source frame, then ledgers it; it merely
-/// skips ROI raster resizing, PNG encoding and base64 delivery.
+priv fn encode_observation_image(move frame: blooddrive.desktop.Frame, max_edge: Option<u32>, image_format: Option<str>, jpeg_quality: Option<u32>) -> (Vec<u8>, str) needs { blooddrive.desktop.Backend } fails { McpError } {
+    let format = std.text.ascii_lower_str(image_format ?? "png")
+    if format == "png" {
+        if jpeg_quality is .Some(_) {
+            fail McpError.BadArguments { detail: "jpeg_quality requires image_format='jpeg'" }
+        }
+        let png = encode_observation_png(move frame, max_edge)?
+        return (png, "image/png".clone())
+    }
+    if format == "jpeg" || format == "jpg" {
+        let quality = jpeg_quality ?? 85
+        if quality == 0 || quality > 100 {
+            fail McpError.BadArguments { detail: "jpeg_quality must be in 1..=100" }
+        }
+        let jpeg = blooddrive.models.frame_to_jpeg_resized(move frame, max_edge, quality) catch {
+            e => fail McpError.Backend { detail: std.text.show(e) }
+        }
+        return (jpeg, "image/jpeg".clone())
+    }
+    fail McpError.BadArguments { detail: "image_format must be 'png' or 'jpeg'" }
+}
+
+/// desktop_observe at an explicit monotonic instant. Image mode captures and
+/// policy-masks a fresh source frame. Metadata-only mode performs the semantic
+/// and foreground walks without capturing pixels, then ledgers an empty-raster
+/// observation with the same bounds, focus, TTL and correlation contract.
 pub fn observe_desktop_at(args: ObserveArgs, cfg: blooddrive.config.AppConfig, mut state: ServerState, now_ns: u64) -> mcp.Tool.Result needs { blooddrive.desktop.Backend, blooddrive.desktop.AtspiButtonOps } fails { McpError } {
     let monitors = blooddrive.desktop.Backend.monitors() catch { e => fail McpError.Backend { detail: desktop_detail(e) } }
     let monitor_id: Option<str> = match args.monitor_id { .Some(m) => .Some(m.clone()), .None => cfg.control.monitor_id.clone() }
     let max_size: Option<(u32, u32)> = match args.max_size { .Some(n) => .Some((n, n)), .None => .None }
     let req = blooddrive.desktop.CaptureRequest { monitor_id: monitor_id.clone(), max_size: max_size, full_desktop: args.full_desktop ?? false }
-    let bounds = blooddrive.desktop.capture_bounds(req, monitors)
-    let frame = blooddrive.desktop.Backend.capture(bounds) catch { e => fail McpError.Backend { detail: desktop_detail(e) } }
+    let bounds = mcp_capture_bounds(req, monitors)?
+    let include_image = args.include_image ?? true
+    if !include_image && (args.image_format is .Some(_) || args.jpeg_quality is .Some(_)) {
+        fail McpError.BadArguments { detail: "image_format and jpeg_quality require include_image=true" }
+    }
+    let captured: Option<blooddrive.desktop.Frame> = if include_image {
+        .Some(blooddrive.desktop.Backend.capture(bounds) catch { e => fail McpError.Backend { detail: desktop_detail(e) } })
+    } else {
+        .None
+    }
     let snapshot_supported = blooddrive.desktop.AtspiButtonOps.observation_snapshot_available()
     let snapshot: Option<blooddrive.desktop.SemanticTree> = if snapshot_supported {
         blooddrive.desktop.AtspiButtonOps.observation_snapshot()
@@ -1409,7 +1462,10 @@ pub fn observe_desktop_at(args: ObserveArgs, cfg: blooddrive.config.AppConfig, m
         },
     }
     let display = observation_display(cfg, monitors, monitor_id)
-    let masked = blooddrive.policy.apply_capture_policy(cfg, frame, bounds, .Some(display.clone()), window)
+    let masked = match captured {
+        .Some(frame) => blooddrive.policy.apply_capture_policy(cfg, frame, bounds, .Some(display.clone()), window),
+        .None => blooddrive.desktop.Frame { bounds: bounds, pixels: [] },
+    }
     if masked.bounds != bounds {
         fail McpError.Backend { detail: "capture geometry changed during observation" }
     }
@@ -1418,21 +1474,29 @@ pub fn observe_desktop_at(args: ObserveArgs, cfg: blooddrive.config.AppConfig, m
         .Some(roi) => crop_frame(masked, roi),
         .None => masked,
     }
-    let include_image = args.include_image ?? true
     let ttl_ns = blooddrive.engine.knobs_from_config(cfg.control).observation_ttl_ns
-    let entry = issue_captured_at(mut state.observations, masked, ttl_ns, now_ns, window.clone()) catch { e => fail McpError.Backend { detail: desktop_detail(e) } }
-    let meta = make_observation_meta(entry, source_bounds, observed, display, window, cfg, semantic, args.request_id, args.roi, args.max_size, include_image)
-    let png = if include_image {
-        encode_observation_png(move observed, args.max_size) catch { e => fail McpError.Backend { detail: std.text.show(e) } }
+    let entry = if include_image {
+        issue_captured_at(mut state.observations, masked, ttl_ns, now_ns, window.clone()) catch { e => fail McpError.Backend { detail: desktop_detail(e) } }
     } else {
-        Vec.new<u8>()
+        let id = blooddrive.engine.ObservationLedger.next_id(state.observations)
+        let entry = blooddrive.engine.ObservationLedger.issue_at(mut state.observations, id, bounds, ttl_ns, now_ns, window.clone())
+        let revision = blooddrive.desktop.Backend.topology_revision()
+        blooddrive.engine.ObservationLedger.set_topology_revision(mut state.observations, id, revision)
+        entry.topology_revision = revision
+        entry
+    }
+    let meta = make_observation_meta(entry, source_bounds, observed, display, window, cfg, semantic, args.request_id, args.roi, args.max_size, include_image)
+    let encoded: (Vec<u8>, str) = if include_image {
+        encode_observation_image(move observed, args.max_size, args.image_format.clone(), args.jpeg_quality)?
+    } else {
+        (Vec.new<u8>(), "")
     }
     meta.state_handle = args.state_handle.clone()
     record_delivered_observation(mut state, meta.clone(), now_ns)
     let meta_json = std.json.encode(meta)
     if include_image {
-        let b64 = std.enc.base64_str(png.view_of(), std.enc.Base64.Standard)
-        mcp.Tool.Result { content: [.Image { data_base64: b64, mime_type: "image/png" }, .Text { text: meta_json }] }
+        let b64 = std.enc.base64_str(encoded.0.view_of(), std.enc.Base64.Standard)
+        mcp.Tool.Result { content: [.Image { data_base64: b64, mime_type: encoded.1 }, .Text { text: meta_json }] }
     } else {
         mcp.Tool.Result { content: [.Text { text: meta_json }] }
     }
@@ -1695,6 +1759,11 @@ priv fn fresh_action_observation(state: ServerState, observation_id: u64, now_ns
     let verdict = blooddrive.engine.ObservationLedger.check(state.observations, observation_id, now_ns)
     if verdict is .Stale || verdict is .Unknown {
         return .Err { error: blooddrive.engine.Refusal.StaleObservation { id: observation_id } }
+    }
+    if blooddrive.engine.ObservationLedger.topology_revision(state.observations, observation_id) is .Some(expected_topology) {
+        if blooddrive.desktop.Backend.topology_revision() != expected_topology {
+            return .Err { error: blooddrive.engine.Refusal.StaleObservation { id: observation_id } }
+        }
     }
     if blooddrive.engine.ObservationLedger.expected_window(state.observations, observation_id) is .Some(expected) {
         let current = blooddrive.desktop.Backend.foreground_window() catch { e => return .Err { error: blooddrive.engine.Refusal.Backend { detail: desktop_detail(e) } } }
@@ -2257,7 +2326,7 @@ fn act_desktop_once_at(args: ActArgs, cfg: blooddrive.config.AppConfig, mut stat
         return receipt_result(ActReceipt { ok: false, action: act.clone(), command_id: action_command_id(args), request_id: args.request_id.clone(), detail: .Some(reason), refused: true }, true)
     }
     let monitors = blooddrive.desktop.Backend.monitors() catch { e => fail McpError.Backend { detail: desktop_detail(e) } }
-    let bounds = blooddrive.desktop.capture_bounds(blooddrive.desktop.CaptureRequest { monitor_id: cfg.control.monitor_id.clone(), max_size: .None, full_desktop: false }, monitors)
+    let bounds = mcp_capture_bounds(blooddrive.desktop.CaptureRequest { monitor_id: cfg.control.monitor_id.clone(), max_size: .None, full_desktop: false }, monitors)?
     let display = display_for(cfg, monitors)
     let command_id = action_command_id(args)
     let observation_action = act == "text" || act == "key" || act == "click" || act == "move" || act == "drag" || act == "scroll" || act == "hold" || act == "release" || act == "button" || act == "press_button"
@@ -2670,7 +2739,7 @@ priv fn run_workflow(
     }
 
     let monitors = blooddrive.desktop.Backend.monitors() catch { e => fail McpError.Backend { detail: desktop_detail(e) } }
-    let bounds = blooddrive.desktop.capture_bounds(blooddrive.desktop.CaptureRequest { monitor_id: cfg.control.monitor_id.clone(), max_size: .None, full_desktop: false }, monitors)
+    let bounds = mcp_capture_bounds(blooddrive.desktop.CaptureRequest { monitor_id: cfg.control.monitor_id.clone(), max_size: .None, full_desktop: false }, monitors)?
     let display = display_for(cfg, monitors)
     let resolved = match resolve_action_observation(base.clone(), cfg, bounds, display, mut state, now_ns)? {
         .Ok { value: observed } => observed,
@@ -2927,7 +2996,7 @@ priv fn retry_post_action_capture(
 ) -> mcp.Tool.Result needs { blooddrive.desktop.Backend, blooddrive.desktop.AtspiButtonOps } fails { McpError } {
     let command = stored.clone()
     let monitors = blooddrive.desktop.Backend.monitors() catch { e => fail McpError.Backend { detail: desktop_detail(e) } }
-    let fallback_bounds = blooddrive.desktop.capture_bounds(blooddrive.desktop.CaptureRequest { monitor_id: cfg.control.monitor_id.clone(), max_size: .None, full_desktop: false }, monitors)
+    let fallback_bounds = mcp_capture_bounds(blooddrive.desktop.CaptureRequest { monitor_id: cfg.control.monitor_id.clone(), max_size: .None, full_desktop: false }, monitors)?
     let display = display_for(cfg, monitors)
     let action_bounds = if command.receipt.source_bounds is .Some(bounds) {
         blooddrive.desktop.Rect { x: bounds.x, y: bounds.y, width: bounds.width, height: bounds.height }
@@ -3014,10 +3083,14 @@ pub fn annotate_overlay_with_config(
     let monitors = blooddrive.desktop.Backend.monitors() catch {
         e => return mcp.Tool.Result.error(desktop_detail(e))
     }
-    let bounds = blooddrive.desktop.capture_bounds(
-        blooddrive.desktop.CaptureRequest { monitor_id: cfg.control.monitor_id.clone(), max_size: .None, full_desktop: false },
-        monitors,
-    )
+    let bounds = try {
+        mcp_capture_bounds(
+            blooddrive.desktop.CaptureRequest { monitor_id: cfg.control.monitor_id.clone(), max_size: .None, full_desktop: false },
+            monitors,
+        )?
+    } catch {
+        e => return mcp.Tool.Result.error(mcp_detail(e))
+    }
     let published = try {
         publish_annotations(args, mut state, bounds)?
     } catch {
@@ -3366,10 +3439,37 @@ priv fn inject_call_state_handle(call: mcp.Tool.Call, handle: str) -> mcp.Tool.C
     mcp.Tool.Call { arguments_raw: std.json.Value.encode(args), ..call.clone() }
 }
 
+priv fn empty_json_object() -> std.json.Value {
+    .Object { keys: std.buf.new<str>(), values: std.buf.new<std.json.Value>() }
+}
+
 priv fn attach_call_state_handle(move result: mcp.Tool.Result, handle: str) -> mcp.Tool.Result {
-    let raw = "{\"state_handle\":${std.json.encode(handle)}}"
-    let meta: Option<mcp.JsonObject> = try { .Some(mcp.JsonObject.parse(raw)?) } catch { e => { let _ = dbg(e); .None } }
-    result.meta = meta
+    let existing = match result.meta.clone() {
+        .Some(object) => std.json.Value.parse(object.as_str().to_owned()) catch { std.json.Bad { .. } => empty_json_object() },
+        .None => empty_json_object(),
+    }
+    let merged = json_object_put(existing, "state_handle", .Str { value: handle.clone() })
+    let meta = mcp.JsonObject.from_value(merged) catch { e => { let _ = dbg(e); return result } }
+    result.meta = .Some(meta)
+    result
+}
+
+/// Adds the invocation identity required by the managed ACP permission gate.
+/// Ordinary direct-MCP calls have no shell environment and remain unchanged.
+priv fn attach_invocation_metadata(move result: mcp.Tool.Result, tool_name: str) -> mcp.Tool.Result needs { std.sys.Env } {
+    let run_id = std.sys.Env.var("BLOODDRIVE_SHELL_RUN_ID") ?? return result
+    let client_id = std.sys.Env.var("BLOODDRIVE_SHELL_CLIENT_ID") ?? return result
+    let session_id = std.sys.Env.var("BLOODDRIVE_SHELL_SESSION_ID") ?? return result
+    let instance_id = std.sys.Env.var("BLOODDRIVE_IPC_INSTANCE") ?? return result
+    if run_id.len() == 0 || client_id.len() == 0 || session_id.len() == 0 || instance_id.len() == 0 { return result }
+    let existing = match result.meta.clone() {
+        .Some(object) => std.json.Value.parse(object.as_str().to_owned()) catch { std.json.Bad { .. } => empty_json_object() },
+        .None => empty_json_object(),
+    }
+    let identity = std.json.Value.parse("{\"runId\":${std.json.encode(run_id)},\"clientScope\":${std.json.encode(client_id)},\"sessionId\":${std.json.encode(session_id)},\"instanceId\":${std.json.encode(instance_id)},\"toolName\":${std.json.encode(tool_name)}}") catch { e => { let _ = dbg(e); return result } }
+    let merged = json_object_put(existing, "mcp", identity)
+    let meta = mcp.JsonObject.from_value(merged) catch { e => { let _ = dbg(e); return result } }
+    result.meta = .Some(meta)
     result
 }
 
@@ -3401,7 +3501,13 @@ pub fn handle_tool_call(call: mcp.Tool.Call, cfg: blooddrive.config.AppConfig, m
     attach_call_state_handle(move result, handle)
 }
 
-priv fn handle_tool_call_legacy(call: mcp.Tool.Call, cfg: blooddrive.config.AppConfig, mut state: ServerState) -> mcp.Tool.Result needs { blooddrive.desktop.Backend, blooddrive.desktop.AtspiButtonOps, blooddrive.overlay.Hud, std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Unix, std.sys.Net, blooddrive.engine.ConfirmGate } fails { McpError } {
+pub fn handle_tool_call_legacy(call: mcp.Tool.Call, cfg: blooddrive.config.AppConfig, mut state: ServerState) -> mcp.Tool.Result needs { blooddrive.desktop.Backend, blooddrive.desktop.AtspiButtonOps, blooddrive.overlay.Hud, std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Unix, std.sys.Net, blooddrive.engine.ConfirmGate } fails { McpError } {
+    let tool_name = call.name.clone()
+    let result = handle_tool_call_legacy_inner(call, cfg, mut state)?
+    attach_invocation_metadata(move result, tool_name)
+}
+
+priv fn handle_tool_call_legacy_inner(call: mcp.Tool.Call, cfg: blooddrive.config.AppConfig, mut state: ServerState) -> mcp.Tool.Result needs { blooddrive.desktop.Backend, blooddrive.desktop.AtspiButtonOps, blooddrive.overlay.Hud, std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Unix, std.sys.Net, blooddrive.engine.ConfirmGate } fails { McpError } {
     let name = call.name.clone()
     let flat_mutation = name == "click" || name == "move_cursor" || name == "type_text" || name == "press_key" || name == "scroll" || name == "open_url"
     if flat_mutation && mcp_control_refusal() is .Some(reason) {
@@ -3459,7 +3565,7 @@ priv fn handle_tool_call_legacy(call: mcp.Tool.Call, cfg: blooddrive.config.AppC
         }
         "screen_capture" => {
             let args: CaptureArgs = call.decode() catch { bad => fail McpError.BadArguments { detail: bad.format() } }
-            capture_screen(args.full_desktop, cfg)?
+            capture_screen_formatted(args.full_desktop, cfg, args.image_format, args.jpeg_quality)?
         }
         "click" => {
             let args: ClickArgs = call.decode() catch { bad => fail McpError.BadArguments { detail: bad.format() } }
@@ -3690,6 +3796,7 @@ priv struct DispatchObservationEntryJson {
     expected_window: Option<DispatchWindowJson>,
     frame_hash: u64,
     frame_sha256: str = "",
+    topology_revision: u64 = 0,
 }
 
 @derive(std.Json)
@@ -3774,6 +3881,7 @@ priv fn dispatch_observation_entry_json(entry: blooddrive.engine.ObservationEntr
         expected_window: entry.expected_window.clone().map({ move window => dispatch_window_json(window) }),
         frame_hash: entry.frame_hash,
         frame_sha256: entry.frame_sha256.clone(),
+        topology_revision: entry.topology_revision,
     }
 }
 
@@ -3786,6 +3894,7 @@ priv fn dispatch_observation_entry_from_json(entry: DispatchObservationEntryJson
         expected_window: entry.expected_window.clone().map({ move window => dispatch_window_from_json(window) }),
         frame_hash: entry.frame_hash,
         frame_sha256: entry.frame_sha256.clone(),
+        topology_revision: entry.topology_revision,
     }
 }
 

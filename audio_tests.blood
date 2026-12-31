@@ -311,3 +311,108 @@ test "cancellable live control advances the operation epoch" {
     // A new operation uses the new epoch and is therefore not stuck cancelled.
     assert !audio_cancelled(control, audio_epoch(control))
 }
+
+test "playback tap is opt-in generation-scoped and timestamped" {
+    let control = new_audio_control()
+    defer std.sync.Shared.release_mutex<AudioControl>(move control)
+    let frame = AudioFrame { samples: Vec.filled<f64>(480, 0.25), sample_rate: PLAYBACK_TAP_RATE_HZ }
+    // Playback before any recorder subscribes never leaves a stale packet.
+    record_playback_tap(control, frame, std.perf.now_ns())
+    let first = activate_playback_tap(control)
+    record_playback_tap(control, frame, first.origin_ns)
+    record_playback_tap(control, frame, first.origin_ns)
+    assert drain_playback_tap(control, first, 0).len() == 0
+    let due = drain_playback_tap(control, first, 20000000)
+    assert due.len() == 1
+    assert due[0].timestamp_ns == 0
+    assert due[0].samples.len() == 480
+    let future = drain_playback_tap(control, first, u64.MAX)
+    assert future.len() == 1
+    assert future[0].timestamp_ns == 20000000
+    deactivate_playback_tap(control, first)
+    record_playback_tap(control, frame, std.perf.now_ns())
+    let second = activate_playback_tap(control)
+    // A stale recorder cannot drain the new generation.
+    assert drain_playback_tap(control, first, u64.MAX).len() == 0
+    assert drain_playback_tap(control, second, u64.MAX).len() == 0
+    deactivate_playback_tap(control, second)
+}
+
+test "playback tap preserves fractional timing and bounds its queue" {
+    let control = new_audio_control()
+    defer std.sync.Shared.release_mutex<AudioControl>(move control)
+    let session = activate_playback_tap(control)
+    // 160 samples at 16 kHz become 240 samples / 10 ms at 24 kHz.
+    let frame = AudioFrame { samples: Vec.filled<f64>(160, 0.5), sample_rate: 16000 }
+    record_playback_tap(control, frame, session.origin_ns)
+    record_playback_tap(control, frame, session.origin_ns)
+    let packets = drain_playback_tap(control, session, u64.MAX)
+    assert packets.len() == 2
+    assert packets[0].samples.len() == 240
+    assert packets[0].timestamp_ns == 0
+    assert packets[1].timestamp_ns == 10000000
+    deactivate_playback_tap(control, session)
+
+    let bounded = activate_playback_tap(control)
+    let packet = AudioFrame { samples: Vec.filled<f64>(480, 0.1), sample_rate: PLAYBACK_TAP_RATE_HZ }
+    for _i in 0..65u64 {
+        record_playback_tap(control, packet, bounded.origin_ns)
+    }
+    assert playback_tap_dropped(control, bounded) == 1
+    assert drain_playback_tap(control, bounded, u64.MAX).len() == PLAYBACK_TAP_CAPACITY
+    deactivate_playback_tap(control, bounded)
+}
+
+test "audio control cancels every worker and removes stale pids" {
+    let control = new_audio_control()
+    defer std.sync.Shared.release_mutex<AudioControl>(move control)
+    audio_set_capture_pid(control, 41)
+    audio_set_capture_pid(control, 42)
+    audio_set_playback_pid(control, 43)
+    audio_clear_capture_pid(control, 41)
+    provide { CancellableLive(std.sync.Shared.share(control)), std.sys.Process.Test } {
+        Audio.register_worker(44)?
+        Audio.register_worker(45)?
+        Audio.cancel()?
+        assert audio_worker_cancelled(control, 44)
+        assert audio_worker_cancelled(control, 45)
+        Audio.unregister_worker(44)?
+        assert !audio_worker_cancelled(control, 44)
+        assert audio_worker_cancelled(control, 45)
+        // Reusing a pid after cleanup starts with a fresh cancellation bit.
+        Audio.register_worker(44)?
+        assert !audio_worker_cancelled(control, 44)
+        Audio.unregister_worker(44)?
+        Audio.unregister_worker(45)?
+    }
+    let captures: Vec<u64> = std.sync.Shared.with_mutex<AudioControl, Vec<u64>>(control, |mut c: AudioControl| {
+        c.capture_pids.clone()
+    })
+    let playback: Vec<u64> = std.sync.Shared.with_mutex<AudioControl, Vec<u64>>(control, |mut c: AudioControl| {
+        c.playback_pids.clone()
+    })
+    let workers: Vec<u64> = std.sync.Shared.with_mutex<AudioControl, Vec<u64>>(control, |mut c: AudioControl| {
+        c.worker_pids.clone()
+    })
+    assert captures == [42]
+    assert playback == [43]
+    assert workers.len() == 0
+}
+
+test "playback recovery retries only reopenable failures" {
+    assert PLAYBACK_REOPEN_ATTEMPTS == 3
+    assert playback_should_retry(AudioError.Unavailable { detail: "server restarting" }, false)
+    assert playback_should_retry(AudioError.Device { detail: "aplay disconnected" }, false)
+    assert !playback_should_retry(AudioError.Unavailable { detail: "cancelled" }, true)
+    assert !playback_should_retry(AudioError.Device { detail: "cancelled" }, true)
+    assert !playback_should_retry(AudioError.Format { detail: "bad format" }, false)
+    assert !playback_should_retry(AudioError.Busy { detail: "busy" }, false)
+    // The bounded retry policy stops after exactly three reopen attempts.
+    let attempts = 0u64
+    for _attempt in 0..PLAYBACK_REOPEN_ATTEMPTS {
+        if playback_should_retry(AudioError.Device { detail: "still unavailable" }, false) {
+            attempts = attempts + 1
+        }
+    }
+    assert attempts == 3
+}

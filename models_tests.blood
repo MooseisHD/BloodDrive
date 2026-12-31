@@ -937,6 +937,28 @@ test "frame_to_png_bytes encodes a small frame to PNG" {
     assert back.pixels[0] == 0xff && back.pixels[1] == 0x00 && back.pixels[2] == 0x00 && back.pixels[3] == 0xff
 }
 
+test "frame JPEG encoding preserves dimensions and validates quality" {
+    let f = blooddrive.desktop.Frame {
+        bounds: blooddrive.desktop.Rect { x: 0, y: 0, width: 2, height: 2 },
+        pixels: [0xffu8, 0x00, 0x00, 0xff, 0x00, 0xff, 0x00, 0xff, 0x00, 0x00, 0xff, 0xff, 0xff, 0xff, 0x00, 0xff],
+    }
+    let jpeg = frame_to_jpeg_resized(move f.clone(), .None, 85)?
+    assert jpeg.len() > 2 && jpeg[0] == 0xff && jpeg[1] == 0xd8
+    let back = image.jpeg_decode(jpeg, image.Caps.default(), 8)?
+    assert back.w == 2 && back.h == 2
+    let resized = frame_to_jpeg_resized(move f.clone(), .Some(1), 80)?
+    let small = image.jpeg_decode(resized, image.Caps.default(), 8)?
+    assert small.w == 1 && small.h == 1
+    let rejected = try {
+        let _ = frame_to_jpeg_resized(move f.clone(), .None, 0)?
+        false
+    } catch {
+        ModelError.BadResponse { .. } => true,
+        e => { let _ = dbg(e); false },
+    }
+    assert rejected
+}
+
 test "a frame whose pixels do not match its bounds fails BadResponse" {
     let f = blooddrive.desktop.Frame {
         bounds: blooddrive.desktop.Rect { x: 0, y: 0, width: 2, height: 2 },

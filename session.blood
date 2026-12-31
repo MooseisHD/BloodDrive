@@ -625,7 +625,9 @@ pub fn FrameFreshness.observe(mut state: FrameFreshness, pixels: [u8], now_ns: u
 /// Hard ceilings for persisted recording policy. Zero means "use the default"
 /// when a caller supplies limits; values above a ceiling are clamped so a
 /// config file can never make an unbounded recording.
-pub const RECORDING_FRAME_RATE: u32 = 2
+pub const RECORDING_FRAME_RATE: u32 = 30
+/// Integer-nanosecond cadence shared by both resident recording loops.
+pub const RECORDING_FRAME_INTERVAL_NS: u64 = 33_333_333
 pub const MAX_RECORDING_FRAMES: u64 = 1_000_000
 pub const MAX_RECORDING_BYTES: u64 = 1_099_511_627_776
 pub const MAX_RECORDING_DURATION_SECS: u64 = 86_400
@@ -792,8 +794,13 @@ pub layer FfmpegEncoder: RecordingEncoder needs { std.sys.Process } {
 
 /// Audio mux never re-encodes the video stream. The raw RGBA encoding above is
 /// therefore preserved, and an already encoded MP4 can be muxed with `-c:v copy`.
-pub fn ffmpeg_audio_mux_argv(video_path: str, audio_path: str, output_path: str) -> Vec<str> {
-    ["ffmpeg", "-y", "-i", video_path.clone(), "-i", audio_path.clone(), "-map", "0:v:0", "-map", "1:a:0", "-c:v", "copy", "-c:a", "aac", "-shortest", "-movflags", "+faststart", output_path.clone()]
+/// Input seeking selects this segment's half-open range from the complete WAV;
+/// the output `-t` bounds both tracks to the same duration. Offsets and
+/// durations use FFmpeg's microsecond duration syntax.
+pub fn ffmpeg_audio_mux_argv(video_path: str, audio_path: str, output_path: str, audio_start_us: u64, audio_duration_us: u64) -> Vec<str> {
+    let start = "${audio_start_us}us"
+    let duration = "${audio_duration_us}us"
+    ["ffmpeg", "-y", "-i", video_path.clone(), "-ss", start, "-i", audio_path.clone(), "-map", "0:v:0", "-map", "1:a:0", "-c:v", "copy", "-c:a", "aac", "-t", duration, "-movflags", "+faststart", output_path.clone()]
 }
 
 @derive(std.Show)
@@ -921,13 +928,14 @@ priv fn recording_live_audio_finish(output_dir: str) -> str needs { std.sys.Fs }
 /// Audio finalization seam. Production uses ffmpeg; deterministic worker tests
 /// can supply a muxer without spawning a process.
 pub service RecordingAudioMuxer {
-    /// Muxs one finalized video and returns the published output path.
-    fn mux(video_path: str, audio_path: str, output_path: str) -> str fails { blooddrive.telemetry.TelemetryError, blooddrive.desktop.DesktopError };
+    /// Muxs one finalized video and its microsecond audio range, returning the
+    /// published output path. The audio input remains the complete pinned WAV.
+    fn mux(video_path: str, audio_path: str, output_path: str, audio_start_us: u64, audio_duration_us: u64) -> str fails { blooddrive.telemetry.TelemetryError, blooddrive.desktop.DesktopError };
 }
 
 pub layer FfmpegAudioMuxer: RecordingAudioMuxer needs { std.sys.Fs, std.sys.Process } {
-    fn mux(video_path: str, audio_path: str, output_path: str) -> str fails { blooddrive.telemetry.TelemetryError, blooddrive.desktop.DesktopError } {
-        ffmpeg_mux_audio(video_path, audio_path, output_path)?
+    fn mux(video_path: str, audio_path: str, output_path: str, audio_start_us: u64, audio_duration_us: u64) -> str fails { blooddrive.telemetry.TelemetryError, blooddrive.desktop.DesktopError } {
+        ffmpeg_mux_audio(video_path, audio_path, output_path, audio_start_us, audio_duration_us)?
     }
 }
 
@@ -952,7 +960,7 @@ pub layer AudioCaptureLive: RecordingAudioCapture needs { blooddrive.audio.Audio
     }
 }
 
-pub fn ffmpeg_mux_audio(video_path: str, audio_path: str, output_path: str) -> str needs { std.sys.Fs, std.sys.Process } fails { blooddrive.telemetry.TelemetryError, blooddrive.desktop.DesktopError } {
+pub fn ffmpeg_mux_audio(video_path: str, audio_path: str, output_path: str, audio_start_us: u64, audio_duration_us: u64) -> str needs { std.sys.Fs, std.sys.Process } fails { blooddrive.telemetry.TelemetryError, blooddrive.desktop.DesktopError } {
     if video_path.trim().len() == 0 || audio_path.trim().len() == 0 || output_path.trim().len() == 0 {
         fail blooddrive.telemetry.TelemetryError.Bad { detail: "audio mux paths must be non-empty" }
     }
@@ -963,7 +971,7 @@ pub fn ffmpeg_mux_audio(video_path: str, audio_path: str, output_path: str) -> s
     let temp_name = temp.to_str_lossy()
     let encoded_name = "${temp_name}.mp4"
     let failure: Option<RecordingFinalizeError> = try {
-        let argv = ffmpeg_audio_mux_argv(video_path, audio_path, encoded_name)
+        let argv = ffmpeg_audio_mux_argv(video_path, audio_path, encoded_name, audio_start_us, audio_duration_us)
         let cmd = std.sys.argv_command(argv)
         let _output = std.sys.Process.run(cmd) catch {
             std.sys.IoError { kind, path } => {
@@ -1551,6 +1559,19 @@ pub fn recording_stop() -> RecordingStatus needs { std.sys.Env, std.sys.Fs, std.
     finish_recording(finalize_recording_video()?)?
 }
 
+/// Converts an encoded frame count to a microsecond audio boundary. Computing
+/// each segment's start and end from cumulative frames keeps adjacent ranges
+/// contiguous even when one 30 fps frame is not an exact whole microsecond.
+priv fn recording_frames_to_audio_us(frames: u64) -> u64 {
+    frames.saturating_mul(1_000_000) / RECORDING_FRAME_RATE.to_u64()
+}
+
+priv fn recording_segment_audio_range(prior_frames: u64, frames: u64) -> (u64, u64) {
+    let start = recording_frames_to_audio_us(prior_frames)
+    let end = recording_frames_to_audio_us(prior_frames.saturating_add(frames))
+    (start, end.saturating_sub(start))
+}
+
 /// Finalizes all video segments first, then muxes the configured audio into
 /// each segment. A mux failure leaves the finalized videos and published
 /// segment metadata intact for an explicit retry.
@@ -1568,10 +1589,15 @@ pub fn recording_stop_with_audio(audio_path: Option<str>) -> RecordingStatus nee
         write_recording_status(status.clone())?
     }
     if selected is .Some(audio) {
+        let prior_frames: u64 = 0
         for i in 0..status.segments.len() {
-            if status.segments[i].audio_published { continue }
             let segment = status.segments[i].clone()
-            let _ = RecordingAudioMuxer.mux(segment.output_path, audio, segment.output_path) catch {
+            let (audio_start_us, audio_duration_us) = recording_segment_audio_range(prior_frames, segment.frames)
+            // Advances even for published segments so a retry of segment N
+            // still seeks to N's range instead of replaying from zero.
+            prior_frames = prior_frames.saturating_add(segment.frames)
+            if status.segments[i].audio_published { continue }
+            let _ = RecordingAudioMuxer.mux(segment.output_path, audio, segment.output_path, audio_start_us, audio_duration_us) catch {
                 blooddrive.telemetry.TelemetryError.Io { detail } => fail blooddrive.telemetry.TelemetryError.Io { detail },
                 blooddrive.telemetry.TelemetryError.Bad { detail } => fail blooddrive.telemetry.TelemetryError.Bad { detail },
                 blooddrive.desktop.DesktopError.Unavailable { detail } => fail blooddrive.telemetry.TelemetryError.Bad { detail: "audio mux unavailable: $detail" },
@@ -1696,7 +1722,7 @@ pub fn resident_recording_loop(daemon_pid: u64, audio_path: Option<str>) -> bool
                     if !publish_recording_ready() { return false }
                     ready = true
                 }
-                std.time.sleep(std.time.millis(500))
+                std.time.sleep(std.time.nanos(RECORDING_FRAME_INTERVAL_NS))
             },
             RecordingWorkerPoll.Finalize => (),
             RecordingWorkerPoll.Stopped => return true,
@@ -1780,7 +1806,7 @@ priv fn finalize_tapped_recording_worker(fallback_audio: Option<str>) -> Recordi
     poll
 }
 
-/// Audio-aware resident loop with independent 20 ms audio and 500 ms video
+/// Audio-aware resident loop with independent 20 ms audio and 30 fps video
 /// cadences. It retains the original no-replay/finalization state machine and
 /// publishes readiness only after the first durable video frame.
 pub fn resident_recording_loop_tapped(daemon_pid: u64, audio_path: Option<str>) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Clock, blooddrive.desktop.Backend, RecordingEncoder, RecordingAudioMuxer, RecordingAudioCapture } {
@@ -1805,7 +1831,7 @@ pub fn resident_recording_loop_tapped(daemon_pid: u64, audio_path: Option<str>) 
             }
         }
         if now >= next_video_ns {
-            next_video_ns = now + 500_000_000
+            next_video_ns = now.saturating_add(RECORDING_FRAME_INTERVAL_NS)
             let poll = recording_worker_poll_with_audio(true, false, .None)
             if poll == RecordingWorkerPoll.Finalize {
                 let _ = recording_tap_capture_once(status)
@@ -2479,9 +2505,11 @@ priv fn recording_test_no_temps(dir: str) needs { std.sys.Fs } fails { std.sys.I
     }
 }
 
-test "recording ffmpeg argv preserves raw encoding and copies video for mux" {
-    assert ffmpeg_rawvideo_argv("in.rgba", "out.mp4", 2, 1, 2) == ["ffmpeg", "-y", "-progress", "pipe:1", "-f", "rawvideo", "-pixel_format", "rgba", "-video_size", "2x1", "-framerate", "2", "-i", "in.rgba", "-c:v", "libx264", "-pix_fmt", "yuv420p", "out.mp4"]
-    assert ffmpeg_audio_mux_argv("video.mp4", "audio.wav", "muxed.mp4") == ["ffmpeg", "-y", "-i", "video.mp4", "-i", "audio.wav", "-map", "0:v:0", "-map", "1:a:0", "-c:v", "copy", "-c:a", "aac", "-shortest", "-movflags", "+faststart", "muxed.mp4"]
+test "recording ffmpeg argv preserves raw encoding and seeks each audio range" {
+    assert RECORDING_FRAME_RATE == 30
+    assert RECORDING_FRAME_INTERVAL_NS == 33_333_333
+    assert ffmpeg_rawvideo_argv("in.rgba", "out.mp4", 2, 1, 30) == ["ffmpeg", "-y", "-progress", "pipe:1", "-f", "rawvideo", "-pixel_format", "rgba", "-video_size", "2x1", "-framerate", "30", "-i", "in.rgba", "-c:v", "libx264", "-pix_fmt", "yuv420p", "out.mp4"]
+    assert ffmpeg_audio_mux_argv("video.mp4", "audio.wav", "muxed.mp4", 66_666, 33_334) == ["ffmpeg", "-y", "-i", "video.mp4", "-ss", "66666us", "-i", "audio.wav", "-map", "0:v:0", "-map", "1:a:0", "-c:v", "copy", "-c:a", "aac", "-t", "33334us", "-movflags", "+faststart", "muxed.mp4"]
 }
 
 test "recording segment limits rotate and stop publishes every part" {
@@ -2618,7 +2646,7 @@ test "audio mux publishes atomically and reports process errors" {
         std.sys.write_text("/mux/video.mp4", "video")?
         std.sys.write_text("/mux/audio.wav", "audio")?
         provide { RecordingMuxProcessFake(0), std.sys.Process.Test } {
-            let published = ffmpeg_mux_audio("/mux/video.mp4", "/mux/audio.wav", "/mux/published.mp4")?
+            let published = ffmpeg_mux_audio("/mux/video.mp4", "/mux/audio.wav", "/mux/published.mp4", 0, 1_000_000)?
             assert published == "/mux/published.mp4"
             assert std.sys.Fs.read_text(published)? == "muxed"
             recording_test_no_temps("/mux")?
@@ -2626,14 +2654,14 @@ test "audio mux publishes atomically and reports process errors" {
         // Recording finalization muxes in place after the video is published.
         std.sys.write_text("/mux/video.mp4", "video")?
         provide { RecordingMuxProcessFake(0), std.sys.Process.Test } {
-            let replaced = ffmpeg_mux_audio("/mux/video.mp4", "/mux/audio.wav", "/mux/video.mp4")?
+            let replaced = ffmpeg_mux_audio("/mux/video.mp4", "/mux/audio.wav", "/mux/video.mp4", 0, 1_000_000)?
             assert replaced == "/mux/video.mp4"
             assert std.sys.Fs.read_text(replaced)? == "muxed"
             recording_test_no_temps("/mux")?
         }
         provide { RecordingMuxProcessFake(1), std.sys.Process.Test } {
             let failed = try {
-                let _ = ffmpeg_mux_audio("/mux/video.mp4", "/mux/audio.wav", "/mux/failed.mp4")?
+                let _ = ffmpeg_mux_audio("/mux/video.mp4", "/mux/audio.wav", "/mux/failed.mp4", 0, 1_000_000)?
                 false
             } catch {
                 blooddrive.telemetry.TelemetryError.Bad { detail } => detail.contains("synthetic mux failure"),
@@ -2645,7 +2673,7 @@ test "audio mux publishes atomically and reports process errors" {
         }
         provide { RecordingMuxProcessFake(2), std.sys.Process.Test } {
             let cancelled = try {
-                let _ = ffmpeg_mux_audio("/mux/video.mp4", "/mux/audio.wav", "/mux/cancelled.mp4")?
+                let _ = ffmpeg_mux_audio("/mux/video.mp4", "/mux/audio.wav", "/mux/cancelled.mp4", 0, 1_000_000)?
                 false
             } catch {
                 blooddrive.desktop.DesktopError.Cancelled => true,

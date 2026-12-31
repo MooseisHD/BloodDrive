@@ -48,10 +48,10 @@ priv fn mcp_hud_updates(state: view std.sync.Shared<std.sync.Mutex<McpHudState>>
 }
 
 @derive(Copy)
-priv struct McpInputState { inputs: u64, focus_mode: u64 }
+priv struct McpInputState { inputs: u64, captures: u64, focus_mode: u64, topology: u64 }
 
 priv fn mcp_input_state() -> std.sync.Shared<std.sync.Mutex<McpInputState>> {
-    std.sync.Shared.new_mutex(McpInputState { inputs: 0, focus_mode: 0 })
+    std.sync.Shared.new_mutex(McpInputState { inputs: 0, captures: 0, focus_mode: 0, topology: 0 })
 }
 
 priv fn mcp_input_spy_hit(state: view std.sync.Shared<std.sync.Mutex<McpInputState>>) {
@@ -64,6 +64,14 @@ priv fn mcp_input_spy_count(state: view std.sync.Shared<std.sync.Mutex<McpInputS
     std.sync.Shared.with_mutex<McpInputState, u64>(state, |mut s: McpInputState| s.inputs)
 }
 
+priv fn mcp_input_capture_count(state: view std.sync.Shared<std.sync.Mutex<McpInputState>>) -> u64 {
+    std.sync.Shared.with_mutex<McpInputState, u64>(state, |mut s: McpInputState| s.captures)
+}
+
+priv fn mcp_input_set_topology(state: view std.sync.Shared<std.sync.Mutex<McpInputState>>, revision: u64) {
+    let _ = std.sync.Shared.with_mutex<McpInputState, ()>(state, |mut s: McpInputState| { s.topology = revision })
+}
+
 /// A capture-capable backend whose every input method is observable. Annotation
 /// publication may query monitors/capture metadata but must never call these.
 pub layer McpInputSpy(move state: std.sync.Shared<std.sync.Mutex<McpInputState>>): blooddrive.desktop.Backend {
@@ -74,7 +82,11 @@ pub layer McpInputSpy(move state: std.sync.Shared<std.sync.Mutex<McpInputState>>
     fn monitors() -> Vec<blooddrive.desktop.MonitorInfo> fails { blooddrive.desktop.DesktopError } {
         [blooddrive.desktop.MonitorInfo { id: "primary", bounds: blooddrive.desktop.default_headless_rect(), scale_factor: 1.0, primary: true }]
     }
+    fn topology_revision() -> u64 {
+        std.sync.Shared.with_mutex<McpInputState, u64>(state, |mut s: McpInputState| s.topology)
+    }
     fn capture(bounds: blooddrive.desktop.Rect) -> blooddrive.desktop.Frame fails { blooddrive.desktop.DesktopError } {
+        let _ = std.sync.Shared.with_mutex<McpInputState, ()>(state, |mut s: McpInputState| { s.captures = s.captures + 1 })
         blooddrive.desktop.Frame { bounds, pixels: Vec.filled<u8>(bounds.width.to_u64() * 4 * bounds.height.to_u64(), 0x80) }
     }
     fn move_to(x: i32, y: i32) fails { blooddrive.desktop.DesktopError } {
@@ -396,6 +408,30 @@ test "server session retains the pre-0.0.27 message limit" {
     assert server_session_config().max_message_bytes == 4_194_304
 }
 
+priv fn mcp_test_json_text(object: std.json.Value, key: str) -> Option<str> {
+    json_member(object, key).and_then({ move value => json_text(value) })
+}
+
+test "attach-only metadata preserves invocation identity and state handle" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("BLOODDRIVE_SHELL_RUN_ID", "run-1")
+        std.sys.Env.Test.set("BLOODDRIVE_SHELL_CLIENT_ID", "agent-1")
+        std.sys.Env.Test.set("BLOODDRIVE_SHELL_SESSION_ID", "owner-1")
+        std.sys.Env.Test.set("BLOODDRIVE_IPC_INSTANCE", "instance-1")
+        let result = attach_invocation_metadata(mcp.Tool.Result.text("ok"), "desktop_act")
+        let result = attach_call_state_handle(result, "42")
+        let .Some(meta) = result.meta else { assert false; return }
+        let doc = std.json.Value.parse(meta.as_str().to_owned())?
+        let identity = json_member(doc, "mcp") ?? fail McpError.BadArguments { detail: "missing mcp identity" }
+        assert mcp_test_json_text(identity.clone(), "runId") == .Some("run-1".clone())
+        assert mcp_test_json_text(identity.clone(), "clientScope") == .Some("agent-1".clone())
+        assert mcp_test_json_text(identity.clone(), "sessionId") == .Some("owner-1".clone())
+        assert mcp_test_json_text(identity.clone(), "instanceId") == .Some("instance-1".clone())
+        assert mcp_test_json_text(identity, "toolName") == .Some("desktop_act".clone())
+        assert mcp_test_json_text(doc, "state_handle") == .Some("42".clone())
+    }
+}
+
 test "screen_capture returns base64 png image content" {
     provide { blooddrive.engine.DenyConfirm, McpAtspiFake, blooddrive.overlay.NullHud, blooddrive.desktop.Fake, std.sys.Env.Test, std.sys.MemFs } {
         let cfg = blooddrive.config.default_config()
@@ -411,6 +447,40 @@ test "screen_capture returns base64 png image content" {
         } else {
             assert false
         }
+    }
+}
+
+test "screen capture and observation support decodable JPEG" {
+    provide { blooddrive.engine.DenyConfirm, McpAtspiFake, blooddrive.overlay.NullHud, blooddrive.desktop.Fake, std.sys.Env.Test, std.sys.MemFs, std.sys.Clock.Fixed } {
+        let cfg = blooddrive.config.default_config()
+        let result = capture_screen_formatted(true, cfg, .Some("jpeg"), .Some(80))?
+        assert !mcp.Tool.Result.is_error(result)
+        if result.content[0] is .Image { data_base64: b64, mime_type: mt } {
+            assert mt == "image/jpeg"
+            let decoded = std.enc.base64_decode_vec(b64, std.enc.Base64.Standard)?
+            let decoded_image = image.jpeg_decode(decoded, image.Caps.default(), 8)?
+            assert decoded_image.w == blooddrive.desktop.default_headless_rect().width
+        } else {
+            assert false
+        }
+        let state = ServerState {}
+        let observed = observe_desktop_at(ObserveArgs { include_image: .Some(true), image_format: .Some("jpeg"), jpeg_quality: .Some(75), max_size: .Some(32) }, cfg, mut state, 1_000_000_000)?
+        if observed.content[0] is .Image { data_base64: b64, mime_type: mt } {
+            assert mt == "image/jpeg"
+            let decoded = std.enc.base64_decode_vec(b64, std.enc.Base64.Standard)?
+            let decoded_image = image.jpeg_decode(decoded, image.Caps.default(), 8)?
+            assert decoded_image.w <= 32 && decoded_image.h <= 32
+        } else {
+            assert false
+        }
+        let invalid = try {
+            let _ = capture_screen_formatted(false, cfg, .Some("jpeg"), .Some(0))?
+            false
+        } catch {
+            McpError.BadArguments { .. } => true,
+            e => { let _ = dbg(e); false },
+        }
+        assert invalid
     }
 }
 
@@ -1234,6 +1304,47 @@ test "metadata-only observations enter the ledger without a raster" {
             assert false
         }
         assert blooddrive.engine.ObservationLedger.next_id(state.observations) == 3
+    }
+}
+
+test "metadata-only observation skips raster capture but preserves ROI bounds" {
+    let input = mcp_input_state()
+    defer std.sync.Shared.release_mutex<McpInputState>(move input)
+    let input_layer = input.share()
+    provide { blooddrive.engine.DenyConfirm, McpAtspiFake, blooddrive.overlay.NullHud, McpInputSpy(move input_layer), std.sys.Env.Test, std.sys.MemFs, std.sys.Clock.Fixed } {
+        let state = ServerState {}
+        let roi = ObserveRoi { x: .Some(0.5), y: .Some(0.5), width: .Some(0.5), height: .Some(0.5) }
+        let result = observe_desktop_at(ObserveArgs { include_image: .Some(false), roi: .Some(roi), request_id: .Some("metadata-no-raster") }, blooddrive.config.default_config(), mut state, 1_000_000_000)?
+        assert mcp_input_capture_count(input) == 0
+        if result.content[0] is .Text { text: t } {
+            let meta = std.json.decode<ObservationMeta>(t.clone())?
+            assert meta.viewport.bounds.x == 640 && meta.viewport.bounds.y == 360
+            assert meta.viewport.bounds.width == 640 && meta.viewport.bounds.height == 360
+            assert !meta.viewport.include_image
+        } else {
+            assert false
+        }
+    }
+}
+
+test "topology change invalidates an observation without input" {
+    let input = mcp_input_state()
+    defer std.sync.Shared.release_mutex<McpInputState>(move input)
+    let input_layer = input.share()
+    provide { blooddrive.engine.DenyConfirm, McpAtspiFake, blooddrive.overlay.NullHud, McpInputSpy(move input_layer), std.sys.Env.Test, std.sys.MemFs, std.sys.Clock.Fixed } {
+        mcp_input_set_topology(input, 7)
+        let state = ServerState {}
+        let cfg = blooddrive.config.default_config()
+        let observed = observe_desktop_at(ObserveArgs { include_image: .Some(false), request_id: .Some("topology-old") }, cfg, mut state, 1_000_000_000)?
+        if observed.content[0] is .Text { text: t } {
+            let meta = std.json.decode<ObservationMeta>(t.clone())?
+            mcp_input_set_topology(input, 8)
+            let acted = act_desktop_at(ActArgs { type: .Some("move"), x: .Some(0.25), y: .Some(0.75), observation_id: .Some(meta.observation_id), request_id: .Some("topology-action"), command_id: .Some("cmd-topology") }, cfg, mut state, 1_000_000_001)?
+            assert mcp.Tool.Result.is_error(acted)
+        } else {
+            assert false
+        }
+        assert mcp_input_spy_count(input) == 0
     }
 }
 

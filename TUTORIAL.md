@@ -23,7 +23,7 @@ Wayland-client, D-Bus, and libdrm. On Debian/Ubuntu:
 ```sh
 sudo apt-get update
 sudo apt-get install -y build-essential pkg-config \
-  libx11-dev libxtst-dev libxext-dev libwayland-dev libdbus-1-dev libdrm-dev
+  libx11-dev libxrandr-dev libxtst-dev libxext-dev libwayland-dev libdbus-1-dev libdrm-dev
 ```
 
 Install Blood **0.0.28**, which is the version pinned by `package.blood`:

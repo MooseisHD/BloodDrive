@@ -74,7 +74,7 @@ X11, Xtst, Xext, Wayland client, and D-Bus; GNOME portal capture also uses GStre
 `pipewiresrc` and `gst-launch-1.0`.
 
 On Debian/Ubuntu, the native build dependencies are provided by `pkg-config`, a C compiler,
-`libx11-dev`, `libxtst-dev`, `libxext-dev`, `libwayland-dev`, `libdbus-1-dev`, and `libdrm-dev`. GNOME runtime
+`libx11-dev`, `libxrandr-dev`, `libxtst-dev`, `libxext-dev`, `libwayland-dev`, `libdbus-1-dev`, and `libdrm-dev`. GNOME runtime
 also needs `xdg-desktop-portal-gnome`, PipeWire, and the GStreamer PipeWire plugin
 (`gstreamer1.0-pipewire` on Ubuntu). These optional runtime tools are reported by the installer;
 they are not required merely to install an already-built binary.

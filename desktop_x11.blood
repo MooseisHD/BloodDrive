@@ -2,8 +2,8 @@
 ///
 /// Ported from DeskDive's `src/desktop/x11.rs`: capture reads the root
 /// window (the C shim converts XImage pixels to RGBA8, mirroring the Rust
-/// fast path), input goes through XTEST fake events, and the foreground
-/// window comes from the core focus request plus EWMH `_NET_WM_NAME`.
+/// fast path), input goes through XTEST fake events, RandR supplies physical
+/// monitor identities, and foreground metadata comes from X11/EWMH properties.
 /// Phase 1 opens one connection per call; the Rust backend's persistent
 /// capture/input connections land with the daemon phase.
 namespace blooddrive.desktop
@@ -12,7 +12,8 @@ namespace blooddrive.desktop
 
 /// The Xlib and shim symbols the backend uses. `Display *` travels as
 /// `MutPtr<u8>` (opaque), `Window`/`KeySym`/`Atom` as u64, `KeyCode` as u8.
-extern service X11Sys {
+/// Monitor and window records are bounded little-endian BDM1/BDW1 buffers.
+shareable extern service X11Sys {
     fn XOpenDisplay(name: Option<std.ffi.CStr>) -> Option<std.ffi.MutPtr<u8>> = "XOpenDisplay";
     fn XCloseDisplay(dpy: std.ffi.MutPtr<u8>) -> i32 = "XCloseDisplay";
     fn XDefaultRootWindow(dpy: std.ffi.MutPtr<u8>) -> u64 = "XDefaultRootWindow";
@@ -21,16 +22,15 @@ extern service X11Sys {
     fn XTestFakeButtonEvent(dpy: std.ffi.MutPtr<u8>, button: u32, is_press: i32, delay: u64) -> i32 = "XTestFakeButtonEvent";
     fn XTestFakeKeyEvent(dpy: std.ffi.MutPtr<u8>, keycode: u32, is_press: i32, delay: u64) -> i32 = "XTestFakeKeyEvent";
     fn XQueryPointer(dpy: std.ffi.MutPtr<u8>, w: u64, mut root: u64, mut parent: u64, mut root_x: i32, mut root_y: i32, mut win_x: i32, mut win_y: i32, mut mask: u32) -> i32 = "XQueryPointer";
-    fn XGetInputFocus(dpy: std.ffi.MutPtr<u8>, mut focus: u64, mut revert_to: i32) -> i32 = "XGetInputFocus";
     fn XKeysymToKeycode(dpy: std.ffi.MutPtr<u8>, keysym: u64) -> u8 = "XKeysymToKeycode";
-    fn XDisplayWidth(dpy: std.ffi.MutPtr<u8>, screen: i32) -> i32 = "XDisplayWidth";
-    fn XDisplayHeight(dpy: std.ffi.MutPtr<u8>, screen: i32) -> i32 = "XDisplayHeight";
-    fn XScreenCount(dpy: std.ffi.MutPtr<u8>) -> i32 = "XScreenCount";
-    fn XFree(ptr: Option<std.ffi.MutPtr<u8>>) -> i32 = "XFree";
     /// C shim: captures into a tightly packed RGBA8 buffer (ptr, len).
     fn blooddrive_capture_rgba(dpy: std.ffi.MutPtr<u8>, d: u64, x: i32, y: i32, w: u32, h: u32, mut dst: [u8]) -> i32 = "blooddrive_capture_rgba";
-    /// C shim: reads one window property as format-8 bytes (ptr, cap).
-    fn blooddrive_read_property_text(dpy: std.ffi.MutPtr<u8>, w: u64, name: std.ffi.CStr, mut dst: [u8]) -> i64 = "blooddrive_read_property_text";
+    /// C shim: serializes active RandR monitors or one truthful root fallback.
+    fn blooddrive_read_monitors(dpy: std.ffi.MutPtr<u8>, root: u64, mut dst: [u8]) -> i64 = "blooddrive_read_monitors";
+    /// C shim: input focus, then _NET_ACTIVE_WINDOW when focus is a sentinel/root.
+    fn blooddrive_focus_window(dpy: std.ffi.MutPtr<u8>, root: u64) -> u64 = "blooddrive_focus_window";
+    /// C shim: title, WM_CLASS app, _NET_WM_PID, /proc start ticks and bounds.
+    fn blooddrive_read_window_identity(dpy: std.ffi.MutPtr<u8>, root: u64, w: u64, mut dst: [u8]) -> i64 = "blooddrive_read_window_identity";
     fn blooddrive_atspi_insert_text(text: std.ffi.CStr) -> i64 = "blooddrive_atspi_insert_text";
 }
 
@@ -344,8 +344,199 @@ priv fn x11_connect() -> std.ffi.MutPtr<u8> needs { X11Sys } fails { DesktopErro
     d
 }
 
-priv fn valid_focus_window(status: i32, focus: u64) -> bool {
-    status != 0 && focus > 1
+priv const X11_MONITOR_BUFFER_BYTES: u64 = 1_048_576
+priv const X11_WINDOW_BUFFER_BYTES: u64 = 262_144
+priv const X11_MONITOR_HEADER_BYTES: u64 = 24
+priv const X11_MONITOR_RECORD_BYTES: u64 = 32
+priv const X11_WINDOW_HEADER_BYTES: u64 = 56
+
+/// One RandR topology observation. `revision` covers monitor identities,
+/// geometry, physical scale inputs and the RandR timestamp, but not the
+/// observation instant. `root_fallback` is true only without usable RandR 1.5
+/// monitors. Physical scale is derived from reported millimetres, not verified
+/// against hardware panel specifications.
+@derive(std.Eq, std.Show)
+pub struct X11TopologySnapshot {
+    revision: u64,
+    randr_timestamp: u32,
+    observed_ns: u64,
+    randr: bool,
+    root_fallback: bool,
+    monitors: Vec<MonitorInfo>,
+}
+
+/// Extended X11 identity for observation/process-lifetime invalidation. The
+/// shared Backend foreground method returns only `window`; native consumers
+/// can use this snapshot to retain `_NET_WM_PID` and `/proc` start ticks.
+@derive(std.Eq, std.Show)
+pub struct X11ForegroundIdentity {
+    window: WindowInfo,
+    process_id: Option<u64>,
+    process_start_ticks: Option<u64>,
+}
+
+/// Upstream X11 physical-density scale: width in pixels / (millimetres /
+/// 25.4) / 96 DPI. If width millimetres are unknown, height is used instead.
+pub fn x11_physical_scale(width: u32, mm_width: u32, height: u32, mm_height: u32) -> f64 {
+    if mm_width == 0 && mm_height == 0 { return 1.0 }
+    if mm_width == 0 { return height.to_f64() * 25.4 / (mm_height.to_f64() * 96.0) }
+    width.to_f64() * 25.4 / (mm_width.to_f64() * 96.0)
+}
+
+/// BLAKE3 revision over BDM1 except observed_ns. Reordering or changing any
+/// monitor field invalidates observations; a fresh observation instant alone
+/// does not. The first digest word is a stable opaque u64 revision.
+priv fn x11_topology_revision(bytes: Vec<u8>) -> u64 {
+    let canonical = Vec.filled<u8>(bytes.len() - 8, 0)
+    for i in 0..16 { canonical[i] = bytes[i] }
+    for i in 24..bytes.len() { canonical[i - 8] = bytes[i] }
+    let digest = std.hash.blake3(canonical.view_of())
+    digest[0].to_u64() | (digest[1].to_u64() << 8) | (digest[2].to_u64() << 16) | (digest[3].to_u64() << 24) |
+        (digest[4].to_u64() << 32) | (digest[5].to_u64() << 40) | (digest[6].to_u64() << 48) | (digest[7].to_u64() << 56)
+}
+
+/// Parses the C shim's BDM1 monitor buffer. Malformed, truncated or trailing
+/// data is rejected rather than silently producing a partial topology.
+pub fn parse_x11_topology(bytes: Vec<u8>) -> Option<X11TopologySnapshot> {
+    if bytes.len() < X11_MONITOR_HEADER_BYTES { return .None }
+    if bytes[0] != 66 || bytes[1] != 68 || bytes[2] != 77 || bytes[3] != 49 { return .None }
+    let count = std.bytes.load_u32_le(bytes.view_of(), 4)
+    let flags = std.bytes.load_u32_le(bytes.view_of(), 8)
+    let randr_timestamp = std.bytes.load_u32_le(bytes.view_of(), 12)
+    let observed_ns = std.bytes.load_u64_le(bytes.view_of(), 16)
+    if flags > 3 { return .None }
+    let randr = flags & 1 != 0
+    let root_fallback = flags & 2 != 0
+    if randr == root_fallback { return .None }
+    if root_fallback && count != 1 { return .None }
+    if count == 0 { return .None }
+
+    let monitors = Vec.new<MonitorInfo>()
+    let offset = X11_MONITOR_HEADER_BYTES
+    let at = offset
+    for _ in 0..count.to_u64() {
+        if at > bytes.len() || bytes.len() - at < X11_MONITOR_RECORD_BYTES { return .None }
+        let name_len = std.bytes.load_u32_le(bytes.view_of(), at)
+        if name_len == 0 || name_len.to_u64() > bytes.len() - at - X11_MONITOR_RECORD_BYTES { return .None }
+        let x = std.bytes.load_i32_le(bytes.view_of(), at + 4)
+        let y = std.bytes.load_i32_le(bytes.view_of(), at + 8)
+        let width = std.bytes.load_u32_le(bytes.view_of(), at + 12)
+        let height = std.bytes.load_u32_le(bytes.view_of(), at + 16)
+        let mm_width = std.bytes.load_u32_le(bytes.view_of(), at + 20)
+        let mm_height = std.bytes.load_u32_le(bytes.view_of(), at + 24)
+        let primary_byte = bytes[at + 28]
+        if width == 0 || height == 0 || primary_byte > 1 { return .None }
+        let name_start = at + X11_MONITOR_RECORD_BYTES
+        let name_end = name_start + name_len.to_u64()
+        let name_bytes = bytes.slice(name_start, name_end)
+        let name = std.text.from_utf8_lossy(name_bytes.view_of())
+        monitors.push(MonitorInfo {
+            id: name,
+            bounds: Rect { x, y, width, height },
+            scale_factor: x11_physical_scale(width, mm_width, height, mm_height),
+            primary: primary_byte == 1,
+        })
+        at = name_end
+    }
+    if at != bytes.len() { return .None }
+    let any_primary = false
+    for i in 0..monitors.len() {
+        if monitors[i].primary { any_primary = true }
+    }
+    if !any_primary { monitors[0].primary = true }
+    .Some(X11TopologySnapshot {
+        revision: x11_topology_revision(bytes),
+        randr_timestamp,
+        observed_ns,
+        randr,
+        root_fallback,
+        monitors,
+    })
+}
+
+/// Opens a fresh X11 topology snapshot for observation invalidation. Hosts and
+/// daemons compare `revision` across captures; `observed_ns` is monotonic and
+/// `randr_timestamp` is zero when the server cannot supply one.
+pub fn x11_topology() -> X11TopologySnapshot needs { X11Sys } fails { DesktopError } {
+    let dpy = x11_connect()?
+    let root = X11Sys.XDefaultRootWindow(dpy)
+    let buf = Vec.filled<u8>(X11_MONITOR_BUFFER_BYTES, 0)
+    let n = X11Sys.blooddrive_read_monitors(dpy, root, mut buf)
+    X11Sys.XCloseDisplay(dpy)
+    if n < 0 { fail DesktopError.Backend { detail: "X11 RandR monitor query failed" } }
+    if n.to_u64() > buf.len() { fail DesktopError.Backend { detail: "X11 monitor response exceeded its buffer" } }
+    let .Some(snapshot) = parse_x11_topology(buf.slice(0, n.to_u64())) else {
+        fail DesktopError.Backend { detail: "invalid X11 monitor response" }
+    }
+    snapshot
+}
+
+/// Parses one BDW1 focused-window record. Missing title/app/bounds/PID/lifetime
+/// remain optional metadata; the actual X11 window ID is always retained.
+pub fn parse_x11_foreground_identity(bytes: Vec<u8>) -> Option<X11ForegroundIdentity> {
+    if bytes.len() < X11_WINDOW_HEADER_BYTES { return .None }
+    if bytes[0] != 66 || bytes[1] != 68 || bytes[2] != 87 || bytes[3] != 49 { return .None }
+    let title_len = std.bytes.load_u32_le(bytes.view_of(), 4)
+    let app_len = std.bytes.load_u32_le(bytes.view_of(), 8)
+    let window_id = std.bytes.load_u64_le(bytes.view_of(), 12)
+    let pid = std.bytes.load_u64_le(bytes.view_of(), 20)
+    let start_ticks = std.bytes.load_u64_le(bytes.view_of(), 28)
+    let has_bounds = bytes[36]
+    let has_pid = bytes[37]
+    let has_start_ticks = bytes[38]
+    if window_id <= 1 || has_bounds > 1 || has_pid > 1 || has_start_ticks > 1 { return .None }
+    if (has_pid == 1 && pid == 0) || (has_start_ticks == 1 && (has_pid == 0 || start_ticks == 0)) { return .None }
+    let payload_len = title_len.to_u64() + app_len.to_u64()
+    if payload_len != bytes.len() - X11_WINDOW_HEADER_BYTES { return .None }
+    let title_end = X11_WINDOW_HEADER_BYTES + title_len.to_u64()
+    let title_bytes = bytes.slice(X11_WINDOW_HEADER_BYTES, title_end)
+    let title = std.text.from_utf8_lossy(title_bytes.view_of())
+    let app_bytes = bytes.slice(title_end, bytes.len())
+    let app: Option<str> = if app_len == 0 { .None } else {
+        let decoded = std.text.from_utf8(app_bytes) ?? ""
+        if decoded.len() == 0 { .None } else { .Some(decoded) }
+    }
+    let bounds: Option<Rect> = if has_bounds == 1 {
+        let x = std.bytes.load_i32_le(bytes.view_of(), 40)
+        let y = std.bytes.load_i32_le(bytes.view_of(), 44)
+        let width = std.bytes.load_u32_le(bytes.view_of(), 48)
+        let height = std.bytes.load_u32_le(bytes.view_of(), 52)
+        if width == 0 || height == 0 { return .None }
+        .Some(Rect { x, y, width, height })
+    } else { .None }
+    .Some(X11ForegroundIdentity {
+        window: WindowInfo {
+            id: std.text.show(window_id),
+            title,
+            app,
+            bounds,
+        },
+        process_id: if has_pid == 1 { .Some(pid) } else { .None },
+        process_start_ticks: if has_start_ticks == 1 { .Some(start_ticks) } else { .None },
+    })
+}
+
+/// Reads the focused X11 window and its extended native identity. Focus
+/// sentinels and the root are excluded; _NET_ACTIVE_WINDOW is only a metadata
+/// fallback and never authorizes input by itself.
+pub fn x11_foreground_identity() -> Option<X11ForegroundIdentity> needs { X11Sys } fails { DesktopError } {
+    let dpy = x11_connect()?
+    let root = X11Sys.XDefaultRootWindow(dpy)
+    let window = X11Sys.blooddrive_focus_window(dpy, root)
+    if window <= 1 || window == root {
+        X11Sys.XCloseDisplay(dpy)
+        return .None
+    }
+    let buf = Vec.filled<u8>(X11_WINDOW_BUFFER_BYTES, 0)
+    let n = X11Sys.blooddrive_read_window_identity(dpy, root, window, mut buf)
+    X11Sys.XCloseDisplay(dpy)
+    if n == 0 { return .None }
+    if n < 0 { fail DesktopError.Backend { detail: "X11 foreground identity query failed" } }
+    if n.to_u64() > buf.len() { fail DesktopError.Backend { detail: "X11 window response exceeded its buffer" } }
+    let .Some(identity) = parse_x11_foreground_identity(buf.slice(0, n.to_u64())) else {
+        fail DesktopError.Backend { detail: "invalid X11 foreground response" }
+    }
+    .Some(identity)
 }
 
 /// The live X11 backend: root-window capture through the C shim and XTEST
@@ -358,16 +549,13 @@ pub layer X11: Backend needs { X11Sys, std.mem.Arena, std.sys.Fs } {
     }
 
     fn monitors() -> Vec<MonitorInfo> fails { DesktopError } {
-        let dpy = x11_connect()?
-        let count = X11Sys.XScreenCount(dpy)
-        let monitors = Vec.new<MonitorInfo>()
-        for s in 0..count.to_u64() {
-            let w = X11Sys.XDisplayWidth(dpy, s.to_i32())
-            let h = X11Sys.XDisplayHeight(dpy, s.to_i32())
-            monitors.push(MonitorInfo { id: "screen-$s", bounds: Rect { x: 0, y: 0, width: w.to_u32(), height: h.to_u32() }, scale_factor: 1.0, primary: s == 0 })
-        }
-        X11Sys.XCloseDisplay(dpy)
-        monitors
+        let snapshot = x11_topology()?
+        snapshot.monitors
+    }
+
+    fn topology_revision() -> u64 {
+        let snapshot = x11_topology() catch { e => { let _ = dbg(e); return 0 } }
+        snapshot.revision
     }
 
     fn capture(bounds: Rect) -> Frame fails { DesktopError } {
@@ -480,39 +668,124 @@ pub layer X11: Backend needs { X11Sys, std.mem.Arena, std.sys.Fs } {
     }
 
     fn foreground_window() -> Option<WindowInfo> fails { DesktopError } {
-        let dpy = x11_connect()?
-        let focus: u64 = 0
-        let revert: i32 = 0
-        let status = X11Sys.XGetInputFocus(dpy, mut focus, mut revert)
-        if !valid_focus_window(status, focus) {
-            X11Sys.XCloseDisplay(dpy)
-            return .None
+        match x11_foreground_identity()? {
+            .Some(identity) => .Some(identity.window),
+            .None => .None,
         }
-        let title = read_window_title(dpy, focus)
-        X11Sys.XCloseDisplay(dpy)
-        if title is .None { return .None }
-        .Some(WindowInfo { id: "$focus", title: title ?? "", app: .None, bounds: .None })
     }
 }
 
-/// Reads `_NET_WM_NAME`, falling back to `WM_NAME`, as UTF-8 text.
-priv fn read_window_title(dpy: std.ffi.MutPtr<u8>, w: u64) -> Option<str> needs { X11Sys } {
-    // X None (0) and PointerRoot (1) are focus sentinels, not window IDs.
-    if w <= 1 { return .None }
-    let buf = Vec.filled<u8>(512, 0)
-    let n = X11Sys.blooddrive_read_property_text(dpy, w, c"_NET_WM_NAME", mut buf)
-    let bytes = if n > 0 { buf.slice(0, n.to_u64()) } else {
-        let m = X11Sys.blooddrive_read_property_text(dpy, w, c"WM_NAME", mut buf)
-        if m > 0 { buf.slice(0, m.to_u64()) } else { Vec.new<u8>() }
-    }
-    .Some(std.text.from_utf8(bytes) ?? "")
+// Deterministic BDM1/BDW1 fixtures for the inline parser tests.
+priv fn test_store32(mut bytes: Vec<u8>, at: u64, value: u32) {
+    bytes[at] = (value & 0xff).to_u8()
+    bytes[at + 1] = ((value >> 8) & 0xff).to_u8()
+    bytes[at + 2] = ((value >> 16) & 0xff).to_u8()
+    bytes[at + 3] = ((value >> 24) & 0xff).to_u8()
 }
 
-test "focus sentinels are not window ids" {
-    assert !valid_focus_window(1, 0)
-    assert !valid_focus_window(1, 1)
-    assert valid_focus_window(1, 2)
-    assert !valid_focus_window(0, 2)
+priv fn test_store64(mut bytes: Vec<u8>, at: u64, value: u64) {
+    bytes[at] = (value & 0xff).to_u8()
+    bytes[at + 1] = ((value >> 8) & 0xff).to_u8()
+    bytes[at + 2] = ((value >> 16) & 0xff).to_u8()
+    bytes[at + 3] = ((value >> 24) & 0xff).to_u8()
+    bytes[at + 4] = ((value >> 32) & 0xff).to_u8()
+    bytes[at + 5] = ((value >> 40) & 0xff).to_u8()
+    bytes[at + 6] = ((value >> 48) & 0xff).to_u8()
+    bytes[at + 7] = ((value >> 56) & 0xff).to_u8()
+}
+
+priv fn test_monitor_bytes(observed_ns: u64, timestamp: u32, flags: u32, name: str, x: i32, primary: bool) -> Vec<u8> {
+    let name_len = name.len()
+    let bytes = Vec.filled<u8>(X11_MONITOR_HEADER_BYTES + X11_MONITOR_RECORD_BYTES + name_len, 0)
+    bytes[0] = 66
+    bytes[1] = 68
+    bytes[2] = 77
+    bytes[3] = 49
+    test_store32(mut bytes, 4, 1)
+    test_store32(mut bytes, 8, flags)
+    test_store32(mut bytes, 12, timestamp)
+    test_store64(mut bytes, 16, observed_ns)
+    test_store32(mut bytes, 24, name_len.to_u32())
+    test_store32(mut bytes, 28, x.to_u32())
+    test_store32(mut bytes, 32, 0)
+    test_store32(mut bytes, 36, 1920)
+    test_store32(mut bytes, 40, 1080)
+    test_store32(mut bytes, 44, 508)
+    test_store32(mut bytes, 48, 286)
+    bytes[52] = if primary { 1 } else { 0 }
+    for i in 0..name_len { bytes[56 + i] = name.byte(i) }
+    bytes
+}
+
+priv fn test_window_bytes(title: str, app: str, metadata: bool) -> Vec<u8> {
+    let title_len = title.len()
+    let app_len = app.len()
+    let bytes = Vec.filled<u8>(X11_WINDOW_HEADER_BYTES + title_len + app_len, 0)
+    bytes[0] = 66
+    bytes[1] = 68
+    bytes[2] = 87
+    bytes[3] = 49
+    test_store32(mut bytes, 4, title_len.to_u32())
+    test_store32(mut bytes, 8, app_len.to_u32())
+    test_store64(mut bytes, 12, 42)
+    test_store64(mut bytes, 20, 1234)
+    test_store64(mut bytes, 28, 987_654)
+    bytes[36] = if metadata { 1 } else { 0 }
+    bytes[37] = if metadata { 1 } else { 0 }
+    bytes[38] = if metadata { 1 } else { 0 }
+    let negative_x: i32 = -37
+    test_store32(mut bytes, 40, negative_x.to_u32())
+    test_store32(mut bytes, 44, 41)
+    test_store32(mut bytes, 48, 640)
+    test_store32(mut bytes, 52, 480)
+    for i in 0..title_len { bytes[56 + i] = title.byte(i) }
+    for i in 0..app_len { bytes[56 + title_len + i] = app.byte(i) }
+    bytes
+}
+
+test "X11 physical scale follows reported millimetres" {
+    assert x11_physical_scale(1920, 508, 1080, 286) == 1.0
+    assert x11_physical_scale(0, 0, 1920, 508) == 1.0
+    assert x11_physical_scale(1920, 0, 1080, 0) == 1.0
+}
+
+test "X11 topology parser preserves identities origins and revision" {
+    let first_bytes = test_monitor_bytes(100, 50, 1, "DP-TEST", -1920, true)
+    let .Some(first) = parse_x11_topology(first_bytes.clone()) else { assert false; return }
+    assert first.randr && !first.root_fallback
+    assert first.observed_ns == 100 && first.randr_timestamp == 50
+    assert first.monitors.len() == 1
+    assert first.monitors[0].id == "DP-TEST"
+    assert first.monitors[0].bounds == Rect { x: -1920, y: 0, width: 1920, height: 1080 }
+    assert first.monitors[0].scale_factor == 1.0 && first.monitors[0].primary
+
+    let .Some(later) = parse_x11_topology(test_monitor_bytes(999, 50, 1, "DP-TEST", -1920, true)) else { assert false; return }
+    assert first.revision == later.revision
+    let .Some(moved) = parse_x11_topology(test_monitor_bytes(100, 50, 1, "DP-TEST", -1919, true)) else { assert false; return }
+    assert first.revision != moved.revision
+    let .Some(timed) = parse_x11_topology(test_monitor_bytes(100, 51, 1, "DP-TEST", -1920, true)) else { assert false; return }
+    assert first.revision != timed.revision
+
+    let .Some(root) = parse_x11_topology(test_monitor_bytes(100, 0, 2, "500", 0, true)) else { assert false; return }
+    assert root.root_fallback && !root.randr && root.monitors[0].id == "500"
+    assert parse_x11_topology(first_bytes.slice(0, first_bytes.len() - 1)) is .None
+}
+
+test "X11 foreground parser retains native identity and optional lifetime" {
+    let .Some(identity) = parse_x11_foreground_identity(test_window_bytes("Editor ✓", "Firefox", true)) else { assert false; return }
+    assert identity.window.id == "42"
+    assert identity.window.title == "Editor ✓"
+    assert identity.window.app == .Some("Firefox")
+    assert identity.window.bounds == .Some(Rect { x: -37, y: 41, width: 640, height: 480 })
+    assert identity.process_id == .Some(1234)
+    assert identity.process_start_ticks == .Some(987_654)
+
+    let .Some(missing) = parse_x11_foreground_identity(test_window_bytes("", "", false)) else { assert false; return }
+    assert missing.window.title == "" && missing.window.app is .None
+    assert missing.window.bounds is .None && missing.process_id is .None
+    assert missing.process_start_ticks is .None
+    let bytes = test_window_bytes("title", "App", true)
+    assert parse_x11_foreground_identity(bytes.slice(0, bytes.len() - 1)) is .None
 }
 
 test "key names map to keysyms" {

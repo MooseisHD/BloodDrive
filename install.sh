@@ -75,13 +75,13 @@ check_build_dependencies() {
 
     local module
     local -a missing=()
-    for module in x11 xtst xext wayland-client dbus-1 libdrm; do
+    for module in x11 xrandr xtst xext wayland-client dbus-1 libdrm; do
         if ! pkg-config --exists "$module"; then
             missing+=("$module")
         fi
     done
     if ((${#missing[@]})); then
-        die "missing native development packages for: ${missing[*]} (Debian/Ubuntu: libx11-dev libxtst-dev libxext-dev libwayland-dev libdbus-1-dev libdrm-dev)"
+        die "missing native development packages for: ${missing[*]} (Debian/Ubuntu: libx11-dev libxrandr-dev libxtst-dev libxext-dev libwayland-dev libdbus-1-dev libdrm-dev)"
     fi
 }
 

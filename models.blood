@@ -3012,6 +3012,34 @@ pub fn frame_to_png_bytes(move f: blooddrive.desktop.Frame) -> Vec<u8> fails { M
     frame_to_png_resized(move f, .None)?
 }
 
+/// Encodes a captured RGBA frame as baseline 4:2:0 JPEG with the same
+/// aspect-preserving resize contract as PNG. Quality is validated explicitly;
+/// no silent quality reduction is used to meet a latency target.
+pub fn frame_to_jpeg_resized(move f: blooddrive.desktop.Frame, max_edge: Option<u32>, quality: u32) -> Vec<u8> fails { ModelError } {
+    if quality == 0 || quality > 100 {
+        fail ModelError.BadResponse { detail: "JPEG quality must be in 1..=100" }
+    }
+    let expected = f.bounds.width.to_u64() * 4 * f.bounds.height.to_u64()
+    if f.pixels.len() != expected {
+        fail ModelError.BadResponse { detail: "frame pixel count does not match its bounds" }
+    }
+    let (tw, th) = match max_edge {
+        .Some(m) => resize_max_edge(f.bounds.width, f.bounds.height, m),
+        .None => (f.bounds.width, f.bounds.height),
+    }
+    let img = image.Image { w: f.bounds.width, h: f.bounds.height, pixels: f.pixels }
+    let final_img = if tw != f.bounds.width || th != f.bounds.height {
+        image.resize(img, tw, th) catch {
+            e => fail ModelError.BadResponse { detail: std.text.show(e) },
+        }
+    } else {
+        img
+    }
+    image.jpeg_encode_420(final_img, quality) catch {
+        e => fail ModelError.BadResponse { detail: std.text.show(e) },
+    }
+}
+
 test "model catalogs accept data models and Ollama identifier forms" {
     let basalt = std.json.decode<WireModelList>("{\"data\":[{\"id\":\"models/mistral\"}],\"models\":[{\"id\":\"qwen\"}]}")?
     let entries = model_entries(basalt)

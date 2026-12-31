@@ -90,6 +90,65 @@ pub layer FakeAgentRunner(state: std.sync.Shared<std.sync.Mutex<FakeAgentState>>
     }
 }
 
+priv struct FakeIpcState {
+    requests: Vec<blooddrive.daemon.IpcRequest>,
+}
+
+priv fn fake_ipc_state() -> std.sync.Shared<std.sync.Mutex<FakeIpcState>> {
+    std.sync.Shared.new_mutex(FakeIpcState { requests: [] })
+}
+
+priv fn fake_confirmation_response(confirmation_id: str, approved: bool) -> blooddrive.daemon.IpcResponse {
+    blooddrive.daemon.IpcResponse.Result {
+        request_id: "confirmation".clone(),
+        payload: std.json.encode(blooddrive.daemon.DesktopResponse.Confirmation {
+            confirmation_id: confirmation_id.clone(), approved, trusted_local: true,
+        }),
+    }
+}
+
+priv fn fake_permission_response(request: blooddrive.daemon.ShellPermissionRequest) -> blooddrive.daemon.IpcResponse {
+    let changes = request.changes_desktop
+    let confirmation_required = changes && request.local_approval is .None
+    let approved = request.local_approval.clone() ?? false
+    let allowed = !changes || approved
+    blooddrive.daemon.IpcResponse.Result {
+        request_id: "shell.permission".clone(),
+        payload: std.json.encode(blooddrive.daemon.DesktopResponse.ShellPermission { allowed, confirmation_required }),
+    }
+}
+
+/// Deterministic Owner double. It records every bind/retire/permission request
+/// and implements the same local-decision handshake as the daemon.
+pub layer FakeIpcHost(state: std.sync.Shared<std.sync.Mutex<FakeIpcState>>): IpcHost {
+    fn request(req: blooddrive.daemon.IpcRequest) -> blooddrive.daemon.IpcResponse fails { HostError } {
+        std.sync.Shared.with_mutex<FakeIpcState, blooddrive.daemon.IpcResponse>(state, |mut s: FakeIpcState| {
+            s.requests.push(req.clone())
+            if req is .ShellPermission { request } {
+                fake_permission_response(request)
+            } else if req is .Approve { confirmation_id, .. } {
+                fake_confirmation_response(confirmation_id, true)
+            } else if req is .Reject { confirmation_id, .. } {
+                fake_confirmation_response(confirmation_id, false)
+            } else {
+                blooddrive.daemon.IpcResponse.Ok { detail: "fake-owner" }
+            }
+        })
+    }
+
+    fn client_id() -> ClientId {
+        client_id_for_pid(std.os.current_pid().to_u64())
+    }
+}
+
+priv layer CancelOnPermission(cancel: std.tasks.CancelSource): AgentPermissionGate {
+    fn request(request: AgentPermissionRequest) -> bool {
+        let _ = request
+        std.tasks.CancelSource.cancel(cancel)
+        true
+    }
+}
+
 priv fn test_env() -> std.sys.EnvMap fails { std.Malformed } {
     std.sys.EnvMap.from([
         ("HOME", "/home/agent-test"),
@@ -591,7 +650,7 @@ test "live ACP cancellation before start never spawns a process" {
     let cancel = std.tasks.CancelSource.new()
     std.tasks.CancelSource.cancel(cancel)
     defer std.tasks.CancelSource.close(move cancel)
-    provide { std.sys.Host, Live } {
+    provide { std.sys.Host, Live, DenyAgentPermission } {
         defer { let _ = std.sys.Fs.remove_tree(root) catch { e => { let _ = dbg(e); () } } }
         std.sys.Fs.make_dir_all(root)?
         let cmd = std.sys.command("/bin/sh")
@@ -622,7 +681,7 @@ test "live ACP cancellation during prompt sends session cancel" {
     let ready_path = "$root/logger-ready"
     let cancel = std.tasks.CancelSource.new()
     defer std.tasks.CancelSource.close(move cancel)
-    provide { std.sys.Host, Live } {
+    provide { std.sys.Host, Live, DenyAgentPermission } {
         defer { let _ = std.sys.Fs.remove_tree(root) catch { e => { let _ = dbg(e); () } } }
         std.sys.Fs.make_dir_all(root)?
         std.sys.write_text(script, ACP_CANCEL_SCRIPT)?
@@ -683,7 +742,7 @@ test "live runner drains leader output without waiting for descendants" {
     let pid_path = "$root/child.pid"
     let cancel = std.tasks.CancelSource.new()
     defer std.tasks.CancelSource.close(move cancel)
-    provide { std.sys.Host, Live } {
+    provide { std.sys.Host, Live, DenyAgentPermission } {
         defer { let _ = std.sys.Fs.remove_tree(root) catch { e => { let _ = dbg(e); () } } }
         std.sys.Fs.make_dir_all(root)?
         std.sys.write_text(script, """
@@ -716,7 +775,7 @@ test "live cancellation kills the agent process group" {
     let ready_path = "$root/ready"
     let cancel = std.tasks.CancelSource.new()
     defer std.tasks.CancelSource.close(move cancel)
-    provide { std.sys.Host, Live } {
+    provide { std.sys.Host, Live, DenyAgentPermission } {
         defer { let _ = std.sys.Fs.remove_tree(root) catch { e => { let _ = dbg(e); () } } }
         std.sys.Fs.make_dir_all(root)?
         std.sys.write_text(script, """
@@ -769,7 +828,7 @@ test "live runner captures output and kills a timed-out process group" {
     let cancel = std.tasks.CancelSource.new()
     defer std.tasks.CancelSource.close(move cancel)
     let pid_path = "/tmp/opencode/dd-agent-tree-${std.os.current_pid()}.pid"
-    provide { std.sys.Host, Live } {
+    provide { std.sys.Host, Live, DenyAgentPermission } {
         defer {
             let _ = std.sys.Fs.remove(pid_path) catch { e => { let _ = dbg(e); () } }
         }
@@ -883,7 +942,7 @@ test "live ACP runner drives initialize session and prompt" {
     let script = "/tmp/opencode/dd-agent-acp-${std.os.current_pid()}.sh"
     let cancel = std.tasks.CancelSource.new()
     defer std.tasks.CancelSource.close(move cancel)
-    provide { std.sys.Host, Live } {
+    provide { std.sys.Host, Live, DenyAgentPermission } {
         defer {
             let _ = std.sys.Fs.remove(script) catch { e => { let _ = dbg(e); () } }
         }
@@ -1005,7 +1064,7 @@ test "live supervisor polls the configured control latch" {
     let control = "$root/control"
     let cancel = std.tasks.CancelSource.new()
     defer std.tasks.CancelSource.close(move cancel)
-    provide { std.sys.Host, Live } {
+    provide { std.sys.Host, Live, DenyAgentPermission } {
         defer { let _ = std.sys.Fs.remove_tree(root.clone()) catch { e => { let _ = dbg(e); () } } }
         std.sys.Fs.make_dir_all(root.clone())?
         std.sys.write_text(control.clone(), "stop")?
@@ -1023,5 +1082,301 @@ test "live supervisor polls the configured control latch" {
             e => { let _ = dbg(e); false },
         }
         assert cancelled
+    }
+}
+
+priv fn fixed_agent_binding() -> AgentMcpBinding {
+    AgentMcpBinding {
+        run_id: "run-1".clone(),
+        client_id: "client-1".clone(),
+        session_id: "owner-session".clone(),
+        instance_id: "instance-a".clone(),
+    }
+}
+
+priv fn managed_request_for_test(profile: AgentProfile, binding: AgentMcpBinding) -> AgentRequest {
+    let server = AgentMcpServer {
+        name: "blooddrive".clone(),
+        command: "/opt/blood drive/blooddrive".clone(),
+        args: ["mcp-dispatch", "--attach-only"],
+        env: [
+            AgentMcpEnvVar { name: "BLOODDRIVE_IPC_ENDPOINT".clone(), value: "/owner/run/ipc/daemon.sock".clone() },
+            AgentMcpEnvVar { name: "BLOODDRIVE_IPC_INSTANCE".clone(), value: binding.instance_id.clone() },
+            AgentMcpEnvVar { name: "BLOODDRIVE_SHELL_RUN_ID".clone(), value: binding.run_id.clone() },
+            AgentMcpEnvVar { name: "BLOODDRIVE_SHELL_CLIENT_ID".clone(), value: binding.client_id.clone() },
+            AgentMcpEnvVar { name: "BLOODDRIVE_SHELL_SESSION_ID".clone(), value: binding.session_id.clone() },
+        ],
+    }
+    let request = request_for(profile)
+    let servers: Vec<AgentMcpServer> = [server]
+    request.mcp_servers_json = std.json.encode(servers)
+    request.mcp_binding = .Some(binding.clone())
+    request
+}
+
+priv fn permission_frame(tool_name: str, run_id: str) -> str {
+    """
+    {"jsonrpc":"2.0","id":77,"method":"session/request_permission","params":{"sessionId":"acp-session","toolCall":{"toolCallId":"call-1","_meta":{"mcp":{"serverName":"blooddrive","runId":"$run_id","clientScope":"client-1","sessionId":"owner-session","instanceId":"instance-a","toolName":"$tool_name"}}},"options":[{"kind":"allow_once","optionId":"allow-1"}]}}
+    """
+}
+
+priv fn permission_transcript(tool_name: str) -> str {
+    let permission = permission_frame(tool_name, "run-1")
+    """
+    {"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentCapabilities":{"sessionCapabilities":{"resume":true}}}}
+    {"jsonrpc":"2.0","id":2,"result":{"sessionId":"acp-session"}}
+    $permission
+    {"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"acp-session","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"approved"}}}}
+    {"jsonrpc":"2.0","id":3,"result":{"stopReason":"end_turn"}}
+    """
+}
+
+priv fn open_parser_for_test(request: AgentRequest) -> AgentAcpParser fails { AgentError } {
+    let parser = new_agent_acp_parser_bound("inspect", "/workspace", .None, request.mcp_servers_json.clone(), request.mcp_binding.clone())
+    let _ = agent_acp_start(mut parser)
+    let _ = agent_acp_record(mut parser, "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":1}}")?
+    let _ = agent_acp_record(mut parser, "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"sessionId\":\"acp-session\"}}")?
+    parser
+}
+
+test "configured OpenCode required profile automatically binds the daemon Owner" {
+    let cfg = shell_test_config("""
+    [shell]
+    selected = 'opencode-required'
+    [shells.opencode-required]
+    kind = 'opencode'
+    desktop = 'required'
+    """)
+    let agent = fake_state([fake_capture(0, OPENCODE_NEW_TRANSCRIPT, "")])
+    defer std.sync.Shared.release_mutex<FakeAgentState>(move agent)
+    let ipc = fake_ipc_state()
+    defer std.sync.Shared.release_mutex<FakeIpcState>(move ipc)
+    let env: std.sys.EnvMap = std.sys.EnvMap.from([
+        ("HOME", "/home/agent-attach"),
+        ("PWD", "/workspace"),
+        ("BLOODDRIVE_DAEMON_EXECUTABLE", "/opt/blood drive/blooddrive"),
+        ("OPENCODE_CONFIG_CONTENT", "do-not-forward"),
+    ])?
+    let cancel = std.tasks.CancelSource.new()
+    defer std.tasks.CancelSource.close(move cancel)
+    provide {
+        FakeAgentRunner(agent), FakeIpcHost(ipc), DaemonAgentPermissionGate,
+        blooddrive.engine.AutoConfirm, std.sys.Env.Fixed(move env), std.sys.MemFs(),
+        std.sys.Random.Fixed, std.sys.Process.Test, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Clock.Fixed,
+    } {
+        let run = "/home/agent-attach/.local/share/blooddrive/run"
+        std.sys.Fs.make_dir_all("$run/ipc")?
+        std.sys.write_text("$run/ipc/auth.token", "instance-a")?
+        std.sys.write_text("$run/daemon.json", std.json.encode(blooddrive.daemon.DaemonProcess {
+            pid: std.os.current_pid().to_u64(), started_ns: 42, state: "running",
+        }))?
+        std.sys.Fs.make_dir_all("/proc/${std.os.current_pid().to_u64()}")?
+        std.sys.write_text("/proc/${std.os.current_pid().to_u64()}/status", "State: S (sleeping)\n")?
+        let reply = run_configured_shell(cfg, "inspect", "/workspace", cancel, .None, "/agent-config")?
+        assert reply.text == "Hello world"
+        let context = load_agent_context("/agent-config")?
+        assert context.handoff is .Some
+
+        std.sync.Shared.with_mutex<FakeAgentState, ()>(agent, |mut s: FakeAgentState| {
+            assert s.calls.len() == 1
+            let call = s.calls.get_cloned(0)
+            if call is .Some(value) {
+                let servers: Vec<std.json.Value> = std.json.decode(value.mcp_servers_json.clone())?
+                assert servers.len() == 1
+                let server = servers[0].clone()
+                assert json_field_text(server.clone(), "name") == .Some("blooddrive".clone())
+                assert json_field_text(server.clone(), "command") == .Some("/opt/blood drive/blooddrive".clone())
+                let args = json_member(server, "args")
+                assert args is .Some(.List { .. })
+            } else {
+                assert false
+            }
+        })
+        std.sync.Shared.with_mutex<FakeIpcState, ()>(ipc, |mut s: FakeIpcState| {
+            assert s.requests.len() == 2
+            assert s.requests[0] is .ShellBind
+            assert s.requests[1] is .ShellRetire
+        })
+    }
+}
+
+test "ACP permission returns selected after the local Owner approval" {
+    let binding = fixed_agent_binding()
+    let profile = require_preset("opencode")?
+    profile.desktop_required = true
+    let request = managed_request_for_test(profile, binding)
+    let parser = open_parser_for_test(request)?
+    let ipc = fake_ipc_state()
+    defer std.sync.Shared.release_mutex<FakeIpcState>(move ipc)
+    let cancel = std.tasks.CancelSource.new()
+    defer std.tasks.CancelSource.close(move cancel)
+    let env = test_env()?
+    provide { FakeIpcHost(ipc), DaemonAgentPermissionGate, blooddrive.engine.AutoConfirm, std.sys.MemFs(), std.sys.Random.Fixed, std.sys.Env.Fixed(move env) } {
+        let run = "/home/agent-test/.local/share/blooddrive/run"
+        std.sys.Fs.make_dir_all("$run/ipc")?
+        std.sys.write_text("$run/ipc/auth.token", "instance-a")?
+        let next_cancel = cancel.share()
+        let effect = agent_acp_record_with_gate(mut parser, permission_frame("desktop_act", "run-1"), move next_cancel)?
+        if effect is .Write(text) {
+            assert text.contains("\"outcome\":\"selected\"")
+            assert text.contains("\"optionId\":\"allow-1\"")
+            assert !text.contains("session/cancel")
+        } else {
+            assert false
+        }
+    }
+    std.sync.Shared.with_mutex<FakeIpcState, ()>(ipc, |mut s: FakeIpcState| {
+        assert s.requests.len() == 3
+        assert s.requests[1] is .Approve
+        let first = s.requests.get_cloned(0)
+        let second = s.requests.get_cloned(2)
+        if first is .Some(blooddrive.daemon.IpcRequest.ShellPermission { request: first_request })
+            && second is .Some(blooddrive.daemon.IpcRequest.ShellPermission { request: second_request }) {
+            assert first_request.binding.run_id == "run-1"
+            assert first_request.binding.client_id == "client-1"
+            assert first_request.binding.session_id == "owner-session"
+            assert first_request.tool_name == "desktop_act"
+            assert first_request.changes_desktop
+            assert first_request.local_approval is .None
+            assert first_request.confirmation_id.len() == 0
+            assert second_request.local_approval == .Some(true)
+            assert second_request.confirmation_id.len() > 0
+        } else {
+            assert false
+        }
+    })
+}
+
+test "fake runner approves desktop_act through the two-phase Owner gate" {
+    let binding = fixed_agent_binding()
+    let profile = require_preset("opencode")?
+    profile.desktop_required = true
+    let request = managed_request_for_test(profile, binding)
+    let agent = fake_state([fake_capture(0, permission_transcript("desktop_act"), "")])
+    defer std.sync.Shared.release_mutex<FakeAgentState>(move agent)
+    let ipc = fake_ipc_state()
+    defer std.sync.Shared.release_mutex<FakeIpcState>(move ipc)
+    let env = test_env()?
+    let cancel = std.tasks.CancelSource.new()
+    defer std.tasks.CancelSource.close(move cancel)
+    provide {
+        FakeAgentRunner(agent), FakeIpcHost(ipc), DaemonAgentPermissionGate,
+        blooddrive.engine.AutoConfirm, std.sys.Env.Fixed(move env), std.sys.MemFs(), std.sys.Random.Fixed,
+    } {
+        let run = "/home/agent-test/.local/share/blooddrive/run"
+        std.sys.Fs.make_dir_all("$run/ipc")?
+        std.sys.write_text("$run/ipc/auth.token", "instance-a")?
+        let reply = run_foreground_agent_with_gate(request, cancel)?
+        assert reply.text == "approved"
+    }
+    std.sync.Shared.with_mutex<FakeIpcState, ()>(ipc, |mut s: FakeIpcState| {
+        assert s.requests.len() == 3
+        assert s.requests[0] is .ShellPermission
+        assert s.requests[1] is .Approve
+        assert s.requests[2] is .ShellPermission
+    })
+}
+
+test "ACP permission rejects stale identity and cancellation cancels pending" {
+    let binding = fixed_agent_binding()
+    let profile = require_preset("opencode")?
+    profile.desktop_required = true
+    let request = managed_request_for_test(profile.clone(), binding.clone())
+    let stale_parser = open_parser_for_test(request)?
+    let ipc = fake_ipc_state()
+    defer std.sync.Shared.release_mutex<FakeIpcState>(move ipc)
+    let cancel = std.tasks.CancelSource.new()
+    defer std.tasks.CancelSource.close(move cancel)
+    let env = test_env()?
+    provide { FakeIpcHost(ipc), DaemonAgentPermissionGate, blooddrive.engine.AutoConfirm, std.sys.MemFs(), std.sys.Random.Fixed, std.sys.Env.Fixed(move env) } {
+        let run = "/home/agent-test/.local/share/blooddrive/run"
+        std.sys.Fs.make_dir_all("$run/ipc")?
+        std.sys.write_text("$run/ipc/auth.token", "instance-a")?
+        let next_cancel = cancel.share()
+        let effect = agent_acp_record_with_gate(mut stale_parser, permission_frame("desktop_act", "other-run"), move next_cancel)?
+        if effect is .Write(text) {
+            assert text.contains("\"outcome\":\"cancelled\"")
+            assert text.contains("session/cancel")
+        } else {
+            assert false
+        }
+    }
+    std.sync.Shared.with_mutex<FakeIpcState, ()>(ipc, |mut s: FakeIpcState| {
+        assert s.requests.len() == 0
+    })
+
+    let request = managed_request_for_test(profile, binding)
+    let parser = open_parser_for_test(request)?
+    let pending = std.tasks.CancelSource.new()
+    defer std.tasks.CancelSource.close(move pending)
+    provide { CancelOnPermission(pending) } {
+        let next_cancel = pending.share()
+        let effect = agent_acp_record_with_gate(mut parser, permission_frame("desktop_act", "run-1"), move next_cancel)?
+        if effect is .Write(text) {
+            assert text.contains("\"outcome\":\"cancelled\"")
+            assert text.contains("session/cancel")
+        } else {
+            assert false
+        }
+    }
+    assert pending.is_cancelled()
+}
+
+test "required attachment appends after validated manual ACP entries" {
+    let cfg = shell_test_config("""
+    [shell]
+    selected = 'opencode-required'
+    [shells.opencode-required]
+    kind = 'opencode'
+    desktop = 'required'
+    """)
+    let request = configured_shell_request(cfg, "inspect", "/workspace")?
+    request.mcp_servers_json = "[{\"name\":\"manual\",\"command\":\"/bin/true\",\"args\":[\"--ok\"]}]"
+    let ipc = fake_ipc_state()
+    defer std.sync.Shared.release_mutex<FakeIpcState>(move ipc)
+    let env: std.sys.EnvMap = std.sys.EnvMap.from([
+        ("HOME", "/home/agent-manual-attach"),
+        ("BLOODDRIVE_DAEMON_EXECUTABLE", "/opt/blood drive/blooddrive"),
+    ])?
+    provide {
+        FakeIpcHost(ipc), std.sys.Env.Fixed(move env), std.sys.MemFs(), std.sys.Random.Fixed,
+        std.sys.Process.Test, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Clock.Fixed,
+    } {
+        let run = "/home/agent-manual-attach/.local/share/blooddrive/run"
+        std.sys.Fs.make_dir_all("$run/ipc")?
+        std.sys.write_text("$run/ipc/auth.token", "instance-a")?
+        std.sys.write_text("$run/daemon.json", std.json.encode(blooddrive.daemon.DaemonProcess {
+            pid: std.os.current_pid().to_u64(), started_ns: 42, state: "running",
+        }))?
+        std.sys.Fs.make_dir_all("/proc/${std.os.current_pid().to_u64()}")?
+        std.sys.write_text("/proc/${std.os.current_pid().to_u64()}/status", "State: S (sleeping)\n")?
+        let _ = attach_managed_desktop(mut request)?
+        let servers: Vec<std.json.Value> = std.json.decode(request.mcp_servers_json.clone())?
+        assert servers.len() == 2
+        assert json_field_text(servers[0].clone(), "name") == .Some("manual".clone())
+        assert json_field_text(servers[1].clone(), "name") == .Some("blooddrive".clone())
+        let _ = agent_command(request)?
+    }
+}
+
+test "manual ACP arrays stay validated without weakening required attachment" {
+    let profile = require_preset("opencode")?
+    let env = test_env()?
+    provide { std.sys.Env.Fixed(move env) } {
+        let manual = request_for(profile.clone())
+        manual.mcp_servers_json = "[{\"name\":\"manual\",\"command\":\"/bin/true\",\"args\":[\"--ok\"]}]"
+        let _ = agent_command(manual)?
+
+        let required = request_for(profile)
+        required.profile.desktop_required = true
+        required.mcp_servers_json = "[{\"name\":\"manual\",\"command\":\"/bin/true\"}]"
+        let rejected = try {
+            let _ = agent_command(required)?
+            false
+        } catch {
+            AgentError.InvalidProfile { .. } => true,
+            e => { let _ = dbg(e); false },
+        }
+        assert rejected
     }
 }

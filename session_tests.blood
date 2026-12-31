@@ -202,6 +202,8 @@ test "export publication refuses a destination directory identity change" {
 priv struct RecordingMuxTestState {
     calls: u64,
     audio_paths: Vec<str>,
+    audio_starts_us: Vec<u64>,
+    audio_durations_us: Vec<u64>,
 }
 
 priv fn release_recording_mux_test_state(move st: std.sync.Shared<std.sync.Mutex<RecordingMuxTestState>>) {
@@ -220,12 +222,24 @@ priv fn recording_mux_test_audio_paths(st: std.sync.Shared<std.sync.Mutex<Record
     std.sync.Shared.with_mutex<RecordingMuxTestState, Vec<str>>(st, |mut s: RecordingMuxTestState| -> Vec<str> { s.audio_paths.clone() })
 }
 
+priv fn recording_mux_test_audio_starts(st: std.sync.Shared<std.sync.Mutex<RecordingMuxTestState>>) -> Vec<u64> {
+    std.sync.Shared.with_mutex<RecordingMuxTestState, Vec<u64>>(st, |mut s: RecordingMuxTestState| -> Vec<u64> { s.audio_starts_us.clone() })
+}
+
+priv fn recording_mux_test_audio_durations(st: std.sync.Shared<std.sync.Mutex<RecordingMuxTestState>>) -> Vec<u64> {
+    std.sync.Shared.with_mutex<RecordingMuxTestState, Vec<u64>>(st, |mut s: RecordingMuxTestState| -> Vec<u64> { s.audio_durations_us.clone() })
+}
+
 layer RecordingWorkerMuxFake(mode: u64, move st: std.sync.Shared<std.sync.Mutex<RecordingMuxTestState>>): RecordingAudioMuxer needs { std.sys.Fs } {
     let state: std.sync.Shared<std.sync.Mutex<RecordingMuxTestState>> = move st
     defer release_recording_mux_test_state(move state)
-    fn mux(video_path: str, audio_path: str, output_path: str) -> str fails { blooddrive.telemetry.TelemetryError, blooddrive.desktop.DesktopError } {
+    fn mux(video_path: str, audio_path: str, output_path: str, audio_start_us: u64, audio_duration_us: u64) -> str fails { blooddrive.telemetry.TelemetryError, blooddrive.desktop.DesktopError } {
         recording_mux_test_increment(state)
-        std.sync.Shared.with_mutex<RecordingMuxTestState, ()>(state, |mut s: RecordingMuxTestState| -> () { s.audio_paths.push(audio_path.clone()) })
+        std.sync.Shared.with_mutex<RecordingMuxTestState, ()>(state, |mut s: RecordingMuxTestState| -> () {
+            s.audio_paths.push(audio_path.clone())
+            s.audio_starts_us.push(audio_start_us)
+            s.audio_durations_us.push(audio_duration_us)
+        })
         let video = std.sys.Fs.read(video_path) catch {
             e => fail blooddrive.telemetry.TelemetryError.Io { detail: "mux fake could not read finalized video: ${e.path}" },
         }
@@ -243,7 +257,7 @@ layer RecordingWorkerMuxFake(mode: u64, move st: std.sync.Shared<std.sync.Mutex<
 }
 
 fn new_recording_mux_test_state() -> std.sync.Shared<std.sync.Mutex<RecordingMuxTestState>> {
-    std.sync.Shared.new_mutex<RecordingMuxTestState>(RecordingMuxTestState { calls: 0, audio_paths: [] })
+    std.sync.Shared.new_mutex<RecordingMuxTestState>(RecordingMuxTestState { calls: 0, audio_paths: [], audio_starts_us: [], audio_durations_us: [] })
 }
 
 test "recording worker rotates, automatically finalizes, muxes audio and never replays" {
@@ -267,6 +281,10 @@ test "recording worker rotates, automatically finalizes, muxes audio and never r
             assert stopped.state == .Idle && stopped.started_ns is .None
             assert stopped.segments.len() == 2 && stopped.last_file is .Some
             assert recording_mux_test_calls(mux_state) == 2
+            // Two frames then one frame at 30 fps produce contiguous
+            // microsecond ranges; segment one must not replay from zero.
+            assert recording_mux_test_audio_starts(mux_state) == [0, 66_666]
+            assert recording_mux_test_audio_durations(mux_state) == [66_666, 33_334]
             assert recording_history(10)?.len() == 2
             for segment in stopped.segments.clone() {
                 assert std.sys.Fs.read(segment.output_path)? == std.bytes.of_str("muxed-video")
@@ -438,6 +456,8 @@ test "audio retry preserves original source and skips published segments" {
             assert stopped.segments[0].audio_published && stopped.segments[1].audio_published
             assert recording_mux_test_calls(mux_state) == 3
             assert recording_mux_test_audio_paths(mux_state) == ["/original.wav", "/original.wav", "/original.wav"]
+            assert recording_mux_test_audio_starts(mux_state) == [0, 33_333, 33_333]
+            assert recording_mux_test_audio_durations(mux_state) == [33_333, 33_333, 33_333]
         }
     }
 }

@@ -786,3 +786,139 @@ test "workflow and observation receipts use client-scoped persistent results" {
         assert desktop_payload(handle_request_scoped(IpcRequest.WorkflowResult { client_id: "client-a", request_id: "9" }, "instance-a")) is .Workflow { .. }
     }
 }
+
+test "shell Owner attachment validates identity approval retirement and stop" {
+    let env: std.sys.EnvMap = std.sys.EnvMap.from([
+        ("HOME", "/home/daemon-shell"),
+        ("BLOODDRIVE_IPC_INSTANCE", "instance-a"),
+        ("BLOODDRIVE_SHELL_RUN_ID", "run-1"),
+        ("BLOODDRIVE_SHELL_CLIENT_ID", "client-1"),
+        ("BLOODDRIVE_SHELL_SESSION_ID", "42"),
+        ("BLOODDRIVE_IPC_ENDPOINT", "/home/daemon-shell/.local/share/blooddrive/run/ipc/daemon.sock"),
+    ])?
+    provide { std.sys.Env.Fixed(move env), std.sys.MemFs(), std.sys.Random.Fixed, std.sys.Clock.Fixed, std.sys.Process.Test, blooddrive.desktop.Fake } {
+        let run = "/home/daemon-shell/.local/share/blooddrive/run"
+        std.sys.Fs.make_dir_all("$run/ipc")?
+        std.sys.write_text("$run/ipc/auth.token", "instance-a")?
+        std.sys.write_text("$run/daemon.json", std.json.encode(DaemonProcess {
+            pid: std.os.current_pid().to_u64(), started_ns: 42, state: "running",
+        }))?
+        std.sys.Fs.make_dir_all("/proc/${std.os.current_pid().to_u64()}")?
+        std.sys.write_text("/proc/${std.os.current_pid().to_u64()}/status", "State: S (sleeping)\n")?
+
+        let binding = ShellBinding {
+            run_id: "run-1".clone(), client_id: "client-1".clone(),
+            session_id: "42".clone(), instance_id: "instance-a".clone(),
+        }
+        let attached = attach_only_binding()
+        assert attached == .Some(binding.clone())
+        let wire = IpcRequest.ShellPermission { request: ShellPermissionRequest {
+            binding: binding.clone(), tool_call_id: "call-1".clone(),
+            tool_name: "desktop_observe".clone(), changes_desktop: false, local_approval: .None,
+        } }
+        assert std.json.decode<IpcRequest>(std.json.encode(wire.clone()))? == wire
+
+        assert handle_request_scoped(IpcRequest.ShellBind { binding: binding.clone() }, "instance-a") is .Ok
+        assert handle_request_scoped(IpcRequest.ShellBind { binding: binding.clone() }, "instance-a") is .Ok
+        let other = ShellBinding { run_id: "run-2".clone(), ..binding.clone() }
+        assert handle_request_scoped(IpcRequest.ShellBind { binding: other }, "instance-a") is .Error
+        assert read_shell_binding() == .Some(binding.clone())
+
+        let read_permission = ShellPermissionRequest {
+            binding: binding.clone(), tool_call_id: "call-read".clone(),
+            tool_name: "desktop_observe".clone(), changes_desktop: false, local_approval: .None,
+        }
+        let read_reply = desktop_payload(handle_request_scoped(IpcRequest.ShellPermission { request: read_permission }, "instance-a"))
+        if read_reply is .ShellPermission { allowed, confirmation_required } {
+            assert allowed && !confirmation_required
+        } else {
+            assert false
+        }
+
+        let change_permission = ShellPermissionRequest {
+            binding: binding.clone(), tool_call_id: "call-change".clone(),
+            tool_name: "desktop_act".clone(), changes_desktop: true, local_approval: .None,
+        }
+        let pending = desktop_payload(handle_request_scoped(IpcRequest.ShellPermission { request: change_permission.clone() }, "instance-a"))
+        if pending is .ShellPermission { allowed, confirmation_required } {
+            assert !allowed && confirmation_required
+        } else {
+            assert false
+        }
+        let forged = ShellPermissionRequest {
+            confirmation_id: "forged-approval".clone(), local_approval: .Some(true), ..change_permission.clone()
+        }
+        assert desktop_payload(handle_request_scoped(IpcRequest.ShellPermission { request: forged }, "instance-a")) is .ShellPermission { allowed: false, .. }
+
+        let confirmation_id = shell_confirmation_id(binding.clone(), "call-change".clone(), "desktop_act".clone())
+        let issued = issue_local_approval_token(confirmation_id.clone())
+        let .ApprovalToken { token } = issued else {
+            assert false
+            ""
+        }
+        let decision = desktop_payload(handle_request_scoped(IpcRequest.Approve {
+            confirmation_id: confirmation_id.clone(), approval_token: .Some(token.clone()),
+        }, "instance-a"))
+        assert decision is .Confirmation { approved: true, trusted_local: true, .. }
+        // The local token itself is single-use as well.
+        assert desktop_payload(handle_request_scoped(IpcRequest.Approve {
+            confirmation_id: confirmation_id.clone(), approval_token: .Some(token),
+        }, "instance-a")) is .Error
+        change_permission.confirmation_id = confirmation_id.clone()
+        change_permission.local_approval = .Some(true)
+        let approved = desktop_payload(handle_request_scoped(IpcRequest.ShellPermission { request: change_permission.clone() }, "instance-a"))
+        if approved is .ShellPermission { allowed, confirmation_required } {
+            assert allowed && !confirmation_required
+        } else {
+            assert false
+        }
+        // The persisted decision is consumed by the first ACP permission result.
+        assert desktop_payload(handle_request_scoped(IpcRequest.ShellPermission { request: change_permission.clone() }, "instance-a")) is .ShellPermission { allowed: false, .. }
+
+        let mismatch_id = shell_confirmation_id(binding.clone(), "call-mismatch".clone(), "desktop_act".clone())
+        let mismatch = ShellPermissionRequest {
+            tool_call_id: "call-mismatch".clone(), confirmation_id: mismatch_id.clone(), local_approval: .Some(false), ..change_permission.clone()
+        }
+        let mismatch_token = issue_local_approval_token(mismatch_id.clone())
+        let .ApprovalToken { token: mismatch_approval } = mismatch_token else {
+            assert false
+            ""
+        }
+        let _ = handle_request_scoped(IpcRequest.Approve {
+            confirmation_id: mismatch_id.clone(), approval_token: .Some(mismatch_approval),
+        }, "instance-a")
+        assert desktop_payload(handle_request_scoped(IpcRequest.ShellPermission { request: mismatch.clone() }, "instance-a")) is .ShellPermission { allowed: false, .. }
+        mismatch.local_approval = .Some(true)
+        assert desktop_payload(handle_request_scoped(IpcRequest.ShellPermission { request: mismatch }, "instance-a")) is .ShellPermission { allowed: false, .. }
+
+        let reject_id = shell_confirmation_id(binding.clone(), "call-reject".clone(), "desktop_act".clone())
+        let reject_permission = ShellPermissionRequest {
+            tool_call_id: "call-reject".clone(), confirmation_id: reject_id.clone(), local_approval: .Some(false), ..change_permission.clone()
+        }
+        let rejected_token = issue_local_approval_token(reject_id.clone())
+        let .ApprovalToken { token: reject_token } = rejected_token else {
+            assert false
+            ""
+        }
+        let rejected = desktop_payload(handle_request_scoped(IpcRequest.Reject {
+            confirmation_id: reject_id.clone(), approval_token: .Some(reject_token),
+        }, "instance-a"))
+        assert rejected is .Confirmation { approved: false, trusted_local: true, .. }
+        assert desktop_payload(handle_request_scoped(IpcRequest.ShellPermission { request: reject_permission.clone() }, "instance-a")) is .ShellPermission { allowed: false, .. }
+        assert desktop_payload(handle_request_scoped(IpcRequest.ShellPermission { request: reject_permission }, "instance-a")) is .ShellPermission { allowed: false, .. }
+
+        let stale = ShellPermissionRequest { binding: ShellBinding { client_id: "other-client".clone(), ..binding.clone() }, ..change_permission.clone() }
+        assert desktop_payload(handle_request_scoped(IpcRequest.ShellPermission { request: stale }, "instance-a")) is .ShellPermission { allowed: false, .. }
+
+        assert handle_request_scoped(IpcRequest.ShellRetire { binding: binding.clone() }, "instance-a") is .Ok
+        assert read_shell_binding() is .None
+        assert handle_request_scoped(IpcRequest.ShellBind { binding: binding.clone() }, "instance-a") is .Ok
+        std.sys.write_text("$run/confirmation.pending", "call-change\nAllow?")?
+        std.sys.write_text("$run/confirmation.answer", "call-change approve")?
+        assert handle_request_scoped(IpcRequest.Stop, "instance-a") is .Ok
+        assert read_shell_binding() is .None
+        assert !std.sys.Fs.exists("$run/confirmation.pending")?
+        assert !std.sys.Fs.exists("$run/confirmation.answer")?
+        assert desktop_payload(handle_request_scoped(IpcRequest.ShellPermission { request: change_permission }, "instance-a")) is .ShellPermission { allowed: false, .. }
+    }
+}
