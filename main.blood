@@ -2681,6 +2681,38 @@ priv fn hud_models_status(discovered: Vec<str>, discovery_status: str) -> str {
     "Models: ${std.text.join(discovered, ", ")}"
 }
 
+priv fn hud_opencode_health() -> str needs { std.sys.Process, std.sys.Env } {
+    let binary = std.sys.Env.var("OPENCODE_BIN") ?? "opencode"
+    let cmd = std.sys.command(binary)
+    std.sys.arg(mut cmd, "mcp")
+    std.sys.arg(mut cmd, "list")
+    let out = std.sys.Process.run(cmd) catch {
+        std.sys.IoError { .. } | std.sys.Nonzero { .. } => return "OpenCode/REA: unavailable"
+    }
+    if out.status is .Code { code: code } && code != 0 {
+        return "OpenCode/REA: mcp list failed (${code})"
+    }
+    let text = out.stdout
+    let blooddrive_ok = text.contains("blooddrive") && text.contains("connected")
+    let rea_ok = text.contains("rea") && text.contains("connected")
+    "OpenCode blooddrive=${blooddrive_ok}; REA=${rea_ok}"
+}
+
+priv fn hud_basalt_health(cfg: blooddrive.config.AppConfig) -> str needs { http.Client } {
+    let wanted = cfg.routing.brain.provider
+    for (name, provider) in cfg.providers {
+        if name == wanted {
+            let .Some(endpoint) = provider.endpoint else { return "Basalt: endpoint not configured" }
+            let result = blooddrive.doctor.probe_endpoint(endpoint, .None) catch {
+                http.InvalidHeader.EmptyName | http.InvalidHeader.BadNameByte { .. } |
+                http.InvalidHeader.BadValueByte { .. } | http.InvalidHeader.EmptyBearerToken => return "Basalt: probe failed"
+            }
+            return "Basalt: ${result}"
+        }
+    }
+    "Basalt: brain provider not configured"
+}
+
 priv fn hud_process_present(pattern: str) -> bool needs { std.sys.Process } {
     let cmd = std.sys.command("pgrep")
     std.sys.arg(mut cmd, "-f")
@@ -2694,11 +2726,13 @@ priv fn hud_process_present(pattern: str) -> bool needs { std.sys.Process } {
     found
 }
 
-priv fn hud_connections_status(daemon: str, models: str) -> str needs { std.sys.Process } {
-    let opencode = if hud_process_present("opencode") { "process running" } else { "process not found" }
-    let rea = if hud_process_present("(^|/)rea( |$)") { "process running" } else { "process not found" }
-    let basalt = if hud_process_present("basalt|llama.cpp|ollama") { "process running" } else { "process not found" }
-    "Daemon=${daemon}; OpenCode=${opencode}; REA=${rea}; Basalt=${basalt}; ${models}"
+priv fn hud_connections_status(daemon: str, models: str, cfg: blooddrive.config.AppConfig) -> str needs { std.sys.Process, std.sys.Env, http.Client } {
+    let opencode_process = if hud_process_present("opencode") { "process running" } else { "process not found" }
+    let rea_process = if hud_process_present("(^|/)rea( |$)") { "process running" } else { "process not found" }
+    let basalt_process = if hud_process_present("basalt|llama.cpp|ollama") { "process running" } else { "process not found" }
+    let mcp = hud_opencode_health()
+    let basalt = hud_basalt_health(cfg)
+    "Daemon=${daemon}; OpenCode=${opencode_process}; REA=${rea_process}; ${mcp}; Basalt process=${basalt_process}; ${basalt}; ${models}"
 }
 
 priv fn hud_audio_test() -> str needs { audio.Audio } {
@@ -3069,7 +3103,7 @@ priv fn hud_present_layout(cfg: config.AppConfig, monitor: desktop.Rect, expande
 /// Runs the persistent native pill. Intents are dispatched to the same control
 /// plane used by CLI, daemon and MCP; native presentation never approves a
 /// sensitive action by itself.
-pub fn hud_command(config_path: Option<str>, move cfg: config.AppConfig, detected: session.Session, dir: Option<str>, config_dir: Option<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Unix, std.sys.Net, audio.Audio, desktop.Backend, overlay.Hud } fails { std.sys.IoError } {
+pub fn hud_command(config_path: Option<str>, move cfg: config.AppConfig, detected: session.Session, dir: Option<str>, config_dir: Option<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Unix, std.sys.Net, audio.Audio, desktop.Backend, overlay.Hud, http.Client } fails { std.sys.IoError } {
     if detected is session.Session.Headless {
         std.sys.Stdio.eprintln("error: the floating controller requires X11 or Wayland")
         return EXIT_UNAVAILABLE
@@ -3249,16 +3283,13 @@ pub fn hud_command(config_path: Option<str>, move cfg: config.AppConfig, detecte
                             "memory" => hud_memory_status(config_dir),
                             "history" => hud_history_status(),
                             "settings" => "Settings: scale=${cfg.ui.hud_scale ?? 1.0} opacity=${cfg.ui.hud_opacity ?? 1.0} offset=${cfg.ui.hud_top_offset ?? 18}",
-                            "diagnostics" => {
-                                let check = blooddrive.doctor.self_check()
-                                "Diagnostics: capture=${check.capture_ok} input=${check.input_injection}"
-                            },
+                            "diagnostics" => "Diagnostics: status only; run the live test explicitly",
                             "connections" => {
                                 let daemon = match blooddrive.daemon.daemon_status() {
                                     blooddrive.daemon.IpcResponse.Status { daemon, .. } => daemon,
                                     _ => "unavailable",
                                 }
-                                "BloodDrive MCP: ${daemon}; tray=${overlay.Hud.tray_status()}; OpenCode/REA: not queried"
+                                "BloodDrive MCP: ${daemon}; tray=${overlay.Hud.tray_status()}; ${hud_connections_status(daemon, "", cfg)}"
                             },
                             _ => "",
                         }
@@ -3464,7 +3495,7 @@ pub fn hud_command(config_path: Option<str>, move cfg: config.AppConfig, detecte
                                 }
                                 let providers = hud_providers_text(hud_request(config_path, "connections.providers", blooddrive.daemon.IpcRequest.ProviderList))
                                 let models = if model_options.len() > 0 { hud_models_status(model_options, discovery_status) } else { discovery_status.clone() }
-                                next_status = hud_connections_status(daemon, "${providers}; ${models}")
+                                next_status = hud_connections_status(daemon, "${providers}; ${models}", cfg)
                             },
                             .DaemonReconnect => {
                                 let response = hud_ensure_daemon(config_path)
@@ -3538,7 +3569,7 @@ pub fn hud_command(config_path: Option<str>, move cfg: config.AppConfig, detecte
                                 }
                             },
                             .DiagnosticsHealth => {
-                                let response = hud_request(config_path, "diagnostics.health", blooddrive.daemon.IpcRequest.Diagnostics)
+                                let response = hud_request(config_path, "diagnostics.health", blooddrive.daemon.IpcRequest.DiagnosticsLive)
                                 if response is .Error { .. } { next_status = hud_local_diagnostics_text() }
                                 else { next_status = hud_diagnostics_text(response) }
                             },
@@ -3549,7 +3580,7 @@ pub fn hud_command(config_path: Option<str>, move cfg: config.AppConfig, detecte
                                 let ready = hud_ensure_daemon(config_path)
                                 if ready is .Error { detail } { next_status = "Recovery daemon unavailable: $detail" }
                                 else {
-                                    let response = hud_request(config_path, "diagnostics.recovery", blooddrive.daemon.IpcRequest.Diagnostics)
+                                    let response = hud_request(config_path, "diagnostics.recovery", blooddrive.daemon.IpcRequest.DiagnosticsLive)
                                     next_status = "Recovery requested; ${hud_diagnostics_text(response)}"
                                 }
                             },
@@ -4408,6 +4439,7 @@ test "HUD export worker decodes full and bounded region requests" {
 test "HUD probes preserve on-demand startup rules" {
     assert hud_request_probes_only(blooddrive.daemon.IpcRequest.StatusCurrent)
     assert hud_request_probes_only(blooddrive.daemon.IpcRequest.Diagnostics)
+    assert !hud_request_probes_only(blooddrive.daemon.IpcRequest.DiagnosticsLive)
     assert hud_request_probes_only(blooddrive.daemon.IpcRequest.ProviderList)
     assert hud_request_probes_only(blooddrive.daemon.IpcRequest.WatchStatus)
     assert hud_request_probes_only(blooddrive.daemon.IpcRequest.RecordingHistory { max_rows: 20 })

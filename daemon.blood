@@ -188,6 +188,8 @@ pub enum IpcRequest {
     RecordingStatus,
     RecordingHistory { max_rows: u64 },
     Diagnostics,
+    /// Explicit live capture/input self-check; never used for tab/status reads.
+    DiagnosticsLive,
     ProviderList,
     ProviderAdd { name: str, provider: blooddrive.config.ProviderConfig },
     ProviderUpdate { name: str, provider: blooddrive.config.ProviderConfig },
@@ -2305,6 +2307,13 @@ priv fn activity_response(session_id: str, after: u64) -> DesktopResponse needs 
 }
 
 priv fn diagnostics_response() -> DesktopResponse needs { std.sys.Fs, std.sys.Env, blooddrive.desktop.Backend } {
+    let check = blooddrive.doctor.status()
+    let recording = blooddrive.session.recording_status()
+    let daemon = match read_daemon_process() { .Some(process) => process.state, .None => "unknown" }
+    DesktopResponse.Diagnostics { self_check: check, recording, daemon }
+}
+
+priv fn diagnostics_live_response() -> DesktopResponse needs { std.sys.Fs, std.sys.Env, blooddrive.desktop.Backend } {
     let check = blooddrive.doctor.self_check()
     let recording = blooddrive.session.recording_status()
     let daemon = match read_daemon_process() { .Some(process) => process.state, .None => "unknown" }
@@ -4008,6 +4017,7 @@ fn handle_request_scoped(req: IpcRequest, instance_id: str) -> IpcResponse needs
             desktop_ipc_response("recording.history", DesktopResponse.RecordingHistory { records })
         }
         .Diagnostics => desktop_ipc_response("diagnostics", diagnostics_response()),
+        .DiagnosticsLive => desktop_ipc_response("diagnostics.live", diagnostics_live_response()),
         .ProviderList => desktop_ipc_response("provider.list", providers_response()),
         .ProviderAdd { name, provider } => desktop_ipc_response("provider.add", provider_add_response(name, provider)),
         .ProviderUpdate { name, provider } => desktop_ipc_response("provider.update", provider_update_response(name, provider)),

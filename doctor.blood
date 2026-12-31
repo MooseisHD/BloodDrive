@@ -52,6 +52,23 @@ pub struct SelfCheckResult {
     capture_measurement: Option<blooddrive.session.CaptureMeasurement> = .None,
 }
 
+/// Returns diagnostics status without capturing a frame or querying pointer,
+/// focus, or accessibility state. The live self-check is a separate operation.
+pub fn status() -> SelfCheckResult needs { blooddrive.desktop.Backend } {
+    let caps = blooddrive.desktop.Backend.capabilities()
+    SelfCheckResult {
+        backend: blooddrive.desktop.Backend.name(),
+        capture_ok: false,
+        capture_size: .Some("not requested"),
+        input_injection: caps.input_injection,
+        physical_input_monitoring: caps.physical_input_monitoring,
+        pointer: .None,
+        foreground_window: .None,
+        notes: ["live capture not requested"],
+        capture_measurement: .None,
+    }
+}
+
 /// Runs the capture/input self-check against the provided backend. Every
 /// check is soft: failures land in `notes` instead of aborting, mirroring
 /// the Rust `hud_self_check` report shape.

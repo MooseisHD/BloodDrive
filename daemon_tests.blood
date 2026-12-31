@@ -577,7 +577,14 @@ test "recording and diagnostics expose real status without fabricating a recordi
         assert desktop_payload(handle_request(IpcRequest.RecordingStop)) is .Error { .. }
         let history = desktop_payload(handle_request(IpcRequest.RecordingHistory { max_rows: 10 }))
         if history is .RecordingHistory { records } { assert records.len() == 0 } else { assert false }
-        assert desktop_payload(handle_request(IpcRequest.Diagnostics)) is .Diagnostics { .. }
+        let diagnostics = desktop_payload(handle_request(IpcRequest.Diagnostics))
+        if diagnostics is .Diagnostics { self_check, .. } {
+            assert self_check.capture_size == .Some("not requested")
+            assert self_check.notes.contains("live capture not requested")
+        } else {
+            assert false
+        }
+        assert desktop_payload(handle_request(IpcRequest.DiagnosticsLive)) is .Diagnostics { .. }
     }
 }
 
