@@ -14,15 +14,16 @@ with small C shims for the native desktop APIs.
 
 ## Current verification snapshot
 
-The current Blood 0.0.28 integrated candidate `3500f6f` (parity integration `acf3163`, AT-SPI
-timeout fix `3500f6f`) passed `blood check --all-errors`, **678/678** uncached project tests, and
+The current Blood 0.0.28 integrated candidate `f7b76b1` (parity integration `acf3163`, AT-SPI
+timeout fix `3500f6f`, restart finalization `f7b76b1`) passed `blood check --all-errors`, **678/678** uncached project tests, and
 `blood lint` with **0 findings**. The release binary was installed at
 `/home/gumbyj/.local/bin/blooddrive` with matching source/installed SHA-256
-`dba51d45d720960756a7b6f6278fe4873eb27ec0fbcbaa7df51739e06d584918`. The installed MCP catalog
+`4f058edddb3e237e136802285c6d8e105f3e0464b73ba809d8ae6ff0f4bd4d01`. The installed MCP catalog
 contains **21 tools**, including recording lifecycle/history. On-demand MCP smoke, **100/100** stop
 cycles with **500/500** refusals, **100/100** capture-cancellation cycles, **50/50** SIGKILL recovery
-cycles, and native/ASan/UBSan/Valgrind gates passed. The final 120-second mixed soak is being rerun
-with the recording and AT-SPI timeout fixes.
+cycles, and native/ASan/UBSan/Valgrind gates passed. The final 120-second mixed soak completed
+**97/97 cycles with zero failures** (peak **3,566,940 KiB RSS**, **39 FDs**, **2 workers**); evidence:
+`/tmp/opencode/blooddrive-mixed-soak-751273.jsonl`.
 The acceptance/platform harness remains **52/52**: item 29 passes through a real isolated daemon
 lifecycle, item 30 is the intentional Windows/macOS failure, and items 31–35 are hardware-pending.
 The earlier eight-hour **480/480** daemon soak and 0.0.26 **524/524** run remain historical evidence.

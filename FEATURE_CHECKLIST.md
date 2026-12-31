@@ -8,14 +8,16 @@ BloodDrive is an **in-progress** port of [lymvista/DeskDive](https://github.com/
 `hardware verified` require the named evidence; `production ready` requires all acceptance gates.
 No subsystem is currently production ready.
 
-The current Blood 0.0.28 integrated candidate `3500f6f` (parity integration `acf3163`, AT-SPI
-timeout fix `3500f6f`) passed `blood check --all-errors`, **678/678** uncached project tests with
+The current Blood 0.0.28 integrated candidate `f7b76b1` (parity integration `acf3163`, AT-SPI
+timeout fix `3500f6f`, restart finalization `f7b76b1`) passed `blood check --all-errors`, **678/678** uncached project tests with
 **0 skipped**, completed a release build and user installation, and reported **0 lint findings** under
 the documented allowances in `blood-lint.json`. Source and installed binary SHA-256 match at
-`dba51d45d720960756a7b6f6278fe4873eb27ec0fbcbaa7df51739e06d584918`. The installed MCP catalog has
+`4f058edddb3e237e136802285c6d8e105f3e0464b73ba809d8ae6ff0f4bd4d01`. The installed MCP catalog has
 **21 tools**. On-demand MCP smoke, **100/100** stop cycles with **500/500** refusals, **100/100**
 capture-cancellation cycles, **50/50** SIGKILL recovery cycles, and native/ASan/UBSan/Valgrind gates
-passed. The final 120-second mixed soak is being rerun with the recording and AT-SPI timeout fixes.
+passed. The final 120-second mixed soak completed **97/97 cycles with zero failures** (peak
+**3,566,940 KiB RSS**, **39 FDs**, **2 workers**); evidence:
+`/tmp/opencode/blooddrive-mixed-soak-751273.jsonl`.
 Earlier unlocked self-check captured **1920x1080**; the final locked run failed capture after three
 attempts and the lock was not toggled. Targeted acceptance/platform tests passed their **52/52**
 baseline. Item 29 passes through a real isolated daemon lifecycle; item 30 remains the intentional
@@ -170,11 +172,13 @@ These are release gates, not claims that the current workspace has passed them:
 
 ## Current integration handoff
 
-- Current local candidate `3500f6f` includes parity integration `acf3163` and the AT-SPI timeout fix.
+- Current local candidate `f7b76b1` includes parity integration `acf3163`, the AT-SPI timeout fix, and
+  orphaned-recording restart finalization.
   It passes **678/678** uncached tests, compiler/lint, release installation, on-demand MCP smoke,
   **100/100** stop and capture-cancellation cycles, **50/50** SIGKILL recovery, and native
-  ASan/UBSan/Valgrind gates. The final 120-second mixed soak is being rerun with the recording and
-  AT-SPI timeout fixes. Nothing has been pushed.
+  ASan/UBSan/Valgrind gates. The final 120-second mixed soak completed **97/97 cycles with zero
+  failures** (peak **3,566,940 KiB RSS**, **39 FDs**, **2 workers**); evidence:
+  `/tmp/opencode/blooddrive-mixed-soak-751273.jsonl`. Nothing has been pushed.
 - Acceptance item 29 is implemented by `tests/daemon_lifecycle.sh`: a real isolated daemon
   start/status/logs/stop and SIGKILL recovery cycle passes. Item 30 remains intentionally deferred;
   items 31–35 remain hardware-pending.
@@ -204,7 +208,7 @@ These are release gates, not claims that the current workspace has passed them:
   native Wayland overlay has pixel/stride/geometry tests and an earlier unlocked GNOME protocol smoke.
   GNOME host/watcher behavior, visual placement, target-monitor capture exclusion, and hardware
   acceptance remain open.
-- The current integrated candidate `3500f6f` is committed locally; nothing has been pushed. It includes
+- The current integrated candidate `f7b76b1` is committed locally; nothing has been pushed. It includes
   process-backed HUD discovery, resident task/voice IPC, observation-bound MCP receipts, streaming
   recovery, atomic screenshot publication, portable voice paths, and bounded AT-SPI discovery.
 - Control, cancellation, permissions, configuration, voice, daemon, MCP, and OpenCode workstreams

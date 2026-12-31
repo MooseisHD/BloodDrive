@@ -48,10 +48,13 @@ Updated 2026-12-31 by the integration lead. Status levels: 0 missing, 1 designed
   supervision, Ollama NDJSON streaming, atomic credentials, and recording stop/finalization retry.
   Full compiler and uncached test gates passed **678/678**, lint passed with **0 findings**, and the
   release/installer/native/ASan/UBSan/Valgrind and on-demand/stress gates passed. The final 120-second
-  mixed soak is being rerun with the recording and AT-SPI timeout fixes.
+  mixed soak completed **97/97 cycles with zero failures** (peak **3,566,940 KiB RSS**, **39 FDs**,
+  **2 workers**); evidence: `/tmp/opencode/blooddrive-mixed-soak-751273.jsonl`.
 - `3500f6f`: bounded native AT-SPI initialization and tree walking. Unavailable or slow accessibility
   buses now return an honest unavailable observation instead of a roughly 25-second stall. Live
   semantic targeting, GNOME portal capture, physical audio, and hardware latency remain pending.
+- `f7b76b1`: finalizes orphaned active/failed recordings before an explicit restart without replaying
+  capture. The final mixed soak passed **97/97 cycles with zero failures**.
 - Read-only DeskDive v0.5.2 audit remains a parity estimate, not production readiness. Remaining code
   gaps include managed desktop-required shell attachment/relay routes, persistent multi-prompt
   sidecars, XInput2/32-bit evdev layouts, remote visual decider inference, native HUD `include_hud`

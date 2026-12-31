@@ -8,12 +8,12 @@ locally before those pushes.
 
 ## Current integrated candidate — 2026-12-31
 
-- Local milestones `acf3163` (Linux parity and recording lifecycle) and `3500f6f` (bounded AT-SPI
-  discovery) are committed locally. `origin/main` is `d294db65ce93532b0aa1dca58bff0bc313242381`;
+- Local milestones `acf3163` (Linux parity and recording lifecycle), `3500f6f` (bounded AT-SPI
+  discovery), and `f7b76b1` (orphaned-recording restart finalization) are committed locally. `origin/main` is `d294db65ce93532b0aa1dca58bff0bc313242381`;
   the branch is ahead seven commits and nothing has been pushed.
 - The candidate passed `blood check --all-errors`, **678/678** uncached tests with **0 skipped**, and
   `blood lint` with **0 findings**. Release build and user installation succeeded; source and installed
-  SHA-256 match at `dba51d45d720960756a7b6f6278fe4873eb27ec0fbcbaa7df51739e06d584918`.
+  SHA-256 match at `4f058edddb3e237e136802285c6d8e105f3e0464b73ba809d8ae6ff0f4bd4d01`.
 - On-demand MCP smoke passed catalog-only startup, real calls, Watch idle cleanup, Stop non-respawn,
   and concurrent dispatch. Emergency Stop passed **100/100** cycles with **500/500** post-Stop
   refusals; capture cancellation passed **100/100** cycles. Daemon recovery passed **50/50** SIGKILL
@@ -24,8 +24,9 @@ locally before those pushes.
 - The installed MCP catalog has **21 tools**. OpenCode uses the lightweight `mcp-dispatch` registration
   with REA preserved; Basalt remains running with `mistral` and the **1,048,576-token** context.
   `blooddrive.service` remains **disabled and inactive**.
-- The 120-second mixed soak is being rerun with the final recording and AT-SPI timeout fixes; its final
-  cycle count and resource evidence will be recorded here when it completes.
+- The final 120-second mixed soak completed **97/97 cycles with zero failures**. Peak samples reached
+  **3,566,940 KiB RSS**, **39 FDs**, and **2 workers**; evidence is
+  `/tmp/opencode/blooddrive-mixed-soak-751273.jsonl`.
 - **BloodDrive is not production ready.** GNOME remains locked and portal `CreateSession` is denied
   (`response 2`), so live capture latency, target-monitor placement/capture exclusion, physical audio,
   multi-monitor input, native confirmations, and suspended/resumed hardware acceptance remain open.

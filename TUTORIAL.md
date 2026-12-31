@@ -4,10 +4,11 @@ BloodDrive is a Linux desktop-control agent with a floating HUD, offline voice t
 daemon, and an MCP server for OpenCode/Basalt/Claude Code. It is still a work in progress; use the
 verification notes in [HANDOFF.md](HANDOFF.md) before treating it as production ready.
 
-The current local candidate `3500f6f` passes **678/678** Blood tests, compiler checks, lint, release
+The current local candidate `f7b76b1` passes **678/678** Blood tests, compiler checks, lint, release
 installation, on-demand MCP smoke, emergency-stop/capture-cancellation stress, daemon recovery, and
-native sanitizer/Valgrind gates. The final 120-second mixed soak is being rerun with the recording
-and AT-SPI timeout fixes. GNOME remains locked, so portal capture, target-monitor placement, physical
+native sanitizer/Valgrind gates. The final 120-second mixed soak completed **97/97 cycles with zero
+failures** (peak **3,566,940 KiB RSS**, **39 FDs**, **2 workers**); evidence:
+`/tmp/opencode/blooddrive-mixed-soak-751273.jsonl`. GNOME remains locked, so portal capture, target-monitor placement, physical
 audio, and live latency remain hardware-pending. Basalt stays running with `mistral` and the
 **1,048,576-token** context; OpenCode’s lightweight dispatcher and REA configuration are preserved.
 

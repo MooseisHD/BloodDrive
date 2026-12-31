@@ -20,13 +20,13 @@ hardware verification, and hardware verification is not production readiness.
 
 ## Verification evidence ledger
 
-The current Blood 0.0.28 integrated candidate `3500f6f` (parity integration `acf3163`, AT-SPI
-timeout fix `3500f6f`) reports (compiler, test, lint, release, and installation gates passed):
+The current Blood 0.0.28 integrated candidate `f7b76b1` (parity integration `acf3163`, AT-SPI
+timeout fix `3500f6f`, restart finalization `f7b76b1`) reports (compiler, test, lint, release, and installation gates passed):
 
 - `blood check --all-errors` passed;
 - uncached `blood test` passed **678/678** project tests with **0 skipped**;
 - the release build and user installation succeeded; source and installed SHA-256
-  `dba51d45d720960756a7b6f6278fe4873eb27ec0fbcbaa7df51739e06d584918` match;
+  `4f058edddb3e237e136802285c6d8e105f3e0464b73ba809d8ae6ff0f4bd4d01` match;
 - on-demand MCP smoke, **100/100** emergency-stop cycles with **500/500** refusals, **100/100**
   capture-cancellation cycles, **50/50** SIGKILL daemon recovery cycles, and installer/default-service
   checks passed;
@@ -36,8 +36,9 @@ timeout fix `3500f6f`) reports (compiler, test, lint, release, and installation 
 - the installed MCP catalog has **21 tools**, including recording lifecycle/history; OpenCode uses the
   lightweight dispatcher with REA preserved and Basalt remains running with `mistral` and the
   **1,048,576-token** context;
-- the final 120-second mixed soak is being rerun with the recording and AT-SPI timeout fixes; its final
-  result will be added here when complete.
+- the final 120-second mixed soak completed **97/97 cycles with zero failures**. Peak samples reached
+  **3,566,940 KiB RSS**, **39 FDs**, and **2 workers**; evidence is
+  `/tmp/opencode/blooddrive-mixed-soak-751273.jsonl`.
 
 The earlier `7dd0be3` run reported 383/383 tests and a successful build; it remains historical
 evidence, not proof for the current workspace. The read-only DeskDive v0.5.2 audit remains a parity
