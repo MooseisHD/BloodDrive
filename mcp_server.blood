@@ -295,16 +295,6 @@ priv fn json_object_set(doc: std.json.Value, key: str, value: std.json.Value) ->
     }
 }
 
-/// Encodes a captured RGBA8 frame as PNG bytes via `pkg/image`.
-///
-/// Keep the native 8-bit pixel buffer: expanding every byte to a `u16` doubles
-/// the allocation before PNG encoding and, for large desktop frames, creates
-/// several avoidable full-frame copies in the one-shot MCP dispatcher.
-fn frame_to_png(move f: blooddrive.desktop.Frame) -> Vec<u8> fails { image.Error } {
-    let img = image.Image { w: f.bounds.width, h: f.bounds.height, pixels: f.pixels }
-    image.png_encode(img)?
-}
-
 /// Parses an input schema, mapping `pkg/mcp` errors onto `McpError.Transport`.
 /// Every tool accepts an optional opaque client handle. Legacy clients simply
 /// omit it; modern clients use it to select their observation/command scope.
@@ -459,14 +449,27 @@ pub fn tool_catalog() -> Vec<mcp.Tool> fails { McpError } {
 /// Captures the desktop and returns it as base64 PNG image content. Blocked
 /// regions are masked and private apps' frames are fully masked before the
 /// image is returned (defect 9: the same capture policy as sessions).
-pub fn capture_screen(full_desktop: bool, cfg: blooddrive.config.AppConfig) -> mcp.Tool.Result needs { blooddrive.desktop.Backend } fails { McpError } {
+pub fn capture_screen(full_desktop: bool, cfg: blooddrive.config.AppConfig) -> mcp.Tool.Result needs { blooddrive.desktop.Backend, blooddrive.desktop.AtspiButtonOps } fails { McpError } {
     let req = blooddrive.desktop.CaptureRequest { monitor_id: cfg.control.monitor_id.clone(), max_size: .None, full_desktop }
     let monitors = blooddrive.desktop.Backend.monitors() catch { e => fail McpError.Backend { detail: desktop_detail(e) } }
     let bounds = blooddrive.desktop.capture_bounds(req, monitors)
     let frame = blooddrive.desktop.Backend.capture(bounds) catch { e => fail McpError.Backend { detail: desktop_detail(e) } }
-    let window = blooddrive.desktop.Backend.foreground_window() catch { e => fail McpError.Backend { detail: desktop_detail(e) } }
+    let snapshot_supported = blooddrive.desktop.AtspiButtonOps.observation_snapshot_available()
+    let snapshot: Option<blooddrive.desktop.SemanticTree> = if snapshot_supported {
+        blooddrive.desktop.AtspiButtonOps.observation_snapshot()
+    } else {
+        .None
+    }
+    let window: Option<blooddrive.desktop.WindowInfo> = if snapshot_supported {
+        match snapshot {
+            .Some(tree) => observation_window_from_tree(tree),
+            .None => .None,
+        }
+    } else {
+        blooddrive.desktop.Backend.foreground_window() catch { e => fail McpError.Backend { detail: desktop_detail(e) } }
+    }
     let masked = blooddrive.policy.apply_capture_policy(cfg, frame, bounds, .Some(display_for(cfg, monitors)), window)
-    let png = frame_to_png(move masked) catch { _ => fail McpError.Backend { detail: "screen capture PNG encode failed" } }
+    let png = encode_observation_png(move masked, .None) catch { _ => fail McpError.Backend { detail: "screen capture PNG encode failed" } }
     let b64 = std.enc.base64_str(png.view_of(), std.enc.Base64.Standard)
     mcp.Tool.Result { content: [.Image { data_base64: b64, mime_type: "image/png" }] }
 }
@@ -1182,12 +1185,16 @@ priv fn issue_captured_at(mut ledger: blooddrive.engine.ObservationLedger, frame
 
 /// Records only delivery/correlation metadata. Observation identity and TTL
 /// remain exclusively in the shared ledger.
-priv fn record_delivered_observation(mut state: ServerState, meta: ObservationMeta) {
+priv fn record_delivered_observation(mut state: ServerState, meta: ObservationMeta, now_ns: u64) {
     let kept = Vec.new<ObservationMeta>()
     for old in state.delivered_observations {
-        if old.observation_id != meta.observation_id {
-            kept.push(old.clone())
-        }
+        if old.observation_id == meta.observation_id { continue }
+        let valid = for entry in state.observations.entries.view_of() {
+            if entry.id == old.observation_id && entry.issued_ns.saturating_add(entry.ttl_ns) > now_ns {
+                break true
+            }
+        } else { false }
+        if valid { kept.push(old.clone()) }
     }
     kept.push(meta.clone())
     state.delivered_observations = kept
@@ -1227,10 +1234,7 @@ priv fn correlated_delivered_observation(state: ServerState, request_id: str) ->
 /// Discovers complete native push-button bindings through the mockable AT-SPI
 /// service. App policy is evaluated per accessible node so blocked/private
 /// applications never leak semantic targets into an observation.
-priv fn semantic_button_metadata(cfg: blooddrive.config.AppConfig) -> str needs { blooddrive.desktop.AtspiButtonOps } {
-    let .Some(tree) = blooddrive.desktop.AtspiButtonOps.buttons() else {
-        return std.json.encode(SemanticButtonsJson { status: "unavailable", truncated: false, buttons: [] })
-    }
+priv fn semantic_button_metadata_from_tree(cfg: blooddrive.config.AppConfig, tree: blooddrive.desktop.SemanticTree) -> str {
     if tree.truncated {
         return std.json.encode(SemanticButtonsJson { status: "incomplete", truncated: true, buttons: [] })
     }
@@ -1251,6 +1255,19 @@ priv fn semantic_button_metadata(cfg: blooddrive.config.AppConfig) -> str needs 
     std.json.encode(SemanticButtonsJson { status: "ready", truncated: false, buttons })
 }
 
+priv fn semantic_button_metadata(cfg: blooddrive.config.AppConfig) -> str needs { blooddrive.desktop.AtspiButtonOps } {
+    let .Some(tree) = blooddrive.desktop.AtspiButtonOps.buttons() else {
+        return std.json.encode(SemanticButtonsJson { status: "unavailable", truncated: false, buttons: [] })
+    }
+    semantic_button_metadata_from_tree(cfg, tree)
+}
+
+priv fn observation_window_from_tree(tree: blooddrive.desktop.SemanticTree) -> Option<blooddrive.desktop.WindowInfo> {
+    let .Some(node) = blooddrive.desktop.atspi_foreground_from_tree(tree) else { return .None }
+    let app: Option<str> = if node.app.len() > 0 { .Some(node.app.clone()) } else { .None }
+    .Some(blooddrive.desktop.WindowInfo { id: node.id.clone(), title: node.name.clone(), app, bounds: node.bounds })
+}
+
 /// Builds metadata from the exact ledger entry and delivered raster viewport.
 priv fn make_observation_meta(
     entry: blooddrive.engine.ObservationEntry,
@@ -1259,11 +1276,12 @@ priv fn make_observation_meta(
     display: str,
     window: Option<blooddrive.desktop.WindowInfo>,
     cfg: blooddrive.config.AppConfig,
+    semantic: str,
     request_id: Option<str>,
     roi: Option<ObserveRoi>,
     max_size: Option<u32>,
     include_image: bool,
-) -> ObservationMeta needs { blooddrive.desktop.Backend, blooddrive.desktop.AtspiButtonOps } {
+) -> ObservationMeta needs { blooddrive.desktop.Backend } {
     let observed_bounds = observed.bounds
     let (viewport_width, viewport_height) = if include_image {
         match max_size {
@@ -1297,9 +1315,19 @@ priv fn make_observation_meta(
         foreground_app: blooddrive.policy.capture_app_name(cfg, window),
         pointer_x: match ptr { .Some(p) => .Some(p.x), .None => .None },
         pointer_y: match ptr { .Some(p) => .Some(p.y), .None => .None },
-        semantic: .Some(semantic_button_metadata(cfg)),
+        semantic: .Some(semantic.clone()),
         frame_hash,
         frame_sha256,
+    }
+}
+
+priv fn encode_observation_png(move frame: blooddrive.desktop.Frame, max_edge: Option<u32>) -> Vec<u8> needs { blooddrive.desktop.Backend } fails { McpError } {
+    if max_edge is .None {
+        let native = blooddrive.desktop.Backend.png_encode(frame)
+        if native.len() > 0 { return native }
+    }
+    blooddrive.models.frame_to_png_resized(move frame, max_edge) catch {
+        e => fail McpError.Backend { detail: std.text.show(e) }
     }
 }
 
@@ -1313,7 +1341,28 @@ pub fn observe_desktop_at(args: ObserveArgs, cfg: blooddrive.config.AppConfig, m
     let req = blooddrive.desktop.CaptureRequest { monitor_id: monitor_id.clone(), max_size: max_size, full_desktop: args.full_desktop ?? false }
     let bounds = blooddrive.desktop.capture_bounds(req, monitors)
     let frame = blooddrive.desktop.Backend.capture(bounds) catch { e => fail McpError.Backend { detail: desktop_detail(e) } }
-    let window = blooddrive.desktop.Backend.foreground_window() catch { e => fail McpError.Backend { detail: desktop_detail(e) } }
+    let snapshot_supported = blooddrive.desktop.AtspiButtonOps.observation_snapshot_available()
+    let snapshot: Option<blooddrive.desktop.SemanticTree> = if snapshot_supported {
+        blooddrive.desktop.AtspiButtonOps.observation_snapshot()
+    } else {
+        .None
+    }
+    let window: Option<blooddrive.desktop.WindowInfo> = if snapshot_supported {
+        match snapshot.clone() {
+            .Some(tree) => observation_window_from_tree(tree),
+            .None => .None,
+        }
+    } else {
+        blooddrive.desktop.Backend.foreground_window() catch { e => fail McpError.Backend { detail: desktop_detail(e) } }
+    }
+    let semantic = match snapshot {
+        .Some(tree) => semantic_button_metadata_from_tree(cfg, tree),
+        .None => if snapshot_supported {
+            std.json.encode(SemanticButtonsJson { status: "unavailable", truncated: false, buttons: [] })
+        } else {
+            semantic_button_metadata(cfg)
+        },
+    }
     let display = observation_display(cfg, monitors, monitor_id)
     let masked = blooddrive.policy.apply_capture_policy(cfg, frame, bounds, .Some(display.clone()), window)
     if masked.bounds != bounds {
@@ -1325,16 +1374,16 @@ pub fn observe_desktop_at(args: ObserveArgs, cfg: blooddrive.config.AppConfig, m
         .None => masked,
     }
     let include_image = args.include_image ?? true
+    let ttl_ns = blooddrive.engine.knobs_from_config(cfg.control).observation_ttl_ns
+    let entry = issue_captured_at(mut state.observations, masked, ttl_ns, now_ns, window.clone()) catch { e => fail McpError.Backend { detail: desktop_detail(e) } }
+    let meta = make_observation_meta(entry, source_bounds, observed, display, window, cfg, semantic, args.request_id, args.roi, args.max_size, include_image)
     let png = if include_image {
-        blooddrive.models.frame_to_png_resized(observed, args.max_size) catch { e => fail McpError.Backend { detail: std.text.show(e) } }
+        encode_observation_png(move observed, args.max_size) catch { e => fail McpError.Backend { detail: std.text.show(e) } }
     } else {
         Vec.new<u8>()
     }
-    let ttl_ns = blooddrive.engine.knobs_from_config(cfg.control).observation_ttl_ns
-    let entry = issue_captured_at(mut state.observations, masked, ttl_ns, now_ns, window.clone()) catch { e => fail McpError.Backend { detail: desktop_detail(e) } }
-    let meta = make_observation_meta(entry, source_bounds, observed, display, window, cfg, args.request_id, args.roi, args.max_size, include_image)
     meta.state_handle = args.state_handle.clone()
-    record_delivered_observation(mut state, meta.clone())
+    record_delivered_observation(mut state, meta.clone(), now_ns)
     let meta_json = std.json.encode(meta)
     if include_image {
         let b64 = std.enc.base64_str(png.view_of(), std.enc.Base64.Standard)
@@ -1747,9 +1796,9 @@ priv fn resolve_action_observation(args: ActArgs, cfg: blooddrive.config.AppConf
     }
     let ttl_ns = knobs.observation_ttl_ns
     let entry = issue_captured_at(mut state.observations, masked, ttl_ns, now_ns, window.clone()) catch { e => fail McpError.Backend { detail: desktop_detail(e) } }
-    let meta = make_observation_meta(entry, bounds, masked, display, window, cfg, args.request_id, .None, .None, false)
+    let meta = make_observation_meta(entry, bounds, masked, display, window, cfg, semantic_button_metadata(cfg), args.request_id, .None, .None, false)
     meta.state_handle = args.state_handle.clone()
-    record_delivered_observation(mut state, meta.clone())
+    record_delivered_observation(mut state, meta.clone(), now_ns)
     let checked = fresh_action_observation(state, entry.id, now_ns, knobs.focus_policy)
     if checked is .Err { error: refusal } {
         return .Err { error: stale_action_receipt(args, action, entry.id, .Some(entry), .Some(meta), blooddrive.engine.refusal_to_str(refusal)) }
@@ -2140,14 +2189,14 @@ priv fn capture_post_action_at(
     if post_masked.bounds != action_bounds {
         fail McpError.Backend { detail: "post-action capture geometry changed" }
     }
-    let post_png = blooddrive.models.frame_to_png_resized(post_masked.clone(), .None) catch { e => fail McpError.Backend { detail: std.text.show(e) } }
     let ttl_ns = blooddrive.engine.knobs_from_config(cfg.control).observation_ttl_ns
     let post_captured_at_ns = if post_now_ns == 0 { std.perf.now_ns() } else { post_now_ns }
     let post_entry = issue_captured_at(mut state.observations, post_masked.clone(), ttl_ns, post_captured_at_ns, post_window.clone()) catch { e => fail McpError.Backend { detail: desktop_detail(e) } }
-    let post_meta = make_observation_meta(post_entry.clone(), action_bounds, post_masked, display, post_window, cfg, args.request_id, .None, .None, true)
+    let post_meta = make_observation_meta(post_entry.clone(), action_bounds, post_masked, display, post_window, cfg, semantic_button_metadata(cfg), args.request_id, .None, .None, true)
+    let post_png = encode_observation_png(move post_masked, .None) catch { e => fail McpError.Backend { detail: std.text.show(e) } }
     post_meta.state_handle = args.state_handle.clone()
     post_meta.implicit = args.deliver_observation ?? true
-    record_delivered_observation(mut state, post_meta.clone())
+    record_delivered_observation(mut state, post_meta.clone(), post_captured_at_ns)
     PostActionCapture { png: post_png, entry: post_entry, meta: post_meta }
 }
 
@@ -3481,6 +3530,8 @@ pub fn run_mcp_server(headless: bool, cfg_path: Option<str>) needs { std.sys.Std
     let cfg = blooddrive.config.load_config(cfg_path) catch { e => fail McpError.Config { detail: std.text.show(e) } }
     let session = new_server_session()?
     let framer = mcp.LineFramer.new(session.max_message_bytes()) catch { e => fail McpError.Transport { detail: e.message } }
+    let _state_guard = acquire_server_state_lock()?
+    defer _state_guard.release()
     let state = load_dispatch_server_state()?
     let read_buf = std.bytes.Bytes.new()
     let line_buf = std.bytes.Bytes.new()
@@ -3525,6 +3576,49 @@ priv const MCP_STATE_PATH_ENV: str = "BLOODDRIVE_MCP_STATE_PATH"
 
 priv fn dispatch_state_path() -> str {
     "/tmp/opencode/blooddrive-mcp-dispatch-${std.os.current_pid()}.json"
+}
+
+/// Direct `mcp` servers use a stable per-user path when the dispatcher has not
+/// supplied an explicit state file. This keeps durability enabled instead of
+/// silently acknowledging mutations with only in-memory state.
+priv fn server_state_path() -> str needs { std.sys.Env } fails { McpError } {
+    match std.sys.Env.var(MCP_STATE_PATH_ENV) {
+        .Some(path) => {
+            if path.len() > 0 { return path.clone() }
+        },
+        .None => (),
+    }
+    let .Some(home) = std.sys.Env.var("HOME") else {
+        fail McpError.Config { detail: "BLOODDRIVE_MCP_STATE_PATH and HOME are not set" }
+    }
+    "${home}/.local/share/blooddrive/run/mcp-server-state.json"
+}
+
+/// Serialize the complete read/modify/write lifetime of a direct MCP server.
+/// Dispatcher children use their unique state path, so this does not conflict
+/// with the parent dispatcher's separate call lock.
+priv fn acquire_server_state_lock() -> std.sys.Fs.Lock needs { std.sys.Env, std.sys.Fs, std.sys.Clock } fails { McpError } {
+    let state_path = server_state_path()?
+    let parent = std.path.parent(state_path) catch {
+        std.NotFound { .. } => fail McpError.Config { detail: "MCP state path has no parent" },
+    }
+    if parent.len() > 0 {
+        std.sys.Fs.make_dir_all(parent) catch {
+            std.sys.IoError { .. } => fail McpError.Config { detail: "cannot create the MCP state lock directory" },
+        }
+    }
+    let lock_path = "${state_path}.lock"
+    for _ in 0..30000 {
+        let attempt = std.sys.Fs.try_lock_path(lock_path) catch {
+            std.sys.IoError { .. } => fail McpError.Transport { detail: "cannot inspect the MCP state lock" },
+        }
+        match move attempt {
+            .Some(guard) => return guard,
+            .None => (),
+        }
+        std.time.sleep(std.time.millis(10))
+    }
+    fail McpError.Transport { detail: "timed out waiting for another MCP state writer" }
 }
 
 @derive(std.Json)
@@ -3781,9 +3875,7 @@ priv fn dispatch_server_state_from_json(state: DispatchServerStateJson) -> Serve
 }
 
 priv fn load_dispatch_server_state() -> ServerState needs { std.sys.Env, std.sys.Fs } fails { McpError } {
-    let path = std.sys.Env.var(MCP_STATE_PATH_ENV)
-    if path is .None { return ServerState {} }
-    let .Some(path) = path else { return ServerState {} }
+    let path = server_state_path()?
     let exists = std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => false }
     if !exists { return ServerState {} }
     let text = std.sys.Fs.read_text(path) catch {
@@ -3798,7 +3890,7 @@ priv fn load_dispatch_server_state() -> ServerState needs { std.sys.Env, std.sys
 }
 
 priv fn persist_dispatch_server_state(state: ServerState) needs { std.sys.Env, std.sys.Fs } fails { McpError } {
-    let path = std.sys.Env.var(MCP_STATE_PATH_ENV) ?? return ()
+    let path = server_state_path()?
     let parent = std.path.parent(path) catch {
         std.NotFound { .. } => fail McpError.Config { detail: "MCP dispatch state path has no parent" },
     }
@@ -3808,6 +3900,14 @@ priv fn persist_dispatch_server_state(state: ServerState) needs { std.sys.Env, s
         }
     }
     let text = std.json.encode(dispatch_server_state_json(state))
+    let exists = std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => false }
+    let unchanged = if exists {
+        let current = std.sys.Fs.read_text(path) catch {
+            std.sys.IoError { .. } | std.Malformed { .. } => fail McpError.Config { detail: "cannot read the existing MCP dispatch state" },
+        }
+        current == text
+    } else { false }
+    if unchanged { return }
     let bytes = std.bytes.of_str(text)
     std.sys.Fs.write_atomic(path, bytes.view_of()) catch {
         std.sys.IoError { .. } => fail McpError.Config { detail: "cannot persist the MCP dispatch state" },
@@ -3820,15 +3920,20 @@ priv fn persist_dispatch_server_state(state: ServerState) needs { std.sys.Env, s
 /// closes one full `blooddrive mcp` process per tools/call; tests can provide a
 /// deterministic runner without starting desktop/audio services.
 pub service McpDispatchRunner {
-    fn run(cmd: std.sys.Command, input: [u8]) -> std.sys.Output fails { McpError };
+    fn run(cmd: std.sys.Command, input: [u8]) -> std.sys.Output fails { McpError } {
+        return McpDispatchRunner.run_with_deadline(cmd, input, 0)?
+    }
+    /// Runs with the caller's deadline so lock wait, I/O and EOF cleanup share
+    /// one budget.  Deterministic runners retain the original behavior.
+    fn run_with_deadline(cmd: std.sys.Command, input: [u8], deadline_ns: u64) -> std.sys.Output fails { McpError };
     /// Close the resident child at dispatcher EOF.  Test runners retain the
     /// default no-op; the live runner reaps its one persistent child.
-    fn close(timeout_ms: i64) { () }
+    fn close(timeout_ms: i64) -> i64 { 0 }
 }
 
 /// Live one-shot process runner. Closing the pipe child sends EOF, drains the
 /// complete JSON-RPC transcript and reaps the full server before returning.
-priv fn acquire_dispatch_lock() -> std.sys.Fs.Lock needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { McpError } {
+priv fn acquire_dispatch_lock(deadline_ns: u64) -> std.sys.Fs.Lock needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { McpError } {
     let .Some(runtime) = blooddrive.telemetry.runtime_dir() else {
         fail McpError.Transport { detail: "no runtime directory for the MCP dispatch lock" }
     }
@@ -3838,6 +3943,9 @@ priv fn acquire_dispatch_lock() -> std.sys.Fs.Lock needs { std.sys.Fs, std.sys.E
     }
     let path = "$directory/mcp-dispatch.lock"
     for _ in 0..30000 {
+        if dispatch_remaining_ms(deadline_ns) == 0 {
+            fail McpError.Transport { detail: "timed out waiting for another MCP dispatch call" }
+        }
         let attempt = std.sys.Fs.try_lock_path(path) catch {
             std.sys.IoError { .. } => fail McpError.Transport { detail: "cannot inspect the MCP dispatch lock" },
         }
@@ -3845,7 +3953,11 @@ priv fn acquire_dispatch_lock() -> std.sys.Fs.Lock needs { std.sys.Fs, std.sys.E
             .Some(guard) => return guard,
             .None => (),
         }
-        std.time.sleep(std.time.millis(10))
+        let remaining_ms = dispatch_remaining_ms(deadline_ns)
+        if remaining_ms == 0 {
+            fail McpError.Transport { detail: "timed out waiting for another MCP dispatch call" }
+        }
+        std.time.sleep(std.time.millis(std.num.min<u64>(10, remaining_ms).to_i64()))
     }
     fail McpError.Transport { detail: "timed out waiting for another MCP dispatch call" }
 }
@@ -3870,12 +3982,19 @@ priv fn dispatch_resident_payload(input: [u8]) -> [u8] {
 /// process and returns complete newline-delimited responses without exposing a
 /// linear PipeChild to Blood's layer ownership system.
 shareable extern service DispatchSys {
-    fn blooddrive_dispatch_start(binary: std.ffi.CStr, config: Option<std.ffi.CStr>, headless: i64, state_path: std.ffi.CStr) -> i64 = "blooddrive_dispatch_start";
+    fn blooddrive_dispatch_start(binary: std.ffi.CStr, config: Option<std.ffi.CStr>, headless: i64, state_path: std.ffi.CStr, timeout_ms: i64) -> i64 = "blooddrive_dispatch_start";
     fn blooddrive_dispatch_write(data: [u8], timeout_ms: i64) -> i64 = "blooddrive_dispatch_write";
     fn blooddrive_dispatch_read_line(mut dst: [u8], timeout_ms: i64) -> i64 = "blooddrive_dispatch_read_line";
     fn blooddrive_dispatch_error(mut dst: [u8]) -> i64 = "blooddrive_dispatch_error";
     fn blooddrive_dispatch_close(timeout_ms: i64) -> i64 = "blooddrive_dispatch_close";
     fn blooddrive_dispatch_abort() -> i64 = "blooddrive_dispatch_abort";
+}
+
+priv fn dispatch_close_checked(timeout_ms: i64) needs { DispatchSys } fails { McpError } {
+    let result = DispatchSys.blooddrive_dispatch_close(timeout_ms)
+    if result != 0 {
+        fail McpError.Transport { detail: "full MCP server could not be reaped" }
+    }
 }
 
 priv fn dispatch_error_text() -> str needs { DispatchSys } {
@@ -3888,18 +4007,21 @@ priv fn dispatch_error_text() -> str needs { DispatchSys } {
 priv fn dispatch_remaining_ms(deadline_ns: u64) -> u64 {
     let now = std.perf.now_ns()
     if now >= deadline_ns { return 0 }
-    (deadline_ns - now) / 1_000_000u64
+    (deadline_ns - now + 999_999u64) / 1_000_000u64
 }
+
+priv const DISPATCH_RESPONSE_INITIAL_BYTES: u64 = 1_048_576
+priv const DISPATCH_RESPONSE_MAX_BYTES: u64 = 67_108_864
 
 /// The live runner keeps one full MCP child per dispatcher.  Portal operations
 /// still execute in the daemon owner, so resident children do not create
 /// competing RemoteDesktop/ScreenCast sessions.
 pub layer McpDispatchLive: McpDispatchRunner needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock, std.mem.Arena, DispatchSys } {
-    fn run(cmd: std.sys.Command, input: [u8]) -> std.sys.Output fails { McpError } {
-        let _guard = acquire_dispatch_lock()?
-        defer _guard.release()
+    fn run_with_deadline(cmd: std.sys.Command, input: [u8], deadline_ns: u64) -> std.sys.Output fails { McpError } {
         let timeout_ns = if cmd.timeout_ns == 0 { 120_000_000_000u64 } else { cmd.timeout_ns }
-        let deadline_ns = std.perf.now_ns() + timeout_ns
+        let effective_deadline_ns = if deadline_ns == 0 { std.perf.now_ns() + timeout_ns } else { deadline_ns }
+        let _guard = acquire_dispatch_lock(effective_deadline_ns)?
+        defer _guard.release()
         let payload = dispatch_resident_payload(input)
         let .Some(wanted) = dispatch_request_id(payload) else {
             fail McpError.Transport { detail: "full MCP call has no response id" }
@@ -3926,30 +4048,46 @@ pub layer McpDispatchLive: McpDispatchRunner needs { std.sys.Process, std.sys.En
         let state_c = std.ffi.CStr.from_str(dispatch_state_path()) catch {
             _ => fail McpError.Transport { detail: "MCP state path is not valid UTF-8" }
         }
-        let started = DispatchSys.blooddrive_dispatch_start(binary_c, config_c, if headless { 1 } else { 0 }, state_c)
+        let started = DispatchSys.blooddrive_dispatch_start(binary_c, config_c, if headless { 1 } else { 0 }, state_c, dispatch_remaining_ms(effective_deadline_ns).to_i64())
         if started < 0 {
             fail McpError.Transport { detail: "cannot start the resident full MCP server" }
         }
         let outbound = if started == 1 { input } else { payload }
-        let written = DispatchSys.blooddrive_dispatch_write(outbound, dispatch_remaining_ms(deadline_ns).to_i64())
+        let written = DispatchSys.blooddrive_dispatch_write(outbound, dispatch_remaining_ms(effective_deadline_ns).to_i64())
         if written != outbound.len().to_i64() {
             let detail = dispatch_error_text()
-            let _ = DispatchSys.blooddrive_dispatch_close(dispatch_remaining_ms(deadline_ns).to_i64())
+            dispatch_close_checked(dispatch_remaining_ms(effective_deadline_ns).to_i64())?
             if detail.len() == 0 { fail McpError.Transport { detail: "could not write the full MCP request" } }
             fail McpError.Transport { detail }
         }
         let skip_initialize = started == 1
+        let line = Vec.filled<u8>(DISPATCH_RESPONSE_INITIAL_BYTES, 0)
         loop {
-            let remaining_ms = dispatch_remaining_ms(deadline_ns)
+            let remaining_ms = dispatch_remaining_ms(effective_deadline_ns)
             if remaining_ms == 0 {
-                let _ = DispatchSys.blooddrive_dispatch_close(0)
+                dispatch_close_checked(0)?
                 fail McpError.Transport { detail: "full MCP response loop exceeded its deadline" }
             }
-            let line = Vec.filled<u8>(8_388_608, 0)
             let count = DispatchSys.blooddrive_dispatch_read_line(mut line, remaining_ms.to_i64())
+            if count == -3 {
+                let detail = dispatch_error_text()
+                dispatch_close_checked(dispatch_remaining_ms(effective_deadline_ns).to_i64())?
+                if detail.len() == 0 { fail McpError.Transport { detail: "full MCP response exceeds 64 MiB" } }
+                fail McpError.Transport { detail }
+            }
+            if count == -2 {
+                if line.len() >= DISPATCH_RESPONSE_MAX_BYTES {
+                    dispatch_close_checked(dispatch_remaining_ms(effective_deadline_ns).to_i64())?
+                    fail McpError.Transport { detail: "full MCP response exceeds 64 MiB" }
+                }
+                let next_len = std.num.min<u64>(line.len() * 2, DISPATCH_RESPONSE_MAX_BYTES)
+                line = Vec.new<u8>()
+                line = Vec.filled<u8>(next_len, 0)
+                continue
+            }
             if count <= 0 {
                 let detail = dispatch_error_text()
-                let _ = DispatchSys.blooddrive_dispatch_close(dispatch_remaining_ms(deadline_ns).to_i64())
+                dispatch_close_checked(dispatch_remaining_ms(effective_deadline_ns).to_i64())?
                 if detail.len() == 0 { fail McpError.Transport { detail: "full MCP server closed or timed out waiting for a response" } }
                 fail McpError.Transport { detail }
             }
@@ -3962,17 +4100,19 @@ pub layer McpDispatchLive: McpDispatchRunner needs { std.sys.Process, std.sys.En
                 continue
             }
             if (has_result || has_error) && json_member(doc, "id") is .Some(actual) && actual == wanted {
-                if dispatch_remaining_ms(deadline_ns) == 0 {
-                    let _ = DispatchSys.blooddrive_dispatch_close(0)
+                let stdout = text.clone()
+                let stderr = dispatch_error_text()
+                if dispatch_remaining_ms(effective_deadline_ns) == 0 {
+                    dispatch_close_checked(0)?
                     fail McpError.Transport { detail: "full MCP response arrived after its deadline" }
                 }
-                return std.sys.Output { status: .Code { code: 0 }, stdout: text.clone(), stderr: dispatch_error_text() }
+                return std.sys.Output { status: .Code { code: 0 }, stdout: stdout, stderr: stderr }
             }
         }
     }
 
-    fn close(timeout_ms: i64) {
-        let _ = DispatchSys.blooddrive_dispatch_close(timeout_ms)
+    fn close(timeout_ms: i64) -> i64 {
+        DispatchSys.blooddrive_dispatch_close(timeout_ms)
     }
 }
 
@@ -4070,6 +4210,7 @@ priv fn dispatch_call(
     binary: str,
     headless: bool,
     cfg_path: Option<str>,
+    deadline_ns: u64,
     mut wire: std.bytes.Bytes,
 ) -> bool needs { std.sys.Stdio, McpDispatchRunner } {
     let .Some(wanted) = wanted_id else {
@@ -4095,7 +4236,7 @@ priv fn dispatch_call(
     input.push_str(DISPATCH_INITIALIZED)
     input.push_bytes(line)
     input.push_byte('\n')
-    let out = McpDispatchRunner.run(cmd, input.view_of()) catch { e => {
+    let out = McpDispatchRunner.run_with_deadline(cmd, input.view_of(), deadline_ns) catch { e => {
         let _ = session.reply_tool(call.id, mcp.Tool.Result.error(mcp_detail(e)))
         return dispatch_flush(mut session, mut wire)
     } }
@@ -4119,6 +4260,7 @@ priv fn dispatch_serve_line(
     binary: str,
     headless: bool,
     cfg_path: Option<str>,
+    mut deadline_ns: u64,
     mut wire: std.bytes.Bytes,
 ) -> bool needs { std.sys.Stdio, McpDispatchRunner } {
     let normalized = normalize_modern_request_line(line)
@@ -4133,7 +4275,8 @@ priv fn dispatch_serve_line(
     if event is .Some(ev) {
         match move ev {
             .CallTool(call) => {
-                return dispatch_call(mut session, call, normalized.view_of(), initialize_line, wanted_id, binary, headless, cfg_path, mut wire)
+                deadline_ns = std.perf.now_ns() + 120_000_000_000u64
+                return dispatch_call(mut session, call, normalized.view_of(), initialize_line, wanted_id, binary, headless, cfg_path, deadline_ns, mut wire)
             },
             _ => (),
         }
@@ -4145,11 +4288,16 @@ priv fn dispatch_serve_line(
 /// never spawn a process. Actual tools/call frames are serialized through one
 /// resident full `blooddrive mcp` server, which is closed and reaped at EOF.
 pub fn run_mcp_dispatch(binary: str, headless: bool, cfg_path: Option<str>) needs { std.sys.Stdio, std.sys.Fs, McpDispatchRunner } fails { McpError } {
-    let dispatch_deadline_ns = std.perf.now_ns() + 120_000_000_000u64
+    let last_deadline_ns = std.perf.now_ns()
+    let cleanup_done = false
     defer {
-        let _ = std.sys.Fs.remove(dispatch_state_path()) catch { e => { let _ = dbg(e); () } }
+        if !cleanup_done {
+            let closed = McpDispatchRunner.close(dispatch_remaining_ms(last_deadline_ns).to_i64())
+            if closed == 0 {
+                let _ = std.sys.Fs.remove(dispatch_state_path()) catch { e => { let _ = dbg(e); () } }
+            }
+        }
     }
-    defer McpDispatchRunner.close(dispatch_remaining_ms(dispatch_deadline_ns).to_i64())
     let session = new_server_session()?
     let framer = mcp.LineFramer.new(session.max_message_bytes()) catch { e => fail McpError.Transport { detail: e.message } }
     let read_buf = std.bytes.Bytes.new()
@@ -4161,7 +4309,7 @@ pub fn run_mcp_dispatch(binary: str, headless: bool, cfg_path: Option<str>) need
             let n = std.sys.Stdio.read_in(mut read_buf) catch { e => fail McpError.Transport { detail: std.text.show(e) } }
             if n == 0 {
                 if framer.finish_into(mut line_buf) is .Line {
-                    let _ = dispatch_serve_line(mut session, line_buf.view_of(), mut initialize_line, binary, headless, cfg_path, mut wire)
+                    let _ = dispatch_serve_line(mut session, line_buf.view_of(), mut initialize_line, binary, headless, cfg_path, mut last_deadline_ns, mut wire)
                 }
                 break
             }
@@ -4169,7 +4317,7 @@ pub fn run_mcp_dispatch(binary: str, headless: bool, cfg_path: Option<str>) need
         let chunk = read_buf.view_range(0, read_buf.len())
         match framer.feed(chunk, mut line_buf) {
             .Line(consumed) => {
-                let ok = dispatch_serve_line(mut session, line_buf.view_of(), mut initialize_line, binary, headless, cfg_path, mut wire)
+                let ok = dispatch_serve_line(mut session, line_buf.view_of(), mut initialize_line, binary, headless, cfg_path, mut last_deadline_ns, mut wire)
                 read_buf.consume(consumed)
                 if !ok { break }
             }
@@ -4181,4 +4329,15 @@ pub fn run_mcp_dispatch(binary: str, headless: bool, cfg_path: Option<str>) need
             }
         }
     }
+    let closed = McpDispatchRunner.close(dispatch_remaining_ms(last_deadline_ns).to_i64())
+    if closed != 0 {
+        let retry = McpDispatchRunner.close(0)
+        cleanup_done = retry == 0
+        if retry != 0 {
+            fail McpError.Transport { detail: "full MCP server could not be reaped at dispatcher EOF" }
+        }
+    }
+    cleanup_done = true
+    let _ = std.sys.Fs.remove(dispatch_state_path()) catch { e => { let _ = dbg(e); () } }
+
 }

@@ -532,6 +532,14 @@ test "parse native AT-SPI tree and foreground semantics" {
     assert foreground.name == "Main stage"
 }
 
+test "native AT-SPI foreground prefers active within one snapshot" {
+    let focused = "N\x1f2\x1fatspi-000002\x1fapp\x1fwindow\x1fFocused window\x1fdesc\x1f0\x1f1\x1f0\x1f1\x1f0\x1f0\x1f10\x1f20\x1e"
+    let active = "N\x1f3\x1fatspi-000003\x1fapp\x1fwindow\x1fActive window\x1fdesc\x1f1\x1f0\x1f0\x1f1\x1f0\x1f0\x1f10\x1f20\x1e"
+    let text = "H\x1fatspi-v1\x1fbackend=libatspi\x1fmode=foreground\x1ftruncated=0\x1e${focused}${active}"
+    let node = atspi_foreground_from_text(text) ?? test_node()
+    assert node.name == "Active window"
+}
+
 test "native AT-SPI focus and truncation are explicit" {
     let focused = "H\x1fatspi-v1\x1fbackend=libatspi\x1fmode=focus\x1ftruncated=0\x1eN\x1f7\x1fatspi-000042\x1fapp\x1ftext\x1fSearch\x1f\x1f0\x1f1\x1f1\x1f1\x1f10\x1f20\x1f300\x1f40\x1e"
     let node = atspi_focus_from_text(focused) ?? test_node()

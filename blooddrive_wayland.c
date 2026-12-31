@@ -69,6 +69,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/time.h>
 #include <time.h>
 #include <unistd.h>
 #include <errno.h>
@@ -2112,7 +2113,7 @@ static void bd_atspi_timer_handler(int signal_number) {
     bd_atspi_timer_fired = 1;
 }
 
-static void bd_atspi_timer_start(void) {
+static void bd_atspi_timer_start_us(unsigned usec) {
     struct sigaction action;
     memset(&action, 0, sizeof(action));
     action.sa_handler = bd_atspi_timer_handler;
@@ -2123,11 +2124,21 @@ static void bd_atspi_timer_start(void) {
     sigemptyset(&alarm_set);
     sigaddset(&alarm_set, SIGALRM);
     (void)sigprocmask(SIG_UNBLOCK, &alarm_set, &bd_atspi_old_mask);
-    alarm(1);
+    struct itimerval timer;
+    memset(&timer, 0, sizeof(timer));
+    timer.it_value.tv_sec = usec / 1000000u;
+    timer.it_value.tv_usec = usec % 1000000u;
+    (void)setitimer(ITIMER_REAL, &timer, NULL);
+}
+
+static void bd_atspi_timer_start(void) {
+    bd_atspi_timer_start_us(1000000u);
 }
 
 static int bd_atspi_timer_finish(void) {
-    alarm(0);
+    struct itimerval timer;
+    memset(&timer, 0, sizeof(timer));
+    (void)setitimer(ITIMER_REAL, &timer, NULL);
     (void)sigaction(SIGALRM, &bd_atspi_old_alarm, NULL);
     (void)sigprocmask(SIG_SETMASK, &bd_atspi_old_mask, NULL);
     return bd_atspi_timer_fired;
@@ -2281,6 +2292,8 @@ typedef enum {
     BD_ATSPI_FOCUS,
     BD_ATSPI_FOREGROUND_ACTIVE,
     BD_ATSPI_FOREGROUND_FOCUSED,
+    BD_ATSPI_FOREGROUND,
+    BD_ATSPI_OBSERVE,
     BD_ATSPI_BUTTONS,
     BD_ATSPI_PRESS,
 } BdAtSpiMode;
@@ -2483,9 +2496,12 @@ static void bd_atspi_walk(BdAtSpiWalk *walk, void *object, int depth,
     int window_node = bd_atspi_window_role(role);
     int match = (walk->mode == BD_ATSPI_FOCUS && focused) ||
                 (walk->mode == BD_ATSPI_FOREGROUND_ACTIVE && window_node && active) ||
-                (walk->mode == BD_ATSPI_FOREGROUND_FOCUSED && window_node && focused);
+                (walk->mode == BD_ATSPI_FOREGROUND_FOCUSED && window_node && focused) ||
+                (walk->mode == BD_ATSPI_FOREGROUND && window_node && (active || focused)) ||
+                (walk->mode == BD_ATSPI_OBSERVE && window_node && (active || focused));
     int emit = walk->mode == BD_ATSPI_TREE ||
-               (walk->mode == BD_ATSPI_BUTTONS && is_button) || match;
+               (walk->mode == BD_ATSPI_BUTTONS && is_button) ||
+               (walk->mode == BD_ATSPI_OBSERVE && is_button) || match;
     if (emit) {
         BdAtSpiRect rect = bd_atspi_extents(object);
         // Keep the original 15 fields unchanged. The optional suffix carries
@@ -2500,7 +2516,7 @@ static void bd_atspi_walk(BdAtSpiWalk *walk, void *object, int depth,
                              element_token, (unsigned long long)press_index);
         if (walk->text.failed) walk->truncated = 1;
     }
-    if (match) walk->found = 1;
+    if (match && walk->mode != BD_ATSPI_FOREGROUND && walk->mode != BD_ATSPI_OBSERVE) walk->found = 1;
 
     if (walk->mode == BD_ATSPI_PRESS && is_button &&
         strcmp(app ? app : "", walk->wanted_application) == 0 &&
@@ -2717,6 +2733,8 @@ static const char *bd_atspi_mode_name(BdAtSpiMode mode) {
         case BD_ATSPI_FOCUS: return "focus";
         case BD_ATSPI_FOREGROUND_ACTIVE: return "foreground-active";
         case BD_ATSPI_FOREGROUND_FOCUSED: return "foreground-focused";
+        case BD_ATSPI_FOREGROUND: return "foreground";
+        case BD_ATSPI_OBSERVE: return "observation";
         case BD_ATSPI_BUTTONS: return "buttons";
         case BD_ATSPI_PRESS: return "press";
         default: return "tree";
@@ -2730,7 +2748,7 @@ static long bd_atspi_run(BdAtSpiMode mode, char *dst, size_t cap, int *found) {
         return -1;
     }
     if (!bd_atspi_load()) return -1;
-    bd_atspi_timer_start();
+    bd_atspi_timer_start_us(mode == BD_ATSPI_OBSERVE ? 100000u : 1000000u);
     void *desktop = bd_atspi.get_desktop(0);
     if (!desktop) {
         (void)bd_atspi_timer_finish();
@@ -2776,10 +2794,13 @@ long blooddrive_atspi_focus(char *dst, size_t cap) {
 }
 
 long blooddrive_atspi_foreground(char *dst, size_t cap) {
-    int found = 0;
-    long n = bd_atspi_run(BD_ATSPI_FOREGROUND_ACTIVE, dst, cap, &found);
-    if (n < 0 || found) return n;
-    return bd_atspi_run(BD_ATSPI_FOREGROUND_FOCUSED, dst, cap, NULL);
+    /* One traversal records both candidates. Blood applies active-first
+     * precedence to the snapshot, avoiding a second libatspi tree walk. */
+    return bd_atspi_run(BD_ATSPI_FOREGROUND, dst, cap, NULL);
+}
+
+long blooddrive_atspi_observation(char *dst, size_t cap) {
+    return bd_atspi_run(BD_ATSPI_OBSERVE, dst, cap, NULL);
 }
 
 long blooddrive_atspi_buttons(char *dst, size_t cap) {

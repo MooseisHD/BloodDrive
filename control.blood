@@ -780,8 +780,8 @@ priv fn verify_action_receipt(
     let content = Vec.new<blooddrive.models.BrainContent>()
     content.push(blooddrive.models.BrainContent.Text { text: "Verify the post-action desktop effect. Reply confirmed, contradicted, uncertain or unavailable. Actions: ${std.text.join(descriptions, "; ")}; decide: $decision; motor: $motor" })
     if !text_only {
-        let before_png = blooddrive.models.frame_to_png_bytes(before) catch { e => { let _ = dbg(e); Vec.new<u8>() } }
-        let after_png = blooddrive.models.frame_to_png_bytes(after) catch { e => { let _ = dbg(e); Vec.new<u8>() } }
+        let before_png = blooddrive.models.frame_to_png_bytes(move before.clone()) catch { e => { let _ = dbg(e); Vec.new<u8>() } }
+        let after_png = blooddrive.models.frame_to_png_bytes(move after.clone()) catch { e => { let _ = dbg(e); Vec.new<u8>() } }
         if before_png.len() > 0 { content.push(blooddrive.models.BrainContent.ImagePng { bytes: before_png }) }
         if after_png.len() > 0 { content.push(blooddrive.models.BrainContent.ImagePng { bytes: after_png }) }
     }
@@ -1169,7 +1169,7 @@ pub fn run_session_with_records_cancellable(opts: SessionOptions, cfg: blooddriv
         let content = Vec.new<blooddrive.models.BrainContent>()
         content.push(blooddrive.models.BrainContent.Text { text: prompt.clone() })
         if !opts.text_only {
-            let png = blooddrive.models.frame_to_png_bytes(frame)?
+            let png = blooddrive.models.frame_to_png_bytes(move frame.clone())?
             content.push(blooddrive.models.BrainContent.ImagePng { bytes: png })
         }
         let messages = Vec.new<blooddrive.models.BrainMessage>()

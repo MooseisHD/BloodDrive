@@ -1046,6 +1046,22 @@ pub fn build_models(cfg: blooddrive.config.AppConfig, dir: Option<str>) -> Model
 
 // --- Chat ---
 
+/// Reads the IHDR dimensions without decoding the complete PNG. This lets
+/// already-small outgoing images bypass the decode/resize/encode cycle.
+priv fn png_dimensions(bytes: [u8]) -> Option<(u32, u32)> {
+    if bytes.len() < 24 || bytes[0] != 0x89 || bytes[1] != 0x50 ||
+        bytes[2] != 0x4e || bytes[3] != 0x47 || bytes[12] != 0x49 ||
+        bytes[13] != 0x48 || bytes[14] != 0x44 || bytes[15] != 0x52 {
+        return .None
+    }
+    let width = (bytes[16].to_u32() << 24) | (bytes[17].to_u32() << 16) |
+        (bytes[18].to_u32() << 8) | bytes[19].to_u32()
+    let height = (bytes[20].to_u32() << 24) | (bytes[21].to_u32() << 16) |
+        (bytes[22].to_u32() << 8) | bytes[23].to_u32()
+    if width == 0 || height == 0 { return .None }
+    .Some((width, height))
+}
+
 /// Applies a provider's edge limit to an already encoded PNG. This is the
 /// actual outgoing-request seam: callers that encode a capture first still get
 /// the resized image, and normalized action coordinates remain unchanged because
@@ -1053,6 +1069,10 @@ pub fn build_models(cfg: blooddrive.config.AppConfig, dir: Option<str>) -> Model
 priv fn png_with_max_edge(move bytes: Vec<u8>, max_edge: Option<u32>) -> Vec<u8> fails { ModelError } {
     let .Some(limit) = max_edge else {
         return bytes
+    }
+    if png_dimensions(bytes) is .Some((width, height)) {
+        let (tw, th) = resize_max_edge(width, height, limit)
+        if tw == width && th == height { return bytes }
     }
     let img = image.decode(bytes.clone(), image.Caps.default()) catch {
         e => fail ModelError.BadResponse { detail: "cannot decode outgoing PNG: ${std.text.show(e)}" },
@@ -2963,7 +2983,7 @@ pub fn resize_max_edge(width: u32, height: u32, max_edge: u32) -> (u32, u32) {
 /// dimensions. A pixel count that does not match the bounds is a
 /// `BadResponse` detail. The session path (control) calls this with the
 /// provider's `vision_max_edge`.
-pub fn frame_to_png_resized(f: blooddrive.desktop.Frame, max_edge: Option<u32>) -> Vec<u8> fails { ModelError } {
+pub fn frame_to_png_resized(move f: blooddrive.desktop.Frame, max_edge: Option<u32>) -> Vec<u8> fails { ModelError } {
     let expected = f.bounds.width.to_u64() * 4 * f.bounds.height.to_u64()
     if f.pixels.len() != expected {
         fail ModelError.BadResponse { detail: "frame pixel count does not match its bounds" }
@@ -2972,7 +2992,7 @@ pub fn frame_to_png_resized(f: blooddrive.desktop.Frame, max_edge: Option<u32>) 
         .Some(m) => resize_max_edge(f.bounds.width, f.bounds.height, m),
         .None => (f.bounds.width, f.bounds.height),
     }
-    let img = image.Image { w: f.bounds.width, h: f.bounds.height, pixels: f.pixels.clone() }
+    let img = image.Image { w: f.bounds.width, h: f.bounds.height, pixels: f.pixels }
     let final_img = if tw != f.bounds.width || th != f.bounds.height {
         image.resize(img, tw, th) catch {
             e => fail ModelError.BadResponse { detail: std.text.show(e) },
@@ -2988,8 +3008,8 @@ pub fn frame_to_png_resized(f: blooddrive.desktop.Frame, max_edge: Option<u32>) 
 /// Encodes one captured frame as a PNG at its own dimensions
 /// (`pkg/image` writes RGB8 when the frame is opaque, RGBA8 otherwise);
 /// delegates to `frame_to_png_resized` with no edge limit.
-pub fn frame_to_png_bytes(f: blooddrive.desktop.Frame) -> Vec<u8> fails { ModelError } {
-    frame_to_png_resized(f, .None)?
+pub fn frame_to_png_bytes(move f: blooddrive.desktop.Frame) -> Vec<u8> fails { ModelError } {
+    frame_to_png_resized(move f, .None)?
 }
 
 test "model catalogs accept data models and Ollama identifier forms" {

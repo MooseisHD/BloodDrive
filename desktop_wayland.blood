@@ -65,6 +65,9 @@ shareable extern service WaylandSys {
     fn blooddrive_atspi_tree(mut dst: [u8]) -> i64 = "blooddrive_atspi_tree";
     fn blooddrive_atspi_focus(mut dst: [u8]) -> i64 = "blooddrive_atspi_focus";
     fn blooddrive_atspi_foreground(mut dst: [u8]) -> i64 = "blooddrive_atspi_foreground";
+    fn blooddrive_atspi_observation(mut dst: [u8]) -> i64 = "blooddrive_atspi_observation";
+    fn blooddrive_png_bound(raw_size: u64) -> i64 = "blooddrive_png_bound";
+    fn blooddrive_png_encode_rgba(pixels: [u8], width: u32, height: u32, mut dst: [u8], cap: i64) -> i64 = "blooddrive_png_encode_rgba";
     /// Bounded native push-button records, using the same H/N wire format as
     /// the full tree with the stable binding suffix enabled.
     fn blooddrive_atspi_buttons(mut dst: [u8]) -> i64 = "blooddrive_atspi_buttons";
@@ -450,6 +453,19 @@ pub fn copy_region(mut canvas: Vec<u8>, canvas_w: u32, src: Vec<u8>, src_w: u32,
     if src_w == 0 { return }
     let rows = src.len() / 4 / src_w.to_u64()
     let cw = canvas_w.to_u64()
+    if canvas_w > 0 && dx >= 0 && dy >= 0 {
+        let canvas_rows = canvas.len() / 4 / cw
+        let x_end = dx.to_u64() + src_w.to_u64()
+        let y_end = dy.to_u64() + rows
+        if x_end <= cw && y_end <= canvas_rows {
+            for y in 0..rows {
+                let dst_i = (dy.to_u64() + y) * cw * 4 + dx.to_u64() * 4
+                let src_i = y * src_w.to_u64() * 4
+                std.Vec.copy_from_slice(mut canvas, dst_i, src, src_i, src_w.to_u64() * 4)
+            }
+            return
+        }
+    }
     for y in 0..rows {
         let cy = dy + y.to_i32()
         if cy < 0 { continue }
@@ -485,6 +501,16 @@ priv fn copy_portal_region(mut canvas: Vec<u8>, bounds: Rect, src: Vec<u8>, logi
     let dh = physical.height.to_u64()
     let cw = bounds.width.to_u64()
     if src.len() / 4 / sw < sh || canvas.len() / 4 / cw < bounds.height.to_u64() { return }
+    if sw == dw && sh == dh && dx >= 0 && dy >= 0 &&
+        dx + physical.width.to_i64() <= bounds.width.to_i64() &&
+        dy + physical.height.to_i64() <= bounds.height.to_i64() {
+        for row in 0..dh {
+            let dst_i = ((dy + row.to_i64()).to_u64() * cw + dx.to_u64()) * 4
+            let src_i = row * sw * 4
+            std.Vec.copy_from_slice(mut canvas, dst_i, src, src_i, sw * 4)
+        }
+        return
+    }
     for y in y0..y1 {
         let row = (y - dy).to_u64() * sh / dh * sw
         let out_row = y.to_u64() * cw
@@ -842,6 +868,9 @@ pub enum AtspiPressOutcome {
 pub service AtspiButtonOps default AtspiButtonOps.Native {
     /// Discover only native push buttons, retaining tree truncation status.
     fn buttons() -> Option<SemanticTree>;
+    /// Optional full snapshot shared by foreground and button observation metadata.
+    fn observation_snapshot_available() -> bool { false }
+    fn observation_snapshot() -> Option<SemanticTree> { .None }
     /// Recheck and press one binding; negative values are native shim errors.
     fn press(target: DesktopButtonTarget) -> i64;
 }
@@ -920,14 +949,23 @@ priv fn atspi_focus_from_text(text: str) -> Option<SemanticNode> {
 }
 
 /// Selects an active/focused top-level window from a native foreground walk.
-pub fn atspi_foreground_from_text(text: str) -> Option<SemanticNode> {
-    let .Some(tree) = parse_atspi_tree(text) else { return .None }
+pub fn atspi_foreground_from_tree(tree: SemanticTree) -> Option<SemanticNode> {
     for i in 0..tree.nodes.len() {
         let .Some(node) = tree.nodes.get_cloned(i) else { continue }
         let window = node.role == "frame" || node.role == "window" || node.role == "dialog" || node.role == "alert"
-        if window && (node.active || node.focused) { return .Some(node) }
+        if window && node.active { return .Some(node) }
+    }
+    for i in 0..tree.nodes.len() {
+        let .Some(node) = tree.nodes.get_cloned(i) else { continue }
+        let window = node.role == "frame" || node.role == "window" || node.role == "dialog" || node.role == "alert"
+        if window && node.focused { return .Some(node) }
     }
     .None
+}
+
+pub fn atspi_foreground_from_text(text: str) -> Option<SemanticNode> {
+    let .Some(tree) = parse_atspi_tree(text) else { return .None }
+    atspi_foreground_from_tree(tree)
 }
 
 /// True for AT-SPI's push-button role and the generic ATK/GNOME "button"
@@ -1016,6 +1054,8 @@ priv fn atspi_native_press(target: DesktopButtonTarget) -> i64 needs { WaylandSy
 /// Production implementation of the semantic-button service.
 pub layer AtspiButtonOps.Native: AtspiButtonOps needs { WaylandSys, std.mem.Arena } {
     fn buttons() -> Option<SemanticTree> { semantic_button_tree() }
+    fn observation_snapshot_available() -> bool { true }
+    fn observation_snapshot() -> Option<SemanticTree> { semantic_observation_tree() }
     fn press(target: DesktopButtonTarget) -> i64 { atspi_native_press(target) }
 }
 
@@ -1042,6 +1082,16 @@ pub fn press_atspi_button(target: DesktopButtonTarget) -> AtspiPressOutcome need
 pub fn semantic_tree() -> Option<SemanticTree> needs { WaylandSys } {
     let buf = Vec.filled<u8>(4194304, 0)
     let n = WaylandSys.blooddrive_atspi_tree(mut buf)
+    if n <= 0 { return .None }
+    let text = std.text.from_utf8(buf.slice(0, n.to_u64())) ?? ""
+    parse_atspi_tree(text)
+}
+
+/// Observation uses the combined foreground/button walk with its shorter
+/// discovery budget. Other semantic queries retain the standard timeout.
+priv fn semantic_observation_tree() -> Option<SemanticTree> needs { WaylandSys } {
+    let buf = Vec.filled<u8>(4194304, 0)
+    let n = WaylandSys.blooddrive_atspi_observation(mut buf)
     if n <= 0 { return .None }
     let text = std.text.from_utf8(buf.slice(0, n.to_u64())) ?? ""
     parse_atspi_tree(text)
@@ -1707,6 +1757,19 @@ priv fn runtime_wayland_capabilities() -> Capabilities needs { WaylandSys, Porta
 /// capture, authorized ScreenCast, portal/XTEST input, and
 /// native AT-SPI foreground semantics with EWMH fallback.
 pub layer Wayland: Backend needs { WaylandSys, WaylandX11Sys, PortalSys, std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Unix, std.sys.Net, std.mem.Arena } {
+    fn png_encode(frame: Frame) -> Vec<u8> {
+        let expected = frame.bounds.width.to_u64() * 4 * frame.bounds.height.to_u64()
+        if frame.pixels.len() != expected { return Vec.new<u8>() }
+        let raw_size = expected + frame.bounds.height.to_u64()
+        let bound = WaylandSys.blooddrive_png_bound(raw_size)
+        if bound <= 0 { return Vec.new<u8>() }
+        let png = Vec.filled<u8>(bound.to_u64(), 0)
+        let n = WaylandSys.blooddrive_png_encode_rgba(frame.pixels, frame.bounds.width, frame.bounds.height, mut png, bound)
+        if n <= 0 { return Vec.new<u8>() }
+        png.resize_u8(n.to_u64(), 0)
+        png
+    }
+
     fn name() -> str { "wayland" }
 
     fn capabilities() -> Capabilities {

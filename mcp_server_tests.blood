@@ -246,7 +246,7 @@ priv fn dispatch_fake_state(replies: Vec<str>) -> std.sync.Shared<std.sync.Mutex
 }
 
 pub layer FakeDispatchRunner(move state: std.sync.Shared<std.sync.Mutex<DispatchFakeState>>): McpDispatchRunner {
-    fn run(cmd: std.sys.Command, input: [u8]) -> std.sys.Output fails { McpError } {
+    fn run_with_deadline(cmd: std.sys.Command, input: [u8], deadline_ns: u64) -> std.sys.Output fails { McpError } {
         let text = std.text.from_utf8_slice(input) catch {
             e => fail McpError.Transport { detail: "fake dispatcher input: ${std.text.show(e)}" },
         }
@@ -1171,6 +1171,19 @@ test "metadata-only observations enter the ledger without a raster" {
             assert false
         }
         assert blooddrive.engine.ObservationLedger.next_id(state.observations) == 3
+    }
+}
+
+test "delivered observation index compacts expired entries" {
+    provide { blooddrive.engine.DenyConfirm, McpAtspiFake, blooddrive.overlay.NullHud, blooddrive.desktop.Fake, std.sys.Clock.Fixed } {
+        let cfg = blooddrive.config.default_config()
+        cfg.control.observation_ttl_ns = .Some(1_000_000_000)
+        let state = ServerState {}
+        let _first = observe_desktop_at(ObserveArgs { include_image: .Some(false), request_id: .Some("ttl-old") }, cfg, mut state, 1_000_000_000)?
+        let _second = observe_desktop_at(ObserveArgs { include_image: .Some(false), request_id: .Some("ttl-new") }, cfg, mut state, 2_000_000_001)?
+        assert state.delivered_observations.len() == 1
+        assert state.delivered_observations[0].observation_id == 2
+        assert state.delivered_observations[0].request_id == .Some("ttl-new")
     }
 }
 

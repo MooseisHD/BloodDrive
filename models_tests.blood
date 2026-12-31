@@ -910,15 +910,15 @@ test "frame_to_png_resized resizes before encoding" {
         ],
     }
     // max_edge 2: 4x2 -> 2x1 (longest edge 4 scaled by 0.5).
-    let png = frame_to_png_resized(f, .Some(2))?
+    let png = frame_to_png_resized(move f.clone(), .Some(2))?
     let back = image.decode(png, image.Caps.default())?
     assert back.w == 2 && back.h == 1
     // None keeps the frame's own dimensions.
-    let png_none = frame_to_png_resized(f, .None)?
+    let png_none = frame_to_png_resized(move f.clone(), .None)?
     let back2 = image.decode(png_none, image.Caps.default())?
     assert back2.w == 4 && back2.h == 2
     // frame_to_png_bytes delegates with no limit.
-    let png_bytes = frame_to_png_bytes(f)?
+    let png_bytes = frame_to_png_bytes(move f.clone())?
     let back3 = image.decode(png_bytes, image.Caps.default())?
     assert back3.w == 4 && back3.h == 2
 }
@@ -928,7 +928,7 @@ test "frame_to_png_bytes encodes a small frame to PNG" {
         bounds: blooddrive.desktop.Rect { x: 0, y: 0, width: 2, height: 2 },
         pixels: [0xffu8, 0x00, 0x00, 0xff, 0x00, 0xff, 0x00, 0xff, 0x00, 0x00, 0xff, 0xff, 0xff, 0xff, 0x00, 0xff],
     }
-    let png = frame_to_png_bytes(f)?
+    let png = frame_to_png_bytes(move f.clone())?
     assert png.len() > 8
     assert png[0] == 0x89 && png[1] == 0x50 && png[2] == 0x4e && png[3] == 0x47
     let back = image.decode(png, image.Caps.default())?
@@ -943,7 +943,7 @@ test "a frame whose pixels do not match its bounds fails BadResponse" {
         pixels: [0u8, 0, 0, 0],
     }
     let err = try {
-        let _png = frame_to_png_bytes(f)?
+        let _png = frame_to_png_bytes(move f.clone())?
         "ok"
     } catch {
         ModelError.BadResponse { detail: d } => d,
@@ -952,7 +952,7 @@ test "a frame whose pixels do not match its bounds fails BadResponse" {
     assert err == "frame pixel count does not match its bounds"
     // The resized entry point validates too.
     let err2 = try {
-        let _png = frame_to_png_resized(f, .Some(512))?
+        let _png = frame_to_png_resized(move f.clone(), .Some(512))?
         "ok"
     } catch {
         ModelError.BadResponse { detail: d } => d,
@@ -993,7 +993,7 @@ test "outgoing brain request applies vision_max_edge and preserves coordinate ma
         http.ClientStubCtrl.on_post("/v1/chat/completions", 200, "{\"choices\":[{\"message\":{\"content\":\"ok\"}}]}")
         let p = test_basalt_provider()
         p.vision_max_edge = .Some(2)
-        let png = frame_to_png_bytes(test_vision_frame())?
+        let png = frame_to_png_bytes(move test_vision_frame())?
         let msgs: Vec<BrainMessage> = [BrainMessage { role: "user", content: [BrainContent.Text { text: "look" }, BrainContent.ImagePng { bytes: png }] }]
         let _reply = brain_chat(p, msgs)?
         let reqs = http.ClientStubCtrl.requests()

@@ -76,7 +76,9 @@
 #define _GNU_SOURCE
 
 #include <dbus/dbus.h>
+#include <dlfcn.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <poll.h>
 #include <signal.h>
 #include <spawn.h>
@@ -88,6 +90,7 @@
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
+#include <zlib.h>
 #include <errno.h>
 
 #define BD_PORTAL_SERVICE "org.freedesktop.portal.Desktop"
@@ -1894,8 +1897,12 @@ static size_t bd_dispatch_pending_cap = 0;
 static size_t bd_dispatch_scan = 0;
 static char bd_dispatch_error_log[65536];
 static size_t bd_dispatch_error_len = 0;
+static int bd_dispatch_overflow = 0;
 
-static int64_t bd_dispatch_monotonic_ms(void);
+#define BD_DISPATCH_MAX_LINE (64u * 1024u * 1024u)
+
+static int64_t bd_dispatch_monotonic_ns(void);
+static int bd_dispatch_poll_ms(int64_t deadline_ns, int64_t now_ns);
 
 static void bd_dispatch_close_fds(void) {
     if (bd_dispatch_in >= 0) close(bd_dispatch_in);
@@ -1907,6 +1914,14 @@ static void bd_dispatch_close_fds(void) {
     bd_dispatch_pending_len = bd_dispatch_pending_cap = bd_dispatch_scan = 0;
     bd_dispatch_error_len = 0;
     bd_dispatch_error_log[0] = '\0';
+    bd_dispatch_overflow = 0;
+}
+
+static void bd_dispatch_close_error_fd(void) {
+    if (bd_dispatch_err >= 0) {
+        close(bd_dispatch_err);
+        bd_dispatch_err = -1;
+    }
 }
 
 static int bd_dispatch_append(char **buffer, size_t *len, size_t *cap,
@@ -1916,7 +1931,13 @@ static int bd_dispatch_append(char **buffer, size_t *len, size_t *cap,
     size_t needed = *len + count;
     if (needed > *cap) {
         size_t next_cap = *cap ? *cap : 4096;
-        while (next_cap < needed) next_cap *= 2;
+        while (next_cap < needed) {
+            if (next_cap >= limit || next_cap > limit / 2) {
+                next_cap = limit;
+                break;
+            }
+            next_cap *= 2;
+        }
         char *next = realloc(*buffer, next_cap);
         if (next == NULL) return -1;
         *buffer = next;
@@ -1939,7 +1960,7 @@ static void bd_dispatch_append_error(const char *data, size_t count) {
 static void bd_dispatch_drain_fd(int fd) {
     if (fd < 0) return;
     int flags = fcntl(fd, F_GETFL, 0);
-    if (flags >= 0) (void)fcntl(fd, F_SETFL, flags | O_NONBLOCK);
+    if (flags < 0 || fcntl(fd, F_SETFL, flags | O_NONBLOCK) < 0) return;
     char chunk[4096];
     for (int iteration = 0; iteration < 64; iteration++) {
         ssize_t count = read(fd, chunk, sizeof(chunk));
@@ -1952,39 +1973,65 @@ static void bd_dispatch_drain_fd(int fd) {
     }
 }
 
-static void bd_dispatch_kill_and_reap(void) {
-    if (bd_dispatch_pid <= 0) return;
+static int bd_dispatch_reap_until(int64_t deadline) {
+    if (bd_dispatch_pid <= 0) return 1;
     (void)kill(bd_dispatch_pid, SIGKILL);
-    int64_t deadline = bd_dispatch_monotonic_ms() + 1000;
     for (;;) {
         int status = 0;
-        pid_t result;
-        do { result = waitpid(bd_dispatch_pid, &status, WNOHANG); } while (result < 0 && errno == EINTR);
-        if (result == bd_dispatch_pid || (result < 0 && errno == ECHILD)) break;
-        if (result < 0 && errno != EINTR) break;
-        int64_t now = bd_dispatch_monotonic_ms();
-        if (now < 0 || now >= deadline) break;
+        pid_t result = waitpid(bd_dispatch_pid, &status, WNOHANG);
+        if (result == bd_dispatch_pid || (result < 0 && errno == ECHILD)) return 1;
+        if (result < 0 && errno != EINTR) return 0;
+        int64_t now = bd_dispatch_monotonic_ns();
+        if (now < 0 || now >= deadline) return 0;
         usleep(1000);
     }
 }
 
+static int bd_dispatch_kill_and_reap(void) {
+    int64_t started = bd_dispatch_monotonic_ns();
+    return bd_dispatch_reap_until(started < 0 ? 0 : started + 1000000000);
+}
+
 int64_t blooddrive_dispatch_start(const char *binary, const char *config,
-                                  int headless, const char *state_path) {
+                                  int headless, const char *state_path, int64_t timeout_ms) {
     if (binary == NULL || state_path == NULL) return -1;
+    int64_t started = bd_dispatch_monotonic_ns();
+    if (started < 0) return -1;
+    int64_t deadline = started + (timeout_ms > 0 ? timeout_ms : 0) * 1000000;
     struct sigaction ignore;
     memset(&ignore, 0, sizeof(ignore));
     ignore.sa_handler = SIG_IGN;
     sigemptyset(&ignore.sa_mask);
     (void)sigaction(SIGPIPE, &ignore, NULL);
+    if (bd_dispatch_pid > 0 && bd_dispatch_in < 0) {
+        /* A previous close timed out after closing the input pipe.  Do not
+         * reuse that child with a missing request channel. */
+        int reaped = bd_dispatch_reap_until(deadline);
+        bd_dispatch_close_fds();
+        if (reaped) bd_dispatch_pid = -1;
+        else return -1;
+    }
     if (bd_dispatch_pid > 0) {
         int status = 0;
         pid_t result;
-        do { result = waitpid(bd_dispatch_pid, &status, WNOHANG); } while (result < 0 && errno == EINTR);
+        for (;;) {
+            result = waitpid(bd_dispatch_pid, &status, WNOHANG);
+            if (result < 0 && errno == EINTR) {
+                int64_t now = bd_dispatch_monotonic_ns();
+                if (now < 0 || now >= deadline) return -1;
+                continue;
+            }
+            break;
+        }
         if (result == 0) return 0; /* reuse the resident child */
-        if (result < 0 && errno != ECHILD) bd_dispatch_kill_and_reap();
+        int reaped = 1;
+        if (result < 0 && errno != ECHILD) reaped = bd_dispatch_reap_until(deadline);
         bd_dispatch_close_fds();
-        bd_dispatch_pid = -1;
+        if (reaped) bd_dispatch_pid = -1;
+        else return -1;
     }
+    int64_t now = bd_dispatch_monotonic_ns();
+    if (now < 0 || now >= deadline) return -1;
     int input_pipe[2] = {-1, -1}, output_pipe[2] = {-1, -1}, error_pipe[2] = {-1, -1};
     if (pipe2(input_pipe, O_CLOEXEC) != 0 || pipe2(output_pipe, O_CLOEXEC) != 0 ||
         pipe2(error_pipe, O_CLOEXEC) != 0) {
@@ -2003,7 +2050,7 @@ int64_t blooddrive_dispatch_start(const char *binary, const char *config,
             if (output_pipe[i] > 2) close(output_pipe[i]);
             if (error_pipe[i] > 2) close(error_pipe[i]);
         }
-        (void)setenv("BLOODDRIVE_MCP_STATE_PATH", state_path, 1);
+        if (setenv("BLOODDRIVE_MCP_STATE_PATH", state_path, 1) != 0) _exit(127);
         char *argv[6];
         int argc = 0;
         argv[argc++] = (char *)binary;
@@ -2028,21 +2075,27 @@ int64_t blooddrive_dispatch_start(const char *binary, const char *config,
     bd_dispatch_out = output_pipe[0];
     bd_dispatch_err = error_pipe[0];
     int input_flags = fcntl(bd_dispatch_in, F_GETFL, 0);
-    if (input_flags >= 0) (void)fcntl(bd_dispatch_in, F_SETFL, input_flags | O_NONBLOCK);
+    if (input_flags < 0 || fcntl(bd_dispatch_in, F_SETFL, input_flags | O_NONBLOCK) < 0) {
+        int reaped = bd_dispatch_reap_until(deadline);
+        bd_dispatch_close_fds();
+        if (reaped) bd_dispatch_pid = -1;
+        return -1;
+    }
     return 1;
 }
 
 int64_t blooddrive_dispatch_write(const uint8_t *data, int64_t len, int64_t timeout_ms) {
     if (bd_dispatch_in < 0 || data == NULL || len < 0) return -1;
-    int64_t deadline = bd_dispatch_monotonic_ms() + (timeout_ms > 0 ? timeout_ms : 0);
+    int64_t started = bd_dispatch_monotonic_ns();
+    if (started < 0) return -1;
+    int64_t deadline = started + (timeout_ms > 0 ? timeout_ms : 0) * 1000000;
     int64_t written = 0;
     while (written < len) {
-        int64_t now = bd_dispatch_monotonic_ms();
+        int64_t now = bd_dispatch_monotonic_ns();
         if (now < 0) return -1;
         if (now >= deadline) return -2;
-        int64_t remaining_ms = deadline - now;
-        int remaining = (int)(remaining_ms > 1000 ? 1000 : remaining_ms);
-        if (remaining <= 0) remaining = 1;
+        int remaining = bd_dispatch_poll_ms(deadline, now);
+        if (remaining <= 0) return -2;
         struct pollfd fds[2] = {
             {.fd = bd_dispatch_in, .events = POLLOUT, .revents = 0},
             {.fd = bd_dispatch_err, .events = POLLIN, .revents = 0},
@@ -2057,6 +2110,9 @@ int64_t blooddrive_dispatch_write(const uint8_t *data, int64_t len, int64_t time
             char error_chunk[4096];
             ssize_t error_count = read(bd_dispatch_err, error_chunk, sizeof(error_chunk));
             if (error_count > 0) bd_dispatch_append_error(error_chunk, (size_t)error_count);
+            if (error_count == 0 || (fds[1].revents & (POLLHUP | POLLERR | POLLNVAL)) != 0) {
+                bd_dispatch_close_error_fd();
+            }
         }
         if (fds[0].revents == 0) continue;
         ssize_t n = write(bd_dispatch_in, data + written, (size_t)(len - written));
@@ -2068,10 +2124,13 @@ int64_t blooddrive_dispatch_write(const uint8_t *data, int64_t len, int64_t time
 }
 
 int64_t blooddrive_dispatch_read_line(char *dst, int64_t cap, int64_t timeout_ms) {
+    if (bd_dispatch_overflow) return -3;
     if (dst == NULL || cap <= 0 || bd_dispatch_out < 0) return -1;
-    int64_t deadline = bd_dispatch_monotonic_ms() + (timeout_ms > 0 ? timeout_ms : 0);
+    int64_t started = bd_dispatch_monotonic_ns();
+    if (started < 0) return -1;
+    int64_t deadline = started + (timeout_ms > 0 ? timeout_ms : 0) * 1000000;
     for (;;) {
-        int64_t now = bd_dispatch_monotonic_ms();
+        int64_t now = bd_dispatch_monotonic_ns();
         if (now < 0) return -1;
         if (now >= deadline) return 0;
         for (size_t i = bd_dispatch_scan; i < bd_dispatch_pending_len; i++) {
@@ -2086,14 +2145,20 @@ int64_t blooddrive_dispatch_read_line(char *dst, int64_t cap, int64_t timeout_ms
                 return (int64_t)line_len;
             }
         }
-        if (bd_dispatch_pending_len >= (size_t)cap) return -2;
+        if (bd_dispatch_pending_len >= BD_DISPATCH_MAX_LINE) {
+            bd_dispatch_pending_len = 0;
+            bd_dispatch_scan = 0;
+            const char message[] = "full MCP response line exceeds 64 MiB";
+            bd_dispatch_append_error(message, sizeof(message) - 1);
+            bd_dispatch_overflow = 1;
+            return -3;
+        }
         bd_dispatch_scan = bd_dispatch_pending_len ? bd_dispatch_pending_len - 1 : 0;
-        now = bd_dispatch_monotonic_ms();
+        now = bd_dispatch_monotonic_ns();
         if (now < 0) return -1;
         if (now >= deadline) return 0;
-        int64_t remaining = deadline - now;
-        int remaining_ms = (int)(remaining > 1000 ? 1000 : remaining);
-        if (remaining_ms <= 0) remaining_ms = 1;
+        int remaining_ms = bd_dispatch_poll_ms(deadline, now);
+        if (remaining_ms <= 0) return 0;
         struct pollfd fds[2] = {
             {.fd = bd_dispatch_out, .events = POLLIN, .revents = 0},
             {.fd = bd_dispatch_err, .events = POLLIN, .revents = 0},
@@ -2108,10 +2173,17 @@ int64_t blooddrive_dispatch_read_line(char *dst, int64_t cap, int64_t timeout_ms
             char error_chunk[4096];
             ssize_t error_count = read(bd_dispatch_err, error_chunk, sizeof(error_chunk));
             if (error_count > 0) bd_dispatch_append_error(error_chunk, (size_t)error_count);
+            if (error_count == 0 || (fds[1].revents & (POLLHUP | POLLERR | POLLNVAL)) != 0) {
+                bd_dispatch_close_error_fd();
+            }
         }
         if (fds[0].revents != 0) {
             char chunk[4096];
-            ssize_t count = read(bd_dispatch_out, chunk, sizeof(chunk));
+            size_t read_cap = sizeof(chunk);
+            if (bd_dispatch_pending_len + read_cap > BD_DISPATCH_MAX_LINE) {
+                read_cap = BD_DISPATCH_MAX_LINE - bd_dispatch_pending_len;
+            }
+            ssize_t count = read(bd_dispatch_out, chunk, read_cap);
             if (count < 0) {
                 if (errno == EINTR) continue;
                 return -1;
@@ -2119,7 +2191,7 @@ int64_t blooddrive_dispatch_read_line(char *dst, int64_t cap, int64_t timeout_ms
             if (count == 0) return 0;
             if (bd_dispatch_append(&bd_dispatch_pending, &bd_dispatch_pending_len,
                                    &bd_dispatch_pending_cap, chunk, (size_t)count,
-                                   (size_t)cap) != 0) return -2;
+                                   BD_DISPATCH_MAX_LINE) != 0) return -1;
         }
     }
 }
@@ -2133,10 +2205,18 @@ int64_t blooddrive_dispatch_error(char *dst, int64_t cap) {
     return (int64_t)count;
 }
 
-static int64_t bd_dispatch_monotonic_ms(void) {
+static int bd_dispatch_poll_ms(int64_t deadline_ns, int64_t now_ns) {
+    int64_t remaining_ns = deadline_ns - now_ns;
+    if (remaining_ns <= 0) return 0;
+    int64_t remaining_ms = (remaining_ns + 999999) / 1000000;
+    if (remaining_ms > INT_MAX) return INT_MAX;
+    return (int)remaining_ms;
+}
+
+static int64_t bd_dispatch_monotonic_ns(void) {
     struct timespec ts;
     if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return -1;
-    return (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+    return (int64_t)ts.tv_sec * 1000000000 + ts.tv_nsec;
 }
 
 int64_t blooddrive_dispatch_close(int64_t timeout_ms) {
@@ -2145,41 +2225,48 @@ int64_t blooddrive_dispatch_close(int64_t timeout_ms) {
         bd_dispatch_in = -1;
     }
     if (bd_dispatch_pid > 0) {
-        int64_t started = bd_dispatch_monotonic_ms();
+        int64_t started = bd_dispatch_monotonic_ns();
         if (started < 0) {
-            bd_dispatch_kill_and_reap();
+            int reaped = bd_dispatch_reap_until(0);
             bd_dispatch_close_fds();
-            bd_dispatch_pid = -1;
-            return 0;
+            if (reaped) bd_dispatch_pid = -1;
+            return reaped ? 0 : -1;
         }
-        int64_t deadline = started + (timeout_ms > 0 ? timeout_ms : 0);
-        int exited = 0;
+        int64_t deadline = started + (timeout_ms > 0 ? timeout_ms : 0) * 1000000;
+        int reaped = 0;
         for (;;) {
-            int64_t now = bd_dispatch_monotonic_ms();
+            int64_t now = bd_dispatch_monotonic_ns();
             if (now < 0) {
-                bd_dispatch_kill_and_reap();
+                reaped = bd_dispatch_reap_until(deadline);
                 break;
             }
             if (now >= deadline) break;
             bd_dispatch_drain_fd(bd_dispatch_out);
             bd_dispatch_drain_fd(bd_dispatch_err);
             int status = 0;
-            pid_t result;
-            do { result = waitpid(bd_dispatch_pid, &status, WNOHANG); } while (result < 0 && errno == EINTR);
+            pid_t result = waitpid(bd_dispatch_pid, &status, WNOHANG);
             if (result == bd_dispatch_pid || (result < 0 && errno == ECHILD)) {
-                exited = 1;
+                reaped = 1;
                 break;
             }
             if (result < 0 && errno != EINTR) break;
-            int64_t remaining = deadline - bd_dispatch_monotonic_ms();
-            if (remaining <= 0) break;
+            int64_t clock_now = bd_dispatch_monotonic_ns();
+            if (clock_now < 0) {
+                reaped = bd_dispatch_reap_until(deadline);
+                break;
+            }
+            int remaining_ms = bd_dispatch_poll_ms(deadline, clock_now);
+            if (remaining_ms <= 0) break;
             struct pollfd fds[2] = {
                 {.fd = bd_dispatch_out, .events = POLLIN, .revents = 0},
                 {.fd = bd_dispatch_err, .events = POLLIN, .revents = 0},
             };
-            (void)poll(fds, 2, remaining > 10 ? 10 : (int)remaining);
+            (void)poll(fds, 2, remaining_ms > 10 ? 10 : remaining_ms);
         }
-        if (!exited) bd_dispatch_kill_and_reap();
+        if (!reaped) reaped = bd_dispatch_reap_until(deadline);
+        bd_dispatch_close_fds();
+        if (reaped) bd_dispatch_pid = -1;
+        return reaped ? 0 : -1;
     }
     bd_dispatch_close_fds();
     bd_dispatch_pid = -1;
@@ -2187,8 +2274,163 @@ int64_t blooddrive_dispatch_close(int64_t timeout_ms) {
 }
 
 int64_t blooddrive_dispatch_abort(void) {
-    bd_dispatch_kill_and_reap();
+    int reaped = bd_dispatch_kill_and_reap();
     bd_dispatch_close_fds();
-    bd_dispatch_pid = -1;
-    return 0;
+    if (reaped) bd_dispatch_pid = -1;
+    return reaped ? 0 : -1;
+}
+
+// Optional speed-oriented PNG encoding for desktop frames. zlib is loaded
+// dynamically so Blood's existing native build needs no additional link flags.
+typedef unsigned long BdPngZULong;
+typedef unsigned char BdPngZByte;
+static void *bd_png_zlib_handle = NULL;
+static BdPngZULong (*bd_png_compress_bound)(BdPngZULong);
+static int (*bd_png_compress2)(BdPngZByte *, BdPngZULong *, const BdPngZByte *, BdPngZULong, int);
+static BdPngZULong (*bd_png_crc32)(BdPngZULong, const BdPngZByte *, unsigned int);
+static int (*bd_png_deflate_init2)(z_streamp, int, int, int, int, int, const char *, int);
+static int (*bd_png_deflate)(z_streamp, int);
+static int (*bd_png_deflate_end)(z_streamp);
+static const char *(*bd_png_zlib_version)(void);
+
+static int bd_png_zlib_load(void) {
+    if (bd_png_zlib_handle != NULL) return 1;
+    bd_png_zlib_handle = dlopen("libz.so.1", RTLD_NOW | RTLD_LOCAL);
+    if (bd_png_zlib_handle == NULL) {
+        portal_set_error("zlib unavailable: %s", dlerror());
+        return 0;
+    }
+    *(void **)(&bd_png_compress_bound) = dlsym(bd_png_zlib_handle, "compressBound");
+    *(void **)(&bd_png_compress2) = dlsym(bd_png_zlib_handle, "compress2");
+    *(void **)(&bd_png_crc32) = dlsym(bd_png_zlib_handle, "crc32");
+    *(void **)(&bd_png_deflate_init2) = dlsym(bd_png_zlib_handle, "deflateInit2_");
+    *(void **)(&bd_png_deflate) = dlsym(bd_png_zlib_handle, "deflate");
+    *(void **)(&bd_png_deflate_end) = dlsym(bd_png_zlib_handle, "deflateEnd");
+    *(void **)(&bd_png_zlib_version) = dlsym(bd_png_zlib_handle, "zlibVersion");
+    if (bd_png_compress_bound == NULL || bd_png_compress2 == NULL || bd_png_crc32 == NULL ||
+        bd_png_deflate_init2 == NULL || bd_png_deflate == NULL || bd_png_deflate_end == NULL ||
+        bd_png_zlib_version == NULL) {
+        portal_set_error("zlib PNG symbols are unavailable");
+        return 0;
+    }
+    return 1;
+}
+
+static double bd_png_now_ms(void) {
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return 0;
+    return (double)ts.tv_sec * 1000.0 + (double)ts.tv_nsec / 1000000.0;
+}
+
+static void bd_png_be32(uint8_t *dst, uint32_t value) {
+    dst[0] = (uint8_t)(value >> 24);
+    dst[1] = (uint8_t)(value >> 16);
+    dst[2] = (uint8_t)(value >> 8);
+    dst[3] = (uint8_t)value;
+}
+
+static uint32_t bd_png_crc(const uint8_t *data, size_t count) {
+    BdPngZULong crc = bd_png_crc32(0, NULL, 0);
+    return (uint32_t)bd_png_crc32(crc, data, (unsigned int)count);
+}
+
+static int bd_png_compress_filtered(uint8_t *dst, BdPngZULong *compressed_len,
+                                    const uint8_t *raw, BdPngZULong raw_size, BdPngZULong cap) {
+    z_stream stream;
+    memset(&stream, 0, sizeof(stream));
+    stream.next_in = (BdPngZByte *)raw;
+    stream.avail_in = (uInt)raw_size;
+    stream.next_out = dst;
+    stream.avail_out = (uInt)cap;
+    int rc = bd_png_deflate_init2(&stream, 1, Z_DEFLATED, MAX_WBITS, 8, Z_DEFAULT_STRATEGY,
+                                  bd_png_zlib_version(), (int)sizeof(stream));
+    if (rc != Z_OK) return rc;
+    for (;;) {
+        rc = bd_png_deflate(&stream, Z_FINISH);
+        if (rc == Z_STREAM_END) break;
+        if (rc != Z_OK) {
+            (void)bd_png_deflate_end(&stream);
+            return rc;
+        }
+    }
+    *compressed_len = stream.total_out;
+    return bd_png_deflate_end(&stream);
+}
+
+int64_t blooddrive_png_bound(uint64_t raw_size) {
+    if (getenv("BLOODDRIVE_TIMING") != NULL) fprintf(stderr, "BD png bound raw=%llu\n", (unsigned long long)raw_size);
+    if (!bd_png_zlib_load() || raw_size > (uint64_t)ULONG_MAX) return -1;
+    int64_t result = (int64_t)(bd_png_compress_bound((BdPngZULong)raw_size) + 57);
+    if (getenv("BLOODDRIVE_TIMING") != NULL) fprintf(stderr, "BD png bound result=%lld error=%s\n", (long long)result, bd_portal_error);
+    return result;
+}
+
+int64_t blooddrive_png_encode_rgba(const uint8_t *pixels, size_t pixels_len,
+                                   uint32_t width, uint32_t height,
+                                   uint8_t *dst, size_t dst_len, int64_t cap) {
+    if (getenv("BLOODDRIVE_TIMING") != NULL) fprintf(stderr, "BD png encode enter cap=%lld\n", (long long)cap);
+    uint64_t expected = (uint64_t)width * (uint64_t)height * 4;
+    if (pixels == NULL || dst == NULL || width == 0 || height == 0 || cap < 0 ||
+        pixels_len != expected || dst_len < (uint64_t)cap) return -1;
+    if (!bd_png_zlib_load()) return -1;
+    int timing = getenv("BLOODDRIVE_TIMING") != NULL;
+    double png_started = timing ? bd_png_now_ms() : 0;
+    uint64_t pixels_count = (uint64_t)width * (uint64_t)height;
+    int opaque = 1;
+    for (uint64_t i = 0; i < pixels_count; i++) {
+        if (pixels[i * 4 + 3] != 255) {
+            opaque = 0;
+            break;
+        }
+    }
+    size_t channels = opaque ? 3 : 4;
+    uint64_t stride = 1 + (uint64_t)width * channels;
+    uint64_t raw_size = stride * (uint64_t)height;
+    if (raw_size > (uint64_t)ULONG_MAX || raw_size > (uint64_t)SIZE_MAX || cap < 57) return -1;
+    uint8_t *raw = (uint8_t *)malloc((size_t)raw_size);
+    if (raw == NULL) return -1;
+    for (uint32_t y = 0; y < height; y++) {
+        uint8_t *row = raw + (size_t)y * stride;
+        row[0] = y == 0 ? 1 : 2; /* Sub on the first row, Up thereafter. */
+        for (uint32_t x = 0; x < width; x++) {
+            const uint8_t *src = pixels + ((size_t)y * width + x) * 4;
+            const uint8_t *left = x > 0 ? src - 4 : NULL;
+            const uint8_t *up = y > 0 ? src - (size_t)width * 4 : NULL;
+            for (size_t c = 0; c < channels; c++) {
+                uint8_t predictor = y == 0 ? (left != NULL ? left[c] : 0) : up[c];
+                row[1 + (size_t)x * channels + c] = (uint8_t)(src[c] - predictor);
+            }
+        }
+    }
+    BdPngZULong compressed_len = (BdPngZULong)cap;
+    int rc = bd_png_compress_filtered(dst, &compressed_len, raw, (BdPngZULong)raw_size, (BdPngZULong)cap);
+    free(raw);
+    if (rc != 0) return -1;
+    if ((uint64_t)compressed_len > (uint64_t)cap - 57) return -2;
+    /* compress2 wrote the zlib stream at dst[0]. Move it behind the IDAT
+     * header, then emit signature, IHDR, IDAT CRC and IEND in place. */
+    memmove(dst + 41, dst, (size_t)compressed_len);
+    static const uint8_t signature[8] = {0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a};
+    memcpy(dst, signature, 8);
+    bd_png_be32(dst + 8, 13);
+    memcpy(dst + 12, "IHDR", 4);
+    bd_png_be32(dst + 16, width);
+    bd_png_be32(dst + 20, height);
+    dst[24] = 8;
+    dst[25] = opaque ? 2 : 6;
+    dst[26] = dst[27] = dst[28] = 0;
+    bd_png_be32(dst + 29, bd_png_crc(dst + 12, 17));
+    bd_png_be32(dst + 33, (uint32_t)compressed_len);
+    memcpy(dst + 37, "IDAT", 4);
+    bd_png_be32(dst + 41 + compressed_len, bd_png_crc(dst + 37, (size_t)compressed_len + 4));
+    uint8_t *iend = dst + 45 + compressed_len;
+    memset(iend, 0, 4);
+    memcpy(iend + 4, "IEND", 4);
+    bd_png_be32(iend + 8, 0xae426082);
+    if (timing) {
+        fprintf(stderr, "BD png encode ms=%.3f width=%u height=%u opaque=%d bytes=%lld\n",
+                bd_png_now_ms() - png_started, width, height, opaque,
+                (long long)(57 + compressed_len));
+    }
+    return (int64_t)(57 + compressed_len);
 }

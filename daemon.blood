@@ -199,8 +199,12 @@ pub enum IpcRequest {
     PortalLeaseRelease { lease_id: str, client_pid: u64 },
     /// Capture through the owner and return a private RGBA handoff file.
     PortalCapture { x: i32, y: i32, width: u32, height: u32 },
+    /// Capture and release the lease in one authenticated daemon operation.
+    PortalCaptureLeased { lease_id: str, client_pid: u64, x: i32, y: i32, width: u32, height: u32 },
     /// Inject one input through the owner's combined session.
     PortalInput { operation: PortalInputOperation },
+    /// Input and lease release in one authenticated daemon operation.
+    PortalInputLeased { lease_id: str, client_pid: u64, operation: PortalInputOperation },
     /// Explicitly close the owner's session (idle or Emergency Stop).
     PortalClose,
 }
@@ -3681,7 +3685,7 @@ pub fn handle_request(req: IpcRequest) -> IpcResponse needs { std.sys.Fs, std.sy
     let watch_request = req is .WatchStart || req is .WatchStop || req is .WatchStatus
     let recording_request = req is .RecordStart || req is .RecordStop || req is .RecordStatus || req is .RecordingStart || req is .RecordingStop || req is .RecordingStatus
     let lifecycle_request = req is .Cancel || req is .EmergencyStop || req is .Stop || req is .Shutdown
-    let portal_request = req is .PortalLeaseAcquire || req is .PortalLeaseRelease || req is .PortalCapture || req is .PortalInput || req is .PortalClose
+    let portal_request = req is .PortalLeaseAcquire || req is .PortalLeaseRelease || req is .PortalCapture || req is .PortalCaptureLeased || req is .PortalInput || req is .PortalInputLeased || req is .PortalClose
     let resident = if listening_request || watch_request || recording_request || lifecycle_request || portal_request {
         match read_daemon_process() {
             .Some(process) => pid_alive(process.pid),
@@ -4024,7 +4028,23 @@ fn handle_request_scoped(req: IpcRequest, instance_id: str) -> IpcResponse needs
             }
         },
         .PortalCapture { x, y, width, height } => desktop_ipc_response("portal.capture", portal_capture_response(x, y, width, height)),
+        .PortalCaptureLeased { lease_id, client_pid, x, y, width, height } => {
+            if !portal_lease_acquire(lease_id.clone(), instance_id.clone(), client_pid) {
+                return IpcResponse.Error { detail: "cannot acquire the portal owner lease" }
+            }
+            let response = portal_capture_response(x, y, width, height)
+            let _ = portal_lease_release(lease_id.clone(), instance_id.clone(), client_pid)
+            desktop_ipc_response("portal.capture", response)
+        },
         .PortalInput { operation } => portal_input_response(operation.clone()),
+        .PortalInputLeased { lease_id, client_pid, operation } => {
+            if !portal_lease_acquire(lease_id.clone(), instance_id.clone(), client_pid) {
+                return IpcResponse.Error { detail: "cannot acquire the portal owner lease" }
+            }
+            let response = portal_input_response(operation.clone())
+            let _ = portal_lease_release(lease_id.clone(), instance_id.clone(), client_pid)
+            response
+        },
         .PortalClose => {
             blooddrive.desktop.Backend.close_capture() catch {
                 e => return IpcResponse.Error { detail: "cannot close the portal owner session: ${std.text.show(e)}" }
@@ -5445,6 +5465,14 @@ test "portal owner leases and RGBA handoff are scoped and cleaned" {
         assert handle_request_scoped(IpcRequest.PortalClose, "portal-instance".clone()) is .Ok
         assert handle_request_scoped(IpcRequest.PortalLeaseRelease { lease_id: "client-1".clone(), client_pid: std.os.current_pid().to_u64() }, "portal-instance".clone()) is .Ok
         assert !portal_leases_active("portal-instance")
+        let leased_capture = handle_request_scoped(IpcRequest.PortalCaptureLeased { lease_id: "client-2".clone(), client_pid: std.os.current_pid().to_u64(), x: 0, y: 0, width: 2, height: 1 }, "leased-instance".clone())
+        if decode_desktop_result_payload(leased_capture) is .Some(DesktopResponse.PortalFrame { path, .. }) {
+            assert remove_path(path)
+        } else {
+            assert false
+        }
+        assert handle_request_scoped(IpcRequest.PortalInputLeased { lease_id: "client-2".clone(), client_pid: std.os.current_pid().to_u64(), operation: .Move { x: 4, y: 5 } }, "leased-instance".clone()) is .Ok
+        assert !portal_leases_active("leased-instance")
         let stale = handle_request_scoped(IpcRequest.PortalLeaseAcquire { lease_id: "stale-client".clone(), client_pid: 999999999 }, "portal-instance".clone())
         assert stale is .Ok
         assert !portal_leases_active("portal-instance")

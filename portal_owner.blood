@@ -113,10 +113,15 @@ priv fn frame_wire(response: blooddrive.daemon.IpcResponse) -> Option<PortalFram
 /// Captures through the owner.  RGBA pixels cross the IPC boundary as a private
 /// file, avoiding the daemon's 1 MiB JSON frame limit.
 pub fn capture(bounds: blooddrive.desktop.Rect) -> blooddrive.desktop.Frame needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Unix, std.sys.Net, std.sys.Clock } fails { blooddrive.desktop.DesktopError } {
-    let req = blooddrive.daemon.IpcRequest.PortalCapture { x: bounds.x, y: bounds.y, width: bounds.width, height: bounds.height }
-    let .Some(response) = request(req, true) else {
-        fail blooddrive.desktop.DesktopError.Unavailable { detail: "the on-demand portal owner is unavailable" }
-    }
+    let client = client_id()
+    let binary = std.sys.Process.self_path() catch { std.sys.IoError { .. } => "blooddrive" }
+    let started = start_owner(binary)
+    if started is .Error { fail failure(started, "portal owner unavailable") }
+    let lease = lease_id()
+    let response = portal_ipc(client, blooddrive.daemon.IpcRequest.PortalCaptureLeased {
+        lease_id: lease, client_pid: std.os.current_pid().to_u64(),
+        x: bounds.x, y: bounds.y, width: bounds.width, height: bounds.height,
+    })
     if response is .Error { .. } { fail failure(response, "portal capture failed") }
     if typed_error(response) is .Some(detail) {
         fail blooddrive.desktop.DesktopError.Backend { detail: detail.clone() }
@@ -144,9 +149,14 @@ pub fn capture(bounds: blooddrive.desktop.Rect) -> blooddrive.desktop.Frame need
 /// Applies one input operation in the owner.  The owner performs the same
 /// authorization and backend policy as a direct Wayland call.
 pub fn input(operation: blooddrive.daemon.PortalInputOperation) -> () needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Unix, std.sys.Net, std.sys.Clock } fails { blooddrive.desktop.DesktopError } {
-    let .Some(response) = request(blooddrive.daemon.IpcRequest.PortalInput { operation: operation.clone() }, true) else {
-        fail blooddrive.desktop.DesktopError.Unavailable { detail: "the on-demand portal owner is unavailable" }
-    }
+    let client = client_id()
+    let binary = std.sys.Process.self_path() catch { std.sys.IoError { .. } => "blooddrive" }
+    let started = start_owner(binary)
+    if started is .Error { fail failure(started, "portal owner unavailable") }
+    let lease = lease_id()
+    let response = portal_ipc(client, blooddrive.daemon.IpcRequest.PortalInputLeased {
+        lease_id: lease, client_pid: std.os.current_pid().to_u64(), operation: operation.clone(),
+    })
     if response is .Ok { return }
     fail failure(response, "portal input failed")
 }

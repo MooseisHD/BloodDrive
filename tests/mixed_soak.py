@@ -53,9 +53,12 @@ def dispatch(name, arguments=None):
 
 
 def resource_sample():
+    """Sample only processes carrying this soak's isolated runtime directory."""
     rss = 0
     fds = 0
     workers = 0
+    processes = []
+    runtime_marker = f"XDG_RUNTIME_DIR={ENV['XDG_RUNTIME_DIR']}".encode()
     for name in os.listdir("/proc"):
         if not name.isdigit():
             continue
@@ -63,22 +66,37 @@ def resource_sample():
             cmd = open(f"/proc/{name}/cmdline", "rb").read().replace(b"\0", b" ")
             if b"blooddrive" not in cmd:
                 continue
+            environ = open(f"/proc/{name}/environ", "rb").read().split(b"\0")
+            if runtime_marker not in environ:
+                continue
             status = open(f"/proc/{name}/status").read()
+            process_rss = 0
             for line in status.splitlines():
                 if line.startswith("VmRSS:"):
-                    rss += int(line.split()[1])
+                    process_rss = int(line.split()[1])
                     break
-            fds += len(os.listdir(f"/proc/{name}/fd"))
-            if any(token in cmd for token in (b"daemon run", b"watch-worker", b"record-worker", b"voice-watch")):
+            process_fds = len(os.listdir(f"/proc/{name}/fd"))
+            is_worker = any(token in cmd for token in (b"daemon run", b"watch-worker", b"record-worker", b"voice-watch"))
+            rss += process_rss
+            fds += process_fds
+            if is_worker:
                 workers += 1
+            processes.append({
+                "pid": int(name),
+                "rss_kib": process_rss,
+                "fds": process_fds,
+                "worker": is_worker,
+                "cmd": cmd.decode("utf-8", "replace").strip(),
+            })
         except (FileNotFoundError, PermissionError, ProcessLookupError):
             continue
-    return {"rss_kib": rss, "fds": fds, "workers": workers}
+    return {"rss_kib": rss, "fds": fds, "workers": workers, "processes": processes}
 
 
 def main():
     failures = []
     samples = []
+    baseline = resource_sample()
     deadline = time.monotonic() + DURATION
     cycle = 0
     try:
@@ -123,6 +141,7 @@ def main():
                        stderr=subprocess.DEVNULL, timeout=15)
         subprocess.run([BIN, "daemon", "stop"], env=ENV, stdout=subprocess.DEVNULL,
                        stderr=subprocess.DEVNULL, timeout=15)
+        final = resource_sample()
         with open(EVIDENCE, "w", encoding="utf-8") as output:
             for sample in samples:
                 output.write(json.dumps(sample) + "\n")
@@ -130,6 +149,11 @@ def main():
                    "max_rss_kib": max((s["rss_kib"] for s in samples), default=0),
                    "max_fds": max((s["fds"] for s in samples), default=0),
                    "max_workers": max((s["workers"] for s in samples), default=0),
+                   "baseline": baseline,
+                   "final": final,
+                   "returned_to_baseline": final["rss_kib"] == baseline["rss_kib"] and
+                                           final["fds"] == baseline["fds"] and
+                                           final["workers"] == baseline["workers"],
                    "evidence": EVIDENCE}
         with open(EVIDENCE + ".summary.json", "w", encoding="utf-8") as output:
             json.dump(summary, output, indent=2)
