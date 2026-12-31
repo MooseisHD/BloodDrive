@@ -66,8 +66,8 @@ without pushing. The previous code milestones `56c46f1` and `617e1a7` were commi
 
 ## Integrated candidate — final local validation
 
-- Integrated milestone commit: `14cef94` (`Integrate native Linux controller and reliability
-  milestones`), committed locally without pushing.
+- Integrated milestone commit: `b82ac4a` (`Complete Guide ACP and passive Watch milestones`),
+  committed locally without pushing.
 - Full workspace validation passed `blood check --all-errors`, **580/580** uncached tests, and
   `blood lint` with **0 findings**. The release build succeeded. Native C syntax, HUD event,
   20,000-case composition, private tray, and deterministic Wayland overlay checks pass. ASan/UBSan

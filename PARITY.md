@@ -20,7 +20,7 @@ hardware verification, and hardware verification is not production readiness.
 
 ## Verification evidence ledger
 
-The current Blood 0.0.28 integrated candidate `14cef94` reports (compiler, test, lint, release, and
+The current Blood 0.0.28 integrated candidate `b82ac4a` reports (compiler, test, lint, release, and
 installation gates passed):
 
 - `blood check --all-errors` passed;
