@@ -869,9 +869,22 @@ test "28 PASS telemetry.events-memory-ui" {
     accept_result(evaluate(28, ok, "events/telemetry/memory/HUD/TUI/i18n scripted workflows passed"))
 }
 
-// 29 — a resident process lifecycle is not replaced by in-process handlers.
-test "29 FAIL daemon.resident-start-stop" {
-    accept_result(failed(29, "NOT ACCEPTED: no real resident daemon start/status/stop/logs cycle was run; workflows 21-22 are in-process only"))
+// 29 — execute the real resident process lifecycle in an isolated profile.
+test "29 PASS daemon.resident-start-stop" {
+    let ok = try {
+        provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+            let cmd = std.sys.command("/bin/sh")
+            std.sys.arg(mut cmd, "tests/daemon_lifecycle.sh")
+            let output = std.sys.Process.run(cmd)?
+            assert output.stdout.contains("PASS daemon start/status/logs/stop")
+            assert output.stdout.contains("PASS daemon SIGKILL recovery/restart/cleanup")
+            true
+        }
+    } catch {
+        std.sys.Nonzero { output } => { let _ = dbg(output.stderr); false },
+        e => { let _ = dbg(e); false },
+    }
+    accept_result(evaluate(29, ok, "real daemon start/status/logs/stop and SIGKILL recovery passed in an isolated profile"))
 }
 
 // 30 — missing native backends are failures, never simulated passes.

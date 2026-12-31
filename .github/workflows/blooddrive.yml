@@ -12,7 +12,7 @@ jobs:
       - name: Install native build and packaging dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y build-essential pkg-config libx11-dev libxtst-dev libxext-dev libwayland-dev libdbus-1-dev libdrm-dev shellcheck desktop-file-utils
+          sudo apt-get install -y build-essential pkg-config libx11-dev libxtst-dev libxext-dev libwayland-dev libdbus-1-dev libdrm-dev shellcheck desktop-file-utils xvfb python3
       - name: Install Blood v0.0.28
         run: curl -fsSL https://blood-lang.org/install.sh | sh -s -- --version 0.0.28
       - name: Check for Blood updates
@@ -23,18 +23,19 @@ jobs:
         run: |
           export PATH="$HOME/.blood/bin:$PATH"
           blood check --all-errors
+      - name: Build release binary
+        run: |
+          export PATH="$HOME/.blood/bin:$PATH"
+          blood build blooddrive.main --release -o blooddrive
       - name: Run uncached tests
         run: |
           export PATH="$HOME/.blood/bin:$PATH"
+          export BLOODDRIVE_TEST_BINARY="$GITHUB_WORKSPACE/blooddrive"
           BLOOD_NO_VERDICT_CACHE=1 blood test
       - name: Lint BloodDrive
         run: |
           export PATH="$HOME/.blood/bin:$PATH"
           blood lint
-      - name: Build release binary
-        run: |
-          export PATH="$HOME/.blood/bin:$PATH"
-          blood build blooddrive.main --release -o blooddrive
       - name: Check native C shims
         run: cc -fsyntax-only -Wall -Wextra $(pkg-config --cflags wayland-client x11 libdrm dbus-1) blooddrive_x11.c blooddrive_wayland.c blooddrive_portal.c blooddrive_hud.c
       - name: Test native HUD event dispatch
@@ -45,10 +46,19 @@ jobs:
         run: |
           cc -std=c11 -O2 -Wall -Wextra tests/portal_compose.c $(pkg-config --cflags --libs dbus-1) -o "$RUNNER_TEMP/compose-tests"
           "$RUNNER_TEMP/compose-tests"
+      - name: Test daemon recovery stress
+        run: |
+          export BLOODDRIVE_TEST_BINARY="$GITHUB_WORKSPACE/blooddrive"
+          sh tests/daemon_recovery_stress.sh
+      - name: Test emergency stop stress
+        run: |
+          export BLOODDRIVE_TEST_BINARY="$GITHUB_WORKSPACE/blooddrive"
+          python3 tests/stop_stress.py
       - name: Check installer and service unit
         run: |
           bash -n install.sh
-          shellcheck -x install.sh
+          shellcheck -x install.sh tests/daemon_lifecycle.sh tests/daemon_recovery_stress.sh
+          python3 -m py_compile tests/stop_stress.py
           desktop-file-validate blooddrive.desktop
           export HOME="$RUNNER_TEMP/blooddrive-smoke"
           export XDG_CONFIG_HOME="$HOME/.config" XDG_DATA_HOME="$HOME/.local/share" PREFIX="$HOME/.local"
