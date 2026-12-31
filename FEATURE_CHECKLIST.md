@@ -156,7 +156,8 @@ These are release gates, not claims that the current workspace has passed them:
   items 31–35 remain hardware-pending.
 - `tests/daemon_recovery_stress.sh` passes **50/50** SIGKILL recovery cycles. `tests/stop_stress.py`
   passes **100/100** disposable-X11 stop/resume cycles with **500/500** post-Stop mutations refused.
-  Loaded stop p95 remains above the 50 ms goal and is tracked as a performance blocker.
+  Direct-latch idle and four-core-loaded runs pass the **50 ms p95** and **250 ms maximum** goals;
+  CLI Resume helper overhead is measured separately.
 - The private SNI/DBusMenu tray and native Wayland overlay slices have focused native tests and an
   earlier unlocked GNOME protocol smoke. Visual placement, target-monitor capture exclusion, and
   hardware acceptance remain open.

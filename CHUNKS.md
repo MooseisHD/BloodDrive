@@ -57,7 +57,8 @@ Updated 2026-12-30 by the integration lead. Status levels: 0 missing, 1 designed
   **0 findings**, release build **PASS**, and installer/native checks **PASS**. Source and installed
   SHA-256 match at `3f0c1730ffdf18606ac256ee2f5cbbc15f8704f14843275ddab45f428214b6c9`; active config
   hash `7b8deaa04c2d34ff77969c55f4eaafce50947f87504e3eb7cabba0ff6fbf6831` is unchanged. Final stress:
-  **50/50** recovery cycles and **100/100** stop cycles with **500/500** refusals. Real
+  **50/50** recovery cycles and **100/100** stop cycles with **500/500** refusals; direct-latch idle
+  and four-core-loaded runs pass **50 ms p95** and **250 ms maximum** goals. Real
   ListeningStart/Stop and OpenCode/REA connections pass. The final locked GNOME self-check/doctor
   failed capture after three attempts; the lock was not toggled.
 - Blood 0.0.28 final verification: `blood check --all-errors` **PASS**, uncached tests

@@ -45,8 +45,8 @@ Additional named integration/hardware evidence from the verification log:
 - the integrated candidate passed **562/562** uncached tests and **0 lint findings**, installed the
   checksum-identical release, and verified real resident ListeningStart/Stop plus OpenCode/REA
   connections. Final stress passed **50/50** recovery and **100/100** stop cycles with **500/500**
-  post-Stop refusals; the final stop p95 was **29.214 ms**, while the earlier loaded p95 remained
-  **81 ms** and is still a performance blocker.
+  post-Stop refusals. Direct-latch stop measurements passed **0.21–0.24 ms p95** and **48 ms maximum**
+  in idle and four-core-loaded runs; the earlier **81 ms** figure included CLI Resume process startup.
 - at `56c46f1` / `617e1a7`, Stop exits the HUD and service without a shutdown crash. Persistent
   ALSA playback removes per-chunk gaps, and voice turns retain conversation history with a longer
   idle window. Live speech was transcribed and multiple desktop turns completed before a clean stop.

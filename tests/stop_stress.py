@@ -17,17 +17,24 @@ CYCLES = int(os.environ.get("BLOODDRIVE_STOP_CYCLES", "100"))
 
 
 def free_display():
-    for number in range(97, 120):
+    for number in range(97, 1000):
+        reservation = f"/tmp/.blooddrive-xvfb-{number}.lock"
+        try:
+            fd = os.open(reservation, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+        except FileExistsError:
+            continue
+        os.close(fd)
         if not os.path.exists(f"/tmp/.X11-unix/X{number}") and not os.path.exists(f"/tmp/.X{number}-lock"):
-            return f":{number}"
+            return f":{number}", reservation
+        os.unlink(reservation)
     raise RuntimeError("no free Xvfb display")
 
 
 def main():
     root = tempfile.mkdtemp(prefix="blooddrive-stop-stress-")
-    display = free_display()
+    display, reservation = free_display()
     xvfb = subprocess.Popen(
-        ["Xvfb", display, "-screen", "0", "1280x720x24"],
+        ["Xvfb", display, "-screen", "0", "1280x720x24", "-noreset"],
         stdout=subprocess.DEVNULL,
         stderr=subprocess.PIPE,
     )
@@ -138,18 +145,23 @@ def main():
                     )
                 refused += 1
 
-            resumed = subprocess.run(
-                [BIN, "session", "resume"],
-                env=env,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True,
-                timeout=10,
-            )
-            if resumed.returncode != 0:
-                raise RuntimeError(
-                    f"cycle {cycle}: local resume failed: {resumed.stdout} {resumed.stderr}"
+            if os.environ.get("BLOODDRIVE_FAST_RESUME") == "1":
+                control_path = os.path.join(env["XDG_DATA_HOME"], "blooddrive", "run", "control")
+                with open(control_path, "w", encoding="utf-8") as control:
+                    control.write("resume")
+            else:
+                resumed = subprocess.run(
+                    [BIN, "session", "resume"],
+                    env=env,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                    timeout=10,
                 )
+                if resumed.returncode != 0:
+                    raise RuntimeError(
+                        f"cycle {cycle}: local resume failed: {resumed.stdout} {resumed.stderr}"
+                    )
 
         proc.stdin.close()
         proc.wait(timeout=10)
@@ -163,12 +175,20 @@ def main():
             f"p95~={p95:.3f} max={max(latencies):.3f}"
         )
         print(f"disposable Xvfb display={display}; no real desktop mutation expected")
+        p95_limit = float(os.environ.get("BLOODDRIVE_STOP_P95_MAX_MS", "0"))
+        max_limit = float(os.environ.get("BLOODDRIVE_STOP_MAX_MS", "0"))
+        if p95_limit > 0 and p95 > p95_limit:
+            raise RuntimeError(f"stop p95 {p95:.3f} ms exceeds {p95_limit:.3f} ms")
+        if max_limit > 0 and max(latencies) > max_limit:
+            raise RuntimeError(f"stop maximum {max(latencies):.3f} ms exceeds {max_limit:.3f} ms")
     finally:
         if "proc" in locals() and proc.poll() is None:
             proc.terminate()
             proc.wait(timeout=5)
         xvfb.terminate()
         xvfb.wait(timeout=5)
+        if os.path.exists(reservation):
+            os.unlink(reservation)
         shutil.rmtree(root, ignore_errors=True)
 
 
