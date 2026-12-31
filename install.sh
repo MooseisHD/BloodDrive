@@ -15,7 +15,7 @@ SOURCE_ICON=$SOURCE_DIR/blooddrive.svg
 usage() {
     cat <<EOF
 Usage:
-  $PROGRAM install [--build] [--no-systemd]
+  $PROGRAM install [--build] [--no-systemd] [--enable-service]
   $PROGRAM uninstall [--no-systemd]
   $PROGRAM build
   $PROGRAM check
@@ -30,6 +30,8 @@ Actions:
 Options:
   --build         Build a release binary before installing it.
   --no-systemd    Install files without contacting systemctl --user.
+  --enable-service Explicitly enable and start the optional resident service.
+                   Without this flag installation leaves BloodDrive disabled and on-demand.
 
 Paths can be overridden with PREFIX, BLOODDRIVE_BIN_DIR,
 BLOODDRIVE_SERVICE_DIR, BLOODDRIVE_DESKTOP_DIR, and BLOODDRIVE_ICON_DIR.
@@ -236,14 +238,23 @@ enable_service() {
         warn "the systemd user manager is unavailable; run 'systemctl --user daemon-reload' when it is available"
         return 0
     fi
-    if ! systemctl --user enable blooddrive.service; then
-        warn "could not enable blooddrive.service; start it manually with 'systemctl --user enable --now blooddrive.service'"
+    if ! systemctl --user enable --now blooddrive.service; then
+        warn "could not enable and start blooddrive.service; inspect 'systemctl --user status blooddrive.service'"
         return 0
     fi
-    if systemctl --user is-active --quiet blooddrive.service; then
-        systemctl --user restart blooddrive.service ||
-            warn "the service was active but could not be restarted; inspect 'systemctl --user status blooddrive.service'"
+}
+
+disable_service() {
+    have systemctl || {
+        warn "systemctl is unavailable; run 'systemctl --user disable --now blooddrive.service' manually"
+        return 0
+    }
+    if ! systemctl --user disable --now blooddrive.service; then
+        warn "could not disable and stop blooddrive.service; inspect 'systemctl --user status blooddrive.service'"
+        return 0
     fi
+    systemctl --user daemon-reload ||
+        warn "could not reload the systemd user manager; run 'systemctl --user daemon-reload'"
 }
 
 uninstall_files() {
@@ -265,6 +276,7 @@ uninstall_files() {
 ACTION=install
 BUILD=false
 USE_SYSTEMD=true
+ENABLE_SERVICE=false
 ACTION_SET=false
 if (($#)); then
     case $1 in
@@ -284,6 +296,7 @@ while (($#)); do
     case $1 in
         --build) BUILD=true ;;
         --no-systemd) USE_SYSTEMD=false ;;
+        --enable-service) ENABLE_SERVICE=true ;;
         -h|--help) usage; exit 0 ;;
         *) die "unknown argument: $1 (use --help for usage)" ;;
     esac
@@ -296,6 +309,9 @@ if [[ $ACTION_SET == true && $ACTION != install && $ACTION != uninstall ]]; then
 fi
 if [[ $ACTION == uninstall && $BUILD == true ]]; then
     die "--build cannot be combined with uninstall"
+fi
+if [[ $ENABLE_SERVICE == true && ( $ACTION != install || $USE_SYSTEMD != true ) ]]; then
+    die "--enable-service applies only to install with systemd enabled"
 fi
 
 if [[ $ACTION == install || $ACTION == uninstall ]]; then
@@ -341,9 +357,13 @@ case $ACTION in
         fi
         install_files
         if [[ $USE_SYSTEMD == true ]]; then
-            enable_service
+            if [[ $ENABLE_SERVICE == true ]]; then
+                enable_service
+            else
+                disable_service
+            fi
         else
-            warn "systemd was skipped; enable the unit manually with 'systemctl --user enable --now blooddrive.service'"
+            warn "systemd was skipped; BloodDrive remains on-demand. Run 'systemctl --user disable --now blooddrive.service' if it was previously enabled"
         fi
         report_optional_dependencies
         log "installation complete; BloodDrive is not yet production ready"

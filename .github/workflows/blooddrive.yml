@@ -70,7 +70,7 @@ jobs:
       - name: Check installer and service unit
         run: |
           bash -n install.sh
-          shellcheck -x install.sh tests/daemon_lifecycle.sh tests/daemon_recovery_stress.sh
+          shellcheck -x install.sh tests/daemon_lifecycle.sh tests/daemon_recovery_stress.sh tests/install_on_demand.sh
           python3 -m py_compile tests/stop_stress.py
           desktop-file-validate blooddrive.desktop
           export HOME="$RUNNER_TEMP/blooddrive-smoke"
@@ -84,5 +84,7 @@ jobs:
           ./install.sh uninstall --no-systemd
           test ! -e "$HOME/.local/bin/blooddrive"
           grep -Fx 'version = 2' "$XDG_CONFIG_HOME/blooddrive/blooddrive.toml"
+      - name: Test on-demand installation defaults
+        run: sh tests/install_on_demand.sh
       - name: Check diff hygiene
         run: git diff --check
