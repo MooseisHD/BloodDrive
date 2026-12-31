@@ -174,16 +174,17 @@ fn copilot_entry(binary: str) -> std.json.Value {
     o.finish()
 }
 
-/// The OpenCode entry: `command` is `[binary, "mcp"]`, `pool` is true, and
-/// `cwd` is the binary's absolute parent directory when it has one.
+/// The OpenCode entry uses the lightweight dispatcher and never pools a full
+/// application. `cwd` remains the binary's absolute parent directory when one
+/// is available.
 fn opencode_entry(binary: str) -> std.json.Value {
     let o = std.json.object()
     o.push("type", .Str { value: "local" })
     let cmd = std.buf.new<std.json.Value>()
     cmd.push(.Str { value: binary.clone() })
-    cmd.push(.Str { value: "mcp" })
+    cmd.push(.Str { value: "mcp-dispatch" })
     o.push("command", .List { items: cmd })
-    o.push("pool", .Bool { value: true })
+    o.push("pool", .Bool { value: false })
     if std.path.parent_view(binary) is .Some(pv) {
         let cwd: str = pv.to_owned()
         if cwd.len() > 0 && std.path.is_abs(cwd) {
@@ -246,13 +247,20 @@ fn opencode_managed(entry: std.json.Value) -> bool {
     if !std.path.is_abs(executable) {
         return false
     }
-    match command.get(1) {
-        .Str { value } => if value != "mcp" { return false },
+    let mode = match command.get(1) {
+        .Str { value } => value.clone(),
         _ => return false,
     }
+    if mode != "mcp" && mode != "mcp-dispatch" { return false }
     if pool is .Some(p) {
         match p {
-            .Bool { value } => if !value { return false },
+            .Bool { value } => {
+                // The old managed entry used mcp/pool=true; the new one uses
+                // mcp-dispatch/pool=false. Missing pool is also accepted for
+                // compatibility with the original managed shape.
+                if mode == "mcp" && !value { return false }
+                if mode == "mcp-dispatch" && value { return false }
+            },
             _ => return false,
         }
     }
@@ -270,6 +278,21 @@ fn opencode_managed(entry: std.json.Value) -> bool {
         }
     }
     true
+}
+
+/// Whether a managed OpenCode entry still uses the pre-dispatch `mcp` mode.
+/// Custom entries never reach this migration path.
+fn opencode_legacy(entry: std.json.Value) -> bool {
+    if !opencode_managed(entry) { return false }
+    let command = match json_member(entry, "command") {
+        .Some(.List { items }) => items,
+        _ => return false,
+    }
+    if command.len() != 2 { return false }
+    match command.get(1) {
+        .Str { value } => value == "mcp",
+        _ => false,
+    }
 }
 
 /// Picks the entry shape for a host.
@@ -298,11 +321,12 @@ fn contains_key(obj: std.json.Value, key: str) -> bool {
     false
 }
 
-/// Adds or removes the `blooddrive` member of a leaf container object, keeping
-/// every other member. `changed` is true when the entry was added (connect) or
-/// removed (disconnect).
-fn edit_leaf(container: std.json.Value, entry: std.json.Value, remove: bool) -> (bool, std.json.Value) fails { ConnectError } {
+/// Adds, removes or migrates the `blooddrive` member of a leaf container
+/// object, keeping every other member. `replace` is enabled only for OpenCode's
+/// managed legacy entry; custom entries remain user-owned.
+priv fn edit_leaf(container: std.json.Value, entry: std.json.Value, remove: bool, replace: bool) -> (bool, std.json.Value) fails { ConnectError } {
     let present = contains_key(container, "blooddrive")
+    let changed = false
     if container is .Object { keys, values } {
         let n = std.num.min<u64>(keys.len(), values.len())
         let out_keys = std.buf.new<str>()
@@ -311,8 +335,15 @@ fn edit_leaf(container: std.json.Value, entry: std.json.Value, remove: bool) -> 
             let k = keys.get(i)
             let v = values.get(i)
             if k == "blooddrive" {
-                // Keep it on connect, drop it on disconnect.
-                if !remove {
+                if remove {
+                    changed = true
+                } else if replace && opencode_legacy(v) {
+                    // Migrate only the exact managed mcp/pool=true shape (or
+                    // its original pool-less variant), never custom options.
+                    out_keys.push(k.clone())
+                    out_values.push(entry.clone())
+                    changed = true
+                } else {
                     out_keys.push(k.clone())
                     out_values.push(v.clone())
                 }
@@ -324,8 +355,8 @@ fn edit_leaf(container: std.json.Value, entry: std.json.Value, remove: bool) -> 
         if !present && !remove {
             out_keys.push("blooddrive")
             out_values.push(entry.clone())
+            changed = true
         }
-        let changed = if remove { present } else { !present }
         return (changed, .Object { keys: out_keys, values: out_values })
     }
     fail ConnectError.BadConfig { detail: "host config section is not a JSON object" }
@@ -334,7 +365,7 @@ fn edit_leaf(container: std.json.Value, entry: std.json.Value, remove: bool) -> 
 /// Recursively merges the `blooddrive` entry down a path of object keys, keeping
 /// every sibling key. `changed` propagates from the leaf edit (or is true when
 /// a missing section is created on connect).
-fn merge_section(node: std.json.Value, sections: Vec<str>, level: u64, entry: std.json.Value, remove: bool) -> (bool, std.json.Value) fails { ConnectError } {
+priv fn merge_section(node: std.json.Value, sections: Vec<str>, level: u64, entry: std.json.Value, remove: bool, replace: bool) -> (bool, std.json.Value) fails { ConnectError } {
     let target = sections[level]
     let has_target = contains_key(node, target)
     let last = level + 1 == sections.len()
@@ -348,11 +379,11 @@ fn merge_section(node: std.json.Value, sections: Vec<str>, level: u64, entry: st
             let v = values.get(i)
             if k == target {
                 let (c, new_child): (bool, std.json.Value) = if last {
-                    edit_leaf(v, entry, remove)?
+                    edit_leaf(v, entry, remove, replace)?
                 } else {
-                    merge_section(v, sections, level + 1, entry, remove)?
+                    merge_section(v, sections, level + 1, entry, remove, replace)?
                 }
-                changed = c
+                changed = c || changed
                 // On removal, collapse sections left empty by the edit.
                 let keep = if remove {
                     if new_child is .Object { keys: ok, .. } { ok.len() > 0 } else { true }
@@ -379,7 +410,7 @@ fn merge_section(node: std.json.Value, sections: Vec<str>, level: u64, entry: st
                 .Object { keys: fk, values: fv }
             } else {
                 let fresh: std.json.Value = .Object { keys: std.buf.new<str>(), values: std.buf.new<std.json.Value>() }
-                merge_section(fresh, sections, level + 1, entry, remove)?.1
+                merge_section(fresh, sections, level + 1, entry, remove, replace)?.1
             }
             out_keys.push(target.clone())
             out_values.push(new_child)
@@ -392,13 +423,13 @@ fn merge_section(node: std.json.Value, sections: Vec<str>, level: u64, entry: st
 
 /// Merge-or-remove the blooddrive entry in a JSON host config, preserving every
 /// other key. Returns `(changed, next_text)`.
-fn edit_json(raw: Option<str>, sections: Vec<str>, entry: std.json.Value, remove: bool) -> (bool, str) fails { ConnectError } {
+priv fn edit_json(raw: Option<str>, sections: Vec<str>, entry: std.json.Value, remove: bool, replace: bool) -> (bool, str) fails { ConnectError } {
     let text = if raw is .Some(t) { "$t" } else { "{}" }
     let root = std.json.Value.parse(text) catch { bad => fail ConnectError.BadConfig { detail: "host config is not valid JSON: ${bad.format()}" } }
     if !root.is_object() {
         fail ConnectError.BadConfig { detail: "host config root is not a JSON object" }
     }
-    let (changed, new_root) = merge_section(root, sections, 0, entry, remove)?
+    let (changed, new_root) = merge_section(root, sections, 0, entry, remove, replace)?
     if !changed {
         return (false, text)
     }
@@ -434,7 +465,7 @@ fn edit_opencode_json(raw: Option<str>, entry: std.json.Value, remove: bool) -> 
             return (false, original)
         }
     }
-    let edited = edit_json(raw, ["mcp", "servers"], entry, remove)?
+    let edited = edit_json(raw, ["mcp", "servers"], entry, remove, !remove)?
     edited
 }
 
@@ -538,7 +569,7 @@ pub fn connect(host: HostKind, binary: str, path_override: Option<str>) -> Conne
     let (changed, next): (bool, str) = match host {
         .Codex => edit_toml(raw ?? "", .Some(binary.clone()))?,
         .Opencode => edit_opencode_json(raw, entry, false)?,
-        _ => edit_json(raw, ["mcpServers"], entry, false)?,
+        _ => edit_json(raw, ["mcpServers"], entry, false, false)?,
     }
     if changed {
         if host is .Opencode {
@@ -566,7 +597,7 @@ pub fn disconnect(host: HostKind, path_override: Option<str>) -> ConnectOutcome 
     let (changed, next): (bool, str) = match host {
         .Codex => edit_toml(raw ?? "", .None)?,
         .Opencode => edit_opencode_json(raw, .Str { value: "" }, true)?,
-        _ => edit_json(raw, ["mcpServers"], .Str { value: "" }, true)?,
+        _ => edit_json(raw, ["mcpServers"], .Str { value: "" }, true, false)?,
     }
     if changed {
         if host is .Opencode {

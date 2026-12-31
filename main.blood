@@ -111,6 +111,13 @@ pub fn config_output(cfg: config.AppConfig) -> ConfigOutput {
 pub fn main() -> u8 needs { std.sys.Host } {
     let args = std.os.args()
     let c = cli.parse<cli.Cli>(args) catch { u => return cli.report(u) }
+    // OpenCode discovery must not construct the desktop, audio or session
+    // layers. The dispatcher owns only stdio and the one-shot process runner.
+    if c.command is .McpDispatch { headless } {
+        return provide { mcp_server.McpDispatchLive } {
+            mcp_dispatch_command(headless, c.config)
+        }
+    }
     // Session choice: --session wins, --forget-session clears the saved pick.
     let session_choice: Option<session.Session> = match c.session {
         .Some(s) => {
@@ -130,7 +137,7 @@ pub fn main() -> u8 needs { std.sys.Host } {
     // Local-first HTTP: plain http (Basalt/llama.cpp/ollama on the loopback)
     // and private addresses are allowed; every other http default stays
     // fail-closed.
-    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, std.mem.Arena, tls.Unaudited, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }), blooddrive.confirm_ui.UiConfirm, overlay.NativeHud, desktop.AtspiButtonOps.Native, session.FfmpegEncoder, session.FfmpegAudioMuxer } {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, std.mem.Arena, tls.Unaudited, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }), blooddrive.confirm_ui.UiConfirm, overlay.NativeHud, desktop.AtspiButtonOps.Native, session.FfmpegEncoder, session.FfmpegAudioMuxer, mcp_server.McpDispatchLive } {
         // Backend selection (phase 4): a Wayland session gets the native
         // Wayland layer (wlr-screencopy capture with portal/KWin seams and
         // XTEST input through XWayland), an X11 session the X11 layer, and
@@ -203,7 +210,7 @@ pub fn record_worker_command(cfg: config.AppConfig) -> u8 needs { std.sys.Env, s
     }
 }
 
-pub fn run_cli(c: cli.Cli, detected: session.Session) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Unix, std.sys.Net, http.Client, audio.Audio, voice.WatchSpeechToText, desktop.Backend, std.tasks.Tasks, blooddrive.engine.ConfirmGate, blooddrive.engine.Engine, overlay.Hud, desktop.AtspiButtonOps, session.RecordingEncoder, session.RecordingAudioMuxer } fails { config.ConfigError, desktop.DesktopError, models.ModelError, control.ControlError, connect.ConnectError, mcp_server.McpError, telemetry.TelemetryError, std.sys.IoError, std.sys.Nonzero, std.json.Bad, std.Malformed } {
+pub fn run_cli(c: cli.Cli, detected: session.Session) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Unix, std.sys.Net, http.Client, audio.Audio, voice.WatchSpeechToText, desktop.Backend, std.tasks.Tasks, blooddrive.engine.ConfirmGate, blooddrive.engine.Engine, overlay.Hud, desktop.AtspiButtonOps, session.RecordingEncoder, session.RecordingAudioMuxer, mcp_server.McpDispatchRunner } fails { config.ConfigError, desktop.DesktopError, models.ModelError, control.ControlError, connect.ConnectError, mcp_server.McpError, telemetry.TelemetryError, std.sys.IoError, std.sys.Nonzero, std.json.Bad, std.Malformed } {
     // Logging: the --log spec and --log-format/--log-file flags override the
     // defaults (the config [logging] section lands with the config phase).
     let log_overrides = match c.log {
@@ -295,6 +302,7 @@ pub fn run_cli(c: cli.Cli, detected: session.Session) -> u8 needs { std.sys.Env,
         .SelfCheck => selfcheck_command(detected, c.json)?,
         .Doctor { auth, all_routes, list_microphones, test_microphone } => doctor_command(c.json, cfg, detected, auth, all_routes, list_microphones, test_microphone)?,
         .Mcp { print_config, headless } => mcp_command(detected, print_config, headless, c.config)?,
+        .McpDispatch { headless } => mcp_dispatch_command(headless, c.config),
         .Bench { output, gui } => bench_command(detected, output, gui, c.json)?,
         .Config(sub) => config_command(c.json, c.config, cfg, sub)?,
         .Provider(sub) => provider_command(c.json, c.config, cfg, sub)?,
@@ -316,7 +324,7 @@ pub fn run_cli(c: cli.Cli, detected: session.Session) -> u8 needs { std.sys.Env,
 
 /// Runs one CLI command and maps every failure to a friendly stderr message
 /// plus the Rust `ExitStatusCode` contract.
-priv fn run_cli_mapped(c: cli.Cli, detected: session.Session) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Unix, std.sys.Net, http.Client, audio.Audio, voice.WatchSpeechToText, desktop.Backend, std.tasks.Tasks, blooddrive.engine.ConfirmGate, blooddrive.engine.Engine, overlay.Hud, desktop.AtspiButtonOps, session.RecordingEncoder, session.RecordingAudioMuxer } {
+priv fn run_cli_mapped(c: cli.Cli, detected: session.Session) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Unix, std.sys.Net, http.Client, audio.Audio, voice.WatchSpeechToText, desktop.Backend, std.tasks.Tasks, blooddrive.engine.ConfirmGate, blooddrive.engine.Engine, overlay.Hud, desktop.AtspiButtonOps, session.RecordingEncoder, session.RecordingAudioMuxer, mcp_server.McpDispatchRunner } {
     try {
         run_cli(c, detected)?
     } catch {
@@ -995,6 +1003,24 @@ priv fn doctor_command(json: bool, cfg: config.AppConfig, detected: session.Sess
 }
 
 // --- MCP server ---
+
+/// Runs the lightweight OpenCode dispatcher without resolving a desktop
+/// session or loading the full application configuration.
+priv fn mcp_dispatch_command(headless: bool, config_path: Option<str>) -> u8 needs { std.sys.Stdio, std.sys.Process, std.sys.Fs, mcp_server.McpDispatchRunner } {
+    let binary = std.sys.Process.self_path() catch { std.sys.IoError { .. } => "blooddrive" }
+    let status = try {
+        mcp_server.run_mcp_dispatch(binary, headless, config_path)?
+        EXIT_OK
+    } catch {
+        e => {
+            std.sys.Stdio.eprintln("error: mcp dispatch: ${std.text.show(e)}")
+            EXIT_RUNTIME
+        },
+    }
+    // stdout is the JSON-RPC transport; diagnostics belong on stderr.
+    std.sys.Stdio.eprintln("mcp dispatch stopped")
+    status
+}
 
 priv fn mcp_command(detected: session.Session, print_config: bool, headless: bool, config_path: Option<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Unix, std.sys.Net, desktop.Backend, overlay.Hud, desktop.AtspiButtonOps } fails { mcp_server.McpError, std.sys.IoError } {
     if print_config {
@@ -1961,7 +1987,19 @@ priv fn hud_ensure_daemon() -> blooddrive.daemon.IpcResponse needs { std.sys.Pro
     hud_ipc("ready", blooddrive.daemon.IpcRequest.StatusCurrent)
 }
 
+/// Status and stop requests never create a resident daemon. They either use
+/// an existing daemon or return its honest unavailable response.
+priv fn hud_request_probes_only(req: blooddrive.daemon.IpcRequest) -> bool {
+    req is .StatusCurrent || req is .Diagnostics || req is .ProviderList ||
+    req is .ConfigGet || req is .MemoryRead || req is .ActivitySubscribe ||
+    req is .TaskResult || req is .GetResult || req is .WatchStatus ||
+    req is .RecordingStatus || req is .RecordingHistory || req is .ListeningStop ||
+    req is .WatchStop || req is .RecordingStop || req is .RecordStop ||
+    req is .Cancel || req is .EmergencyStop || req is .Stop || req is .Shutdown
+}
+
 priv fn hud_request(operation: str, req: blooddrive.daemon.IpcRequest) -> blooddrive.daemon.IpcResponse needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Unix, std.sys.Net, std.sys.Clock } {
+    if hud_request_probes_only(req) { return hud_ipc(operation, req) }
     let ready = hud_ensure_daemon()
     if ready is .Error { detail } {
         return blooddrive.daemon.IpcResponse.Error { detail: "daemon unavailable: $detail" }
@@ -2799,7 +2837,7 @@ priv fn print_daemon_response(resp: blooddrive.daemon.IpcResponse) -> u8 needs {
     }
 }
 
-pub fn daemon_command(sub: cli.DaemonCommand) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Unix, std.sys.Net, desktop.Backend } fails { std.sys.IoError } {
+pub fn daemon_command(sub: cli.DaemonCommand) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Unix, std.sys.Net, desktop.Backend, audio.Audio, overlay.Hud } fails { std.sys.IoError } {
     match sub {
         .Run => {
             // Foreground resident daemon: serves the IPC slot until a Stop
@@ -2951,7 +2989,7 @@ layer MainAtspiFake: desktop.AtspiButtonOps {
 /// prints annotations, and headless runs say the backend is simulated.
 test "regression 1/3/15: plan and guide dispatch, headless is explicit" {
     let env: std.sys.EnvMap = std.sys.EnvMap.from([("HOME", "/home/plan"), ("STUB_KEY", "sk-test")])?
-    provide { desktop.Fake, audio.Silent, http.Client.Stub(.empty()), voice.LocalWatchSpeechToText, std.tasks.Tasks.Deterministic, std.sys.Stdio.Capture, std.sys.Env.Fixed(move env), std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Process.Test, std.sys.Random.Fixed, std.sys.Unix.Live, std.sys.Net.Live, blooddrive.engine.ConsoleConfirm, blooddrive.engine.Permissive, overlay.NullHud, MainAtspiFake, session.FfmpegEncoder, session.FfmpegAudioMuxer } {
+    provide { desktop.Fake, audio.Silent, http.Client.Stub(.empty()), voice.LocalWatchSpeechToText, std.tasks.Tasks.Deterministic, std.sys.Stdio.Capture, std.sys.Env.Fixed(move env), std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Process.Test, std.sys.Random.Fixed, std.sys.Unix.Live, std.sys.Net.Live, blooddrive.engine.ConsoleConfirm, blooddrive.engine.Permissive, overlay.NullHud, MainAtspiFake, session.FfmpegEncoder, session.FfmpegAudioMuxer, mcp_server.McpDispatchLive } {
         let cfg_text = """
 [providers.stub]
 kind = "openai-compatible"

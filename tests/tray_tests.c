@@ -435,6 +435,8 @@ typedef enum {
     CLIENT_MENU_GET_PROPERTY,
     CLIENT_MENU_GET_GROUP,
     CLIENT_MENU_ABOUT_TO_SHOW,
+    CLIENT_MENU_EVENT_GROUP_EMPTY,
+    CLIENT_MENU_ABOUT_GROUP_EMPTY,
     CLIENT_MENU_EVENT_ACTIVATE,
     CLIENT_MENU_EVENT_SHOW,
     CLIENT_MENU_EVENT_HIDE,
@@ -755,6 +757,41 @@ static void client_menu_about(DBusConnection *conn, const char *service) {
     dbus_message_unref(reply);
 }
 
+static void client_expect_empty_int_array(DBusMessageIter *iter) {
+    DBusMessageIter entries;
+    CLIENT_CHECK(dbus_message_iter_get_arg_type(iter) == DBUS_TYPE_ARRAY);
+    dbus_message_iter_recurse(iter, &entries);
+    CLIENT_CHECK(dbus_message_iter_get_arg_type(&entries) != DBUS_TYPE_INT32);
+}
+
+static void client_menu_event_group_empty(DBusConnection *conn, const char *service) {
+    DBusMessage *message = client_new_call(service, MENU_PATH, MENU_INTERFACE, "EventGroup");
+    DBusMessageIter append, events;
+    dbus_message_iter_init_append(message, &append);
+    CLIENT_CHECK(dbus_message_iter_open_container(&append, DBUS_TYPE_ARRAY, "(isvu)", &events));
+    CLIENT_CHECK(dbus_message_iter_close_container(&append, &events));
+    DBusMessage *reply = client_call_block(conn, message);
+    DBusMessageIter out;
+    CLIENT_CHECK(dbus_message_iter_init(reply, &out));
+    client_expect_empty_int_array(&out);
+    dbus_message_unref(reply);
+}
+
+static void client_menu_about_group_empty(DBusConnection *conn, const char *service) {
+    DBusMessage *message = client_new_call(service, MENU_PATH, MENU_INTERFACE, "AboutToShowGroup");
+    DBusMessageIter append, ids;
+    dbus_message_iter_init_append(message, &append);
+    CLIENT_CHECK(dbus_message_iter_open_container(&append, DBUS_TYPE_ARRAY, "i", &ids));
+    CLIENT_CHECK(dbus_message_iter_close_container(&append, &ids));
+    DBusMessage *reply = client_call_block(conn, message);
+    DBusMessageIter out;
+    CLIENT_CHECK(dbus_message_iter_init(reply, &out));
+    client_expect_empty_int_array(&out);
+    CLIENT_CHECK(dbus_message_iter_next(&out));
+    client_expect_empty_int_array(&out);
+    dbus_message_unref(reply);
+}
+
 static void client_menu_event(DBusConnection *conn, const char *service, int32_t id) {
     DBusMessage *message = client_new_call(service, MENU_PATH, MENU_INTERFACE, "Event");
     DBusMessageIter append, data;
@@ -811,6 +848,8 @@ static int client_operation(ClientOperation operation, const char *argument) {
         case CLIENT_MENU_GET_PROPERTY: client_menu_get_property(conn, service); break;
         case CLIENT_MENU_GET_GROUP: client_menu_get_group(conn, service); break;
         case CLIENT_MENU_ABOUT_TO_SHOW: client_menu_about(conn, service); break;
+        case CLIENT_MENU_EVENT_GROUP_EMPTY: client_menu_event_group_empty(conn, service); break;
+        case CLIENT_MENU_ABOUT_GROUP_EMPTY: client_menu_about_group_empty(conn, service); break;
         case CLIENT_MENU_EVENT_ACTIVATE: client_menu_event(conn, service, MENU_ACTIVATE); break;
         case CLIENT_MENU_EVENT_SHOW: client_menu_event(conn, service, MENU_SHOW); break;
         case CLIENT_MENU_EVENT_HIDE: client_menu_event(conn, service, MENU_HIDE); break;
@@ -952,6 +991,8 @@ static void test_registered_host(void) {
     run_client(CLIENT_MENU_GET_PROPERTY, service);
     run_client(CLIENT_MENU_GET_GROUP, service);
     run_client(CLIENT_MENU_ABOUT_TO_SHOW, service);
+    run_client(CLIENT_MENU_EVENT_GROUP_EMPTY, service);
+    run_client(CLIENT_MENU_ABOUT_GROUP_EMPTY, service);
 
     CHECK(blooddrive_tray_show(1) == 0);
     check_status("registered:visible");
@@ -1093,6 +1134,12 @@ static void test_shutdown(void) {
     CHECK(other_connection != NULL && dbus_connection_get_is_connected(other_connection));
 }
 
+static void test_empty_watcher_items(void) {
+    // The watcher is live but has no registered SNI after test_shutdown().
+    // Recurse into the empty array explicitly; never treat it as a failure.
+    run_client(CLIENT_WATCHER_ITEMS_EMPTY, NULL);
+}
+
 static void open_other_client(void) {
     DBusError error;
     dbus_error_init(&error);
@@ -1132,6 +1179,7 @@ int main(int argc, char **argv) {
     test_watcher_loss_and_restart();
     test_repeated_lifecycle();
     test_shutdown();
+    test_empty_watcher_items();
 
     // A bus which disappears after a successful lifecycle is also honest.  Use
     // another child because the parent's libdbus address cache is now valid.

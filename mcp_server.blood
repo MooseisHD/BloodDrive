@@ -2168,7 +2168,18 @@ priv fn watch_ipc_result(move response: blooddrive.daemon.IpcResponse) -> mcp.To
 /// One fresh authenticated daemon IPC exchange. `daemon.ipc_request` bounds a
 /// stalled socket read to two seconds; WatchStart/Stop additionally use bounded
 /// supervisor and process-group waits inside the daemon.
-pub fn watch_daemon(request: blooddrive.daemon.IpcRequest) -> mcp.Tool.Result needs { std.sys.Unix, std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Clock } {
+priv fn ensure_mcp_resident_start(request: blooddrive.daemon.IpcRequest) -> Option<mcp.Tool.Result> needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Unix, std.sys.Net, std.sys.Clock } {
+    if !(request is .WatchStart || request is .RecordingStart || request is .RecordStart) { return .None }
+    let binary = std.sys.Process.self_path() catch { std.sys.IoError { .. } => "blooddrive" }
+    let started = blooddrive.daemon.daemon_start(binary)
+    if started is .Error { detail } {
+        return .Some(mcp.Tool.Result.error("cannot start resident daemon: $detail"))
+    }
+    .None
+}
+
+pub fn watch_daemon(request: blooddrive.daemon.IpcRequest) -> mcp.Tool.Result needs { std.sys.Unix, std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } {
+    if ensure_mcp_resident_start(request) is .Some(result) { return result }
     let response = blooddrive.daemon.ipc_request("mcp-watch", request)
     watch_ipc_result(move response)
 }
@@ -2210,7 +2221,8 @@ priv fn recording_ipc_result(move response: blooddrive.daemon.IpcResponse) -> mc
 
 /// One fresh authenticated daemon IPC exchange. The daemon bounds socket and
 /// worker waits; recording stop itself only writes the asynchronous latch.
-pub fn recording_daemon(request: blooddrive.daemon.IpcRequest) -> mcp.Tool.Result needs { std.sys.Unix, std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Clock } {
+pub fn recording_daemon(request: blooddrive.daemon.IpcRequest) -> mcp.Tool.Result needs { std.sys.Unix, std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } {
+    if ensure_mcp_resident_start(request) is .Some(result) { return result }
     let response = blooddrive.daemon.ipc_request("mcp-recording", request)
     recording_ipc_result(move response)
 }
@@ -2366,6 +2378,15 @@ priv fn server_session_config() -> mcp.Session.Config {
     }
 }
 
+/// Builds the same catalog and session for both the full server and the
+/// lightweight OpenCode dispatcher. In particular, discovery never needs a
+/// desktop backend or an application configuration.
+priv fn new_server_session() -> mcp.Session fails { McpError } {
+    let tools = tool_catalog()?
+    let catalog = mcp.Catalog.new(mcp.Catalog.Spec { tools, tools_page_size: .None }) catch { e => fail McpError.Transport { detail: e.message } }
+    mcp.Session.new(server_session_config(), catalog) catch { e => fail McpError.Transport { detail: e.message } }
+}
+
 /// Runs the BloodDrive MCP server on stdio until end of input.
 ///
 /// Loads the settings with `blooddrive.config.load_config` (the configured monitor feeds
@@ -2378,11 +2399,9 @@ priv fn server_session_config() -> mcp.Session.Config {
 pub fn run_mcp_server(headless: bool, cfg_path: Option<str>) needs { std.sys.Stdio, blooddrive.desktop.Backend, blooddrive.desktop.AtspiButtonOps, blooddrive.overlay.Hud, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Unix, std.sys.Net } fails { McpError } {
     let _ = headless
     let cfg = blooddrive.config.load_config(cfg_path) catch { e => fail McpError.Config { detail: std.text.show(e) } }
-    let tools = tool_catalog()?
-    let catalog = mcp.Catalog.new(mcp.Catalog.Spec { tools, tools_page_size: .None }) catch { e => fail McpError.Transport { detail: e.message } }
-    let session = mcp.Session.new(server_session_config(), catalog) catch { e => fail McpError.Transport { detail: e.message } }
+    let session = new_server_session()?
     let framer = mcp.LineFramer.new(session.max_message_bytes()) catch { e => fail McpError.Transport { detail: e.message } }
-    let state = ServerState {}
+    let state = load_dispatch_server_state()?
     let read_buf = std.bytes.Bytes.new()
     let line_buf = std.bytes.Bytes.new()
     let wire = std.bytes.Bytes.new()
@@ -2394,6 +2413,7 @@ pub fn run_mcp_server(headless: bool, cfg_path: Option<str>) needs { std.sys.Std
                 if framer.finish_into(mut line_buf) is .Line {
                     let _ = serve_line(mut session, line_buf.view_of(), cfg, mut state, mut wire)
                 }
+                persist_dispatch_server_state(state)?
                 break
             }
         }
@@ -2405,6 +2425,501 @@ pub fn run_mcp_server(headless: bool, cfg_path: Option<str>) needs { std.sys.Std
                 if !ok {
                     break
                 }
+            }
+            .TooLong(consumed) => {
+                read_buf.consume(consumed)
+            }
+            .NeedMore => {
+                read_buf.consume(read_buf.len())
+            }
+        }
+    }
+}
+
+// --- One-shot server state ---
+
+// The dispatcher gives each child the same private state-file path. The full
+// server loads it before the call and persists it at EOF, so observation
+// correlation, annotation identity and command replay survive process shutdown.
+priv const MCP_STATE_PATH_ENV: str = "BLOODDRIVE_MCP_STATE_PATH"
+
+priv fn dispatch_state_path() -> str {
+    "/tmp/opencode/blooddrive-mcp-dispatch-${std.os.current_pid()}.json"
+}
+
+@derive(std.Json)
+priv struct DispatchWindowJson {
+    id: str,
+    title: str,
+    app: Option<str>,
+    bounds: Option<BoundsJson>,
+}
+
+@derive(std.Json)
+priv struct DispatchObservationEntryJson {
+    id: u64,
+    bounds: BoundsJson,
+    issued_ns: u64,
+    ttl_ns: u64,
+    expected_window: Option<DispatchWindowJson>,
+    frame_hash: u64,
+}
+
+@derive(std.Json)
+priv struct DispatchObservationLedgerJson {
+    entries: Vec<DispatchObservationEntryJson>,
+    generation: u64,
+    next_id: u64,
+}
+
+@derive(Copy, std.Json)
+priv struct DispatchPointJson {
+    x: i32,
+    y: i32,
+}
+
+@derive(std.Json)
+priv struct DispatchAnnotationJson {
+    id: u64,
+    kind: str,
+    points: Vec<DispatchPointJson>,
+    color: u32,
+    label: Option<str>,
+}
+
+@derive(std.Json)
+priv struct DispatchAnnotationLayerJson {
+    annotations: Vec<DispatchAnnotationJson>,
+    next_id: u64,
+    bounds: BoundsJson,
+    source_observation: Option<u64>,
+    topology_revision: Option<u64>,
+}
+
+@derive(std.Json)
+priv struct DispatchServerStateJson {
+    observations: DispatchObservationLedgerJson,
+    delivered_observations: Vec<ObservationMeta>,
+    annotations: Vec<AnnotateShapeArgs>,
+    annotation_layer: DispatchAnnotationLayerJson,
+    completed_commands: Vec<StoredCommand>,
+}
+
+priv fn dispatch_rect_json(rect: blooddrive.desktop.Rect) -> BoundsJson {
+    BoundsJson { x: rect.x, y: rect.y, width: rect.width, height: rect.height }
+}
+
+priv fn dispatch_rect_from_json(rect: BoundsJson) -> blooddrive.desktop.Rect {
+    blooddrive.desktop.Rect { x: rect.x, y: rect.y, width: rect.width, height: rect.height }
+}
+
+priv fn dispatch_window_json(window: blooddrive.desktop.WindowInfo) -> DispatchWindowJson {
+    DispatchWindowJson {
+        id: window.id.clone(), title: window.title.clone(), app: window.app.clone(),
+        bounds: window.bounds.map({ move bounds => dispatch_rect_json(bounds) }),
+    }
+}
+
+priv fn dispatch_window_from_json(window: DispatchWindowJson) -> blooddrive.desktop.WindowInfo {
+    blooddrive.desktop.WindowInfo {
+        id: window.id.clone(), title: window.title.clone(), app: window.app.clone(),
+        bounds: window.bounds.map({ move bounds => dispatch_rect_from_json(bounds) }),
+    }
+}
+
+priv fn dispatch_observation_entry_json(entry: blooddrive.engine.ObservationEntry) -> DispatchObservationEntryJson {
+    DispatchObservationEntryJson {
+        id: entry.id,
+        bounds: dispatch_rect_json(entry.bounds),
+        issued_ns: entry.issued_ns,
+        ttl_ns: entry.ttl_ns,
+        expected_window: entry.expected_window.clone().map({ move window => dispatch_window_json(window) }),
+        frame_hash: entry.frame_hash,
+    }
+}
+
+priv fn dispatch_observation_entry_from_json(entry: DispatchObservationEntryJson) -> blooddrive.engine.ObservationEntry {
+    blooddrive.engine.ObservationEntry {
+        id: entry.id,
+        bounds: dispatch_rect_from_json(entry.bounds),
+        issued_ns: entry.issued_ns,
+        ttl_ns: entry.ttl_ns,
+        expected_window: entry.expected_window.clone().map({ move window => dispatch_window_from_json(window) }),
+        frame_hash: entry.frame_hash,
+    }
+}
+
+priv fn dispatch_ledger_json(ledger: blooddrive.engine.ObservationLedger) -> DispatchObservationLedgerJson {
+    let entries = Vec.new<DispatchObservationEntryJson>()
+    for entry in ledger.entries {
+        entries.push(dispatch_observation_entry_json(entry))
+    }
+    DispatchObservationLedgerJson { entries, generation: ledger.generation, next_id: ledger.next_id }
+}
+
+priv fn dispatch_ledger_from_json(ledger: DispatchObservationLedgerJson) -> blooddrive.engine.ObservationLedger {
+    let entries = Vec.new<blooddrive.engine.ObservationEntry>()
+    for entry in ledger.entries {
+        entries.push(dispatch_observation_entry_from_json(entry))
+    }
+    blooddrive.engine.ObservationLedger { entries, generation: ledger.generation, next_id: ledger.next_id }
+}
+
+priv fn dispatch_annotation_kind_name(kind: blooddrive.overlay.AnnotationKind) -> str {
+    match kind {
+        .Line => "line",
+        .Rect => "rect",
+        .Circle => "circle",
+        .Text => "text",
+        .Arrow => "arrow",
+    }
+}
+
+priv fn dispatch_annotation_kind_from_name(name: str) -> Option<blooddrive.overlay.AnnotationKind> {
+    match name {
+        "line" => .Some(.Line),
+        "rect" => .Some(.Rect),
+        "circle" => .Some(.Circle),
+        "text" => .Some(.Text),
+        "arrow" => .Some(.Arrow),
+        _ => .None,
+    }
+}
+
+priv fn dispatch_annotation_layer_json(layer: blooddrive.overlay.AnnotationLayer) -> DispatchAnnotationLayerJson {
+    let annotations = Vec.new<DispatchAnnotationJson>()
+    for annotation in layer.annotations {
+        let points = Vec.new<DispatchPointJson>()
+        for point in annotation.points {
+            points.push(DispatchPointJson { x: point.0, y: point.1 })
+        }
+        annotations.push(DispatchAnnotationJson {
+            id: annotation.id,
+            kind: dispatch_annotation_kind_name(annotation.kind),
+            points,
+            color: annotation.color,
+            label: annotation.label.clone(),
+        })
+    }
+    DispatchAnnotationLayerJson {
+        annotations,
+        next_id: layer.next_id,
+        bounds: dispatch_rect_json(layer.bounds),
+        source_observation: layer.source_observation,
+        topology_revision: layer.topology_revision,
+    }
+}
+
+priv fn dispatch_annotation_layer_from_json(layer: DispatchAnnotationLayerJson) -> blooddrive.overlay.AnnotationLayer fails { McpError } {
+    let annotations = Vec.new<blooddrive.overlay.Annotation>()
+    for annotation in layer.annotations {
+        let kind: blooddrive.overlay.AnnotationKind = match dispatch_annotation_kind_from_name(annotation.kind) {
+            .Some(kind) => kind,
+            .None => fail McpError.Config { detail: "invalid annotation kind in MCP state" },
+        }
+        let points = Vec.new<(i32, i32)>()
+        for point in annotation.points {
+            points.push((point.x, point.y))
+        }
+        annotations.push(blooddrive.overlay.Annotation {
+            id: annotation.id, kind, points, color: annotation.color, label: annotation.label.clone(),
+        })
+    }
+    blooddrive.overlay.AnnotationLayer {
+        annotations,
+        next_id: layer.next_id,
+        bounds: dispatch_rect_from_json(layer.bounds),
+        source_observation: layer.source_observation,
+        topology_revision: layer.topology_revision,
+    }
+}
+
+priv fn dispatch_server_state_json(state: ServerState) -> DispatchServerStateJson {
+    DispatchServerStateJson {
+        observations: dispatch_ledger_json(state.observations),
+        delivered_observations: state.delivered_observations.clone(),
+        annotations: state.annotations.clone(),
+        annotation_layer: dispatch_annotation_layer_json(state.annotation_layer),
+        completed_commands: state.completed_commands.clone(),
+    }
+}
+
+priv fn dispatch_server_state_from_json(state: DispatchServerStateJson) -> ServerState fails { McpError } {
+    ServerState {
+        observations: dispatch_ledger_from_json(state.observations),
+        delivered_observations: state.delivered_observations.clone(),
+        annotations: state.annotations.clone(),
+        annotation_layer: dispatch_annotation_layer_from_json(state.annotation_layer)?,
+        completed_commands: state.completed_commands.clone(),
+    }
+}
+
+priv fn load_dispatch_server_state() -> ServerState needs { std.sys.Env, std.sys.Fs } fails { McpError } {
+    let path = std.sys.Env.var(MCP_STATE_PATH_ENV)
+    if path is .None { return ServerState {} }
+    let .Some(path) = path else { return ServerState {} }
+    let exists = std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => false }
+    if !exists { return ServerState {} }
+    let text = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } => fail McpError.Config { detail: "cannot read the MCP dispatch state" },
+        std.Malformed { .. } => fail McpError.Config { detail: "MCP dispatch state is not UTF-8" },
+    }
+    if text.len() == 0 { return ServerState {} }
+    let snapshot = std.json.decode<DispatchServerStateJson>(text) catch {
+        e => fail McpError.Config { detail: "cannot decode the MCP dispatch state: ${std.text.show(e)}" },
+    }
+    dispatch_server_state_from_json(snapshot)?
+}
+
+priv fn persist_dispatch_server_state(state: ServerState) needs { std.sys.Env, std.sys.Fs } fails { McpError } {
+    let path = std.sys.Env.var(MCP_STATE_PATH_ENV) ?? return ()
+    let parent = std.path.parent(path) catch {
+        std.NotFound { .. } => fail McpError.Config { detail: "MCP dispatch state path has no parent" },
+    }
+    if parent.len() > 0 {
+        std.sys.Fs.make_dir_all(parent) catch {
+            std.sys.IoError { .. } => fail McpError.Config { detail: "cannot create the MCP dispatch state directory" },
+        }
+    }
+    let text = std.json.encode(dispatch_server_state_json(state))
+    let bytes = std.bytes.of_str(text)
+    std.sys.Fs.write_atomic(path, bytes.view_of()) catch {
+        std.sys.IoError { .. } => fail McpError.Config { detail: "cannot persist the MCP dispatch state" },
+    }
+}
+
+// --- Lazy OpenCode dispatch ---
+
+/// Process supervision for the lazy dispatcher. The live layer starts and
+/// closes one full `blooddrive mcp` process per tools/call; tests can provide a
+/// deterministic runner without starting desktop/audio services.
+pub service McpDispatchRunner {
+    fn run(cmd: std.sys.Command, input: [u8]) -> std.sys.Output fails { McpError };
+}
+
+/// Live one-shot process runner. Closing the pipe child sends EOF, drains the
+/// complete JSON-RPC transcript and reaps the full server before returning.
+pub layer McpDispatchLive: McpDispatchRunner needs { std.sys.Process, std.sys.Env } {
+    fn run(cmd: std.sys.Command, input: [u8]) -> std.sys.Output fails { McpError } {
+        let launch = cmd.clone()
+        let entries = Vec.new<str>()
+        for (key, value) in std.sys.Env.vars() {
+            if key != MCP_STATE_PATH_ENV { entries.push("$key=$value") }
+        }
+        let state_path = dispatch_state_path()
+        entries.push("${MCP_STATE_PATH_ENV}=${state_path}")
+        launch.env = .Some(entries)
+        let child = std.sys.spawn_stdin(launch) catch {
+            e => fail McpError.Transport { detail: "cannot start full MCP server: ${std.text.show(e)}" },
+        }
+        let write_note: str = try {
+            child.write_all(input)?
+            ""
+        } catch {
+            std.sys.IoError { .. } => "could not write the full MCP request",
+        }
+        let out = std.sys.PipeChild.close(move child) catch {
+            e => fail McpError.Transport { detail: "full MCP server I/O failed: ${std.text.show(e)}" },
+        }
+        if write_note.len() > 0 {
+            fail McpError.Transport { detail: write_note }
+        }
+        out
+    }
+}
+
+priv const DISPATCH_DEFAULT_INITIALIZE: str = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-11-25\",\"capabilities\":{},\"clientInfo\":{\"name\":\"blooddrive-dispatch\",\"version\":\"0\"}}}"
+priv const DISPATCH_INITIALIZED: str = "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n"
+
+priv fn dispatch_line_text(line: [u8]) -> str {
+    std.text.from_utf8_slice(line) ?? ""
+}
+
+priv fn dispatch_parse_response_line(line: str) -> Option<std.json.Value> {
+    if line.trim().len() == 0 { return .None }
+    try { .Some(std.json.Value.parse(line)?) } catch { std.json.Bad { .. } => .None }
+}
+
+priv fn dispatch_request_method(line: [u8]) -> Option<str> {
+    let text = dispatch_line_text(line)
+    if text.len() == 0 { return .None }
+    let doc = std.json.Value.parse(text) catch { std.json.Bad { .. } => return .None }
+    match json_member(doc, "method") {
+        .Some(.Str { value }) => .Some(value.clone()),
+        _ => .None,
+    }
+}
+
+priv fn dispatch_request_id(line: [u8]) -> Option<std.json.Value> {
+    let text = dispatch_line_text(line)
+    if text.len() == 0 { return .None }
+    let doc = std.json.Value.parse(text) catch { std.json.Bad { .. } => return .None }
+    json_member(doc, "id")
+}
+
+/// Selects the full server's response for the original call. The initialize
+/// response is deliberately excluded; when the client reused an initialize ID,
+/// the last matching response is the tools/call response.
+priv fn dispatch_response(stdout: str, wanted: std.json.Value) -> Option<str> {
+    let found: Option<str> = .None
+    for line in stdout.lines() {
+        let .Some(doc) = dispatch_parse_response_line(line) else { continue }
+        let has_result = json_member(doc, "result") is .Some(_)
+        let has_error = json_member(doc, "error") is .Some(_)
+        if !has_result && !has_error { continue }
+        if json_member(doc, "id") is .Some(actual) && actual == wanted {
+            // Keep the last match: initialize and call IDs may be identical.
+            found = .Some(line.clone())
+        }
+    }
+    found
+}
+
+priv fn dispatch_process_detail(out: std.sys.Output) -> str {
+    let detail = "full MCP server returned no tools/call response"
+    if out.stderr.trim().len() > 0 {
+        detail = out.stderr.trim()
+    } else {
+        if out.status is .Code { code: code } {
+            if code != 0 { detail = "full MCP server exited with status $code" }
+        }
+    }
+    detail
+}
+
+priv fn dispatch_write_frame(mut wire: std.bytes.Bytes, frame: str) -> bool needs { std.sys.Stdio } {
+    wire.clear()
+    wire.push_str(frame)
+    wire.push_byte('\n')
+    std.sys.Stdio.write_out(wire.view_of()) catch {
+        std.sys.IoError { .. } => return false
+    }
+    true
+}
+
+priv fn dispatch_flush(mut session: mcp.Session, mut wire: std.bytes.Bytes) -> bool needs { std.sys.Stdio } {
+    let frames = session.take_outbound()
+    for ob in frames {
+        wire.clear()
+        wire.push_bytes(ob.bytes.view_of())
+        wire.push_byte('\n')
+        std.sys.Stdio.write_out(wire.view_of()) catch {
+            std.sys.IoError { .. } => return false
+        }
+    }
+    true
+}
+
+/// Executes one call in a fresh full server. The parent session cancels its
+/// pending placeholder before writing the child's raw response, so JSON-RPC
+/// IDs, results and errors survive byte-for-byte and later calls remain valid.
+priv fn dispatch_call(
+    mut session: mcp.Session,
+    call: mcp.Tool.Call,
+    line: [u8],
+    initialize_line: str,
+    wanted_id: Option<std.json.Value>,
+    binary: str,
+    headless: bool,
+    cfg_path: Option<str>,
+    mut wire: std.bytes.Bytes,
+) -> bool needs { std.sys.Stdio, McpDispatchRunner } {
+    let .Some(wanted) = wanted_id else {
+        let _ = session.reply_tool(call.id, mcp.Tool.Result.error("tools/call request has no JSON-RPC id"))
+        return dispatch_flush(mut session, mut wire)
+    }
+    let cmd = std.sys.command(binary)
+    if cfg_path is .Some(path) {
+        std.sys.arg(mut cmd, "--config")
+        std.sys.arg(mut cmd, path)
+    }
+    std.sys.arg(mut cmd, "mcp")
+    if headless { std.sys.arg(mut cmd, "--headless") }
+    let input = std.bytes.Bytes.new()
+    if initialize_line.len() > 0 {
+        input.push_str(initialize_line)
+        input.push_byte('\n')
+    } else {
+        input.push_str(DISPATCH_DEFAULT_INITIALIZE)
+        input.push_byte('\n')
+    }
+    input.push_str(DISPATCH_INITIALIZED)
+    input.push_bytes(line)
+    input.push_byte('\n')
+    let out = McpDispatchRunner.run(cmd, input.view_of()) catch { e => {
+        let _ = session.reply_tool(call.id, mcp.Tool.Result.error(mcp_detail(e)))
+        return dispatch_flush(mut session, mut wire)
+    } }
+    if out.stderr.len() > 0 { std.sys.Stdio.eprintln(out.stderr.trim()) }
+    if dispatch_response(out.stdout, wanted) is .Some(raw) {
+        let _ = session.cancel(call.id)
+        if !dispatch_write_frame(mut wire, raw) { return false }
+        return dispatch_flush(mut session, mut wire)
+    }
+    let detail = dispatch_process_detail(out)
+    let _ = session.reply_tool(call.id, mcp.Tool.Result.error(detail))
+    dispatch_flush(mut session, mut wire)
+}
+
+/// Feeds one dispatcher frame. Only a CallTool event crosses the process
+/// boundary; initialize, tools/list, ping and protocol errors stay in-memory.
+priv fn dispatch_serve_line(
+    mut session: mcp.Session,
+    line: [u8],
+    mut initialize_line: str,
+    binary: str,
+    headless: bool,
+    cfg_path: Option<str>,
+    mut wire: std.bytes.Bytes,
+) -> bool needs { std.sys.Stdio, McpDispatchRunner } {
+    let method = dispatch_request_method(line)
+    let wanted_id = dispatch_request_id(line)
+    let event = session.feed(line)
+    if method == .Some("initialize") && mcp.Session.phase(session) is .Initializing { .. } {
+        // Remember the exact successful handshake so a child negotiates the
+        // same MCP revision and capabilities as the parent session.
+        initialize_line = dispatch_line_text(line)
+    }
+    if event is .Some(ev) {
+        match move ev {
+            .CallTool(call) => {
+                return dispatch_call(mut session, call, line, initialize_line, wanted_id, binary, headless, cfg_path, mut wire)
+            },
+            _ => (),
+        }
+    }
+    dispatch_flush(mut session, mut wire)
+}
+
+/// Runs the minimal OpenCode MCP dispatcher until EOF. Catalog-only sessions
+/// never spawn a process. Each actual tools/call is serialized through one
+/// fresh full `blooddrive mcp` server, which is closed before the next call.
+pub fn run_mcp_dispatch(binary: str, headless: bool, cfg_path: Option<str>) needs { std.sys.Stdio, std.sys.Fs, McpDispatchRunner } fails { McpError } {
+    defer {
+        let _ = std.sys.Fs.remove(dispatch_state_path()) catch { e => { let _ = dbg(e); () } }
+    }
+    let session = new_server_session()?
+    let framer = mcp.LineFramer.new(session.max_message_bytes()) catch { e => fail McpError.Transport { detail: e.message } }
+    let read_buf = std.bytes.Bytes.new()
+    let line_buf = std.bytes.Bytes.new()
+    let wire = std.bytes.Bytes.new()
+    let initialize_line = ""
+    loop {
+        if read_buf.len() == 0 {
+            let n = std.sys.Stdio.read_in(mut read_buf) catch { e => fail McpError.Transport { detail: std.text.show(e) } }
+            if n == 0 {
+                if framer.finish_into(mut line_buf) is .Line {
+                    let _ = dispatch_serve_line(mut session, line_buf.view_of(), mut initialize_line, binary, headless, cfg_path, mut wire)
+                }
+                break
+            }
+        }
+        let chunk = read_buf.view_range(0, read_buf.len())
+        match framer.feed(chunk, mut line_buf) {
+            .Line(consumed) => {
+                let ok = dispatch_serve_line(mut session, line_buf.view_of(), mut initialize_line, binary, headless, cfg_path, mut wire)
+                read_buf.consume(consumed)
+                if !ok { break }
             }
             .TooLong(consumed) => {
                 read_buf.consume(consumed)

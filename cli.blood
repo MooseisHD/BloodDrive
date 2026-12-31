@@ -325,6 +325,11 @@ pub enum Command {
         @cli.Command(help: "Hide the HUD while keeping desktop tools available on a connected display")
         headless: bool,
     },
+    /// Lightweight OpenCode dispatcher; full tools activate only on `tools/call`.
+    McpDispatch {
+        @cli.Command(help: "Hide the HUD while keeping desktop tools available on a connected display")
+        headless: bool,
+    },
     /// Register this executable's KDE desktop entry for KWin Wayland permissions.
     Register {
         @cli.Command(help: "Update an existing blooddrive.desktop entry instead of refusing")
@@ -417,6 +422,15 @@ test "bare launch and floating HUD subcommand parse" {
     assert worker.command is .WatchWorker
     let recording_worker = cli.parse<Cli>(["record-worker"])?
     assert recording_worker.command is .RecordWorker
+}
+
+test "internal mcp-dispatch mode parses" {
+    let dispatch = cli.parse<Cli>(["mcp-dispatch", "--headless"])?
+    if dispatch.command is .McpDispatch { headless } {
+        assert headless
+    } else {
+        assert false
+    }
 }
 
 test "nested subcommand groups parse" {

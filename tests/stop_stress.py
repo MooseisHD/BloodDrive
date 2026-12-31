@@ -60,11 +60,12 @@ def main():
         else:
             raise RuntimeError("Xvfb socket did not appear")
 
+        debug = os.environ.get("BLOODDRIVE_STOP_DEBUG") == "1"
         proc = subprocess.Popen(
             [BIN, "mcp"],
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL,
+            stderr=subprocess.PIPE if debug else subprocess.DEVNULL,
             text=True,
             bufsize=1,
             env=env,
@@ -83,7 +84,8 @@ def main():
             while True:
                 line = proc.stdout.readline()
                 if not line:
-                    raise RuntimeError(f"MCP exited while waiting for {request_id}")
+                    detail = proc.stderr.read() if debug else ""
+                    raise RuntimeError(f"MCP exited while waiting for {request_id}: {detail}")
                 response = json.loads(line)
                 if response.get("id") == request_id:
                     return response
@@ -118,7 +120,18 @@ def main():
 
         latencies = []
         refused = 0
+        capture_cancel = os.environ.get("BLOODDRIVE_CAPTURE_CANCEL") == "1"
         for cycle in range(1, CYCLES + 1):
+            if capture_cancel:
+                # Queue a real observation immediately before Stop. The MCP
+                # server handles it synchronously, so Stop arrives while this
+                # capture is in flight from the client's perspective.
+                next_id += 1
+                proc.stdin.write(json.dumps({
+                    "jsonrpc": "2.0", "id": next_id, "method": "tools/call",
+                    "params": {"name": "desktop_observe", "arguments": {"include_image": False}},
+                }) + "\n")
+                proc.stdin.flush()
             began = time.perf_counter_ns()
             stopped = call("session_stop", {"command_id": f"stop-stress-{cycle}"})
             latencies.append((time.perf_counter_ns() - began) / 1_000_000)
@@ -170,6 +183,8 @@ def main():
         print(
             f"PASS {CYCLES}/{CYCLES} stop/resume cycles; {refused}/{CYCLES * 5} mutations refused"
         )
+        if capture_cancel:
+            print(f"PASS {CYCLES}/{CYCLES} capture cancellation cycles")
         print(
             f"session_stop ms: p50={statistics.median(latencies):.3f} "
             f"p95~={p95:.3f} max={max(latencies):.3f}"

@@ -179,6 +179,75 @@ priv fn mcp_atspi_spy_count(state: view std.sync.Shared<std.sync.Mutex<McpAtspiS
     std.sync.Shared.with_mutex<McpAtspiSpyState, u64>(state, |mut s: McpAtspiSpyState| s.presses)
 }
 
+// --- Lazy dispatcher process fake ---
+
+priv struct DispatchFakeState {
+    calls: Vec<std.sys.Command>,
+    inputs: Vec<str>,
+    replies: Vec<str>,
+    cursor: u64,
+    active: u64,
+    max_active: u64,
+}
+
+priv fn dispatch_fake_state(replies: Vec<str>) -> std.sync.Shared<std.sync.Mutex<DispatchFakeState>> {
+    std.sync.Shared.new_mutex(DispatchFakeState {
+        calls: [], inputs: [], replies: replies.clone(), cursor: 0, active: 0, max_active: 0,
+    })
+}
+
+pub layer FakeDispatchRunner(move state: std.sync.Shared<std.sync.Mutex<DispatchFakeState>>): McpDispatchRunner {
+    fn run(cmd: std.sys.Command, input: [u8]) -> std.sys.Output fails { McpError } {
+        let text = std.text.from_utf8_slice(input) catch {
+            e => fail McpError.Transport { detail: "fake dispatcher input: ${std.text.show(e)}" },
+        }
+        let reply = std.sync.Shared.with_mutex<DispatchFakeState, Option<str>>(state, |mut s: DispatchFakeState| {
+            s.calls.push(cmd.clone())
+            s.inputs.push(text.clone())
+            s.active = s.active + 1
+            if s.active > s.max_active { s.max_active = s.active }
+            let next: Option<str> = if s.cursor < s.replies.len() {
+                let value = s.replies.get_cloned(s.cursor)
+                s.cursor = s.cursor + 1
+                value
+            } else {
+                .None
+            }
+            s.active = s.active - 1
+            next
+        })
+        let .Some(raw) = reply else {
+            fail McpError.Transport { detail: "fake dispatcher has no canned response" }
+        }
+        let initialize = "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}\n"
+        std.sys.Output {
+            status: .Code { code: 0 },
+            stdout: "${initialize}${raw}\n",
+            stderr: "",
+        }
+    }
+}
+
+priv fn dispatch_fake_call_count(state: view std.sync.Shared<std.sync.Mutex<DispatchFakeState>>) -> u64 {
+    std.sync.Shared.with_mutex<DispatchFakeState, u64>(state, |mut s: DispatchFakeState| s.calls.len())
+}
+
+priv fn dispatch_fake_max_active(state: view std.sync.Shared<std.sync.Mutex<DispatchFakeState>>) -> u64 {
+    std.sync.Shared.with_mutex<DispatchFakeState, u64>(state, |mut s: DispatchFakeState| s.max_active)
+}
+
+priv fn dispatch_fake_input(state: view std.sync.Shared<std.sync.Mutex<DispatchFakeState>>, index: u64) -> str {
+    std.sync.Shared.with_mutex<DispatchFakeState, str>(state, |mut s: DispatchFakeState| {
+        if index < s.inputs.len() { s.inputs[index].clone() } else { "" }
+    })
+}
+
+priv fn dispatch_fake_args(state: view std.sync.Shared<std.sync.Mutex<DispatchFakeState>>, index: u64) -> Vec<str> {
+    std.sync.Shared.with_mutex<DispatchFakeState, Vec<str>>(state, |mut s: DispatchFakeState| {
+        if index < s.calls.len() { s.calls[index].args.clone() } else { [] }
+    })
+}
+
 test "print_server_config emits the mcpServers snippet" {
     let text = print_server_config("/usr/local/bin/blooddrive")
     let doc = std.json.Value.parse(text)?
@@ -453,6 +522,101 @@ test "run_mcp_server answers a tools/call over stdio" {
             }
         }
         assert saw_tools_list
+    }
+}
+
+// --- Lazy OpenCode dispatcher regressions ---
+
+test "dispatch catalog-only startup does not spawn a full server" {
+    let state = dispatch_fake_state([])
+    defer std.sync.Shared.release_mutex<DispatchFakeState>(move state)
+    let runner = state.share()
+    provide { std.sys.Stdio.Capture, std.sys.MemFs, FakeDispatchRunner(move runner) } {
+        std.sys.Stdio.Capture.feed_text("$DISPATCH_DEFAULT_INITIALIZE\n$DISPATCH_INITIALIZED{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\",\"params\":{}}\n")
+        run_mcp_dispatch("/opt/blooddrive", false, .None)?
+        assert dispatch_fake_call_count(state) == 0
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        let saw_catalog = false
+        for line in out.lines() {
+            if line.contains("\"id\":2") {
+                let frame = std.json.Value.parse(line)?
+                let result = json_member(frame, "result")
+                assert result is .Some(_)
+                if result is .Some(r) {
+                    let tools = json_member(r, "tools")
+                    assert tools is .Some(_)
+                    if tools is .Some(t) { assert t.len() == 21 }
+                }
+                saw_catalog = true
+            }
+        }
+        assert saw_catalog
+    }
+}
+
+test "dispatch starts one full server for a real call and preserves its response" {
+    let reply = "{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"full-server-ok\"}]}}"
+    let state = dispatch_fake_state([reply])
+    defer std.sync.Shared.release_mutex<DispatchFakeState>(move state)
+    let runner = state.share()
+    provide { std.sys.Stdio.Capture, std.sys.MemFs, FakeDispatchRunner(move runner) } {
+        std.sys.Stdio.Capture.feed_text("$DISPATCH_DEFAULT_INITIALIZE\n$DISPATCH_INITIALIZED{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"get_active_window\",\"arguments\":{}}}\n")
+        run_mcp_dispatch("/opt/blooddrive", true, .Some("/tmp/opencode/dispatch-config.toml"))?
+        assert dispatch_fake_call_count(state) == 1
+        assert dispatch_fake_max_active(state) == 1
+        assert dispatch_fake_args(state, 0) == ["--config", "/tmp/opencode/dispatch-config.toml", "mcp", "--headless"]
+        let input = dispatch_fake_input(state, 0)
+        assert input.contains("\"method\":\"initialize\"")
+        assert input.contains("\"method\":\"tools/call\"")
+        assert input.contains("\"id\":3")
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        assert out.contains("full-server-ok")
+        assert out.contains("\"id\":3")
+        // The parent answers initialize; the child's initialize reply is not
+        // forwarded, leaving one initialize plus one tools/call response.
+        assert out.lines().len() == 2
+        assert out.contains("\"id\":1")
+    }
+}
+
+test "dispatch serializes back-to-back calls and preserves ids and errors" {
+    let first = "{\"jsonrpc\":\"2.0\",\"id\":\"alpha\",\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"first\"}]}}"
+    let second = "{\"jsonrpc\":\"2.0\",\"id\":7,\"error\":{\"code\":-32000,\"message\":\"full failure\"}}"
+    let state = dispatch_fake_state([first, second])
+    defer std.sync.Shared.release_mutex<DispatchFakeState>(move state)
+    let runner = state.share()
+    provide { std.sys.Stdio.Capture, std.sys.MemFs, FakeDispatchRunner(move runner) } {
+        std.sys.Stdio.Capture.feed_text("$DISPATCH_DEFAULT_INITIALIZE\n$DISPATCH_INITIALIZED{\"jsonrpc\":\"2.0\",\"id\":\"alpha\",\"method\":\"tools/call\",\"params\":{\"name\":\"get_active_window\",\"arguments\":{}}}\n{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/call\",\"params\":{\"name\":\"get_active_window\",\"arguments\":{}}}\n")
+        run_mcp_dispatch("/opt/blooddrive", false, .None)?
+        assert dispatch_fake_call_count(state) == 2
+        assert dispatch_fake_max_active(state) == 1
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        // One parent initialize response followed by the two serialized calls.
+        assert out.lines().len() == 3
+        assert out.contains("\"id\":\"alpha\"")
+        assert out.contains("\"id\":7")
+        assert out.contains("first")
+        assert out.contains("full failure")
+        assert out.contains("\"error\"")
+    }
+}
+
+test "one-shot MCP state preserves observation correlation across sessions" {
+    let env: std.sys.EnvMap = std.sys.EnvMap.from([
+        ("HOME", "/home/mcp-dispatch-state"),
+        ("BLOODDRIVE_MCP_STATE_PATH", "/tmp/opencode/mcp-dispatch-state-test.json"),
+    ])?
+    provide { McpAtspiFake, blooddrive.overlay.NullHud, blooddrive.desktop.Fake, std.sys.Stdio.Capture, std.sys.Env.Fixed(move env), std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Unix.Live, std.sys.Net.Live } {
+        std.sys.Stdio.Capture.feed_text("$DISPATCH_DEFAULT_INITIALIZE\n$DISPATCH_INITIALIZED{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"desktop_observe\",\"arguments\":{\"include_image\":false,\"request_id\":\"73\"}}}\n")
+        run_mcp_server(false, .None)?
+        let observed = std.sys.Stdio.Capture.stdout_text()?
+        assert observed.contains("observation_id")
+        std.sys.Stdio.CaptureControl.clear_stdout()
+        std.sys.Stdio.Capture.feed_text("$DISPATCH_DEFAULT_INITIALIZE\n$DISPATCH_INITIALIZED{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"desktop_act\",\"arguments\":{\"type\":\"click\",\"observation_id\":1,\"source_observation_id\":1,\"request_id\":\"73\",\"command_id\":\"cmd-persist\",\"x\":0.5,\"y\":0.5}}}\n")
+        run_mcp_server(false, .None)?
+        let acted = std.sys.Stdio.Capture.stdout_text()?
+        assert acted.contains("\"ok\":true")
+        assert !acted.contains("stale")
     }
 }
 

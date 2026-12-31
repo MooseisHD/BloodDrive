@@ -3702,17 +3702,89 @@ priv fn clear_marker_if_current(pid: u64, started_ns: u64) needs { std.sys.Fs, s
     }
 }
 
+/// On-demand daemons exit after a short idle period. Manual foreground runs
+/// and the optional resident service do not set this marker and never time out.
+priv fn daemon_on_demand() -> bool needs { std.sys.Env } {
+    std.sys.Env.var("BLOODDRIVE_ON_DEMAND") is .Some(value) && value == "1"
+}
+
+priv fn daemon_idle_timeout_ns() -> u64 needs { std.sys.Env } {
+    if !daemon_on_demand() { return 0 }
+    let requested = match std.sys.Env.var("BLOODDRIVE_IDLE_TIMEOUT_MS") {
+        .Some(text) => std.num.parse_u64(text.trim()) catch {
+            std.Malformed { .. } | std.Overflow { .. } => 5000u64,
+        },
+        .None => 5000u64,
+    }
+    let bounded = std.num.clamp(requested, 100u64, 60000u64)
+    bounded * 1_000_000u64
+}
+
+/// A manual session, queued/running task, or deliberately requested worker
+/// keeps an on-demand daemon alive. Malformed durable state fails live rather
+/// than risking premature cleanup of a session that may still be active.
+priv fn daemon_deliberate_work_active() -> bool needs { std.sys.Fs, std.sys.Env } {
+    let (status, _, _) = read_session_state()
+    if status == "ready" || status == "running" || status == "working" ||
+       status == "paused" || status == "listening" || status == "thinking" ||
+       status == "speaking" || status == "executing" { return true }
+    let ids = match read_task_queue() {
+        .Some(ids) => ids,
+        .None => return true,
+    }
+    for id in ids {
+        if read_task_record(id) is .Some(record) {
+            if record.status == "queued" || record.status == "running" { return true }
+        }
+    }
+    if voice_watch_state_present() {
+        match read_voice_watch_record() {
+            .Some(record) => if voice_record_alive(record) { return true },
+            .None => return true,
+        }
+    }
+    if desktop_watch_state_present() {
+        match read_desktop_watch_record() {
+            .Some(record) => if desktop_watch_record_alive(record) { return true },
+            .None => return true,
+        }
+    }
+    if recording_worker_state_present() {
+        match read_recording_worker_record() {
+            .Some(record) => if recording_worker_record_alive(record) { return true },
+            .None => return true,
+        }
+    }
+    let recording = blooddrive.session.recording_status()
+    recording.state == .Recording || recording.state == .ProtectedPaused || recording.state == .Stopping
+}
+
+priv fn daemon_idle_expired(last_activity_ns: u64) -> bool needs { std.sys.Fs, std.sys.Env } {
+    let timeout = daemon_idle_timeout_ns()
+    if timeout == 0 || daemon_deliberate_work_active() { return false }
+    std.perf.now_ns().saturating_sub(last_activity_ns) >= timeout
+}
+
 /// Every owned daemon exit revokes the active session and releases synthetic
 /// inputs before the marker/lock disappears. Duplicate daemon launches return
 /// before calling this helper and therefore never stop the incumbent session.
-priv fn shutdown_session() needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, blooddrive.desktop.Backend } {
+priv fn shutdown_session() needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, blooddrive.desktop.Backend, blooddrive.audio.Audio, blooddrive.overlay.Hud } {
     let _ = write_control(blooddrive.policy.ControlCommand.Stop)
     blooddrive.desktop.Backend.release_all_inputs() catch {
         e => std.sys.Stdio.eprintln("warning: cannot release held inputs during daemon shutdown: ${std.text.show(e)}")
     }
+    blooddrive.desktop.Backend.close_capture() catch {
+        e => std.sys.Stdio.eprintln("warning: cannot close capture during daemon shutdown: ${std.text.show(e)}")
+    }
+    blooddrive.audio.Audio.cancel() catch {
+        e => std.sys.Stdio.eprintln("warning: cannot stop audio during daemon shutdown: ${std.text.show(e)}")
+    }
+    blooddrive.overlay.Hud.hide() catch {
+        e => std.sys.Stdio.eprintln("warning: cannot hide HUD during daemon shutdown: ${std.text.show(e)}")
+    }
 }
 
-priv fn shutdown_session_resident() needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock, blooddrive.desktop.Backend } {
+priv fn shutdown_session_resident() needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock, blooddrive.desktop.Backend, blooddrive.audio.Audio, blooddrive.overlay.Hud } {
     if !stop_voice_watch_for_shutdown() {
         std.sys.Stdio.eprintln("warning: voice watch worker could not be stopped during daemon shutdown")
     }
@@ -3793,11 +3865,11 @@ priv fn daemon_signal_requested(watcher: std.sys.SignalWatcher) -> bool needs { 
 /// The resident daemon loop (foreground). The runtime lock is held for the
 /// whole process lifetime; SIGINT/SIGTERM, IPC Stop and external marker clearing
 /// all converge on the same input-release and orphan-cleanup path.
-pub fn daemon_run() needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Unix, std.sys.Net, std.sys.Random, std.sys.Process, blooddrive.desktop.Backend } {
+pub fn daemon_run() needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Unix, std.sys.Net, std.sys.Random, std.sys.Process, blooddrive.desktop.Backend, blooddrive.audio.Audio, blooddrive.overlay.Hud } {
     provide { std.sys.Signals.Live } { daemon_run_signalled() }
 }
 
-priv fn daemon_run_signalled() needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Unix, std.sys.Net, std.sys.Random, std.sys.Process, std.sys.Signals, blooddrive.desktop.Backend } {
+priv fn daemon_run_signalled() needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Unix, std.sys.Net, std.sys.Random, std.sys.Process, std.sys.Signals, blooddrive.desktop.Backend, blooddrive.audio.Audio, blooddrive.overlay.Hud } {
     let watched: Vec<std.sys.Signal> = [std.sys.Signal.Term, std.sys.Signal.Int]
     let watcher = std.sys.Signals.open(watched) catch {
         _ => {
@@ -3881,6 +3953,7 @@ priv fn daemon_run_signalled() needs { std.sys.Fs, std.sys.Env, std.sys.Clock, s
     }
     let pid = std.os.current_pid().to_u64()
     let started_ns = std.perf.now_ns()
+    let last_activity_ns = started_ns
     let marker = std.json.encode(DaemonProcess { pid: pid, started_ns: started_ns, state: "running" })
     let marker_path = "$dir/daemon.json"
     if !prepare_private_file(marker_path) {
@@ -3921,6 +3994,7 @@ priv fn daemon_run_signalled() needs { std.sys.Fs, std.sys.Env, std.sys.Clock, s
         }
         match accepted {
             .Some(client) => {
+                last_activity_ns = std.perf.now_ns()
                 connection_id = connection_id + 1
                 match new_socket_connection(move client, connection_id) {
                     .Some(connection) => connections.push_linear(connection),
@@ -3936,7 +4010,19 @@ priv fn daemon_run_signalled() needs { std.sys.Fs, std.sys.Env, std.sys.Clock, s
             running = false
             continue
         }
+        if request_path() is .Some(p) {
+            let pending = std.sys.Fs.exists(p) catch { std.sys.IoError { .. } => false }
+            if pending { last_activity_ns = std.perf.now_ns() }
+        }
         if serve_legacy_ipc() {
+            running = false
+            continue
+        }
+        if daemon_on_demand() && daemon_deliberate_work_active() {
+            last_activity_ns = std.perf.now_ns()
+        }
+        if daemon_idle_expired(last_activity_ns) {
+            daemon_log("on-demand idle timeout: shutting down")
             running = false
             continue
         }
@@ -3964,6 +4050,18 @@ priv fn daemon_run_signalled() needs { std.sys.Fs, std.sys.Env, std.sys.Clock, s
 /// paths containing spaces, quotes or shell metacharacters need no quoting.
 pub fn daemon_command(binary: str) -> std.sys.Command {
     let cmd = std.sys.command(binary)
+    std.sys.arg(mut cmd, "daemon")
+    std.sys.arg(mut cmd, "run")
+    cmd
+}
+
+/// Marks only daemon_start's detached process as on-demand. The env wrapper
+/// preserves the complete parent environment, including HOME, DISPLAY and the
+/// offline voice paths, while foreground/manual daemon runs remain unrestricted.
+priv fn daemon_on_demand_command(binary: str) -> std.sys.Command {
+    let cmd = std.sys.command("/usr/bin/env")
+    std.sys.arg(mut cmd, "BLOODDRIVE_ON_DEMAND=1")
+    std.sys.arg(mut cmd, binary)
     std.sys.arg(mut cmd, "daemon")
     std.sys.arg(mut cmd, "run")
     cmd
@@ -4044,7 +4142,7 @@ pub fn daemon_start(binary: str) -> IpcResponse needs { std.sys.Process, std.sys
     }
     let .Some(socket) = ipc_socket_path() else { return IpcResponse.Error { detail: "daemon IPC socket path unavailable" } }
     if socket.len() > 100 { return IpcResponse.Error { detail: "runtime path is too long for a Unix socket" } }
-    let cmd = daemon_command(binary)
+    let cmd = daemon_on_demand_command(binary)
     let options = std.sys.SpawnOptions {
         stdin: std.sys.StdinMode.Null,
         stdout: std.sys.Stream.File { path: "$d/logs/daemon-start.log", append: true },
@@ -4379,6 +4477,34 @@ test "daemon status detects a dead marker" {
     }
 }
 
+test "on-demand daemon command preserves environment and marks startup" {
+    let binary = "/opt/blood drive/blooddrive"
+    let cmd = daemon_on_demand_command(binary)
+    assert cmd.program == "/usr/bin/env"
+    assert cmd.args.len() == 4
+    assert cmd.args[0] == "BLOODDRIVE_ON_DEMAND=1"
+    assert cmd.args[1] == binary
+    assert cmd.args[2] == "daemon"
+    assert cmd.args[3] == "run"
+}
+
+test "on-demand idle preserves manual sessions and expires unused work" {
+    let env: std.sys.EnvMap = std.sys.EnvMap.from([("HOME", "/home/on-demand-idle"), ("BLOODDRIVE_ON_DEMAND", "1")])?
+    provide { std.sys.Env.Fixed(move env), std.sys.MemFs } {
+        assert daemon_on_demand()
+        assert daemon_idle_timeout_ns() == 5_000_000_000u64
+        assert !daemon_deliberate_work_active()
+        assert daemon_idle_expired(0)
+        let run = "/home/on-demand-idle/.local/share/blooddrive/run"
+        std.sys.Fs.make_dir_all(run)?
+        std.sys.write_text("$run/session.json", std.json.encode(blooddrive.RunState {
+            status: "running", started_ns: 1, turns: 1, summary: "active", pid: .None,
+        }))?
+        assert daemon_deliberate_work_active()
+        assert !daemon_idle_expired(0)
+    }
+}
+
 test "daemon start command keeps a spaced executable path as one argv item" {
     let binary = "/opt/blood drive/blooddrive \"quoted\""
     let cmd = daemon_command(binary)
@@ -4454,7 +4580,7 @@ test "legacy shutdown fallback writes the request slot" {
 
 test "daemon shutdown writes stop and releases every held input" {
     let env: std.sys.EnvMap = std.sys.EnvMap.from([("HOME", "/home/shutdown")])?
-    provide { std.sys.Env.Fixed(move env), std.sys.MemFs, std.sys.Stdio.Null, DaemonReleaseFake } {
+    provide { std.sys.Env.Fixed(move env), std.sys.MemFs, std.sys.Stdio.Null, DaemonReleaseFake, blooddrive.audio.Silent, blooddrive.overlay.NullHud } {
         shutdown_session()
         assert std.sys.Fs.read_text("/home/shutdown/.local/share/blooddrive/run/control")? == "stop"
         assert std.sys.Fs.read_text("/daemon-release")? == "yes"

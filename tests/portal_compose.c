@@ -307,12 +307,21 @@ static void test_gst_spawn(void) {
 
     // Closed standard descriptors must not break the spawn actions: the
     // socket and capture pipe are relocated before their dup2 operations.
-    int saved_std[3];
+    // Valgrind owns stderr for its own spawn/log bookkeeping. Preserve that
+    // one descriptor only under Valgrind; normal and ASan runs still close all
+    // three descriptors and exercise the complete low-fd path.
+    const char *preload = getenv("LD_PRELOAD");
+    int preserve_valgrind_stderr = preload != NULL && strstr(preload, "vgpreload") != NULL;
+    int saved_std[3] = {-1, -1, -1};
     for (int i = 0; i < 3; ++i) {
+        if (i == 2 && preserve_valgrind_stderr) continue;
         saved_std[i] = fcntl(i, F_DUPFD_CLOEXEC, 3);
         assert(saved_std[i] >= 0);
     }
-    for (int i = 0; i < 3; ++i) assert(close(i) == 0);
+    for (int i = 0; i < 3; ++i) {
+        if (i == 2 && preserve_valgrind_stderr) continue;
+        assert(close(i) == 0);
+    }
     int low_remote[2];
     make_remote_pair(low_remote);
     assert(low_remote[0] == 0 && low_remote[1] == 1);
@@ -331,6 +340,7 @@ static void test_gst_spawn(void) {
     assert(close(low_remote[0]) == 0);
     assert(close(low_remote[1]) == 0);
     for (int i = 0; i < 3; ++i) {
+        if (i == 2 && preserve_valgrind_stderr) continue;
         assert(dup2(saved_std[i], i) == i);
         assert(close(saved_std[i]) == 0);
     }

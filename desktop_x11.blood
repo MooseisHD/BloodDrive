@@ -103,6 +103,10 @@ priv fn x11_connect() -> std.ffi.MutPtr<u8> needs { X11Sys } fails { DesktopErro
     d
 }
 
+priv fn valid_focus_window(status: i32, focus: u64) -> bool {
+    status != 0 && focus > 1
+}
+
 /// The live X11 backend: root-window capture through the C shim and XTEST
 /// input injection, one connection per call (phase 1).
 pub layer X11: Backend needs { X11Sys, std.mem.Arena } {
@@ -239,16 +243,21 @@ pub layer X11: Backend needs { X11Sys, std.mem.Arena } {
         let focus: u64 = 0
         let revert: i32 = 0
         let status = X11Sys.XGetInputFocus(dpy, mut focus, mut revert)
+        if !valid_focus_window(status, focus) {
+            X11Sys.XCloseDisplay(dpy)
+            return .None
+        }
         let title = read_window_title(dpy, focus)
         X11Sys.XCloseDisplay(dpy)
-        if status == 0 || focus == 0 || title is .None { return .None }
+        if title is .None { return .None }
         .Some(WindowInfo { id: "$focus", title: title ?? "", app: .None, bounds: .None })
     }
 }
 
 /// Reads `_NET_WM_NAME`, falling back to `WM_NAME`, as UTF-8 text.
 priv fn read_window_title(dpy: std.ffi.MutPtr<u8>, w: u64) -> Option<str> needs { X11Sys } {
-    if w == 0 { return .None }
+    // X None (0) and PointerRoot (1) are focus sentinels, not window IDs.
+    if w <= 1 { return .None }
     let buf = Vec.filled<u8>(512, 0)
     let n = X11Sys.blooddrive_read_property_text(dpy, w, c"_NET_WM_NAME", mut buf)
     let bytes = if n > 0 { buf.slice(0, n.to_u64()) } else {
@@ -256,6 +265,13 @@ priv fn read_window_title(dpy: std.ffi.MutPtr<u8>, w: u64) -> Option<str> needs 
         if m > 0 { buf.slice(0, m.to_u64()) } else { Vec.new<u8>() }
     }
     .Some(std.text.from_utf8(bytes) ?? "")
+}
+
+test "focus sentinels are not window ids" {
+    assert !valid_focus_window(1, 0)
+    assert !valid_focus_window(1, 1)
+    assert valid_focus_window(1, 2)
+    assert !valid_focus_window(0, 2)
 }
 
 test "key names map to keysyms" {

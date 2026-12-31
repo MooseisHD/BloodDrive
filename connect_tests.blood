@@ -224,7 +224,13 @@ test "opencode host uses the nested mcp.servers sections" {
                     }
                     let cmd = member(d, "command")
                     if cmd is .Some(c) {
-                        assert std.json.Value.encode(c) == "[\"/opt/dd/blooddrive\",\"mcp\"]"
+                        assert std.json.Value.encode(c) == "[\"/opt/dd/blooddrive\",\"mcp-dispatch\"]"
+                    }
+                    let pool = member(d, "pool")
+                    if pool is .Some(.Bool { value }) {
+                        assert !value
+                    } else {
+                        assert false
                     }
                     let cwd = member(d, "cwd")
                     if cwd is .Some(w) {
@@ -279,6 +285,36 @@ test "opencode registration backs up and preserves unrelated settings" {
         let left_servers = member(left_mcp, "servers") ?? .Object { keys: std.buf.new<str>(), values: std.buf.new<std.json.Value>() }
         assert member(left_servers, "other") is .Some(_)
         assert member(left_servers, "blooddrive") is .None
+    }
+}
+
+test "opencode migrates only the managed legacy mcp pool entry" {
+    let env: std.sys.EnvMap = std.sys.EnvMap.from([("HOME", "/home/oc-migrate")])?
+    provide { std.sys.Env.Fixed(move env), std.sys.MemFs } {
+        let path = "/home/oc-migrate/.config/opencode/opencode.json"
+        std.sys.Fs.make_dir_all("/home/oc-migrate/.config/opencode")?
+        let original = "{\"theme\":\"dark\",\"mcp\":{\"servers\":{\"blooddrive\":{\"type\":\"local\",\"command\":[\"/opt/dd/blooddrive\",\"mcp\"],\"pool\":true,\"cwd\":\"/opt/dd\"},\"other\":{\"command\":[\"other\",\"mcp\"]}}}}"
+        std.sys.write_text(path, original)?
+        let out = connect(HostKind.Opencode, "/opt/dd/blooddrive", .None)?
+        match out {
+            .Registered { changed: c, .. } => assert c,
+            .Removed { .. } => assert false,
+        }
+        assert std.sys.Fs.read_text("$path.bak")? == original
+        let doc = std.json.Value.parse(std.sys.Fs.read_text(path)?)?
+        assert as_text(member(doc, "theme") ?? .Str { value: "" }) == "dark"
+        let mcp = member(doc, "mcp") ?? .Object { keys: std.buf.new<str>(), values: std.buf.new<std.json.Value>() }
+        let servers = member(mcp, "servers") ?? .Object { keys: std.buf.new<str>(), values: std.buf.new<std.json.Value>() }
+        assert member(servers, "other") is .Some(_)
+        let dd = member(servers, "blooddrive") ?? .Object { keys: std.buf.new<str>(), values: std.buf.new<std.json.Value>() }
+        assert std.json.Value.encode(member(dd, "command") ?? .Null) == "[\"/opt/dd/blooddrive\",\"mcp-dispatch\"]"
+        assert member(dd, "pool") == .Some(.Bool { value: false })
+        assert as_text(member(dd, "cwd") ?? .Str { value: "" }) == "/opt/dd"
+        let again = connect(HostKind.Opencode, "/opt/dd/blooddrive", .None)?
+        match again {
+            .Registered { changed: c, .. } => assert !c,
+            .Removed { .. } => assert false,
+        }
     }
 }
 
