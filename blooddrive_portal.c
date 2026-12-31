@@ -105,6 +105,11 @@ static char bd_portal_error[256] = "";
 static DBusConnection *bd_conn = NULL;      /* persistent session-bus connection */
 static char bd_session[256] = "";           /* combined session object path */
 static char bd_restore_token[128] = "";     /* reused across sessions */
+/* A cancelled/denied consent is latched until the owner explicitly closes
+ * the session.  Otherwise every MCP child would immediately reopen the same
+ * popup instead of waiting for an explicit retry. */
+static int bd_denied = 0;
+static int bd_restore_token_seeded = 0;
 // The shared streams (all monitors selected in the consent dialog):
 static uint32_t bd_stream_node[BD_MAX_STREAMS];
 static int32_t bd_stream_x[BD_MAX_STREAMS];
@@ -329,6 +334,20 @@ static DBusHandlerResult portal_filter(DBusConnection *conn, DBusMessage *msg, v
     return DBUS_HANDLER_RESULT_HANDLED;
 }
 
+// The daemon's control latch is also the cancellation channel while a portal
+// request is blocked.  Stop/Emergency Stop writes it before waiting for IPC,
+// so a consent dialog cannot leave the resident loop unresponsive.
+static int portal_stop_requested(void) {
+    const char *path = getenv("BLOODDRIVE_PORTAL_CANCEL_FILE");
+    if (path == NULL || path[0] == '\0') return 0;
+    FILE *file = fopen(path, "rb");
+    if (file == NULL) return 0;
+    char command[16] = {0};
+    size_t count = fread(command, 1, sizeof(command) - 1, file);
+    fclose(file);
+    return count >= 4 && memcmp(command, "stop", 4) == 0;
+}
+
 // Sends one method call and waits for its matching portal Response signal.
 static int portal_request(DBusConnection *conn, DBusMessage *msg, const char *handle_token,
                           DBusMessage **out_msg) {
@@ -379,6 +398,12 @@ static int portal_request(DBusConnection *conn, DBusMessage *msg, const char *ha
     dbus_message_unref(reply);
     time_t deadline = time(NULL) + (BD_PORTAL_CALL_MS / 1000);
     while (!w.done) {
+        if (portal_stop_requested()) {
+            dbus_connection_remove_filter(conn, portal_filter, &w);
+            if (w.reply != NULL) dbus_message_unref(w.reply);
+            portal_set_error("portal authorization cancelled by session stop");
+            return -1;
+        }
         if (time(NULL) > deadline) {
             dbus_connection_remove_filter(conn, portal_filter, &w);
             if (w.reply != NULL) dbus_message_unref(w.reply);
@@ -406,7 +431,7 @@ static int portal_request(DBusConnection *conn, DBusMessage *msg, const char *ha
             return 1;
         }
         portal_set_error("portal %s denied (response %d)", dbus_message_get_member(msg), code);
-        return -1;
+        return 2;
     }
     if (out_msg != NULL) *out_msg = resp;
     else dbus_message_unref(resp);
@@ -576,6 +601,10 @@ static void portal_variant_pair(DBusMessageIter *variant, int32_t *out_a, int32_
 // OpenPipeWireRemote. Caches session + streams + restore token.
 static int portal_ensure_session_inner(DBusConnection *conn) {
     if (bd_session[0] != '\0') return 0; // cached
+    if (bd_denied) {
+        portal_set_error("portal authorization was denied or cancelled; explicit retry required");
+        return 2;
+    }
     // Each portal call gets its OWN handle_token: the portal derives the
     // request object path from it, and one shared token across calls
     // collides ("An object is already exported ..." — observed with
@@ -681,9 +710,13 @@ static int portal_ensure_session_inner(DBusConnection *conn) {
             if (resp != NULL) dbus_message_unref(resp);
             break;
         }
-        // A cancelled request is a user decision, not a stale token failure.
-        if (rc == 1 || attempt == 1 || bd_restore_token[0] == '\0') return rc;
-        // Stale restore token: retry without it.
+        // A cancelled/denied request is a user decision, not a stale token
+        // failure.  Transport errors are not retried as though the token were
+        // stale either.
+        if (rc != 2 || attempt == 1 || bd_restore_token[0] == '\0') return rc;
+        // Stale restore token: retry once without it.  Clear the old value so
+        // a Start response without a replacement cannot resurrect it.
+        bd_restore_token[0] = '\0';
         portal_set_error("");
     }
 
@@ -821,7 +854,12 @@ static int portal_ensure_session_inner(DBusConnection *conn) {
 
 static int portal_ensure_session(DBusConnection *conn) {
     int rc = portal_ensure_session_inner(conn);
-    if (rc != 0) portal_retire_session();
+    if (rc == 0) {
+        bd_denied = 0;
+    } else {
+        if (rc == 1 || rc == 2) bd_denied = 1;
+        portal_retire_session();
+    }
     return rc;
 }
 
@@ -1493,7 +1531,7 @@ static int64_t portal_capture_region(uint8_t *dst, int64_t cap, int64_t width, i
 int64_t blooddrive_portal_capture(uint8_t *dst, int64_t cap, int64_t width, int64_t height) {
     DBusConnection *conn = portal_open();
     if (conn == NULL) return -1;
-    if (portal_ensure_session(conn) < 0) return -1;
+    if (portal_ensure_session(conn) != 0) return -1;
     uint32_t cw = 0, ch = 0;
     int32_t min_x = 0, min_y = 0;
     portal_canvas(&cw, &ch, &min_x, &min_y);
@@ -1659,6 +1697,10 @@ int64_t blooddrive_portal_remote_wheel(int64_t delta) {
 }
 
 int64_t blooddrive_portal_remote_close(void) {
+    // Closing the owner session is the explicit retry boundary.  In
+    // particular, idle/Emergency Stop cleanup must not leave a denial latch
+    // behind for the next on-demand authorization.
+    bd_denied = 0;
     int had_extra = 0;
     if (bd_pw_extra_initialized) {
         for (int i = 1; i < BD_MAX_STREAMS; i++) {
@@ -1705,9 +1747,9 @@ static void portal_cleanup(void) {
 }
 
 // Capability probe. Bits: 1 ScreenCast interface, 2 RemoteDesktop interface,
-// 4 combined session live, 8 session unavailable/inhibited. The combined
-// session is ensured so a successful probe also covers consent/restore; a
-// locked GNOME session returns bit 8 instead of advertising usable capture.
+// 4 combined session live, 8 authorization denied/cancelled.  This function is
+// deliberately side-effect free: discovery, diagnostics and status callers must
+// never display the consent dialog or create a portal session.
 int64_t blooddrive_portal_capabilities(void) {
     int64_t caps = 0;
     if (bd_session[0] != '\0') caps |= 4;
@@ -1744,9 +1786,28 @@ int64_t blooddrive_portal_capabilities(void) {
         }
         dbus_message_unref(reply);
     }
-    if (portal_ensure_session(conn) == 0) caps |= 7;
-    else caps |= 8;
+    if (bd_denied) caps |= 8;
     return caps;
+}
+
+// --- Owner marker ---------------------------------------------------------
+// The resident daemon marks its process before it starts serving IPC.  Portal
+// clients in other processes use the daemon proxy instead of creating a second
+// combined session on their private D-Bus connection.
+int64_t blooddrive_portal_mark_owner(void) {
+    char cancel_path[4096];
+    const char *xdg = getenv("XDG_DATA_HOME");
+    const char *home = getenv("HOME");
+    if (xdg != NULL && xdg[0] != '\0') {
+        snprintf(cancel_path, sizeof(cancel_path), "%s/blooddrive/run/control", xdg);
+    } else if (home != NULL && home[0] != '\0') {
+        snprintf(cancel_path, sizeof(cancel_path), "%s/.local/share/blooddrive/run/control", home);
+    } else {
+        cancel_path[0] = '\0';
+    }
+    if (setenv("BLOODDRIVE_PORTAL_OWNER", "1", 1) != 0) return -1;
+    if (cancel_path[0] != '\0' && setenv("BLOODDRIVE_PORTAL_CANCEL_FILE", cancel_path, 1) != 0) return -1;
+    return 0;
 }
 
 // --- Restore-token handoff ------------------------------------------------
@@ -1756,6 +1817,10 @@ int64_t blooddrive_portal_capabilities(void) {
 // Seeds the cached restore token from the Blood side. NUL-terminated copy,
 // truncated to the buffer. Returns 0.
 int64_t blooddrive_portal_set_restore_token(const char *src, int64_t len) {
+    // The owner seeds once.  Repeated capability/input/capture calls must not
+    // overwrite a newer in-memory rotation with an older disk snapshot.
+    if (bd_restore_token_seeded) return 0;
+    bd_restore_token_seeded = 1;
     if (src == NULL || len <= 0) {
         bd_restore_token[0] = '\0';
         return 0;

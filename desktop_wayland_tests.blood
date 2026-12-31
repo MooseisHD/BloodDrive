@@ -339,7 +339,32 @@ test "launch_program_for splits targets" {
     let r4 = launch_program_for("firefox")
     assert r4.0 == "gtk-launch" && r4.1 == "firefox"
 }
+test "portal restore token replacement is atomic and supports clearing" {
+    provide { std.sys.MemFs } {
+        let path = "/home/portal-token/portal_restore_token"
+        assert portal_token_store(path, "first-token")
+        assert portal_token_load(path) == .Some("first-token".clone())
+        assert portal_token_store(path, "rotated-token")
+        assert portal_token_load(path) == .Some("rotated-token".clone())
+        assert portal_token_store(path, "")
+        assert portal_token_load(path) is .None
+        assert std.sys.Fs.read_text(path)? == ""
+    }
+}
+
 // --- Portal capture/input helpers (HANDOFF fix 2) ---
+
+test "portal pointer mapping uses each monitor logical geometry" {
+    let layouts = Vec.new<WaylandMonitorLayout>()
+    layouts.push(WaylandMonitorLayout {
+        info: MonitorInfo { id: "DP-2", bounds: Rect { x: 2400, y: 0, width: 3840, height: 2160 }, scale_factor: 1.25, primary: false },
+        logical: Rect { x: 1920, y: 0, width: 3072, height: 1728 },
+    })
+    let (x, y) = portal_logical_point(layouts, 4320, 1080)
+    assert x == 3456.0 && y == 864.0
+    let (outside_x, outside_y) = portal_logical_point([], 17, 23)
+    assert outside_x == 17.0 && outside_y == 23.0
+}
 
 test "parse_portal_stream_info reads the descriptor" {
     let info = parse_portal_stream_info("node=42 serial=7 width=1920 height=1080") ?? PortalStreamInfo { node: 0, serial: .None, width: 0, height: 0 }

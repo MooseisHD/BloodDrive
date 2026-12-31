@@ -198,10 +198,19 @@ priv fn button_target_to_json(target: blooddrive.desktop.DesktopButtonTarget) ->
 /// else the first monitor (defect 9: MCP tools enforce the same region
 /// policy as the session loop).
 priv fn display_for(cfg: blooddrive.config.AppConfig, monitors: Vec<blooddrive.desktop.MonitorInfo>) -> str {
-    match cfg.control.monitor_id {
-        .Some(mid) => mid.clone(),
-        .None => if monitors.len() > 0 { monitors[0].id.clone() } else { "" },
+    if cfg.control.monitor_id is .Some(mid) {
+        for i in 0..monitors.len() {
+            let .Some(monitor) = monitors.get_view(i) else { continue }
+            if monitor.id == mid { return mid.clone() }
+        }
     }
+    // Match capture_bounds exactly: an unknown configured id falls back to the
+    // primary output, then the first output, rather than leaking a stale label.
+    for i in 0..monitors.len() {
+        let .Some(monitor) = monitors.get_view(i) else { continue }
+        if monitor.primary { return monitor.id.clone() }
+    }
+    if monitors.len() > 0 { monitors[0].id.clone() } else { "" }
 }
 
 /// Resolves the monitor named by an observation request. Unknown IDs use the
@@ -288,16 +297,11 @@ priv fn json_object_set(doc: std.json.Value, key: str, value: std.json.Value) ->
 
 /// Encodes a captured RGBA8 frame as PNG bytes via `pkg/image`.
 ///
-/// `blooddrive.desktop.Frame` carries tightly packed straight RGBA8; the pixels are lifted
-/// into 16-bit samples (low byte zero, high byte the sample) so the public
-/// `Image16` constructor can seed an `image.Image`, which `png_encode` accepts.
-fn frame_to_png(f: blooddrive.desktop.Frame) -> Vec<u8> fails { image.Error } {
-    let samples = Vec.new<u16>()
-    for b in f.pixels {
-        samples.push(b.to_u16() * 256)
-    }
-    let img16 = image.Image16 { width: f.bounds.width, height: f.bounds.height, color: image.ColorType.Rgba, samples }
-    let img = image.Image16.to_rgba8(img16)?
+/// Keep the native 8-bit pixel buffer: expanding every byte to a `u16` doubles
+/// the allocation before PNG encoding and, for large desktop frames, creates
+/// several avoidable full-frame copies in the one-shot MCP dispatcher.
+fn frame_to_png(move f: blooddrive.desktop.Frame) -> Vec<u8> fails { image.Error } {
+    let img = image.Image { w: f.bounds.width, h: f.bounds.height, pixels: f.pixels }
     image.png_encode(img)?
 }
 
@@ -462,7 +466,7 @@ pub fn capture_screen(full_desktop: bool, cfg: blooddrive.config.AppConfig) -> m
     let frame = blooddrive.desktop.Backend.capture(bounds) catch { e => fail McpError.Backend { detail: desktop_detail(e) } }
     let window = blooddrive.desktop.Backend.foreground_window() catch { e => fail McpError.Backend { detail: desktop_detail(e) } }
     let masked = blooddrive.policy.apply_capture_policy(cfg, frame, bounds, .Some(display_for(cfg, monitors)), window)
-    let png = frame_to_png(masked) catch { _ => fail McpError.Backend { detail: "screen capture PNG encode failed" } }
+    let png = frame_to_png(move masked) catch { _ => fail McpError.Backend { detail: "screen capture PNG encode failed" } }
     let b64 = std.enc.base64_str(png.view_of(), std.enc.Base64.Standard)
     mcp.Tool.Result { content: [.Image { data_base64: b64, mime_type: "image/png" }] }
 }

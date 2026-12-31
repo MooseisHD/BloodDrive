@@ -145,6 +145,8 @@ shareable extern service PortalSys {
     fn blooddrive_portal_set_restore_token(src: [u8]) -> i64 = "blooddrive_portal_set_restore_token";
     /// Copy the cached restore token (the last Start's); bytes or 0.
     fn blooddrive_portal_restore_token(mut dst: [u8]) -> i64 = "blooddrive_portal_restore_token";
+    /// Mark this process as the daemon's sole combined-session owner.
+    fn blooddrive_portal_mark_owner() -> i64 = "blooddrive_portal_mark_owner";
 }
 
 /// The shared ScreenCast stream reported by the portal handshake (node id,
@@ -1283,9 +1285,10 @@ pub fn portal_token_load(path: str) -> Option<str> needs { std.sys.Fs } {
     if tok.len() == 0 { .None } else { .Some(tok) }
 }
 
-/// Saves the restore token to `path` as a user-only file (0o600): creates
-/// the parent directory, writes the token (replacing any previous one),
-/// then tightens the permissions regardless of the process umask.
+/// Saves the restore token to `path` as a user-only file (0o600).  The staged
+/// file is flushed and atomically renamed, so a concurrent reader can never
+/// observe a partial token.  The daemon is the sole writer; other processes
+/// only seed from this file when they first need authorization.
 /// Best effort: false on any IO error (the session keeps working from the
 /// in-memory token).
 pub fn portal_token_store(path: str, token: str) -> bool needs { std.sys.Fs } {
@@ -1293,15 +1296,7 @@ pub fn portal_token_store(path: str, token: str) -> bool needs { std.sys.Fs } {
     if dir.len() > 0 {
         std.sys.Fs.make_dir_all(dir) catch { std.sys.IoError { .. } => return false }
     }
-    let bytes = std.bytes.Bytes.new()
-    bytes.push_str(token)
-    std.sys.Fs.write(path, bytes.into_vec()) catch { std.sys.IoError { .. } => return false }
-    let fd = std.sys.Fs.open_os(std.path.OsPath.from_str(path), .ReadWrite) catch { std.sys.IoError { .. } => return false }
-    // Tighten to user-only (0o600) regardless of the process umask. A
-    // virtual layer (MemFs) may not support modes; the write already
-    // succeeded, so a mode failure is tolerated.
-    let _ = try { std.sys.set_file_mode(fd, 0o600)?; true } catch { std.sys.IoError { .. } => false }
-    std.sys.close_quiet(fd)
+    blooddrive.config.atomic_write_private(path, token) catch { e => { let _ = dbg(e); return false } }
     true
 }
 
@@ -1322,9 +1317,10 @@ priv fn portal_session_persist() needs { PortalSys, std.sys.Env, std.sys.Fs } {
     let .Some(path) = portal_token_file_path() else { return }
     let buf = Vec.filled<u8>(256, 0)
     let n = PortalSys.blooddrive_portal_restore_token(mut buf)
-    if n <= 0 { return }
+    if n < 0 { return }
     let tok = (std.text.from_utf8(buf.slice(0, n.to_u64())) ?? "").trim()
-    if tok.len() == 0 { return }
+    // Persist an empty value as well: SelectDevices may have discarded a stale
+    // token before its no-token retry, and Start may return no replacement.
     let _ = portal_token_store(path, tok)
 }
 
@@ -1333,7 +1329,22 @@ priv fn portal_session_persist() needs { PortalSys, std.sys.Env, std.sys.Fs } {
 /// windows). True when the combined portal session is live — the C shim
 /// caches it after the first consent. Seeds the restore token from the
 /// user-only file before the handshake and saves the new one after it.
+priv fn portal_proxy_enabled() -> bool needs { std.sys.Env } {
+    match std.sys.Env.var("BLOODDRIVE_PORTAL_OWNER") {
+        .Some(value) => value != "1",
+        .None => true,
+    }
+}
+
+/// Interface presence is a read-only probe.  In a client process it tells the
+/// input methods to forward to the owner; it never creates a local session.
+priv fn portal_interfaces_available() -> bool needs { PortalSys } {
+    let caps = PortalSys.blooddrive_portal_capabilities()
+    caps > 0 && (caps & 2) != 0
+}
+
 priv fn portal_input_available() -> bool needs { PortalSys, std.sys.Env, std.sys.Fs } {
+    if portal_proxy_enabled() { return portal_interfaces_available() }
     portal_session_seed()
     let live = PortalSys.blooddrive_portal_remote_ensure() > 0
     if live { portal_session_persist() }
@@ -1388,6 +1399,29 @@ priv fn pair_monitor_layouts(facts: Vec<WaylandOutput>) -> Vec<WaylandMonitorLay
         out.push(WaylandMonitorLayout { info: info, logical: output.logical })
     }
     out
+}
+
+/// Converts a point from the physical monitor grid to the logical coordinate
+/// system used by RemoteDesktop stream positions.  Fractional scaling must be
+/// applied per output; using the physical point directly selects the wrong
+/// stream on mixed-scale desktops.
+priv fn portal_logical_point(layouts: Vec<WaylandMonitorLayout>, x: i32, y: i32) -> (f64, f64) {
+    for i in 0..layouts.len() {
+        let .Some(layout) = layouts.get_view(i) else { continue }
+        let physical = layout.info.bounds
+        if !rect_contains(physical, x, y) || physical.width == 0 || physical.height == 0 { continue }
+        let logical = layout.logical
+        if logical.width == 0 || logical.height == 0 { continue }
+        let fx = (x - physical.x).to_f64() / physical.width.to_f64()
+        let fy = (y - physical.y).to_f64() / physical.height.to_f64()
+        return (logical.x.to_f64() + fx * logical.width.to_f64(), logical.y.to_f64() + fy * logical.height.to_f64())
+    }
+    (x.to_f64(), y.to_f64())
+}
+
+priv fn portal_desktop_point(x: i32, y: i32) -> (f64, f64) needs { WaylandSys } {
+    let layouts = shm_monitor_layout() catch { e => { let _ = dbg(e); return (x.to_f64(), y.to_f64()) } }
+    portal_logical_point(layouts, x, y)
 }
 
 /// Enumerates Wayland outputs and retains both coordinate systems.  The
@@ -1510,7 +1544,8 @@ priv fn capture_kwin(bounds: Rect) -> Frame needs { std.sys.Env, std.sys.Process
 
 /// Portal path (GNOME/COSMIC). A failed authorization must not initiate
 /// another capture method, even when framebuffer devices are readable.
-priv fn capture_portal(bounds: Rect) -> Frame needs { PortalSys, WaylandSys, std.sys.Env, std.sys.Fs, std.mem.Arena } fails { DesktopError } {
+priv fn capture_portal(bounds: Rect) -> Frame needs { PortalSys, WaylandSys, std.sys.Env, std.sys.Fs, std.mem.Arena, std.sys.Unix, std.sys.Net, std.sys.Process, std.sys.Clock } fails { DesktopError } {
+    if portal_proxy_enabled() { return blooddrive.portal_owner.capture(bounds)? }
     portal_session_seed()
     let desc = Vec.filled<u8>(256, 0)
     let n = PortalSys.blooddrive_portal_screencast(mut desc)
@@ -1662,7 +1697,7 @@ priv fn runtime_wayland_capabilities() -> Capabilities needs { WaylandSys, Porta
 /// The live Wayland backend: xdg-output monitors + zwlr_screencopy shm
 /// capture, authorized ScreenCast, portal/XTEST input, and
 /// native AT-SPI foreground semantics with EWMH fallback.
-pub layer Wayland: Backend needs { WaylandSys, WaylandX11Sys, PortalSys, std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Clock, std.mem.Arena } {
+pub layer Wayland: Backend needs { WaylandSys, WaylandX11Sys, PortalSys, std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Unix, std.sys.Net, std.mem.Arena } {
     fn name() -> str { "wayland" }
 
     fn capabilities() -> Capabilities {
@@ -1702,7 +1737,12 @@ pub layer Wayland: Backend needs { WaylandSys, WaylandX11Sys, PortalSys, std.sys
         // Wayland windows. A failed portal call is an error (no silent XTEST
         // retry); XTEST through XWayland is only the no-portal fallback.
         if portal_input_available() {
-            let r = PortalSys.blooddrive_portal_remote_motion_desktop(x.to_f64(), y.to_f64())
+            if portal_proxy_enabled() {
+                blooddrive.portal_owner.input(blooddrive.daemon.PortalInputOperation.Move { x, y })?
+                return
+            }
+            let (logical_x, logical_y) = portal_desktop_point(x, y)
+            let r = PortalSys.blooddrive_portal_remote_motion_desktop(logical_x, logical_y)
             if r < 0 {
                 fail DesktopError.Backend { detail: "portal pointer motion failed: ${portal_error_text()}" }
             }
@@ -1714,6 +1754,11 @@ pub layer Wayland: Backend needs { WaylandSys, WaylandX11Sys, PortalSys, std.sys
 
     fn button(button: MouseButton, pressed: bool) fails { DesktopError } {
         if portal_input_available() {
+            if portal_proxy_enabled() {
+                let name = match button { .Left => "left", .Right => "right", .Middle => "middle" }
+                blooddrive.portal_owner.input(blooddrive.daemon.PortalInputOperation.Button { button: name.clone(), pressed })?
+                return
+            }
             let r = PortalSys.blooddrive_portal_remote_button(portal_button_code(button), if pressed { 1 } else { 0 })
             if r < 0 {
                 fail DesktopError.Backend { detail: "portal pointer button failed: ${portal_error_text()}" }
@@ -1731,6 +1776,10 @@ pub layer Wayland: Backend needs { WaylandSys, WaylandX11Sys, PortalSys, std.sys
         let ckey = std.ffi.CStr.from_str(key) catch { _ => fail DesktopError.InvalidInput { detail: "key name is not valid UTF-8" } }
         if WaylandSys.blooddrive_atspi_key_event(ckey, if pressed { 1 } else { 0 }) == 1 { return }
         if portal_input_available() {
+            if portal_proxy_enabled() {
+                blooddrive.portal_owner.input(blooddrive.daemon.PortalInputOperation.Key { key: key.clone(), pressed })?
+                return
+            }
             match resolve_keysym(key) {
                 .Some(k) => {
                     let r = PortalSys.blooddrive_portal_remote_key(k.to_i64(), if pressed { 1 } else { 0 })
@@ -1770,6 +1819,10 @@ pub layer Wayland: Backend needs { WaylandSys, WaylandX11Sys, PortalSys, std.sys
         }
         if WaylandSys.blooddrive_atspi_insert_text(ctext) == 0 { return }
         if portal_input_available() {
+            if portal_proxy_enabled() {
+                blooddrive.portal_owner.input(blooddrive.daemon.PortalInputOperation.Text { text: text.clone() })?
+                return
+            }
             // ASCII upper case presses Shift around the key (the XTEST
             // path's rule, mirrored for the portal keysym events). A failed
             // portal event is an error, never a silent XTEST retype.
@@ -1813,6 +1866,10 @@ pub layer Wayland: Backend needs { WaylandSys, WaylandX11Sys, PortalSys, std.sys
 
     fn wheel(delta: i32) fails { DesktopError } {
         if portal_input_available() {
+            if portal_proxy_enabled() {
+                blooddrive.portal_owner.input(blooddrive.daemon.PortalInputOperation.Wheel { delta })?
+                return
+            }
             // Positive delta scrolls up; the portal axis is vertical (0).
             let r = PortalSys.blooddrive_portal_remote_wheel(delta.to_i64())
             if r < 0 {
@@ -1832,11 +1889,23 @@ pub layer Wayland: Backend needs { WaylandSys, WaylandX11Sys, PortalSys, std.sys
         let _ = WaylandX11Sys.XCloseDisplay(dpy)
     }
 
+    fn mark_portal_owner() -> bool {
+        PortalSys.blooddrive_portal_mark_owner() == 0
+    }
+
     fn close_capture() fails { DesktopError } {
+        if portal_proxy_enabled() {
+            let closed = blooddrive.portal_owner.close()?
+            if closed { return }
+        }
         portal_close_quiet()
     }
 
     fn release_all_inputs() fails { DesktopError } {
+        if portal_proxy_enabled() {
+            let released = blooddrive.portal_owner.release()?
+            if released { return }
+        }
         if PortalSys.blooddrive_portal_remote_live() > 0 {
             // Release the three buttons + the modifier keysyms (the same
             // set the XTEST path releases). A failed portal event is an

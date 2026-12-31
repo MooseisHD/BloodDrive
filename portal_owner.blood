@@ -1,0 +1,136 @@
+/// blooddrive.portal_owner: thin clients for the daemon's single combined
+/// RemoteDesktop/ScreenCast session.  The daemon process is marked as owner;
+/// every other Wayland process forwards actual portal work through authenticated
+/// IPC.  Catalog, capability and monitor discovery never call this module.
+namespace blooddrive.portal_owner
+
+priv struct PortalFrameWire {
+    path: str,
+    x: i32,
+    y: i32,
+    width: u32,
+    height: u32,
+    byte_count: u64,
+}
+
+priv fn client_id() -> str {
+    "portal-${std.os.current_pid().to_u64()}-${std.perf.now_ns()}"
+}
+
+priv fn lease_id() -> str {
+    "lease-${std.os.current_pid().to_u64()}-${std.perf.now_ns()}"
+}
+
+priv fn failure(response: blooddrive.daemon.IpcResponse, fallback: str) -> blooddrive.desktop.DesktopError {
+    match response {
+        .Error { detail } => blooddrive.desktop.DesktopError.Backend { detail: detail.clone() },
+        other => blooddrive.desktop.DesktopError.Backend { detail: "$fallback: ${std.text.show(other)}" },
+    }
+}
+
+/// Starts or attaches to the on-demand daemon and holds one instance-scoped
+/// lease for the complete operation.  `start=false` is used by release/close:
+/// an absent daemon is reported as false and never causes a startup or consent.
+priv fn request(req: blooddrive.daemon.IpcRequest, start: bool) -> Option<blooddrive.daemon.IpcResponse> needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Unix, std.sys.Net, std.sys.Clock } {
+    let client = client_id()
+    if start {
+        let binary = std.sys.Process.self_path() catch { std.sys.IoError { .. } => "blooddrive" }
+        let started = blooddrive.daemon.daemon_start(binary)
+        if started is .Error { return .Some(started) }
+    } else {
+        let probe = blooddrive.daemon.ipc_request(client.clone(), blooddrive.daemon.IpcRequest.StatusCurrent)
+        if !(probe is .Status) { return .None }
+    }
+    let lease = lease_id()
+    let acquired = blooddrive.daemon.ipc_request(client.clone(), blooddrive.daemon.IpcRequest.PortalLeaseAcquire { lease_id: lease.clone() })
+    if !(acquired is .Ok) {
+        return .Some(blooddrive.daemon.IpcResponse.Error { detail: "cannot borrow the portal owner: ${std.text.show(acquired)}" })
+    }
+    defer {
+        let _ = blooddrive.daemon.ipc_request(client.clone(), blooddrive.daemon.IpcRequest.PortalLeaseRelease { lease_id: lease.clone() })
+    }
+    .Some(blooddrive.daemon.ipc_request(client, req))
+}
+
+priv fn typed_error(response: blooddrive.daemon.IpcResponse) -> Option<str> {
+    if response is .Result { .. } {
+        let decoded = blooddrive.daemon.decode_desktop_result_payload(response)
+        if decoded is .Some(blooddrive.daemon.DesktopResponse.Error { detail }) { .Some(detail.clone()) } else { .None }
+    } else {
+        .None
+    }
+}
+
+priv fn frame_wire(response: blooddrive.daemon.IpcResponse) -> Option<PortalFrameWire> {
+    if response is .Result { .. } {
+        let decoded = blooddrive.daemon.decode_desktop_result_payload(response)
+        if decoded is .Some(blooddrive.daemon.DesktopResponse.PortalFrame { path, x, y, width, height, byte_count }) {
+            .Some(PortalFrameWire { path: path.clone(), x, y, width, height, byte_count })
+        } else {
+            .None
+        }
+    } else {
+        .None
+    }
+}
+
+/// Captures through the owner.  RGBA pixels cross the IPC boundary as a private
+/// file, avoiding the daemon's 1 MiB JSON frame limit.
+pub fn capture(bounds: blooddrive.desktop.Rect) -> blooddrive.desktop.Frame needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Unix, std.sys.Net, std.sys.Clock } fails { blooddrive.desktop.DesktopError } {
+    let req = blooddrive.daemon.IpcRequest.PortalCapture { x: bounds.x, y: bounds.y, width: bounds.width, height: bounds.height }
+    let .Some(response) = request(req, true) else {
+        fail blooddrive.desktop.DesktopError.Unavailable { detail: "the on-demand portal owner is unavailable" }
+    }
+    if response is .Error { .. } { fail failure(response, "portal capture failed") }
+    if typed_error(response) is .Some(detail) {
+        fail blooddrive.desktop.DesktopError.Backend { detail: detail.clone() }
+    }
+    let .Some(wire) = frame_wire(response) else {
+        fail blooddrive.desktop.DesktopError.Backend { detail: "portal owner returned an invalid capture response" }
+    }
+    if wire.byte_count == 0 || wire.byte_count > 1073741824 {
+        let _ = std.sys.Fs.remove(wire.path) catch { e => { let _ = dbg(e); () } }
+        fail blooddrive.desktop.DesktopError.Backend { detail: "portal owner returned an invalid frame size" }
+    }
+    defer { let _ = std.sys.Fs.remove(wire.path) catch { e => { let _ = dbg(e); () } } }
+    let bytes = std.sys.Fs.read_regular_bounded(wire.path, 1073741824) catch {
+        e => fail blooddrive.desktop.DesktopError.Backend { detail: "cannot read the portal frame handoff: ${std.text.show(e)}" }
+    }
+    if bytes.len() != wire.byte_count {
+        fail blooddrive.desktop.DesktopError.Backend { detail: "portal frame handoff is incomplete" }
+    }
+    blooddrive.desktop.Frame {
+        bounds: blooddrive.desktop.Rect { x: wire.x, y: wire.y, width: wire.width, height: wire.height },
+        pixels: bytes.into_vec(),
+    }
+}
+
+/// Applies one input operation in the owner.  The owner performs the same
+/// authorization and backend policy as a direct Wayland call.
+pub fn input(operation: blooddrive.daemon.PortalInputOperation) -> () needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Unix, std.sys.Net, std.sys.Clock } fails { blooddrive.desktop.DesktopError } {
+    let .Some(response) = request(blooddrive.daemon.IpcRequest.PortalInput { operation: operation.clone() }, true) else {
+        fail blooddrive.desktop.DesktopError.Unavailable { detail: "the on-demand portal owner is unavailable" }
+    }
+    if response is .Ok { return }
+    fail failure(response, "portal input failed")
+}
+
+/// Releases inputs only when a daemon is already present.  False means there
+/// was no owner to contact; callers may use their non-portal fallback.
+pub fn release() -> bool needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Unix, std.sys.Net, std.sys.Clock } fails { blooddrive.desktop.DesktopError } {
+    let .Some(response) = request(blooddrive.daemon.IpcRequest.PortalInput { operation: .ReleaseAll }, false) else {
+        return false
+    }
+    if response is .Ok { return true }
+    fail failure(response, "portal input release failed")
+}
+
+/// Closes the shared session only when a daemon is already present.  Closing
+/// retains the restore token and clears the denial latch for an explicit retry.
+pub fn close() -> bool needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Unix, std.sys.Net, std.sys.Clock } fails { blooddrive.desktop.DesktopError } {
+    let .Some(response) = request(blooddrive.daemon.IpcRequest.PortalClose, false) else {
+        return false
+    }
+    if response is .Ok { return true }
+    fail failure(response, "portal close failed")
+}

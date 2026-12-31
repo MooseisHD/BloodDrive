@@ -25,6 +25,19 @@ pub enum ConfigValue {
     Null,
 }
 
+/// One desktop input forwarded to the daemon's sole portal owner.  The wire
+/// representation uses scalar fields so the existing JSON IPC envelope remains
+/// independent of the desktop backend's domain types.
+@derive(std.Eq, std.Show, std.Json)
+pub enum PortalInputOperation {
+    Move { x: i32, y: i32 },
+    Button { button: str, pressed: bool },
+    Key { key: str, pressed: bool },
+    Text { text: str },
+    Wheel { delta: i32 },
+    ReleaseAll,
+}
+
 /// A provider row without credential values. `api_key_env` and
 /// `credential_name` are references only; secret material is never returned.
 @derive(std.Eq, std.Show, std.Json)
@@ -180,6 +193,16 @@ pub enum IpcRequest {
     ProviderUpdate { name: str, provider: blooddrive.config.ProviderConfig },
     ProviderRemove { name: str },
     ProviderRoute { role: str, provider: str, model: Option<str> },
+    /// Borrow the on-demand owner for one portal operation.  Lease files are
+    /// instance-scoped and prevent idle cleanup while a client is active.
+    PortalLeaseAcquire { lease_id: str },
+    PortalLeaseRelease { lease_id: str },
+    /// Capture through the owner and return a private RGBA handoff file.
+    PortalCapture { x: i32, y: i32, width: u32, height: u32 },
+    /// Inject one input through the owner's combined session.
+    PortalInput { operation: PortalInputOperation },
+    /// Explicitly close the owner's session (idle or Emergency Stop).
+    PortalClose,
 }
 
 /// The legacy responses remain unchanged so existing exhaustive CLI/MCP
@@ -221,6 +244,10 @@ pub enum DesktopResponse {
     /// Returned only by the direct trusted-local issuance API, never by a
     /// remote request or a log message.
     ApprovalToken { token: str },
+    /// A capture is returned by path rather than a JSON string so frames do not
+    /// inherit the 1 MiB IPC envelope limit.  The client removes this private
+    /// file after reading the exact byte count.
+    PortalFrame { path: str, x: i32, y: i32, width: u32, height: u32, byte_count: u64 },
     Error { detail: str },
 }
 
@@ -322,6 +349,20 @@ priv fn daemon_log_path() -> Option<str> needs { std.sys.Env } {
     match blooddrive.telemetry.runtime_dir() { .Some(d) => .Some("$d/logs/daemon.log"), .None => .None }
 }
 
+priv fn portal_lease_dir() -> Option<str> needs { std.sys.Env } {
+    match daemon_dir() { .Some(d) => .Some("$d/portal-leases"), .None => .None }
+}
+
+priv fn portal_lease_path(lease_id: str) -> Option<str> needs { std.sys.Env } {
+    if !valid_result_client(lease_id) { return .None }
+    let .Some(dir) = portal_lease_dir() else { return .None }
+    .Some("$dir/$lease_id.json")
+}
+
+priv fn portal_frame_dir() -> Option<str> needs { std.sys.Env } {
+    match daemon_dir() { .Some(d) => .Some("$d/portal-frames"), .None => .None }
+}
+
 // --- Logging (append + rotate at 2 MiB) ---
 
 /// Appends one line to the daemon log, rotating to `.1` when the file
@@ -401,6 +442,12 @@ priv fn remove_path(path: str) -> bool needs { std.sys.Fs } {
     }
 }
 
+priv fn remove_tree_quiet(path: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.remove_tree(path)?; true } catch {
+        std.sys.IoError { kind, .. } => kind is .NotFound,
+    }
+}
+
 /// Creates or tightens a lock/token file without following a final symlink.
 priv fn prepare_private_file(path: str) -> bool needs { std.sys.Fs } {
     let fd: std.os.Fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .ReadWriteCreateNoFollow, 0o600) catch { std.sys.IoError { .. } => return false }
@@ -465,6 +512,12 @@ priv fn cleanup_orphans_locked() -> bool needs { std.sys.Fs, std.sys.Env } {
     if request_path() is .Some(p) { if !remove_path(p) { cleaned = false } }
     if response_path() is .Some(p) { if !remove_path(p) { cleaned = false } }
     if daemon_json_path() is .Some(p) { if !remove_path(p) { cleaned = false } }
+    // Leases belong to one daemon generation.  A new generation must not be
+    // kept alive by a crashed client's stale lease files.
+    if daemon_dir() is .Some(d) {
+        if !remove_tree_quiet("$d/portal-leases") { cleaned = false }
+        if !remove_tree_quiet("$d/portal-frames") { cleaned = false }
+    }
     cleaned
 }
 
@@ -1568,6 +1621,45 @@ priv fn task_lock_sentinel() -> Option<str> needs { std.sys.Env } {
 priv fn write_private_text_atomic(path: str, text: str) -> bool needs { std.sys.Fs } {
     if !prepare_private_file(path) { return false }
     try { std.sys.Fs.write_atomic(path, std.bytes.of_str(text))?; true } catch { std.sys.IoError { .. } => false }
+}
+
+@derive(std.Json)
+priv struct PortalLeaseRecord {
+    instance_id: str,
+    pid: u64,
+}
+
+priv fn portal_lease_acquire(lease_id: str, instance_id: str) -> bool needs { std.sys.Fs, std.sys.Env } {
+    if instance_id.len() == 0 { return false }
+    let .Some(path) = portal_lease_path(lease_id) else { return false }
+    let .Some(dir) = portal_lease_dir() else { return false }
+    std.sys.Fs.make_dir_all(dir) catch { std.sys.IoError { .. } => return false }
+    let record = PortalLeaseRecord { instance_id: instance_id.clone(), pid: std.os.current_pid().to_u64() }
+    write_private_text_atomic(path, std.json.encode(record))
+}
+
+priv fn portal_lease_release(lease_id: str) -> bool needs { std.sys.Fs, std.sys.Env } {
+    let .Some(path) = portal_lease_path(lease_id) else { return false }
+    remove_path(path)
+}
+
+/// Malformed lease state fails live.  A stale process or an earlier daemon
+/// generation does not keep the new owner alive indefinitely.
+priv fn portal_leases_active(instance_id: str) -> bool needs { std.sys.Fs, std.sys.Env } {
+    if instance_id.len() == 0 { return false }
+    let .Some(dir) = portal_lease_dir() else { return false }
+    let entries = std.sys.Fs.list(dir) catch { std.sys.IoError { kind, .. } => {
+        if kind is .NotFound { return false }
+        return true
+    } }
+    for entry in entries {
+        if !entry.name.ends_with(".json") { continue }
+        let path = "$dir/${entry.name}"
+        let text = std.sys.Fs.read_text(path) catch { std.sys.IoError { .. } | std.Malformed { .. } => return true }
+        let record = std.json.decode<PortalLeaseRecord>(text) catch { std.json.Bad { .. } => return true }
+        if record.instance_id == instance_id && pid_alive(record.pid) { return true }
+    }
+    false
 }
 
 priv fn write_task_record(record: TaskRecord) -> bool needs { std.sys.Fs, std.sys.Env } {
@@ -3451,6 +3543,75 @@ priv fn lifecycle_recording_error(instance_id: str) -> Option<str> needs { std.s
     if response is .Error { detail } { .Some(detail) } else { .None }
 }
 
+// --- Portal owner operations ---
+
+priv fn portal_capture_response(x: i32, y: i32, width: u32, height: u32) -> DesktopResponse needs { std.sys.Fs, std.sys.Env, blooddrive.desktop.Backend } {
+    if width == 0 || height == 0 {
+        return DesktopResponse.Error { detail: "portal capture bounds must be non-empty" }
+    }
+    let bytes = width.to_u64() * 4 * height.to_u64()
+    if bytes > 1073741824 {
+        return DesktopResponse.Error { detail: "portal capture canvas is too large" }
+    }
+    let bounds = blooddrive.desktop.Rect { x, y, width, height }
+    let frame = blooddrive.desktop.Backend.capture(bounds) catch {
+        e => return DesktopResponse.Error { detail: "portal capture failed: ${std.text.show(e)}" }
+    }
+    if frame.pixels.len() != bytes {
+        return DesktopResponse.Error { detail: "portal capture returned an incomplete RGBA frame" }
+    }
+    let .Some(dir) = portal_frame_dir() else {
+        return DesktopResponse.Error { detail: "portal frame handoff directory unavailable" }
+    }
+    std.sys.Fs.make_dir_all(dir) catch { std.sys.IoError { .. } => return DesktopResponse.Error { detail: "cannot create the portal frame directory" } }
+    let path = "$dir/${std.os.current_pid().to_u64()}-${std.perf.now_ns()}.rgba"
+    if !prepare_private_file(path) {
+        return DesktopResponse.Error { detail: "cannot create a private portal frame file" }
+    }
+    std.sys.Fs.write_atomic(path, frame.pixels.view_of()) catch {
+        std.sys.IoError { .. } => return DesktopResponse.Error { detail: "cannot write the portal frame handoff" }
+    }
+    // Atomic replacement preserves the staged file's private mode on native
+    // filesystems; tighten once more for MemFs and pre-existing destinations.
+    if !prepare_private_file(path) {
+        let _ = remove_path(path)
+        return DesktopResponse.Error { detail: "cannot protect the portal frame handoff" }
+    }
+    DesktopResponse.PortalFrame { path: path.clone(), x, y, width, height, byte_count: bytes }
+}
+
+priv fn portal_input_response(operation: blooddrive.daemon.PortalInputOperation) -> IpcResponse needs { blooddrive.desktop.Backend } {
+    match operation {
+        .Move { x, y } => blooddrive.desktop.Backend.move_to(x, y) catch {
+            e => return IpcResponse.Error { detail: "portal pointer motion failed: ${std.text.show(e)}" }
+        },
+        .Button { button, pressed } => {
+            let mapped: blooddrive.desktop.MouseButton = match button {
+                "left" => .Left,
+                "right" => .Right,
+                "middle" => .Middle,
+                _ => return IpcResponse.Error { detail: "unknown portal mouse button '$button'" },
+            }
+            blooddrive.desktop.Backend.button(mapped, pressed) catch {
+                e => return IpcResponse.Error { detail: "portal pointer button failed: ${std.text.show(e)}" }
+            }
+        },
+        .Key { key, pressed } => blooddrive.desktop.Backend.key(key.clone(), pressed) catch {
+            e => return IpcResponse.Error { detail: "portal key event failed: ${std.text.show(e)}" }
+        },
+        .Text { text } => blooddrive.desktop.Backend.type_text(text.clone()) catch {
+            e => return IpcResponse.Error { detail: "portal text insertion failed: ${std.text.show(e)}" }
+        },
+        .Wheel { delta } => blooddrive.desktop.Backend.wheel(delta) catch {
+            e => return IpcResponse.Error { detail: "portal wheel event failed: ${std.text.show(e)}" }
+        },
+        .ReleaseAll => blooddrive.desktop.Backend.release_all_inputs() catch {
+            e => return IpcResponse.Error { detail: "portal input release failed: ${std.text.show(e)}" }
+        },
+    }
+    IpcResponse.Ok { detail: "portal input applied by the daemon owner" }
+}
+
 // --- Request handling ---
 
 /// Handles one IPC request: the session lifecycle writes control commands,
@@ -3462,7 +3623,8 @@ pub fn handle_request(req: IpcRequest) -> IpcResponse needs { std.sys.Fs, std.sy
     let watch_request = req is .WatchStart || req is .WatchStop || req is .WatchStatus
     let recording_request = req is .RecordStart || req is .RecordStop || req is .RecordStatus || req is .RecordingStart || req is .RecordingStop || req is .RecordingStatus
     let lifecycle_request = req is .Cancel || req is .EmergencyStop || req is .Stop || req is .Shutdown
-    let resident = if listening_request || watch_request || recording_request || lifecycle_request {
+    let portal_request = req is .PortalLeaseAcquire || req is .PortalLeaseRelease || req is .PortalCapture || req is .PortalInput || req is .PortalClose
+    let resident = if listening_request || watch_request || recording_request || lifecycle_request || portal_request {
         match read_daemon_process() {
             .Some(process) => pid_alive(process.pid),
             .None => false,
@@ -3473,7 +3635,7 @@ pub fn handle_request(req: IpcRequest) -> IpcResponse needs { std.sys.Fs, std.sy
     // A stale auth file is not proof of a resident loop. Other requests keep
     // their existing instance-scoped behavior; listening and voice cancellation
     // need this gate. Lifecycle requests use no other instance-scoped data.
-    let scoped_instance = if (listening_request || watch_request || recording_request || lifecycle_request) && !resident { "" } else { instance_id }
+    let scoped_instance = if (listening_request || watch_request || recording_request || lifecycle_request || portal_request) && !resident { "" } else { instance_id }
     handle_request_scoped(req, scoped_instance)
 }
 
@@ -3789,6 +3951,28 @@ fn handle_request_scoped(req: IpcRequest, instance_id: str) -> IpcResponse needs
         .ProviderUpdate { name, provider } => desktop_ipc_response("provider.update", provider_update_response(name, provider)),
         .ProviderRemove { name } => desktop_ipc_response("provider.remove", provider_remove_response(name)),
         .ProviderRoute { role, provider, model } => desktop_ipc_response("provider.route", provider_route_response(role, provider, model)),
+        .PortalLeaseAcquire { lease_id } => {
+            if portal_lease_acquire(lease_id.clone(), instance_id.clone()) {
+                IpcResponse.Ok { detail: "portal owner lease acquired" }
+            } else {
+                IpcResponse.Error { detail: "cannot acquire the portal owner lease" }
+            }
+        },
+        .PortalLeaseRelease { lease_id } => {
+            if portal_lease_release(lease_id.clone()) {
+                IpcResponse.Ok { detail: "portal owner lease released" }
+            } else {
+                IpcResponse.Error { detail: "cannot release the portal owner lease" }
+            }
+        },
+        .PortalCapture { x, y, width, height } => desktop_ipc_response("portal.capture", portal_capture_response(x, y, width, height)),
+        .PortalInput { operation } => portal_input_response(operation.clone()),
+        .PortalClose => {
+            blooddrive.desktop.Backend.close_capture() catch {
+                e => return IpcResponse.Error { detail: "cannot close the portal owner session: ${std.text.show(e)}" }
+            }
+            IpcResponse.Ok { detail: "portal owner session closed; restore token retained" }
+        },
     }
 }
 
@@ -3897,6 +4081,8 @@ priv fn daemon_deliberate_work_active() -> bool needs { std.sys.Fs, std.sys.Env 
             .None => return true,
         }
     }
+    let instance_id = read_ipc_auth() ?? ""
+    if portal_leases_active(instance_id) { return true }
     let recording = blooddrive.session.recording_status()
     recording.state == .Recording || recording.state == .ProtectedPaused || recording.state == .Stopping
 }
@@ -3923,6 +4109,10 @@ priv fn shutdown_session() needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, blood
     }
     blooddrive.overlay.Hud.hide() catch {
         e => std.sys.Stdio.eprintln("warning: cannot hide HUD during daemon shutdown: ${std.text.show(e)}")
+    }
+    if daemon_dir() is .Some(d) {
+        let _ = remove_tree_quiet("$d/portal-leases")
+        let _ = remove_tree_quiet("$d/portal-frames")
     }
 }
 
@@ -4055,6 +4245,10 @@ priv fn daemon_signal_requested(watcher: std.sys.SignalWatcher) -> bool needs { 
 /// whole process lifetime; SIGINT/SIGTERM, IPC Stop and external marker clearing
 /// all converge on the same input-release and orphan-cleanup path.
 pub fn daemon_run() needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Unix, std.sys.Net, std.sys.Random, std.sys.Process, blooddrive.desktop.Backend, blooddrive.audio.Audio, blooddrive.overlay.Hud } {
+    if !blooddrive.desktop.Backend.mark_portal_owner() {
+        std.sys.Stdio.eprintln("warning: cannot mark the portal owner process")
+        return
+    }
     provide { std.sys.Signals.Live } { daemon_run_signalled() }
 }
 
@@ -4488,6 +4682,10 @@ pub fn daemon_stop() -> IpcResponse needs { std.sys.Process, std.sys.Fs, std.sys
                 }
                 return IpcResponse.Error { detail: "dead daemon marker remains locked by another process" }
             }
+            // Write the latch before waiting for IPC.  A portal consent wait
+            // runs inside the resident loop and observes this file directly,
+            // so an unresponsive daemon can still be cancelled gracefully.
+            let _ = write_control(blooddrive.policy.ControlCommand.Stop)
             let client_id = "stop-${dp.pid}-${dp.started_ns}"
             let socket_response = ipc_request(client_id, IpcRequest.Shutdown)
             if socket_response is .Error { let _ = write_legacy_request(IpcRequest.Shutdown) }
@@ -5146,6 +5344,37 @@ test "legacy responses carry an envelope without exposing peer credentials" {
         assert reply.client_id == "legacy"
         assert reply.peer_pid is .None
         assert reply.response == IpcResponse.Ok { detail: "done" }
+    }
+}
+
+@target(os: "linux")
+test "portal owner leases and RGBA handoff are scoped and cleaned" {
+    let root = "/tmp/opencode/blooddrive-portal-owner-${std.os.current_pid().to_u64()}"
+    let env: std.sys.EnvMap = std.sys.EnvMap.from([("HOME", root.clone())])?
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Env.Fixed(move env), std.sys.Clock.Live, blooddrive.desktop.Fake } {
+        let _ = std.sys.Fs.remove_tree(root) catch { e => { let _ = dbg(e); () } }
+        defer { let _ = std.sys.Fs.remove_tree(root) catch { e => { let _ = dbg(e); () } } }
+        let run = "$root/.local/share/blooddrive/run"
+        std.sys.Fs.make_dir_all("$run/ipc")?
+        let acquired = handle_request_scoped(IpcRequest.PortalLeaseAcquire { lease_id: "client-1".clone() }, "portal-instance".clone())
+        assert acquired is .Ok
+        assert portal_leases_active("portal-instance")
+        assert !portal_leases_active("other-instance")
+
+        let captured = handle_request_scoped(IpcRequest.PortalCapture { x: 0, y: 0, width: 2, height: 1 }, "portal-instance".clone())
+        let decoded = decode_desktop_result_payload(captured)
+        if decoded is .Some(DesktopResponse.PortalFrame { path, byte_count, .. }) {
+            assert byte_count == 8
+            let bytes = std.sys.Fs.read_regular_bounded(path, 8)?
+            assert bytes.len() == 8
+            assert remove_path(path)
+        } else {
+            assert false
+        }
+        assert handle_request_scoped(IpcRequest.PortalInput { operation: .Move { x: 4, y: 5 } }, "portal-instance".clone()) is .Ok
+        assert handle_request_scoped(IpcRequest.PortalClose, "portal-instance".clone()) is .Ok
+        assert handle_request_scoped(IpcRequest.PortalLeaseRelease { lease_id: "client-1".clone() }, "portal-instance".clone()) is .Ok
+        assert !portal_leases_active("portal-instance")
     }
 }
 
