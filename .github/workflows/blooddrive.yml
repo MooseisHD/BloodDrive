@@ -12,7 +12,7 @@ jobs:
       - name: Install native build and packaging dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y build-essential pkg-config libx11-dev libxtst-dev libxext-dev libwayland-dev libdbus-1-dev libdrm-dev shellcheck
+          sudo apt-get install -y build-essential pkg-config libx11-dev libxtst-dev libxext-dev libwayland-dev libdbus-1-dev libdrm-dev shellcheck desktop-file-utils
       - name: Install Blood v0.0.28
         run: curl -fsSL https://blood-lang.org/install.sh | sh -s -- --version 0.0.28
       - name: Check for Blood updates
@@ -37,10 +37,29 @@ jobs:
           blood build blooddrive.main --release -o blooddrive
       - name: Check native C shims
         run: cc -fsyntax-only -Wall -Wextra $(pkg-config --cflags wayland-client x11 libdrm dbus-1) blooddrive_x11.c blooddrive_wayland.c blooddrive_portal.c blooddrive_hud.c
+      - name: Test native HUD event dispatch
+        run: |
+          cc -std=c11 -Wall -Wextra -O2 hud_native_tests.c -lX11 -lXext -ldl -o "$RUNNER_TEMP/hud-tests"
+          "$RUNNER_TEMP/hud-tests"
+      - name: Test monitor composition
+        run: |
+          cc -std=c11 -O2 -Wall -Wextra tests/portal_compose.c $(pkg-config --cflags --libs dbus-1) -o "$RUNNER_TEMP/compose-tests"
+          "$RUNNER_TEMP/compose-tests"
       - name: Check installer and service unit
         run: |
           bash -n install.sh
           shellcheck -x install.sh
-          systemd-analyze verify blooddrive.service
+          desktop-file-validate blooddrive.desktop
+          export HOME="$RUNNER_TEMP/blooddrive-smoke"
+          export XDG_CONFIG_HOME="$HOME/.config" XDG_DATA_HOME="$HOME/.local/share" PREFIX="$HOME/.local"
+          mkdir -p "$XDG_CONFIG_HOME/blooddrive"
+          echo 'version = 2' > "$XDG_CONFIG_HOME/blooddrive/blooddrive.toml"
+          ./install.sh install --no-systemd
+          cmp ./blooddrive "$HOME/.local/bin/blooddrive"
+          desktop-file-validate "$XDG_DATA_HOME/applications/blooddrive.desktop"
+          systemd-analyze verify "$XDG_CONFIG_HOME/systemd/user/blooddrive.service"
+          ./install.sh uninstall --no-systemd
+          test ! -e "$HOME/.local/bin/blooddrive"
+          grep -Fx 'version = 2' "$XDG_CONFIG_HOME/blooddrive/blooddrive.toml"
       - name: Check diff hygiene
         run: git diff --check

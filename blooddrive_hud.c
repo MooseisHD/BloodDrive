@@ -390,9 +390,15 @@ static const char *hud_event_name(int32_t code) {
 static void hud_queue_event_payload(int32_t code, int32_t x, int32_t y,
                                     const char *payload) {
     if (code == 0) return;
-    /* Pointer motion is coalesced into the newest drag intent. Other intents
-     * retain FIFO order. When full, the oldest event is dropped; in particular
-     * a newly queued emergency stop is never discarded. */
+    /* Stop preempts pending work. The owner exits on delivery, so do not
+     * dispatch an earlier prompt, approval or a later Resume first. */
+    if (hud_event_count && hud_event_queue[hud_event_head].code == HUD_EVENT_STOP)
+        return;
+    if (code == HUD_EVENT_STOP) {
+        hud_event_head = 0;
+        hud_event_count = 0;
+    }
+    /* Keep the newest drag position and retain FIFO for normal intents. */
     if (code == HUD_EVENT_DRAG && hud_event_count > 0) {
         size_t last = (hud_event_head + hud_event_count - 1) % HUD_EVENT_QUEUE_CAP;
         if (hud_event_queue[last].code == HUD_EVENT_DRAG) {
@@ -402,9 +408,6 @@ static void hud_queue_event_payload(int32_t code, int32_t x, int32_t y,
         }
     }
     if (hud_event_count == HUD_EVENT_QUEUE_CAP) {
-        /* Never evict an already queued emergency stop for a later intent. */
-        if (hud_event_queue[hud_event_head].code == HUD_EVENT_STOP &&
-            code != HUD_EVENT_STOP) return;
         hud_event_head = (hud_event_head + 1) % HUD_EVENT_QUEUE_CAP;
         hud_event_count--;
     }
@@ -1378,6 +1381,11 @@ int64_t blooddrive_hud_set_context(const char *model, const char *task) {
 
 int64_t blooddrive_hud_set_confirmation(const char *prompt) {
     if (hud_display == NULL || hud_window == 0) return -1;
+    /* Any change cancels a decision that was pressed but not released. */
+    if (hud_panel_pressed == HUD_PANEL_APPROVE || hud_panel_pressed == HUD_PANEL_REJECT)
+        hud_panel_pressed = HUD_PANEL_NONE;
+    if (hud_panel_focus == HUD_PANEL_APPROVE || hud_panel_focus == HUD_PANEL_REJECT)
+        hud_panel_focus = HUD_PANEL_NONE;
     hud_copy_text(hud_prompt, sizeof(hud_prompt), prompt);
     hud_confirmation_pending = prompt != NULL && prompt[0] != '\0';
     hud_redraw();
@@ -1629,6 +1637,13 @@ static void hud_handle_panel_pointer_event(XEvent *event) {
  * suppresses that click. No backend call is made here: consumers receive
  * intent events only. */
 static void hud_handle_event(XEvent *event) {
+    /* Do not accept an injected XSendEvent as a local button decision.
+     * This flag alone cannot establish physical input provenance on X11. */
+    if (event->xany.send_event &&
+        (event->type == ButtonPress || event->type == ButtonRelease || event->type == KeyPress)) {
+        if (event->type == ButtonRelease) hud_reset_pointer_state();
+        return;
+    }
     if (event->type == KeyPress && hud_stop_keycode != 0 &&
         event->xkey.keycode == hud_stop_keycode &&
         (event->xkey.state & (ControlMask | Mod1Mask)) == (ControlMask | Mod1Mask)) {
@@ -1711,6 +1726,8 @@ int32_t blooddrive_hud_poll_event(void) {
             XEvent event;
             XNextEvent(hud_display, &event);
             hud_handle_event(&event);
+            if (hud_event_count && hud_event_queue[hud_event_head].code == HUD_EVENT_STOP)
+                break;
         }
     }
     return hud_pop_event();

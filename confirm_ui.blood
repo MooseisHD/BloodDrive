@@ -27,23 +27,46 @@ priv fn remove_if_present(path: Option<str>) needs { std.sys.Fs } {
     }
 }
 
-/// The exact pending identifier shared with the native HUD. Answers for an
-/// older prompt are rejected even if a newer confirmation is already visible.
-pub fn confirmation_pending_id() -> Option<str> needs { std.sys.Fs, std.sys.Env } {
+/// Preserve the exact prompt displayed by the controller across process boundaries.
+@derive(std.Eq, std.Show)
+pub struct PendingConfirmation {
+    id: str,
+    prompt: str,
+}
+
+priv fn control_blocked() -> bool needs { std.sys.Fs, std.sys.Env } {
+    match blooddrive.policy.peek_control_command(control_path()) {
+        .Some(.Stop) | .Some(.Pause) | .Some(.Reset) => true,
+        _ => false,
+    }
+}
+
+pub fn pending_for_hud() -> Option<PendingConfirmation> needs { std.sys.Fs, std.sys.Env } {
     let .Some(path) = pending_path() else { return .None }
+    if !(std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => false }) { return .None }
     let text = std.sys.Fs.read_text(path) catch {
         std.sys.IoError { .. } | std.Malformed { .. } => return .None
     }
-    let lines = text.split("\n")
-    if lines.len() == 0 || lines[0].trim().len() == 0 { .None } else { .Some(lines[0].trim().clone()) }
+    let fields = text.split("\n")
+    if fields.len() != 2 || control_blocked() { return .None }
+    let id = fields.get_cloned(0) ?? ""
+    let prompt = fields.get_cloned(1) ?? ""
+    if id.trim().len() == 0 || prompt.trim().len() == 0 { return .None }
+    if read_confirmation_answer() is .Some((prior, _)) && prior == id { return .None }
+    .Some(PendingConfirmation { id, prompt })
 }
 
-/// Writes one physical HUD decision for the currently pending prompt.
-pub fn answer_confirmation(approved: bool) -> bool needs { std.sys.Fs, std.sys.Env } {
-    let .Some(id) = confirmation_pending_id() else { return false }
+/// Never infer the clicked request from the newest file on disk.
+pub fn answer_displayed(displayed: Option<PendingConfirmation>, approved: bool) -> bool needs { std.sys.Fs, std.sys.Env } {
+    let .Some(shown) = displayed else { return false }
     let .Some(path) = answer_path() else { return false }
+    let .Some(current) = pending_for_hud() else { return false }
+    if shown != current { return false }
     let decision = if approved { "approve" } else { "reject" }
-    try { std.sys.write_text(path, "${id} ${decision}")?; true } catch { std.sys.IoError { .. } => false }
+    try {
+        blooddrive.config.atomic_write_private(path, "${shown.id} ${decision}")?
+        true
+    } catch { e => { let _ = dbg(e); false } }
 }
 
 priv fn confirmation_id(prompt: str) -> str {
@@ -93,29 +116,23 @@ pub layer UiConfirm: blooddrive.engine.ConfirmGate needs { std.sys.Fs, std.sys.E
         remove_if_present(answer_path())
         let id = confirmation_id(prompt)
         let pending = "${id}\n${prompt}"
-        try { std.sys.write_text(path, pending)?; } catch { std.sys.IoError { .. } => {
+        try { blooddrive.config.atomic_write_private(path, pending)?; } catch { e => {
+            let _ = dbg(e)
             std.sys.Stdio.eprintln("[confirm] cannot publish pending action; refused")
             return false
         } }
         blooddrive.overlay.Hud.show_confirmation(prompt) catch { e => { let _ = dbg(e); () } }
         let started = std.perf.now_ns()
         loop {
-            if read_confirmation_answer() is .Some((answer_id, approved)) {
-                if answer_id == id {
-                    finish_confirmation()
-                    return approved
-                }
-            }
-            if blooddrive.policy.peek_control_command(control_path()) is .Some(.Stop) ||
-               blooddrive.policy.peek_control_command(control_path()) is .Some(.Pause) {
+            if control_blocked() || std.perf.now_ns().saturating_sub(started) > 60_000_000_000u64 {
                 finish_confirmation()
-                std.sys.Stdio.eprintln("[confirm] session stopped or paused; action refused")
+                std.sys.Stdio.eprintln("[confirm] interrupted or expired; refused")
                 return false
             }
-            if std.perf.now_ns().saturating_sub(started) > 60_000_000_000u64 {
+            if read_confirmation_answer() is .Some((answer_id, approved)) && answer_id == id {
+                let valid = !control_blocked()
                 finish_confirmation()
-                std.sys.Stdio.eprintln("[confirm] local confirmation timed out; action refused")
-                return false
+                return approved && valid
             }
             std.time.sleep(std.time.millis(20))
         }
@@ -125,12 +142,38 @@ pub layer UiConfirm: blooddrive.engine.ConfirmGate needs { std.sys.Fs, std.sys.E
 test "confirmation answers are single-use and prompt-scoped" {
     let env: std.sys.EnvMap = std.sys.EnvMap.from([("HOME", "/home/confirm-ui")])?
     provide { std.sys.MemFs(), std.sys.Env.Fixed(move env), blooddrive.overlay.NullHud } {
-        assert answer_confirmation(true) == false
+        assert !answer_displayed(.None, true)
         std.sys.Fs.make_dir_all("/home/confirm-ui/.local/share/blooddrive/run")?
         std.sys.write_text("/home/confirm-ui/.local/share/blooddrive/run/confirmation.pending", "prompt-1\nClick Save")?
-        assert confirmation_pending_id() == .Some("prompt-1")
-        assert answer_confirmation(true)
+        let displayed = pending_for_hud()
+        assert displayed is .Some(_)
+        assert !answer_displayed(.None, true)
+        assert answer_displayed(displayed, true)
+        assert !answer_displayed(displayed, false)
+        assert pending_for_hud() is .None
         let answer = std.sys.Fs.read_text("/home/confirm-ui/.local/share/blooddrive/run/confirmation.answer")?
         assert answer == "prompt-1 approve"
+    }
+}
+
+test "a stale panel cannot approve a replacement prompt or override a stop" {
+    let env = std.sys.EnvMap.from([("HOME", "/home/confirm-ui")])?
+    provide { std.sys.MemFs(), std.sys.Env.Fixed(move env) } {
+        let run = "/home/confirm-ui/.local/share/blooddrive/run"
+        std.sys.Fs.make_dir_all(run)?
+        std.sys.write_text("$run/confirmation.pending", "first\nClick Save")?
+        let old = pending_for_hud()
+        assert old is .Some(_)
+        std.sys.write_text("$run/confirmation.pending", "second\nClick Save")?
+        assert !answer_displayed(old, true)
+        let current = pending_for_hud()
+        for command in ["pause", "stop", "reset"] {
+            std.sys.write_text("$run/control", command)?
+            assert !answer_displayed(current, true)
+            assert !std.sys.Fs.exists("$run/confirmation.answer")?
+        }
+        std.sys.write_text("$run/control", "resume")?
+        assert answer_displayed(current, false)
+        assert std.sys.Fs.read_text("$run/confirmation.answer")? == "second reject"
     }
 }

@@ -195,12 +195,9 @@ static void test_stop_survives_queue_pressure(void) {
         hud_queue_event(HUD_EVENT_EXPAND, i, i + 1);
     }
     hud_queue_event(HUD_EVENT_STOP, 999, 999);
-    assert(hud_event_count == HUD_EVENT_QUEUE_CAP);
-    int32_t last = 0;
-    for (size_t i = 0; i < HUD_EVENT_QUEUE_CAP; i++) {
-        last = blooddrive_hud_poll_event();
-    }
-    assert(last == HUD_EVENT_STOP);
+    /* Stop must be the very next dispatch even after a full queue. */
+    assert(blooddrive_hud_poll_event() == HUD_EVENT_STOP);
+    assert(blooddrive_hud_poll_event() == 0);
     assert(blooddrive_hud_event_x() == 999 && blooddrive_hud_event_y() == 999);
 
     reset_fixture();
@@ -211,6 +208,16 @@ static void test_stop_survives_queue_pressure(void) {
     hud_queue_event(HUD_EVENT_EXPAND, 1001, 1001); /* dropped, stop retained */
     assert(blooddrive_hud_poll_event() == HUD_EVENT_STOP);
     assert(blooddrive_hud_event_x() == 1000 && blooddrive_hud_event_y() == 1000);
+    assert(blooddrive_hud_poll_event() == 0);
+
+    reset_fixture();
+    hud_queue_event_payload(HUD_EVENT_PROMPT_SUBMIT, 0, 0, "already queued");
+    hud_queue_event(HUD_EVENT_APPROVE, 1, 2);
+    hud_queue_event(HUD_EVENT_STOP, 3, 4);
+    hud_queue_event(HUD_EVENT_RESUME, 5, 6);
+    hud_queue_event(HUD_EVENT_MIC_ON, 7, 8);
+    expect_event(HUD_EVENT_STOP, 3, 4, "stop");
+    assert(blooddrive_hud_poll_event() == 0);
 }
 
 static void use_panel_fixture(void) {
@@ -324,7 +331,27 @@ static void test_global_emergency_shortcut(void) {
     assert(hud_stop_keycode == 0);
 }
 
+static void test_synthetic_release_cannot_approve(void) {
+    use_panel_fixture();
+    strcpy(hud_prompt, "Confirm test");
+    hud_confirmation_pending = 1;
+    HudRect rects[HUD_PANEL_CONTROL_CAP];
+    assert(hud_panel_control_rects(rects) == HUD_PANEL_CONTROL_CAP);
+    HudRect r = rects[HUD_PANEL_APPROVE];
+    int x = r.x + r.width/2, y = r.y + r.height/2;
+    XEvent press = button_event(ButtonPress, x, y, 111, 222);
+    XEvent release = button_event(ButtonRelease, x, y, 111, 222);
+    hud_handle_event(&press);
+    release.xbutton.send_event = True;
+    hud_handle_event(&release);
+    assert(blooddrive_hud_poll_event() == 0);
+    release.xbutton.send_event = False;
+    hud_handle_event(&release);
+    assert(blooddrive_hud_poll_event() == 0);
+}
+
 int main(void) {
+    test_synthetic_release_cannot_approve();
     test_global_emergency_shortcut();
     test_geometry_and_click_through_gaps();
     test_button_intents_and_payloads();

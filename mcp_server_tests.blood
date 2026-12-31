@@ -303,6 +303,24 @@ test "desktop_observe returns image plus honest metadata" {
     }
 }
 
+test "desktop_observe omits private app names in image and metadata-only responses" {
+    provide { blooddrive.desktop.Fake, std.sys.Clock.Fixed } {
+        let cfg = blooddrive.config.default_config()
+        let state = ServerState {}
+        let visible = observe_desktop(ObserveArgs { include_image: .Some(false) }, cfg, mut state)?
+        if visible.content[0] is .Text { text: t } { assert t.contains("fake") } else { assert false }
+        cfg.private_apps = ["fake"]
+        for image in [false, true] {
+            let response = observe_desktop(ObserveArgs { include_image: .Some(image) }, cfg, mut state)?
+            let index: u64 = if image { 1 } else { 0 }
+            if response.content[index] is .Text { text: t } {
+                assert !t.contains("fake")
+                assert t.contains("observation_id")
+            } else { assert false }
+        }
+    }
+}
+
 test "desktop_act applies guarded actions and refuses blocked policy" {
     provide { blooddrive.desktop.Fake, std.sys.Clock.Fixed, std.sys.Env.Test, std.sys.MemFs() } {
         let cfg = blooddrive.config.default_config()
@@ -453,6 +471,8 @@ test "overlay_annotate stores and clears shapes" {
     if stored.content[0] is .Text { text: t } {
         assert t.contains("arrow")
         assert t.contains("click here")
+        assert t.contains("Shapes stored")
+        assert !t.contains("is excluded from captures")
     } else {
         assert false
     }

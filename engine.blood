@@ -1451,6 +1451,17 @@ pub fn execute_workflow_from(
                 stopped_early = true
                 break
             }
+            // The approval wait may outlive the observation or the focused
+            // window. An answer only authorizes the original target.
+            let fresh = blooddrive.desktop.Backend.foreground_window()?
+            if fresh is .None || fresh != window ||
+                verify_workflow_target(ledger, workflow_target.clone(), FocusPolicy.Refuse)? is .Err { .. } {
+                release_holds(mut holds)?
+                refusal = .Some(Refusal.StaleObservation { id: workflow_target.observation_id })
+                note = "stopped: target changed or expired during confirmation"
+                stopped_early = true
+                break
+            }
         }
         let started_ns = std.perf.now_ns()
         let chord: Vec<str> = match p {

@@ -329,8 +329,9 @@ test "profile directory owns memory and credentials" {
 @target(os: "linux", os: "macos")
 test "atomic config, lock and backup files are private on a temp filesystem" {
     provide { std.sys.SystemFs } {
-        let dir: std.r#test.TempDir = std.r#test.TempDir.new_in("/tmp/opencode", "dd-config-perm")?
+        let dir: std.r#test.TempDir = std.r#test.TempDir.new_in("/tmp", "dd-config-perm")?
         let root: str = std.r#test.TempDir.keep(move dir)
+        defer { let _ = try std.sys.Fs.remove_tree(root); }
         let path: str = std.path.join(root, "nested/blooddrive.toml")
 
         save_config(path, default_config())?
@@ -358,7 +359,6 @@ test "atomic config, lock and backup files are private on a temp filesystem" {
         for entry in entries {
             assert !entry.name.contains("blood-tmp")
         }
-        std.sys.Fs.remove_tree(root)?
     }
 }
 

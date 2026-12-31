@@ -17,9 +17,8 @@
 ///       - GNOME/COSMIC (Portal tool): the XDG Desktop Portal ScreenCast
 ///         capture is implemented (blooddrive_portal.c: CreateSession ->
 ///         SelectSources -> Start over libdbus-1, one gst-launch-1.0
-///         pipewiresrc frame per call resampled onto the bounds). If GNOME
-///         inhibits the portal (notably while locked), the native Linux
-///         KMS atomic-plane / fbdev framebuffer path is the fallback.
+///         pipewiresrc frame per call resampled onto the bounds). Denial,
+///         cancellation, inhibition and failures stop portal capture.
 ///       - KDE (KWin tool): the KWin ScreenShot2 seam is documented; the
 ///         `spectacle` shell-out fallback is implemented (PNG decoded with
 ///         pkg/image).
@@ -110,6 +109,8 @@ shareable extern service PortalSys {
     /// One composed frame (all shared monitors) into tightly packed RGBA8;
     /// bytes written or negative.
     fn blooddrive_portal_capture(mut dst: [u8], width: i64, height: i64) -> i64 = "blooddrive_portal_capture";
+    /// Bound one-shot frame sharing to one multi-output observation.
+    fn blooddrive_portal_batch_scope(regions: i64) -> i64 = "blooddrive_portal_batch_scope";
     /// Capture one desktop rectangle (including negative origins).
     fn blooddrive_portal_capture_region(mut dst: [u8], width: i64, height: i64, origin_x: i64, origin_y: i64) -> i64 = "blooddrive_portal_capture_region";
     /// The cached primary stream: "node=<n> width=<w> height=<h>"; negative
@@ -457,6 +458,38 @@ pub fn copy_region(mut canvas: Vec<u8>, canvas_w: u32, src: Vec<u8>, src_w: u32,
     }
 }
 
+/// Copy the intersection directly from the logical frame to the physical
+/// canvas. Match resample_frame_rgba's nearest-neighbour floor mapping,
+/// including cropped left/top edges, without allocating a second full frame.
+priv fn copy_portal_region(mut canvas: Vec<u8>, bounds: Rect, src: Vec<u8>, logical: Rect, physical: Rect) {
+    if logical.width == 0 || logical.height == 0 || physical.width == 0 || physical.height == 0 { return }
+    let dx = physical.x.to_i64() - bounds.x.to_i64()
+    let dy = physical.y.to_i64() - bounds.y.to_i64()
+    let x0 = std.num.max<i64>(0, dx)
+    let y0 = std.num.max<i64>(0, dy)
+    let x1 = std.num.min<i64>(bounds.width.to_i64(), dx + physical.width.to_i64())
+    let y1 = std.num.min<i64>(bounds.height.to_i64(), dy + physical.height.to_i64())
+    if x0 >= x1 || y0 >= y1 { return }
+    let sw = logical.width.to_u64()
+    let sh = logical.height.to_u64()
+    let dw = physical.width.to_u64()
+    let dh = physical.height.to_u64()
+    let cw = bounds.width.to_u64()
+    if src.len() / 4 / sw < sh || canvas.len() / 4 / cw < bounds.height.to_u64() { return }
+    for y in y0..y1 {
+        let row = (y - dy).to_u64() * sh / dh * sw
+        let out_row = y.to_u64() * cw
+        for x in x0..x1 {
+            let si = (row + (x - dx).to_u64() * sw / dw) * 4
+            let di = (out_row + x.to_u64()) * 4
+            canvas[di] = src[si]
+            canvas[di + 1] = src[si + 1]
+            canvas[di + 2] = src[si + 2]
+            canvas[di + 3] = src[si + 3]
+        }
+    }
+}
+
 // --- Capture-tool detection (ports upstream CaptureTool::detect_from) ---
 
 /// The capture mechanism this session uses.
@@ -573,7 +606,9 @@ pub fn wayland_capabilities(has_display: bool) -> Capabilities {
 /// deliberately excluded: on GNOME it can be black for native Wayland windows.
 priv fn wayland_capabilities_from_probe(shm: bool, kms: bool, portal_capture: bool, portal_input: bool, xtest: bool) -> Capabilities {
     let base = capabilities_for_session(.Wayland, xtest)
-    Capabilities { capture: shm || kms || portal_capture, input_injection: portal_input || xtest, physical_input_monitoring: base.physical_input_monitoring, keyboard_confirmation: base.keyboard_confirmation }
+    // Device readability does not imply consent to capture the desktop.
+    let _ = kms
+    Capabilities { capture: shm || portal_capture, input_injection: portal_input || xtest, physical_input_monitoring: base.physical_input_monitoring, keyboard_confirmation: base.keyboard_confirmation }
 }
 
 /// What each layer reports per session type (pure, for tests and doctor):
@@ -681,7 +716,7 @@ priv fn bgra_to_rgba(pixels: Vec<u8>) -> Vec<u8> {
 
 /// The honest note for the portal capture path (capability/error reporting).
 pub fn portal_capture_note() -> str {
-    "Wayland ScreenCast portal capture: CreateSession -> SelectSources -> Start (libdbus-1 C shim), one gst-launch-1.0 pipewiresrc frame per call resampled onto the requested bounds; if GNOME inhibits the portal, native KMS/fbdev framebuffer capture is attempted and any failure is reported."
+    "Wayland ScreenCast portal capture: CreateSession -> SelectSources -> Start (libdbus-1 C shim), one gst-launch-1.0 pipewiresrc frame per call resampled onto the requested bounds; if GNOME denies or inhibits the portal, capture stops."
 }
 
 /// True when the session bus answers for the ScreenCast portal service
@@ -1224,7 +1259,8 @@ priv fn capture_shm(bounds: Rect) -> Frame needs { WaylandSys, std.mem.Arena } f
     Frame { bounds, pixels: canvas }
 }
 
-/// Linux framebuffer fallback for GNOME/NVIDIA when the portal is inhibited.
+/// Standalone Linux framebuffer implementation. It is deliberately not
+/// selected automatically on portal failure or denial.
 /// The primary output uses fbdev; secondary outputs use named KMS connectors.
 /// Every requested monitor is captured and composed at its physical-grid origin.
 priv fn capture_kms(bounds: Rect) -> Frame needs { WaylandSys, std.mem.Arena } fails { DesktopError } {
@@ -1280,10 +1316,8 @@ priv fn capture_kwin(bounds: Rect) -> Frame needs { std.sys.Env, std.sys.Process
     fail DesktopError.Unavailable { detail: "KDE Wayland capture: the KWin ScreenShot2 seam (org.kde.KWin.ScreenShot2 CaptureScreen, fd-passed QImage over D-Bus) is documented but unwired this phase; install `spectacle` (apt install spectacle / pacman -S spectacle) or use the ScreenCast portal" }
 }
 
-/// Portal path (GNOME/COSMIC): ScreenCast is preferred, with a real Linux
-/// KMS/fbdev framebuffer fallback when GNOME inhibits portal sessions (for
-/// example while its lock screen is active). X11 root capture is not used as a
-/// silent fallback because it can be black for native Wayland windows.
+/// Portal path (GNOME/COSMIC). A failed authorization must not initiate
+/// another capture method, even when framebuffer devices are readable.
 priv fn capture_portal(bounds: Rect) -> Frame needs { PortalSys, WaylandSys, std.sys.Env, std.sys.Fs, std.mem.Arena } fails { DesktopError } {
     portal_session_seed()
     let desc = Vec.filled<u8>(256, 0)
@@ -1302,7 +1336,14 @@ priv fn capture_portal(bounds: Rect) -> Frame needs { PortalSys, WaylandSys, std
                     // resample it to the physical monitor and clip into the
                     // requested physical region.  This preserves negative
                     // origins and mixed per-monitor scale factors.
-                    let pixels = Vec.filled<u8>(bounds.width.to_u64() * 4 * bounds.height.to_u64(), 0)
+                    let pixels = Vec.new<u8>()
+                    let requested: i64 = 0
+                    for i in 0..layouts.len() {
+                        let .Some(layout) = layouts.get_view(i) else { continue }
+                        if rect_overlaps(layout.info.bounds, bounds) { requested += 1 }
+                    }
+                    let _ = PortalSys.blooddrive_portal_batch_scope(requested)
+                    defer { let _ = PortalSys.blooddrive_portal_batch_scope(0) }
                     let captured_monitors: u64 = 0
                     for i in 0..layouts.len() {
                         let .Some(layout) = layouts.get_cloned(i) else { continue }
@@ -1318,8 +1359,14 @@ priv fn capture_portal(bounds: Rect) -> Frame needs { PortalSys, WaylandSys, std
                             portal_close_quiet()
                             fail DesktopError.Backend { detail: "ScreenCast portal capture failed for monitor '$mid': $detail" }
                         }
-                        let physical = resample_frame_rgba(logical, logical_bounds.width, logical_bounds.height, m.bounds.width, m.bounds.height)
-                        copy_region(mut pixels, bounds.width, physical, m.bounds.width, m.bounds.x - bounds.x, m.bounds.y - bounds.y)
+                        if requested == 1 && m.bounds == bounds &&
+                            logical_bounds.width == bounds.width && logical_bounds.height == bounds.height {
+                            return Frame { bounds, pixels: logical }
+                        }
+                        if captured_monitors == 0 {
+                            pixels = Vec.filled<u8>(bounds.width.to_u64() * 4 * bounds.height.to_u64(), 0)
+                        }
+                        copy_portal_region(mut pixels, bounds, logical, logical_bounds, m.bounds)
                         captured_monitors += 1
                     }
                     if captured_monitors == 0 {
@@ -1350,21 +1397,13 @@ priv fn capture_portal(bounds: Rect) -> Frame needs { PortalSys, WaylandSys, std
                 portal_close_quiet()
             },
             .None => {
-                // Do not leave a partially authorized GNOME session alive when
-                // falling back to the native framebuffer.
+                // A malformed stream descriptor cannot authorize a capture.
                 portal_close_quiet()
             },
         }
     }
     let portal_detail = portal_error_text()
-    let frame: Option<Frame> = try {
-        .Some(capture_kms(bounds)?)
-    } catch {
-        blooddrive.desktop.DesktopError.Unavailable { .. } | blooddrive.desktop.DesktopError.StaleObservation { .. } | blooddrive.desktop.DesktopError.InvalidInput { .. } | blooddrive.desktop.DesktopError.Cancelled | blooddrive.desktop.DesktopError.Backend { .. } => .None,
-    }
-    if frame is .Some(f) { return f }
-    let kms_detail = wayland_error_text()
-    fail DesktopError.Unavailable { detail: "ScreenCast portal unavailable ($portal_detail); KMS/fbdev capture unavailable ($kms_detail); GNOME may be locked or /dev/fb0 may be unreadable" }
+    fail DesktopError.Unavailable { detail: "ScreenCast portal unavailable ($portal_detail). Check desktop authorization and session state." }
 }
 
 /// Spectacle one-shot: shell out, read the PNG, decode with pkg/image.
@@ -1425,7 +1464,7 @@ priv fn runtime_wayland_capabilities() -> Capabilities needs { WaylandSys, Porta
 // --- The layer ---
 
 /// The live Wayland backend: xdg-output monitors + zwlr_screencopy shm
-/// capture, ScreenCast with KMS/fbdev fallback, portal/XTEST input, and
+/// capture, authorized ScreenCast, portal/XTEST input, and
 /// native AT-SPI foreground semantics with EWMH fallback.
 pub layer Wayland: Backend needs { WaylandSys, WaylandX11Sys, PortalSys, std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Clock, std.mem.Arena } {
     fn name() -> str { "wayland" }

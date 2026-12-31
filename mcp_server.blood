@@ -786,7 +786,13 @@ pub fn observe_desktop(args: ObserveArgs, cfg: blooddrive.config.AppConfig, mut 
         .Some(roi) => crop_frame(masked, roi),
         .None => masked,
     }
-    let png = blooddrive.models.frame_to_png_resized(observed, args.max_size) catch { e => fail McpError.Backend { detail: std.text.show(e) } }
+    // Metadata-only observations still require a fresh policy-checked frame.
+    // Never resize, encode, or base64 it if the client omitted the image.
+    let png = if args.include_image ?? true {
+        blooddrive.models.frame_to_png_resized(observed, args.max_size) catch { e => fail McpError.Backend { detail: std.text.show(e) } }
+    } else {
+        Vec.new<u8>()
+    }
     state.observations = state.observations + 1
     let ptr = blooddrive.desktop.Backend.pointer() catch { blooddrive.desktop.DesktopError.Unavailable { .. } | blooddrive.desktop.DesktopError.StaleObservation { .. } | blooddrive.desktop.DesktopError.InvalidInput { .. } | blooddrive.desktop.DesktopError.Cancelled | blooddrive.desktop.DesktopError.Backend { .. } => .None }
     let meta = ObservationMeta {
@@ -795,10 +801,7 @@ pub fn observe_desktop(args: ObserveArgs, cfg: blooddrive.config.AppConfig, mut 
         width: observed.bounds.width,
         height: observed.bounds.height,
         monitor: .Some(display),
-        foreground_app: match window {
-            .Some(w) => .Some(match w.app { .Some(a) => a.clone(), .None => w.title.clone() }),
-            .None => .None,
-        },
+        foreground_app: blooddrive.policy.capture_app_name(cfg, window),
         pointer_x: match ptr { .Some(p) => .Some(p.x), .None => .None },
         pointer_y: match ptr { .Some(p) => .Some(p.y), .None => .None },
         semantic: .Some("unavailable: the AT-SPI tree walk is a documented seam this wave"),
@@ -1036,7 +1039,7 @@ pub fn annotate_overlay(args: AnnotateArgs, mut state: ServerState) -> mcp.Tool.
         .Some(shapes) => state.annotations = shapes.clone(),
         .None => state.annotations = Vec.new<AnnotateShapeArgs>(),
     }
-    let out = std.json.encode(AnnotateReceipt { annotations: state.annotations.clone(), note: "HUD seam: the native overlay layer (overlay.blood Hud service) renders these shapes; BloodDrive's own UI is excluded from captures" })
+    let out = std.json.encode(AnnotateReceipt { annotations: state.annotations.clone(), note: "Shapes stored. Rendering and capture exclusion have not been verified." })
     mcp.Tool.Result.text(out)
 }
 

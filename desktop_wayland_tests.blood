@@ -319,6 +319,28 @@ test "parse_portal_stream_info reads the descriptor" {
     assert parse_portal_stream_info("width=100 height=50") is .None // no node
 }
 
+test "clipped portal composition matches resample then copy for mixed scales and negative origins" {
+    let bounds = Rect { x: -7, y: -2, width: 8, height: 7 }
+    let logical = Rect { x: 0, y: 0, width: 4, height: 3 }
+    let src = Vec.new<u8>()
+    for i in 0..48 { src.push(i.to_u8()) }
+    for w in [2u32, 4, 6, 9] {
+        for h in [1u32, 3, 5, 8] {
+            let full = resample_frame_rgba(src, 4, 3, w, h)
+            for x in [-18i32, -9, -7, -4, 0, 2] {
+                for y in [-6i32, -2, 1, 5] {
+                    let physical = Rect { x, y, width: w, height: h }
+                    let actual = Vec.filled<u8>(8 * 7 * 4, 0x80)
+                    let expected = actual.clone()
+                    copy_region(mut expected, 8, full, w, x - bounds.x, y - bounds.y)
+                    copy_portal_region(mut actual, bounds, src, logical, physical)
+                    assert actual == expected
+                }
+            }
+        }
+    }
+}
+
 test "portal logical frames resample to physical monitor pixels" {
     // 2x2 RGBA: red, green, blue, white.
     let src = [255u8, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 255, 255]
@@ -449,7 +471,10 @@ test "runtime capabilities require a real native mechanism" {
     let none = wayland_capabilities_from_probe(false, false, false, false, false)
     assert !none.capture && !none.input_injection
     let kms = wayland_capabilities_from_probe(false, true, false, false, false)
-    assert kms.capture && !kms.input_injection
+    // Readable framebuffer devices cannot override an unavailable portal.
+    assert !kms.capture && !kms.input_injection
+    let shm = wayland_capabilities_from_probe(true, false, false, false, false)
+    assert shm.capture && !shm.input_injection
     let portal = wayland_capabilities_from_probe(false, false, true, true, false)
     assert portal.capture && portal.input_injection
     let xtest = wayland_capabilities_from_probe(false, false, false, false, true)

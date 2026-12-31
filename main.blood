@@ -399,6 +399,22 @@ pub fn session_note_for(detected: session.Session) -> str {
     }
 }
 
+// --headless hides the task window. Only the resolved Fake session
+// simulates I/O. A hidden task launched by the controller can act for real.
+priv fn task_backend_note(detected: session.Session, hide_hud: bool) -> Option<str> {
+    if detected is session.Session.Headless { return .Some(blooddrive.policy.headless_note()) }
+    if hide_hud { return .Some("Task HUD hidden. The real desktop backend is active.") }
+    .None
+}
+
+test "hiding the HUD does not imply simulated desktop input" {
+    assert task_backend_note(session.Session.X11, false) is .None
+    assert (task_backend_note(session.Session.X11, true) ?? "").contains("real desktop")
+    assert (task_backend_note(session.Session.Wayland, true) ?? "").contains("real desktop")
+    assert (task_backend_note(session.Session.Headless, false) ?? "").contains("simulates")
+    assert (task_backend_note(session.Session.Headless, true) ?? "").contains("simulates")
+}
+
 priv fn print_line(s: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
     std.sys.Stdio.write_out("$s\n")?
 }
@@ -497,8 +513,9 @@ priv fn voice_loop(json: bool, cfg: config.AppConfig, detected: session.Session,
             return EXIT_UNAVAILABLE
         }
     }
-    if detected is session.Session.Headless || opts.headless {
-        print_line(blooddrive.policy.headless_note())?
+    if task_backend_note(detected, opts.headless) is .Some(backend_note) {
+        if detected is session.Session.Headless { print_line(backend_note)? }
+        else { std.sys.Stdio.eprintln(backend_note) }
     }
     if !json {
         print_line("voice session: speak your task; 'quit'/'exit', an empty transcript or a stop command ends it")?
@@ -781,8 +798,9 @@ priv fn task_command(json: bool, cfg: config.AppConfig, detected: session.Sessio
     write_control_file(control_path, "")?
     write_run_state(state_path, "running", 0, "")?
     // Defect 15: headless runs never present simulated success as real.
-    if detected is session.Session.Headless || opts.headless {
-        print_line(blooddrive.policy.headless_note())?
+    if task_backend_note(detected, opts.headless) is .Some(backend_note) {
+        if detected is session.Session.Headless { print_line(backend_note)? }
+        else { std.sys.Stdio.eprintln(backend_note) }
     }
     if dev { dbg("dev tracing: session starting") }
 
@@ -1740,6 +1758,7 @@ pub fn hud_command(config_path: Option<str>, move cfg: config.AppConfig, detecte
     defer { let _ = hud_kill_voice(voice_pid) }
     defer { let _ = hud_kill_voice(task_pid) }
     let close_requested = false
+    let displayed: Option<blooddrive.confirm_ui.PendingConfirmation> = .None
     loop {
         if overlay.Hud.poll_event() is .Some(event) {
             if event.code == -1 { close_requested = true }
@@ -1790,6 +1809,7 @@ pub fn hud_command(config_path: Option<str>, move cfg: config.AppConfig, detecte
                     let _ = overlay.Hud.set_status(hud_status) catch { e => { let _ = dbg(e); () } }
                 },
                 .Some(.Expand) => {
+                    displayed = .None
                     panel_open = true
                     panel_tab = "home"
                     if !hud_present_layout(cfg, monitor, true, model_name, hud_status, panel_tab, read_hud_position(hud_position_path(dir))) {
@@ -1799,6 +1819,7 @@ pub fn hud_command(config_path: Option<str>, move cfg: config.AppConfig, detecte
                     }
                 },
                 .Some(.PanelClose) => {
+                    displayed = .None
                     panel_open = false
                     if !hud_present_layout(cfg, monitor, false, model_name, hud_status, panel_tab, read_hud_position(hud_position_path(dir))) {
                         hud_status = "Cannot restore the collapsed pill"
@@ -1806,6 +1827,7 @@ pub fn hud_command(config_path: Option<str>, move cfg: config.AppConfig, detecte
                     }
                 },
                 .Some(.Tab) => {
+                    displayed = .None
                     let tab = std.text.ascii_lower_str(event.text)
                     let valid = tab == "home" || tab == "task" || tab == "models" || tab == "voice" || tab == "desktop" || tab == "automation" || tab == "connections" || tab == "memory" || tab == "history" || tab == "settings" || tab == "diagnostics"
                     if !valid {
@@ -1840,6 +1862,7 @@ pub fn hud_command(config_path: Option<str>, move cfg: config.AppConfig, detecte
                     let _ = overlay.Hud.set_status(hud_status) catch { e => { let _ = dbg(e); () } }
                 },
                 .Some(.PromptSubmit) => {
+                    displayed = .None
                     let prompt = event.text.clone()
                     if prompt.trim().len() == 0 {
                         hud_status = "Enter a task or setting before submitting"
@@ -1884,11 +1907,11 @@ pub fn hud_command(config_path: Option<str>, move cfg: config.AppConfig, detecte
                     let _ = overlay.Hud.set_status(hud_status) catch { e => { let _ = dbg(e); () } }
                 },
                 .Some(.Approve) => {
-                    hud_status = if blooddrive.confirm_ui.answer_confirmation(true) { "Approval recorded for the pending action" } else { "No pending local confirmation" }
+                    hud_status = if blooddrive.confirm_ui.answer_displayed(displayed, true) { "Approval recorded for the pending action" } else { "No pending local confirmation" }
                     let _ = overlay.Hud.set_status(hud_status) catch { e => { let _ = dbg(e); () } }
                 },
                 .Some(.Reject) => {
-                    hud_status = if blooddrive.confirm_ui.answer_confirmation(false) { "Rejection recorded for the pending action" } else { "No pending local confirmation" }
+                    hud_status = if blooddrive.confirm_ui.answer_displayed(displayed, false) { "Rejection recorded for the pending action" } else { "No pending local confirmation" }
                     let _ = overlay.Hud.set_status(hud_status) catch { e => { let _ = dbg(e); () } }
                 },
                 .Some(.Drag) => {
@@ -1901,6 +1924,18 @@ pub fn hud_command(config_path: Option<str>, move cfg: config.AppConfig, detecte
             }
         }
         if close_requested { break EXIT_OK }
+        // Consume input for the previous frame before replacing its request.
+        let pending = blooddrive.confirm_ui.pending_for_hud()
+        if pending != displayed {
+            let message: Option<str> = match pending {
+                .Some(request) => .Some(request.prompt.clone()),
+                .None => .None,
+            }
+            let presented = try { overlay.Hud.set_confirmation(message)?; true } catch {
+                e => { let _ = dbg(e); false }
+            }
+            displayed = if presented { pending.clone() } else { .None }
+        }
         if voice_pid > 0 {
             let alive = std.sys.Fs.exists("/proc/$voice_pid") catch { std.sys.IoError { .. } => true }
             if !alive {

@@ -137,6 +137,7 @@ static uint32_t bd_region_cache_mask = 0;
 static int bd_region_cache_order[BD_MAX_STREAMS];
 static int bd_region_cache_next = 0;
 static int bd_region_cache_count = 0;
+static int bd_region_batch_enabled = 0;
 
 static void portal_region_cache_clear(void) {
     for (int i = 0; i < BD_MAX_STREAMS; i++) {
@@ -148,6 +149,14 @@ static void portal_region_cache_clear(void) {
     bd_region_cache_mask = 0;
     bd_region_cache_next = 0;
     bd_region_cache_count = 0;
+}
+
+// The Blood owner opens a scope only for the intersecting monitor set
+// of one observation. A scope boundary always drops leftover pixels.
+int64_t blooddrive_portal_batch_scope(int64_t regions) {
+    portal_region_cache_clear();
+    bd_region_batch_enabled = regions > 1;
+    return 0;
 }
 
 static void portal_pw_extras_reset(void) {
@@ -179,7 +188,7 @@ static void portal_set_error(const char *fmt, ...) {
 // the session bus has disappeared: the next authorization must not inherit a
 // stale stream list or authorized PipeWire descriptor.
 static void portal_clear_session(void) {
-    portal_region_cache_clear();
+    blooddrive_portal_batch_scope(0);
     bd_session[0] = '\0';
     bd_stream_count = 0;
     if (bd_pw_extra_initialized) {
@@ -852,6 +861,7 @@ static void portal_canvas(uint32_t *out_w, uint32_t *out_h, int32_t *out_min_x, 
 }
 
 int64_t blooddrive_portal_screencast(char *dst, int64_t cap) {
+    blooddrive_portal_batch_scope(0);
     if (dst == NULL || cap <= 0) {
         portal_set_error("portal descriptor buffer is empty");
         return -1;
@@ -1227,7 +1237,8 @@ static int portal_consume_gst_batch(const int *indices, int count, uint8_t **fra
 }
 
 static int portal_region_cache_expected(int index) {
-    return bd_region_cache_mask != 0 && bd_region_cache_next < bd_region_cache_count &&
+    return bd_region_batch_enabled && bd_region_cache_mask != 0 &&
+           bd_region_cache_next < bd_region_cache_count &&
            bd_region_cache_order[bd_region_cache_next] == index &&
            (bd_region_cache_mask & (1u << index)) != 0;
 }
@@ -1317,21 +1328,32 @@ fail:
 static void portal_compose_frame(uint8_t *dst, size_t canvas_width, int64_t width, int64_t height,
                                  int64_t dx, int64_t dy, uint32_t frame_width, uint32_t frame_height,
                                  const uint8_t *frame, int64_t got, size_t canvas_need) {
-    for (uint32_t y = 0; y < frame_height; y++) {
-        int64_t cy = dy + (int64_t)y;
-        if (cy < 0 || cy >= height) continue;
-        for (uint32_t x = 0; x < frame_width; x++) {
-            int64_t cx = dx + (int64_t)x;
-            if (cx < 0 || cx >= width) continue;
-            size_t src_i = ((size_t)y * frame_width + x) * 4;
-            size_t dst_i = ((size_t)cy * canvas_width + (size_t)cx) * 4;
-            if (src_i + 3 < (size_t)got && dst_i + 3 < canvas_need) {
-                dst[dst_i] = frame[src_i];
-                dst[dst_i + 1] = frame[src_i + 1];
-                dst[dst_i + 2] = frame[src_i + 2];
-                dst[dst_i + 3] = frame[src_i + 3];
-            }
-        }
+    // Both buffers are distinct packed RGBA planes. Clip once, then copy
+    // only complete visible pixels. Preserve canvas gaps and partial rows.
+    if (!dst || !frame || got < 4 || canvas_need < 4 ||
+        width <= 0 || height <= 0 || !frame_width || !frame_height ||
+        canvas_width < (uint64_t)width || dx >= width || dy >= height ||
+        dx <= -(int64_t)frame_width || dy <= -(int64_t)frame_height)
+        return;
+    const uint64_t sx = dx < 0 ? (uint64_t)-dx : 0;
+    const uint64_t sy = dy < 0 ? (uint64_t)-dy : 0;
+    const uint64_t tx = dx > 0 ? (uint64_t)dx : 0;
+    const uint64_t ty = dy > 0 ? (uint64_t)dy : 0;
+    uint64_t cols = frame_width - sx;
+    if (cols > (uint64_t)width - tx) cols = (uint64_t)width - tx;
+    uint64_t rows = frame_height - sy;
+    if (rows > (uint64_t)height - ty) rows = (uint64_t)height - ty;
+    const uint64_t src_pixels = (uint64_t)got / 4u;
+    const uint64_t dst_pixels = canvas_need / 4u;
+    for (uint64_t row = 0; row < rows; ++row) {
+        const uint64_t src = (sy + row) * frame_width + sx;
+        if (src >= src_pixels || (ty + row) > dst_pixels / canvas_width) break;
+        const uint64_t dest = (ty + row) * canvas_width + tx;
+        if (dest >= dst_pixels) break;
+        uint64_t n = cols;
+        if (n > src_pixels - src) n = src_pixels - src;
+        if (n > dst_pixels - dest) n = dst_pixels - dest;
+        memcpy(dst + (size_t)dest * 4u, frame + (size_t)src * 4u, (size_t)n * 4u);
     }
 }
 
@@ -1410,10 +1432,9 @@ static int64_t portal_capture_region(uint8_t *dst, int64_t cap, int64_t width, i
     }
     if (bd_region_cache_mask != 0) portal_region_cache_clear();
 
-    // The first non-primary monitor in a full logical sequence starts one
-    // concurrent batch for every stream.  The primary-only path deliberately
-    // does not enter this branch and remains the original one-shot capture.
-    if (active_count == 1 && active[0] != 0 && bd_stream_count > 1) {
+    // A single selected monitor, including a secondary monitor, needs
+    // only its own stream. Multi-output observations share a bounded batch.
+    if (active_count == 1 && bd_region_batch_enabled && bd_stream_count > 1) {
         if (portal_region_cache_prepare(conn, active[0]) != 0) goto fail;
         int i = active[0];
         portal_compose_frame(dst, w, width, height,

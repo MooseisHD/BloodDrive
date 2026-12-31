@@ -352,6 +352,21 @@ pub fn is_private_app(cfg: blooddrive.config.AppConfig, window: Option<blooddriv
     }
 }
 
+/// Capture allowlists require a known native identity. Window titles can
+/// contain private text and are never a substitute for an app ID.
+priv fn capture_app_allowed(cfg: blooddrive.config.AppConfig, window: Option<blooddrive.desktop.WindowInfo>) -> bool {
+    if cfg.only_apps.len() == 0 { return true }
+    match native_app_of(window) {
+        .Some(name) => name_in_list(name, cfg.only_apps),
+        .None => false,
+    }
+}
+
+pub fn capture_app_name(cfg: blooddrive.config.AppConfig, window: Option<blooddrive.desktop.WindowInfo>) -> Option<str> {
+    if !capture_app_allowed(cfg, window) || is_private_app(cfg, window) { return .None }
+    native_app_of(window)
+}
+
 // --- Region policy ---
 
 /// The blocked regions of the config that apply to `display`, as
@@ -704,7 +719,7 @@ pub fn apply_capture_policy(
     // Without a native identity, exclusions and app allowlists cannot prove
     // coverage. Mask the whole frame. The password-manager preset alone does
     // not make every unknown window black.
-    if !native_known && capture_rules {
+    if (!native_known && capture_rules) || !capture_app_allowed(cfg, window) {
         zero_pixels(mut pixels)
         return blooddrive.desktop.Frame { bounds: frame_bounds, pixels: pixels }
     }
@@ -725,8 +740,8 @@ pub fn apply_capture_policy(
                         zero_pixels(mut pixels)
                         return blooddrive.desktop.Frame { bounds: frame_bounds, pixels: pixels }
                     }
+                    // Also apply the independent blocked regions below.
                     mask_local_rect(mut pixels, frame_bounds, local)
-                    return blooddrive.desktop.Frame { bounds: frame_bounds, pixels: pixels }
                 },
                 .None => {
                     zero_pixels(mut pixels)
@@ -936,6 +951,27 @@ test "apply_capture_policy masks regions and private apps" {
         if b != 0 { all_zero = false }
     }
     assert all_zero
+}
+
+test "private window and blocked region masks compose and only_apps rejects other windows" {
+    let cfg = blooddrive.config.default_config()
+    cfg.private_apps = ["secret"]
+    cfg.blocked_regions = [blooddrive.config.BlockedRegion { display: "*", x: 0, y: 0, width: 2, height: 2 }]
+    let rect = blooddrive.desktop.Rect { x: -20, y: 100, width: 8, height: 4 }
+    let win = blooddrive.desktop.WindowInfo { id: "w", title: "x", app: .Some("secret"),
+        bounds: .Some(blooddrive.desktop.Rect { x: -16, y: 100, width: 4, height: 4 }) }
+    let frame = blooddrive.desktop.Frame { bounds: rect, pixels: Vec.filled<u8>(8 * 4 * 4, 0x80) }
+    let masked = apply_capture_policy(cfg, frame.clone(), rect, .Some("DP-1"), .Some(win.clone()))
+    assert masked.pixels[0] == 0
+    assert masked.pixels[12] == 0x80
+    assert masked.pixels[16] == 0
+    cfg.private_apps = []
+    cfg.only_apps = ["editor"]
+    assert capture_app_name(cfg, .Some(win.clone())) is .None
+    let unknown = blooddrive.desktop.WindowInfo { id: "x", title: "sensitive title", app: .None, bounds: .None }
+    assert capture_app_name(blooddrive.config.default_config(), .Some(unknown)) is .None
+    let other = apply_capture_policy(cfg, frame, rect, .Some("DP-1"), .Some(win))
+    for b in other.pixels { assert b == 0 }
 }
 
 test "control commands round-trip and the file is consumed" {
