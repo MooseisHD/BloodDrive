@@ -118,8 +118,13 @@ pub fn capture(bounds: blooddrive.desktop.Rect) -> blooddrive.desktop.Frame need
     let started = start_owner(binary)
     if started is .Error { fail failure(started, "portal owner unavailable") }
     let lease = lease_id()
-    let response = portal_ipc(client, blooddrive.daemon.IpcRequest.PortalCaptureLeased {
-        lease_id: lease, client_pid: std.os.current_pid().to_u64(),
+    defer {
+        let _ = portal_ipc(client.clone(), blooddrive.daemon.IpcRequest.PortalLeaseRelease {
+            lease_id: lease.clone(), client_pid: std.os.current_pid().to_u64(),
+        })
+    }
+    let response = portal_ipc(client.clone(), blooddrive.daemon.IpcRequest.PortalCaptureLeased {
+        lease_id: lease.clone(), client_pid: std.os.current_pid().to_u64(),
         x: bounds.x, y: bounds.y, width: bounds.width, height: bounds.height,
     })
     if response is .Error { .. } { fail failure(response, "portal capture failed") }
@@ -155,7 +160,7 @@ pub fn input(operation: blooddrive.daemon.PortalInputOperation) -> () needs { st
     if started is .Error { fail failure(started, "portal owner unavailable") }
     let lease = lease_id()
     let response = portal_ipc(client, blooddrive.daemon.IpcRequest.PortalInputLeased {
-        lease_id: lease, client_pid: std.os.current_pid().to_u64(), operation: operation.clone(),
+        lease_id: lease.clone(), client_pid: std.os.current_pid().to_u64(), operation: operation.clone(),
     })
     if response is .Ok { return }
     fail failure(response, "portal input failed")

@@ -495,11 +495,12 @@ priv fn apply_mcp_primitive_at(p: blooddrive.desktop.Primitive, cfg: blooddrive.
     // Capture the complete proposed action and target before asking for approval.
     let target_window = blooddrive.desktop.Backend.foreground_window() catch { e => fail McpError.Backend { detail: desktop_detail(e) } }
     let target_identity = std.text.show(target_window)
+    let needs_approval = blooddrive.engine.prim_is_destructive(p)
     let initial_rules = blooddrive.policy.policy_rules_from_config(cfg)
-    if blooddrive.engine.check_task_action(blooddrive.control.TaskKind.Run, p, initial_rules, target_window, bounds, .Some(display.clone())) is .Some(refusal) {
+    if blooddrive.engine.check_task_action(blooddrive.control.TaskKind.Run, p, initial_rules, target_window.clone(), bounds, .Some(display.clone())) is .Some(refusal) {
         return .Err { error: "refused: ${blooddrive.engine.refusal_to_str(refusal)}" }
     }
-    if blooddrive.engine.prim_is_destructive(p) {
+    if needs_approval {
         let prompt = "Confirm desktop action ${std.text.show(p)}; target ${target_identity}; monitor ${display} bounds ${std.text.show(bounds)}"
         if !blooddrive.engine.ConfirmGate.confirm(prompt) {
             let refusal = blooddrive.engine.Refusal.NotConfirmed { prompt: prompt.clone() }
@@ -513,7 +514,11 @@ priv fn apply_mcp_primitive_at(p: blooddrive.desktop.Primitive, cfg: blooddrive.
     if valid_after is .Err { error: refusal } {
         return .Err { error: blooddrive.engine.refusal_to_str(refusal) }
     }
-    let current_window = blooddrive.desktop.Backend.foreground_window() catch { e => fail McpError.Backend { detail: desktop_detail(e) } }
+    let current_window = if needs_approval {
+        blooddrive.desktop.Backend.foreground_window() catch { e => fail McpError.Backend { detail: desktop_detail(e) } }
+    } else {
+        target_window.clone()
+    }
     if std.text.show(current_window) != target_identity {
         return .Err { error: "refused: target window changed during approval" }
     }

@@ -4043,7 +4043,8 @@ fn handle_request_scoped(req: IpcRequest, instance_id: str) -> IpcResponse needs
                 return IpcResponse.Error { detail: "cannot acquire the portal owner lease" }
             }
             let response = portal_capture_response(x, y, width, height)
-            let _ = portal_lease_release(lease_id.clone(), instance_id.clone(), client_pid)
+            // The client releases this lease after reading and unlinking the
+            // RGBA handoff. Releasing here would let idle cleanup delete it early.
             desktop_ipc_response("portal.capture", response)
         },
         .PortalInput { operation } => portal_input_response(operation.clone()),
@@ -5481,7 +5482,10 @@ test "portal owner leases and RGBA handoff are scoped and cleaned" {
         } else {
             assert false
         }
-        assert handle_request_scoped(IpcRequest.PortalInputLeased { lease_id: "client-2".clone(), client_pid: std.os.current_pid().to_u64(), operation: .Move { x: 4, y: 5 } }, "leased-instance".clone()) is .Ok
+        assert portal_leases_active("leased-instance")
+        assert handle_request_scoped(IpcRequest.PortalLeaseRelease { lease_id: "client-2".clone(), client_pid: std.os.current_pid().to_u64() }, "leased-instance".clone()) is .Ok
+        assert !portal_leases_active("leased-instance")
+        assert handle_request_scoped(IpcRequest.PortalInputLeased { lease_id: "client-3".clone(), client_pid: std.os.current_pid().to_u64(), operation: .Move { x: 4, y: 5 } }, "leased-instance".clone()) is .Ok
         assert !portal_leases_active("leased-instance")
         let stale = handle_request_scoped(IpcRequest.PortalLeaseAcquire { lease_id: "stale-client".clone(), client_pid: 999999999 }, "portal-instance".clone())
         assert stale is .Ok

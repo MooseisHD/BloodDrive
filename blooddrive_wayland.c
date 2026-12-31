@@ -2293,6 +2293,7 @@ typedef enum {
     BD_ATSPI_FOREGROUND_ACTIVE,
     BD_ATSPI_FOREGROUND_FOCUSED,
     BD_ATSPI_FOREGROUND,
+    BD_ATSPI_FOREGROUND_FAST,
     BD_ATSPI_OBSERVE,
     BD_ATSPI_BUTTONS,
     BD_ATSPI_PRESS,
@@ -2498,6 +2499,7 @@ static void bd_atspi_walk(BdAtSpiWalk *walk, void *object, int depth,
                 (walk->mode == BD_ATSPI_FOREGROUND_ACTIVE && window_node && active) ||
                 (walk->mode == BD_ATSPI_FOREGROUND_FOCUSED && window_node && focused) ||
                 (walk->mode == BD_ATSPI_FOREGROUND && window_node && (active || focused)) ||
+                (walk->mode == BD_ATSPI_FOREGROUND_FAST && window_node && (active || focused)) ||
                 (walk->mode == BD_ATSPI_OBSERVE && window_node && (active || focused));
     int emit = walk->mode == BD_ATSPI_TREE ||
                (walk->mode == BD_ATSPI_BUTTONS && is_button) ||
@@ -2516,7 +2518,7 @@ static void bd_atspi_walk(BdAtSpiWalk *walk, void *object, int depth,
                              element_token, (unsigned long long)press_index);
         if (walk->text.failed) walk->truncated = 1;
     }
-    if (match && walk->mode != BD_ATSPI_FOREGROUND && walk->mode != BD_ATSPI_OBSERVE) walk->found = 1;
+    if (match && walk->mode != BD_ATSPI_FOREGROUND && walk->mode != BD_ATSPI_FOREGROUND_FAST && walk->mode != BD_ATSPI_OBSERVE) walk->found = 1;
 
     if (walk->mode == BD_ATSPI_PRESS && is_button &&
         strcmp(app ? app : "", walk->wanted_application) == 0 &&
@@ -2734,6 +2736,7 @@ static const char *bd_atspi_mode_name(BdAtSpiMode mode) {
         case BD_ATSPI_FOREGROUND_ACTIVE: return "foreground-active";
         case BD_ATSPI_FOREGROUND_FOCUSED: return "foreground-focused";
         case BD_ATSPI_FOREGROUND: return "foreground";
+        case BD_ATSPI_FOREGROUND_FAST: return "foreground-fast";
         case BD_ATSPI_OBSERVE: return "observation";
         case BD_ATSPI_BUTTONS: return "buttons";
         case BD_ATSPI_PRESS: return "press";
@@ -2748,7 +2751,7 @@ static long bd_atspi_run(BdAtSpiMode mode, char *dst, size_t cap, int *found) {
         return -1;
     }
     if (!bd_atspi_load()) return -1;
-    bd_atspi_timer_start_us(mode == BD_ATSPI_OBSERVE ? 100000u : 1000000u);
+    bd_atspi_timer_start_us((mode == BD_ATSPI_OBSERVE || mode == BD_ATSPI_FOREGROUND_FAST) ? 100000u : 1000000u);
     void *desktop = bd_atspi.get_desktop(0);
     if (!desktop) {
         (void)bd_atspi_timer_finish();
@@ -2796,7 +2799,7 @@ long blooddrive_atspi_focus(char *dst, size_t cap) {
 long blooddrive_atspi_foreground(char *dst, size_t cap) {
     /* One traversal records both candidates. Blood applies active-first
      * precedence to the snapshot, avoiding a second libatspi tree walk. */
-    return bd_atspi_run(BD_ATSPI_FOREGROUND, dst, cap, NULL);
+    return bd_atspi_run(BD_ATSPI_FOREGROUND_FAST, dst, cap, NULL);
 }
 
 long blooddrive_atspi_observation(char *dst, size_t cap) {
