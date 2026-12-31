@@ -2,7 +2,30 @@
 
 Current integration handoff: 2026-12-31, integrated Blood 0.0.28 candidate; see [TUTORIAL.md](TUTORIAL.md)
 for the quickstart and [README.md](README.md) for build/release commands. The verified milestone
-`82f446ee46026657e83de35b9153b723c04042c8` is pushed to `origin/main`; local and remote `main` match.
+`6278f51679a1aad830851cf8262439ff8aa12df9` is pushed to `origin/main`; local and remote `main` match.
+
+## Persistent capture and observation milestone — `6278f51`
+
+- `blood check --all-errors`, **715/715** uncached tests and **0** lint findings passed with isolated
+  XDG data/config/runtime directories. Native composition, clipped-region equivalence, fd ownership,
+  one-shot fallback, persistent cache reuse, cleanup and restart tests passed.
+- Release and installed binaries match at SHA-256
+  `a4901a1e0c123c93401e439f003d23466cf13875ce359de85108ed58dd5f8028`.
+- Persistent per-monitor GStreamer readers now cache complete RGBA frames, use observation-scoped
+  sequence invalidation, stop during portal/idle cleanup, and fall back to one-shot children without
+  sharing a failed reader's PipeWire remote. Native region resampling preserves the Blood fallback's
+  clipping and nearest-neighbour geometry.
+- Metadata-only observations skip semantic traversal unless `include_semantics=true`; topology
+  revisions are derived from the monitor list already fetched for an observation. Legacy ledger
+  entries with revision zero remain valid, while real revisions still invalidate stale actions.
+- The final isolated benchmark did **not** produce valid screenshot samples: GNOME accepted
+  `CreateSession`, `SelectDevices`, and `SelectSources`, but `RemoteDesktop.Start` timed out after
+  60 seconds. Input then reported no live portal session. The sub-10 ms screenshot/full-desktop goal
+  remains unverified; no latency acceptance is claimed from this run. The temporary daemon was
+  stopped and `blooddrive.service` remains disabled/inactive.
+- GitHub Actions run `53031761847` was queued for this exact commit at handoff. Continue monitoring
+  it on the final commit; physical three-monitor, mixed-scale, rotated-monitor, hotplug, voice and
+  native HUD acceptance remain open.
 
 ## Verified playback and context milestone — `82f446e`
 

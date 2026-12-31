@@ -20,7 +20,25 @@ hardware verification, and hardware verification is not production readiness.
 
 ## Verification evidence ledger
 
-### Current integrated candidate — `82f446e`
+### Current integrated candidate — `6278f51`
+
+- `blood check --all-errors`, **715/715** uncached tests and **0** lint findings passed with isolated
+  XDG data/config/runtime directories. Native C syntax, 20,000 clipped composition comparisons,
+  20,000 native region mappings, fd ownership, one-shot fallback, persistent cache reuse, cleanup,
+  and restart tests passed.
+- Release and installed SHA-256 both equal
+  `a4901a1e0c123c93401e439f003d23466cf13875ce359de85108ed58dd5f8028`.
+- Persistent readers cache complete frames per authorized monitor and invalidate them at each
+  observation scope. Failed readers stop before one-shot fallback so PipeWire remotes are never
+  shared by a reader and a child. Native region copy/resampling has a pure Blood fallback.
+- Metadata-only observations skip semantic traversal unless explicitly requested with
+  `include_semantics=true`. Topology revisions come from the monitor list already fetched for the
+  observation; legacy zero revisions remain valid.
+- GNOME authorization remains blocked at `RemoteDesktop.Start`: selection calls complete, Start
+  times out, and no valid screenshot or full-desktop sample was produced. The sub-10 ms target and
+  physical multi-monitor acceptance remain open. Actions run `53031761847` is queued for this commit.
+
+### Previous integrated candidate — `82f446e`
 
 - `blood check --all-errors`, **715/715** uncached tests and **0** lint findings passed. Native C syntax,
   private-bus tray, Python, and diff-hygiene checks passed. Release and installed SHA-256 are both
