@@ -14,13 +14,15 @@ with small C shims for the native desktop APIs.
 
 ## Current verification snapshot
 
-The current Blood 0.0.28 integrated candidate passed `blood check --all-errors`, **601/601** uncached
-project tests, completed a release build, and reported **0 lint findings**. The release binary was
-installed at `/home/gumbyj/.local/bin/blooddrive` with matching source/installed SHA-256
-`a0822437f45a0ff0191df1cb67fbdfd1fc0b2df63dd0250b08e4491cf841504b`. The earlier audit self-check
-captured **1920x1080**; the final run occurred while GNOME was locked and capture failed after three
-attempts. The lock was not toggled. The earlier 0.0.26 run for commit `617e1a7` passed **524/524**
-tests and remains historical evidence.
+The current Blood 0.0.28 integrated candidate `5bc17bc` (with tray fix `b162c2b`) passed
+`blood check --all-errors`, **610/610** uncached project tests, completed a release build, and
+reported **0 lint findings**. The release binary was installed at
+`/home/gumbyj/.local/bin/blooddrive` with matching source/installed SHA-256
+`bb9a51f552c6d0780b2d325f95ab901a2bc355d85ed27f239f4c2a7ddc962a5d`. The installed MCP catalog
+contains **21 tools**, including recording lifecycle/history. Earlier audit self-check captured
+**1920x1080**; the final run occurred while GNOME was locked and capture failed after three attempts.
+The lock was not toggled. The earlier 0.0.26 run for commit `617e1a7` passed **524/524** tests and
+remains historical evidence.
 The eight-hour supervised daemon soak also completed **480/480** samples with RSS fixed at
 **9,612 KiB** and FD count fixed at **6**, with no daemon exit or orphan worker. The acceptance/platform
 harness remains **52/52**: item 29 passes through a real isolated daemon lifecycle, item 30 is the
@@ -28,9 +30,11 @@ intentional Windows/macOS failure, and items 31–35 are hardware-pending.
 Native pill/panel controls, persistent dragging, focus restoration,
 Basalt discovery/setup, and a real panel Plan task were also verified on GNOME. Emergency Stop now
 exits the HUD and service cleanly, and persistent ALSA playback plus retained conversation history
-support multi-turn voice interaction. These results do
-not make the remaining hardware or reliability workflows production ready. See
-[HANDOFF.md](HANDOFF.md) for the current evidence and blockers.
+support multi-turn voice interaction. The tray’s forked D-Bus cleanup regression is fixed and passed
+100 repeated private-bus lifecycle runs under ASan/UBSan and child-traced Valgrind. The resident
+recording worker produced a valid Xvfb MP4 and successfully retried audio muxing after a missing-WAV
+failure. These results do not make the remaining hardware or reliability workflows production ready.
+See [HANDOFF.md](HANDOFF.md) for the current evidence and blockers.
 
 The following native/integration results were also recorded in the verification log:
 

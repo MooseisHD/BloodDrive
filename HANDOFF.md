@@ -2,8 +2,38 @@
 
 Current integration handoff: 2026-12-31, integrated Blood 0.0.28 candidate; see [TUTORIAL.md](TUTORIAL.md)
 for the quickstart and [README.md](README.md) for build/release commands. GitHub milestones `b5a697c`
-and `da29177` were pushed to `origin/main`; later audit and integration milestones are committed locally
-without pushing. The previous code milestones `56c46f1` and `617e1a7` were committed locally before those pushes.
+and `da29177` were pushed to `origin/main` through `f6c8754`; later audit and integration milestones are
+committed locally without pushing. The previous code milestones `56c46f1` and `617e1a7` were committed
+locally before those pushes.
+
+## Current integrated candidate — 2026-12-31
+
+- Local `HEAD` is `5bc17bc` (`Complete resident recording worker integration`), with tray crash fix
+  `b162c2b`; `origin/main` remains `f6c8754ccf9adb4d846d144a503d90f5fee26a5e`. Nothing has been pushed.
+- The candidate passed `blood check --all-errors`, **610/610** uncached tests with **0 skipped**, and
+  `blood lint` with **0 findings**. Release build, native C/HUD/composition/Wayland checks, shell and
+  isolated installer checks, daemon lifecycle, and **50/50** SIGKILL recovery cycles passed.
+- The acceptance/platform harness passed its **52/52** baseline: item 29 passed through a real isolated
+  daemon lifecycle, item 30 remains intentionally deferred, and items 31–35 remain hardware-pending.
+- The active installation matches source SHA-256
+  `bb9a51f552c6d0780b2d325f95ab901a2bc355d85ed27f239f4c2a7ddc962a5d`. OpenCode reconnected to the
+  installed BloodDrive MCP process; its catalog has **21 tools**, including recording start/stop/status/
+  history. Basalt remains running with `mistral` and the **1,048,576-token** context.
+- Tray fix `b162c2b` makes inherited D-Bus connections fork-safe and prevents child `atexit` handlers
+  from releasing the parent’s SNI name or stopping fixture children. The old implementation fails the
+  new fork regression; the fixed implementation passed **100** repeated private-bus initialization,
+  interaction, and shutdown runs (100 lifecycle cycles per run), ASan/UBSan, and Valgrind child tracing.
+  The test process has zero leaks; libdbus-daemon’s own still-reachable globals are documented. No new
+  tray segmentation fault appears in `journalctl`, and no tray test processes remain orphaned.
+- Recording integration `5bc17bc` wires the internal `record-worker`, resident/offline CLI paths, HUD
+  prompt commands, and MCP recording tools. Xvfb smoke produced a valid **0.5 s** MP4; a missing-WAV
+  failure preserved the video, and an explicit second stop after supplying the WAV returned `Idle`
+  with both audio and video streams. Retry never replays capture. GNOME hardware recording remains
+  unverified because portal capture is denied while the screen is locked.
+- **BloodDrive is not production ready.** Native `wl_surface` placement/capture exclusion, GNOME KDE
+  tray host behavior, portal independence, region/monitor input, physical speaker/microphone/barge-in,
+  sustained multi-client/sleep-wake/hot-plug testing, and capture latency targets remain open. GNOME’s
+  lock state was not toggled.
 
 ## Blood 0.0.28 migration — previous release verified
 
@@ -64,7 +94,7 @@ without pushing. The previous code milestones `56c46f1` and `617e1a7` were commi
   DP-2. A later rerun was blocked by GNOME's locked screen (`GetActive=true`); the lock was not
   toggled. Visual placement, target-monitor capture exclusion, and hardware acceptance remain open.
 
-## Integrated candidate — final local validation
+## Historical integrated candidate — final local validation at `a6e26bf`
 
 - Integrated milestone commit: `a6e26bf` (`Complete resident Watch and semantic MCP integration`),
   committed locally without pushing.

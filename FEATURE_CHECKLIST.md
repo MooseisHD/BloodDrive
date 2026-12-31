@@ -8,14 +8,15 @@ BloodDrive is an **in-progress** port of [lymvista/DeskDive](https://github.com/
 `hardware verified` require the named evidence; `production ready` requires all acceptance gates.
 No subsystem is currently production ready.
 
-The current Blood 0.0.28 integrated candidate `a6e26bf` passed `blood check --all-errors`, **601/601** uncached
-project tests, completed a release build and user installation, and reported **0 lint findings**
-under the documented allowances in `blood-lint.json`. The source and installed binary SHA-256 match
-at `a0822437f45a0ff0191df1cb67fbdfd1fc0b2df63dd0250b08e4491cf841504b`. Earlier unlocked self-check
-captured **1920x1080**; the final locked run failed capture after three attempts and the lock was not
-toggled. Targeted acceptance/platform tests
-passed **52/52 harness cases**. Item 29 passes through a real isolated daemon lifecycle; item 30
-remains the intentional Windows/macOS failure and items 31–35 remain hardware-pending.
+The current Blood 0.0.28 integrated candidate `5bc17bc` (tray fix `b162c2b`) passed
+`blood check --all-errors`, **610/610** uncached project tests with **0 skipped**, completed a release
+build and user installation, and reported **0 lint findings** under the documented allowances in
+`blood-lint.json`. Source and installed binary SHA-256 match at
+`bb9a51f552c6d0780b2d325f95ab901a2bc355d85ed27f239f4c2a7ddc962a5d`. The installed MCP catalog has
+**21 tools**. Earlier unlocked self-check captured **1920x1080**; the final locked run failed capture
+after three attempts and the lock was not toggled. Targeted acceptance/platform tests passed their
+**52/52** baseline. Item 29 passes through a real isolated daemon lifecycle; item 30 remains the
+intentional Windows/macOS failure and items 31–35 remain hardware-pending.
 The earlier 0.0.26 run for commit `617e1a7` passed **524/524** tests and the `7dd0be3` run (383/383)
 remain historical evidence only. Packaging shell and installer checks are recorded in
 [HANDOFF.md](HANDOFF.md).
@@ -81,13 +82,13 @@ remain historical evidence only. Packaging shell and installer checks are record
 | `desktop/semantic/` | `desktop_wayland.blood` / native desktop support | Parser and tests reported; live semantic discovery pending | AT-SPI tree and focused-entry acceptance |
 | `desktop/preflight/` | `desktop.blood` types only | Missing workflow | Target stability checks before dispatch |
 | `surface/` | — | Missing | Surface bindings and gestures |
-| `recording/` | `session.blood`, recording helpers | Implemented/partial; atomic staged PNG publication and directory-identity tests pass | Resident recording/audio-mux and sustained live recording acceptance remain |
+| `recording/` | `session.blood`, recording helpers | Implemented/partial; atomic staged PNG publication, resident CLI/HUD/MCP wiring, and Xvfb MP4/audio-retry smoke pass | Sustained GNOME recording and physical audio acceptance remain |
 | `telemetry/`, `session_events/` | `telemetry.blood` | Partial | Event projection, retention, pricing, and live stream |
 | `shell/`, `subprocess/` | Process support in `main.blood` | Implemented/partial | Foreground agents and historical ACP test reported; CLI selection and sustained supervision remain |
 | `i18n/` | `i18n.blood` | Catalog implemented | Complete translations and localized CLI output |
 | `context/` | `control.blood`, `engine.blood` | Partial | Context budgeting and receipts |
 | `private_fs/` | `credentials.blood` store | Partial | Private filesystem sandbox |
-| `tray/` | `overlay.blood` seam | Missing native layer | KDE tray integration |
+| `tray/` | `overlay.blood`, `blooddrive_tray.c` | Private SNI/DBusMenu implemented; fork-safe cleanup and 100 repeated private-bus lifecycle runs pass | GNOME host/watcher behavior, visual integration, and target-hardware acceptance remain |
 | `bench/` | `main.blood` command | Implemented/partial | Current capture/model benchmark acceptance |
 | KWin/XDG/focus/driver/geometry extras | `desktop*.blood`, `policy.blood` | Partial | Native focus, viewport, registration, and geometry integration |
 
@@ -158,18 +159,25 @@ These are release gates, not claims that the current workspace has passed them:
   passes **100/100** disposable-X11 stop/resume cycles with **500/500** post-Stop mutations refused.
   Direct-latch idle and four-core-loaded runs pass the **50 ms p95** and **250 ms maximum** goals;
   CLI Resume helper overhead is measured separately.
-- The MCP catalog exposes **17 tools**, including resident Watch lifecycle and semantic AT-SPI button
-  actions. Real daemon Watch IPC and native AT-SPI discovery/press smoke passed; locked portal capture
-  keeps the live MCP semantic observation smoke hardware-pending.
+- The current MCP catalog exposes **21 tools**, including resident Watch lifecycle, semantic AT-SPI
+  button actions, and recording start/stop/status/history. Real daemon Watch IPC and native AT-SPI
+  discovery/press smoke passed; locked portal capture keeps the live MCP semantic observation smoke
+  hardware-pending. The installed process was restarted and OpenCode reports both `blooddrive` and `rea`
+  connected while Basalt remains running.
+- Tray `b162c2b` fixes forked D-Bus connection and `atexit` ownership. The old implementation fails the
+  new child-exit regression; the fixed implementation passes **100** repeated private-bus lifecycle runs
+  (100 cycles per run), ASan/UBSan, and Valgrind child tracing. Recording `5bc17bc` passes Xvfb MP4 and
+  missing-WAV retry smoke with audio/video streams and no replay.
 - The eight-hour supervised daemon soak completed **480/480** samples with RSS fixed at **9,612 KiB**
   and FD count fixed at **6**, with no daemon exit or orphan worker. Evidence:
   `/tmp/opencode/blooddrive-soak.3rGWn9/soak-results.jsonl`.
 - Guide annotation publishing/replacement/clearing, ACP cancellation, and the pure passive Watch core
   are implemented with focused tests (overlay **38/38**, MCP **36/36**, host **21/21**, Watch **10/10**).
   Resident Watch configuration/worker wiring and target-hardware acceptance remain open.
-- The private SNI/DBusMenu tray and native Wayland overlay slices have focused native tests and an
-  earlier unlocked GNOME protocol smoke. Visual placement, target-monitor capture exclusion, and
-  hardware acceptance remain open.
+- The private SNI/DBusMenu tray has real private-bus integration and fork-safe lifecycle tests; the
+  native Wayland overlay has pixel/stride/geometry tests and an earlier unlocked GNOME protocol smoke.
+  GNOME host/watcher behavior, visual placement, target-monitor capture exclusion, and hardware
+  acceptance remain open.
 - The current integrated candidate is committed locally; nothing has been pushed. It includes
   process-backed HUD discovery, resident task/voice IPC, observation-bound MCP receipts, streaming
   recovery, atomic screenshot publication, and portable voice paths.

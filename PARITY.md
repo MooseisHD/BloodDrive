@@ -20,17 +20,19 @@ hardware verification, and hardware verification is not production readiness.
 
 ## Verification evidence ledger
 
-The current Blood 0.0.28 integrated candidate `a6e26bf` reports (compiler, test, lint, release, and
-installation gates passed):
+The current Blood 0.0.28 integrated candidate `5bc17bc` (tray fix `b162c2b`) reports (compiler, test,
+lint, release, and installation gates passed):
 
 - `blood check --all-errors` passed;
-- uncached `blood test` passed **601/601** project tests;
+- uncached `blood test` passed **610/610** project tests with **0 skipped**;
 - the release build and user installation succeeded; source and installed SHA-256
-  `a0822437f45a0ff0191df1cb67fbdfd1fc0b2df63dd0250b08e4491cf841504b` match;
-- targeted acceptance/platform tests passed **52/52 harness cases**. Item 29 passes through a real
+  `bb9a51f552c6d0780b2d325f95ab901a2bc355d85ed27f239f4c2a7ddc962a5d` match;
+- targeted acceptance/platform tests passed their **52/52** baseline. Item 29 passes through a real
   isolated daemon lifecycle; item 30 remains the intentional Windows/macOS failure and items 31–35
   remain hardware-pending;
 - `blood lint` **passed with 0 findings** under the documented allowances in `blood-lint.json`;
+- the installed MCP catalog has **21 tools**, including recording lifecycle/history; OpenCode reconnected
+  to the installed process and Basalt remains running;
 - earlier unlocked self-check captured **1920x1080** successfully, and doctor confirmed Wayland capture.
   The final locked run failed capture after three attempts; the lock was not toggled. Earlier real MCP
   full-desktop captures were **7680x2920** and changed between calls; DP-4, DP-5, and rotated HDMI-3
@@ -42,7 +44,7 @@ installer, and unit-file checks in `HANDOFF.md`.
 
 Additional named integration/hardware evidence from the verification log:
 
-- the integrated candidate passed **601/601** uncached tests and **0 lint findings**, installed the
+- the historical `a6e26bf` candidate passed **601/601** uncached tests and **0 lint findings**, installed the
   checksum-identical release, and verified real resident ListeningStart/Stop plus OpenCode/REA
   connections. Final stress passed **50/50** recovery and **100/100** stop cycles with **500/500**
   post-Stop refusals. Direct-latch stop measurements passed **0.21–0.24 ms p95** and **48 ms maximum**
@@ -108,8 +110,8 @@ Additional named integration/hardware evidence from the verification log:
 - the eight-hour supervised daemon soak completed **480/480** one-minute samples with RSS fixed at
   **9,612 KiB** and FD count fixed at **6**, with no daemon exit or orphan worker. Evidence:
   `/tmp/opencode/blooddrive-soak.3rGWn9/soak-results.jsonl`.
-- the MCP catalog exposes **17 tools**, including resident Watch lifecycle and semantic AT-SPI button
-  actions. Real daemon Watch IPC passed without replay. Native AT-SPI smoke discovered **239 buttons**,
+- the historical `a6e26bf` MCP catalog exposed **17 tools**, including resident Watch lifecycle and semantic
+  AT-SPI button actions. Real daemon Watch IPC passed without replay. Native AT-SPI smoke discovered **239 buttons**,
   rejected a stale press, and completed a native Settings press; locked GNOME portal capture keeps the
   live MCP semantic observation smoke hardware-pending.
 - Guide annotations publish/replace/clear through `Hud.update` with circle/label fidelity and source
@@ -117,10 +119,17 @@ Additional named integration/hardware evidence from the verification log:
   drains leader output without descendant pipe waits (host **21/21**). The pure passive Watch core
   passes **10/10** tests for scopes, digests, freshness, budgets, and reset transitions.
 - the private KDE SNI/DBusMenu tray passed real private-bus watcher, menu, cleanup, and unavailable-path
-  tests; the native Wayland overlay passed pixel/stride/geometry/lifecycle tests and an earlier unlocked
-  GNOME create/configure/show/update/coalesce/resize/hide/destroy smoke on DP-2. A later smoke was
-  blocked by GNOME's locked screen, which was not toggled; visual placement and capture exclusion remain
-  hardware-pending.
+  tests. `b162c2b` fixes inherited connection/atexit ownership across forked processes; the old code
+  fails the new child-exit regression. The fixed tray passed **100** repeated private-bus lifecycle runs
+  (100 cycles per run), ASan/UBSan, and Valgrind child tracing with zero definite/indirect/possible leaks
+  and no new journal segmentation fault. Native Wayland overlay pixel/stride/geometry/lifecycle tests and
+  an earlier unlocked GNOME create/configure/show/update/coalesce/resize/hide/destroy smoke on DP-2 also
+  passed. A later smoke was blocked by GNOME's locked screen, which was not toggled; visual placement,
+  GNOME host/watcher behavior, and capture exclusion remain hardware-pending.
+- `5bc17bc` wires the resident recording worker through CLI, HUD prompt commands, and the 21-tool MCP
+  catalog. Xvfb recording produced a valid **0.5 s** MP4; a missing-WAV mux failure preserved the video,
+  and an explicit retry after supplying the WAV returned `Idle` with audio and video streams. No capture
+  was replayed. Sustained GNOME recording and physical audio acceptance remain pending.
 - the 100-sample capture baseline for binary `02cce43d…` measured primary p50 **886.609 ms**/p95
   **1181.849 ms**, full desktop p50 **1982.288 ms**/p95 **2760.122 ms**, and region p50 **1596.448 ms**/
   p95 **2110.753 ms**, with zero final-run errors. GNOME exposed DP-2/DP-3/transformed HDMI-2, so DP-4
@@ -196,7 +205,7 @@ claim is made from the tests or smoke tests above.
 | Guide annotations and visible HUD states | `overlay.blood` | Domain and native second-canvas rendering implemented; MCP publishing and shape fidelity are incomplete | Publish/clear through `Hud.update`, complete circle/label fidelity, and verify capture exclusion on target hardware |
 | Interactive TUI console | `tui.blood` | Persistent first-run discovery/setup and reload verified on the real profile; 524/524 tests pass | Full daemon-backed terminal loop and remaining settings acceptance |
 | i18n catalog | `i18n.blood` | Implemented catalog; historical unit tests | Complete translations and localized CLI output |
-| Recording, screenshot export, external surfaces | `session.blood`, recording helpers | Implemented/partial; atomic mode-0600 staged PNG publication, read-back validation, durable commit, replacement, cleanup, and directory-identity tests pass; an explicit X11 recording produced a valid 0.5 s MP4 | Resident recording/audio-mux and sustained recording acceptance remain |
+| Recording, screenshot export, external surfaces | `session.blood`, recording helpers | Implemented/partial; atomic mode-0600 staged PNG publication, read-back validation, durable commit, replacement, cleanup, and directory-identity tests pass; resident CLI/HUD/MCP wiring and Xvfb MP4/audio-retry smoke pass | Sustained GNOME recording, portal capture, and physical audio acceptance remain |
 | Windows and macOS backends | `desktop_platform.blood` | Contracts and unavailable layers implemented; native backends missing | Native backend implementations and hardware tests |
 | Installation and release packaging | `install.sh`, `blooddrive.service`, `README.md` | User install/uninstall, config backup, dependency detection, release/check commands, and service unit added; shell/installer smoke checks passed | Packaged third-party notice review and end-to-end acceptance remain; not production ready |
 | Cross-platform acceptance | — | Linux-first; Windows/macOS missing | Target-hardware and release acceptance |

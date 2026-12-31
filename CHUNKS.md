@@ -1,6 +1,6 @@
 # BloodDrive chunk tracker
 
-Updated 2026-12-30 by the integration lead. Status levels: 0 missing, 1 designed, 2 implemented, 3 compiles, 4 unit tested, 5 integration tested, 6 hardware verified, 7 production ready. A passing mock test is not hardware verification.
+Updated 2026-12-31 by the integration lead. Status levels: 0 missing, 1 designed, 2 implemented, 3 compiles, 4 unit tested, 5 integration tested, 6 hardware verified, 7 production ready. A passing mock test is not hardware verification.
 
 | Chunk | Scope | Status | Dependencies / remaining issues | Verification |
 |---|---|---:|---|---|
@@ -19,19 +19,19 @@ Updated 2026-12-30 by the integration lead. Status levels: 0 missing, 1 designed
 | 13 | Real local text-to-speech | 5 | Resident Piper/Kokoro/Flite fallback, selected-output routing and 20 ms cancellation implemented; subjective speaker quality and mid-task interruption remain | Live voice loop completed the spoken-response path; voice/audio 71/71 tests pass |
 | 14 | Natural conversational voice | 5 | Microphone reconnect, spoken barge-in, and sustained conversation acceptance remain | Live user speech transcribed and Basalt summary/spoken response completed; voice/audio 71/71 tests pass |
 | 15 | Production daemon and IPC | 5 | Sustained multi-client soak, sleep/wake reconnect, and runtime-lock acceptance remain | Stalled-client isolation, instance-scoped replay, request watermarks, invalid scopes, and SIGKILL recovery passed |
-| 16 | Complete MCP feature parity | 4 | Shared engine mutations and JSON-RPC-only stdout implemented; full field audit remains | 14 tools discovered; MCP tests and stop/refusal regression pass |
+| 16 | Complete MCP feature parity | 4 | Shared engine mutations and JSON-RPC-only stdout implemented; full field audit remains | 21 tools discovered, including Watch and recording lifecycle/history; MCP tests and stop/refusal regression pass |
 | 17 | OpenCode and coding-agent integration | 5 | Installed path configured; remaining host presets and app-level MCP Apps permission need review | opencode mcp list shows blooddrive and rea connected; installed-binary screen_capture returned 1920x1080 |
 | 18 | Foreground agents and automation | 4 | ACP/Codex/custom presets, supervision and handoff implemented; CLI selection integration remains | 12 host tests and live ACP test pass |
-| 19 | Native floating HUD and tray | 6 | Interactive pill/panel, drag persistence, focus restoration, and persistent settings are hardware-verified; KDE tray and native wl_surface remain; Wayland capture exclusion unknown | 524/524 project tests and native event tests pass; final 500x90 pill and 780x960 panel captured; ChatGPT focus preserved through Expand/Close |
+| 19 | Native floating HUD and tray | 6 | Interactive pill/panel, drag persistence, focus restoration, and persistent settings are hardware-verified; GNOME KDE tray host behavior and native wl_surface remain; Wayland capture exclusion unknown | 610/610 project tests and native event tests pass; tray fork regression fixed; final 500x90 pill and 780x960 panel captured; ChatGPT focus preserved through Expand/Close |
 | 20 | Guide mode and visual annotations | 4 | Annotation rasterization and Guide rendering implemented; native annotation acceptance remains | Overlay tests pass; draw mocks only |
 | 21 | Interactive terminal UI and settings | 6 | Persistent setup, model discovery, and reload verification are hardware-verified; full daemon-backed terminal acceptance remains | Real first-run setup saved onboarding_completed and mistral, then reopened the normal console; 524/524 tests pass |
 | 22 | Session events, memory and telemetry | 4 | Structural JSONL events, cursors, metrics and redacted memory implemented; production emission audit remains | Event/telemetry tests pass |
-| 23 | Recording, screenshots and surfaces | 5 | Explicit recording, ffmpeg encoding, exports and history implemented; other surfaces and sustained recording acceptance remain | Recording/export tests pass; explicit X11 recording produced a valid 0.5 s MP4 |
+| 23 | Recording, screenshots and surfaces | 5 | Resident CLI/HUD/MCP recording and audio-mux retry are integrated; other surfaces, GNOME capture, and sustained recording acceptance remain | 610/610 project tests pass; Xvfb produced a valid 0.5 s MP4 and recovered from missing-WAV mux failure with audio/video streams |
 | 24 | Performance and resource optimization | 5 | Full-desktop capture optimization and sustained workload acceptance remain | Wayland primary median 100.41 ms/p95 146.01 ms; full-desktop median 1665.88 ms/p95 1990.70 ms; daemon idle previously measured 0% CPU and 8.8 MiB RSS |
 | 25 | Reliability and error recovery | 4 | Portal cleanup/retry, fail-closed capture and agent recovery implemented; sustained failure testing remains | Portal and ACP recovery tests pass; SIGKILL recovery passed |
 | 26 | Installation, packaging and documentation | 5 | MIT/Apache notices, voice setup and parity docs added; final notice/release review remains | User install preserved config; checksum-matched binary/service installed; OpenCode connected; SIGKILL recovery and clean stop passed |
 | 27 | Cross-platform parity | 3 | Windows/macOS native backends are not integrated; only contracts and honest unavailable layers exist | 17 platform contract tests pass; no Windows/macOS hardware verification |
-| 28 | End-to-end acceptance testing | 4 | Scripted harness passes its expected baseline; workflow 29 is not accepted by the harness, workflow 30 is unimplemented, and hardware workflows 31-35 remain pending | 52/52 targeted harness cases and 524/524 full project tests pass; 28 scripted Pass, 2 Fail, 5 Pending-Hardware |
+| 28 | End-to-end acceptance testing | 4 | Scripted harness passes its expected baseline; workflow 29 passes through a real isolated daemon lifecycle, workflow 30 is intentionally deferred, and hardware workflows 31-35 remain pending | 52/52 targeted harness cases and 610/610 full project tests pass; 28 scripted Pass, 1 intentional Fail, 5 Pending-Hardware |
 
 ## Active workstreams
 
@@ -43,6 +43,18 @@ Updated 2026-12-30 by the integration lead. Status levels: 0 missing, 1 designed
 
 ## Verification log
 
+- `b162c2b`: fixed inherited D-Bus connection and `atexit` ownership across forked tray processes. The
+  old implementation fails the new child-exit regression. The fixed private-bus suite passed **100**
+  repeated initialization/interaction/shutdown runs (100 lifecycle cycles per run), ASan/UBSan, and
+  Valgrind child tracing; the test process has zero leaks and no new journal segmentation fault or
+  orphan tray process was found. GNOME host/watcher and visual acceptance remain hardware-pending.
+- `5bc17bc`: completed resident recording worker CLI/main/HUD/MCP wiring and explicit audio-mux retry.
+  Full uncached tests **610/610 PASS**, lint **0 findings**, release/native/installer checks **PASS**,
+  daemon lifecycle and **50/50** SIGKILL recovery cycles **PASS**, acceptance/platform baseline
+  **52/52 PASS**. Installed/source SHA-256 is `bb9a51f552c6d0780b2d325f95ab901a2bc355d85ed27f239f4c2a7ddc962a5d`.
+  Xvfb recording produced a valid **0.5 s** MP4; missing-WAV failure preserved video and a second stop
+  after supplying the WAV returned `Idle` with audio and video streams. No capture replay occurred.
+  GNOME portal capture, physical audio, native `wl_surface`, and remaining hardware gates stay open.
 - `42084d3`: integrated the 16-file external Linux audit. Compiler checks, **540/540** uncached
   tests (including both Unix IPC tests), lint, native composition/HUD tests, sanitizers, Valgrind,
   installer smoke tests, release build, and live Wayland self-check/doctor passed. The CI config
