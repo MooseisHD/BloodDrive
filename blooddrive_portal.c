@@ -78,6 +78,7 @@
 #include <dbus/dbus.h>
 #include <dlfcn.h>
 #include <fcntl.h>
+#include <emmintrin.h>
 #include <limits.h>
 #include <poll.h>
 #include <signal.h>
@@ -2389,16 +2390,57 @@ int64_t blooddrive_png_encode_rgba(const uint8_t *pixels, size_t pixels_len,
     if (raw_size > (uint64_t)ULONG_MAX || raw_size > (uint64_t)SIZE_MAX || cap < 57) return -1;
     uint8_t *raw = (uint8_t *)malloc((size_t)raw_size);
     if (raw == NULL) return -1;
-    for (uint32_t y = 0; y < height; y++) {
-        uint8_t *row = raw + (size_t)y * stride;
-        row[0] = y == 0 ? 1 : 2; /* Sub on the first row, Up thereafter. */
-        for (uint32_t x = 0; x < width; x++) {
-            const uint8_t *src = pixels + ((size_t)y * width + x) * 4;
-            const uint8_t *left = x > 0 ? src - 4 : NULL;
-            const uint8_t *up = y > 0 ? src - (size_t)width * 4 : NULL;
-            for (size_t c = 0; c < channels; c++) {
-                uint8_t predictor = y == 0 ? (left != NULL ? left[c] : 0) : up[c];
-                row[1 + (size_t)x * channels + c] = (uint8_t)(src[c] - predictor);
+    if (!opaque) {
+#if defined(__SSE2__)
+        for (uint32_t y = 0; y < height; y++) {
+            uint8_t *row = raw + (size_t)y * stride;
+            row[0] = y == 0 ? 1 : 2;
+            const uint8_t *curr = pixels + (size_t)y * width * 4;
+            const uint8_t *prev = y > 0 ? curr - (size_t)width * 4 : NULL;
+            size_t row_bytes = (size_t)width * channels;
+            size_t i = 0;
+            for (; i + 16 <= row_bytes; i += 16) {
+                __m128i current = _mm_loadu_si128((const __m128i *)(curr + i));
+                __m128i predictor;
+                if (y == 0) {
+                    predictor = i == 0 ? _mm_setzero_si128() : _mm_loadu_si128((const __m128i *)(curr + i - 4));
+                } else {
+                    predictor = _mm_loadu_si128((const __m128i *)(prev + i));
+                }
+                _mm_storeu_si128((__m128i *)(row + 1 + i), _mm_sub_epi8(current, predictor));
+            }
+            for (; i < row_bytes; i++) {
+                uint8_t predictor = y == 0 ? (i >= 4 ? curr[i - 4] : 0) : prev[i];
+                row[1 + i] = (uint8_t)(curr[i] - predictor);
+            }
+        }
+#else
+        for (uint32_t y = 0; y < height; y++) {
+            uint8_t *row = raw + (size_t)y * stride;
+            row[0] = y == 0 ? 1 : 2;
+            for (uint32_t x = 0; x < width; x++) {
+                const uint8_t *src = pixels + ((size_t)y * width + x) * 4;
+                const uint8_t *left = x > 0 ? src - 4 : NULL;
+                const uint8_t *up = y > 0 ? src - (size_t)width * 4 : NULL;
+                for (size_t c = 0; c < channels; c++) {
+                    uint8_t predictor = y == 0 ? (left != NULL ? left[c] : 0) : up[c];
+                    row[1 + (size_t)x * channels + c] = (uint8_t)(src[c] - predictor);
+                }
+            }
+        }
+#endif
+    } else {
+        for (uint32_t y = 0; y < height; y++) {
+            uint8_t *row = raw + (size_t)y * stride;
+            row[0] = y == 0 ? 1 : 2;
+            for (uint32_t x = 0; x < width; x++) {
+                const uint8_t *src = pixels + ((size_t)y * width + x) * 4;
+                const uint8_t *left = x > 0 ? src - 4 : NULL;
+                const uint8_t *up = y > 0 ? src - (size_t)width * 4 : NULL;
+                for (size_t c = 0; c < channels; c++) {
+                    uint8_t predictor = y == 0 ? (left != NULL ? left[c] : 0) : up[c];
+                    row[1 + (size_t)x * channels + c] = (uint8_t)(src[c] - predictor);
+                }
             }
         }
     }
