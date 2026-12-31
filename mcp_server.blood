@@ -3470,6 +3470,12 @@ pub fn print_server_config(binary: str) -> str {
 /// the caller stops. Tool and handler failures are handled here (an `isError`
 /// result), so this helper is total.
 fn serve_line(mut session: mcp.Session, line: [u8], cfg: blooddrive.config.AppConfig, mut state: ServerState, mut wire: std.bytes.Bytes) -> bool needs { std.sys.Stdio, blooddrive.desktop.Backend, blooddrive.desktop.AtspiButtonOps, blooddrive.overlay.Hud, std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Unix, std.sys.Net, blooddrive.engine.ConfirmGate } {
+    // Each frame is a short transaction: reload the latest durable state,
+    // apply the request, and persist before releasing the lock. Initialization
+    // and idle periods do not hold the state lock.
+    let _state_guard = acquire_server_state_lock() catch { e => { let _ = dbg(e); return false } }
+    defer _state_guard.release()
+    state = load_dispatch_server_state() catch { e => { let _ = dbg(e); return false } }
     let normalized = normalize_modern_request_line(line)
     let event = session.feed(normalized.view_of())
     if event is .Some(ev) {
@@ -3530,8 +3536,6 @@ pub fn run_mcp_server(headless: bool, cfg_path: Option<str>) needs { std.sys.Std
     let cfg = blooddrive.config.load_config(cfg_path) catch { e => fail McpError.Config { detail: std.text.show(e) } }
     let session = new_server_session()?
     let framer = mcp.LineFramer.new(session.max_message_bytes()) catch { e => fail McpError.Transport { detail: e.message } }
-    let _state_guard = acquire_server_state_lock()?
-    defer _state_guard.release()
     let state = load_dispatch_server_state()?
     let read_buf = std.bytes.Bytes.new()
     let line_buf = std.bytes.Bytes.new()
@@ -3544,6 +3548,9 @@ pub fn run_mcp_server(headless: bool, cfg_path: Option<str>) needs { std.sys.Std
                 if framer.finish_into(mut line_buf) is .Line {
                     let _ = serve_line(mut session, line_buf.view_of(), cfg, mut state, mut wire)
                 }
+                let _eof_guard = acquire_server_state_lock()?
+                defer _eof_guard.release()
+                state = load_dispatch_server_state()?
                 persist_dispatch_server_state(state)?
                 break
             }
