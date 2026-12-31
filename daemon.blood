@@ -195,8 +195,8 @@ pub enum IpcRequest {
     ProviderRoute { role: str, provider: str, model: Option<str> },
     /// Borrow the on-demand owner for one portal operation.  Lease files are
     /// instance-scoped and prevent idle cleanup while a client is active.
-    PortalLeaseAcquire { lease_id: str },
-    PortalLeaseRelease { lease_id: str },
+    PortalLeaseAcquire { lease_id: str, client_pid: u64 },
+    PortalLeaseRelease { lease_id: str, client_pid: u64 },
     /// Capture through the owner and return a private RGBA handoff file.
     PortalCapture { x: i32, y: i32, width: u32, height: u32 },
     /// Inject one input through the owner's combined session.
@@ -1629,17 +1629,20 @@ priv struct PortalLeaseRecord {
     pid: u64,
 }
 
-priv fn portal_lease_acquire(lease_id: str, instance_id: str) -> bool needs { std.sys.Fs, std.sys.Env } {
-    if instance_id.len() == 0 { return false }
+priv fn portal_lease_acquire(lease_id: str, instance_id: str, client_pid: u64) -> bool needs { std.sys.Fs, std.sys.Env } {
+    if instance_id.len() == 0 || client_pid == 0 { return false }
     let .Some(path) = portal_lease_path(lease_id) else { return false }
     let .Some(dir) = portal_lease_dir() else { return false }
     std.sys.Fs.make_dir_all(dir) catch { std.sys.IoError { .. } => return false }
-    let record = PortalLeaseRecord { instance_id: instance_id.clone(), pid: std.os.current_pid().to_u64() }
+    let record = PortalLeaseRecord { instance_id: instance_id.clone(), pid: client_pid }
     write_private_text_atomic(path, std.json.encode(record))
 }
 
-priv fn portal_lease_release(lease_id: str) -> bool needs { std.sys.Fs, std.sys.Env } {
+priv fn portal_lease_release(lease_id: str, instance_id: str, client_pid: u64) -> bool needs { std.sys.Fs, std.sys.Env } {
     let .Some(path) = portal_lease_path(lease_id) else { return false }
+    let text = std.sys.Fs.read_text(path) catch { std.sys.IoError { .. } | std.Malformed { .. } => return false }
+    let record = std.json.decode<PortalLeaseRecord>(text) catch { std.json.Bad { .. } => return false }
+    if record.instance_id != instance_id || record.pid != client_pid { return false }
     remove_path(path)
 }
 
@@ -3951,15 +3954,15 @@ fn handle_request_scoped(req: IpcRequest, instance_id: str) -> IpcResponse needs
         .ProviderUpdate { name, provider } => desktop_ipc_response("provider.update", provider_update_response(name, provider)),
         .ProviderRemove { name } => desktop_ipc_response("provider.remove", provider_remove_response(name)),
         .ProviderRoute { role, provider, model } => desktop_ipc_response("provider.route", provider_route_response(role, provider, model)),
-        .PortalLeaseAcquire { lease_id } => {
-            if portal_lease_acquire(lease_id.clone(), instance_id.clone()) {
+        .PortalLeaseAcquire { lease_id, client_pid } => {
+            if portal_lease_acquire(lease_id.clone(), instance_id.clone(), client_pid) {
                 IpcResponse.Ok { detail: "portal owner lease acquired" }
             } else {
                 IpcResponse.Error { detail: "cannot acquire the portal owner lease" }
             }
         },
-        .PortalLeaseRelease { lease_id } => {
-            if portal_lease_release(lease_id.clone()) {
+        .PortalLeaseRelease { lease_id, client_pid } => {
+            if portal_lease_release(lease_id.clone(), instance_id.clone(), client_pid) {
                 IpcResponse.Ok { detail: "portal owner lease released" }
             } else {
                 IpcResponse.Error { detail: "cannot release the portal owner lease" }
@@ -5356,7 +5359,7 @@ test "portal owner leases and RGBA handoff are scoped and cleaned" {
         defer { let _ = std.sys.Fs.remove_tree(root) catch { e => { let _ = dbg(e); () } } }
         let run = "$root/.local/share/blooddrive/run"
         std.sys.Fs.make_dir_all("$run/ipc")?
-        let acquired = handle_request_scoped(IpcRequest.PortalLeaseAcquire { lease_id: "client-1".clone() }, "portal-instance".clone())
+        let acquired = handle_request_scoped(IpcRequest.PortalLeaseAcquire { lease_id: "client-1".clone(), client_pid: std.os.current_pid().to_u64() }, "portal-instance".clone())
         assert acquired is .Ok
         assert portal_leases_active("portal-instance")
         assert !portal_leases_active("other-instance")
@@ -5373,8 +5376,12 @@ test "portal owner leases and RGBA handoff are scoped and cleaned" {
         }
         assert handle_request_scoped(IpcRequest.PortalInput { operation: .Move { x: 4, y: 5 } }, "portal-instance".clone()) is .Ok
         assert handle_request_scoped(IpcRequest.PortalClose, "portal-instance".clone()) is .Ok
-        assert handle_request_scoped(IpcRequest.PortalLeaseRelease { lease_id: "client-1".clone() }, "portal-instance".clone()) is .Ok
+        assert handle_request_scoped(IpcRequest.PortalLeaseRelease { lease_id: "client-1".clone(), client_pid: std.os.current_pid().to_u64() }, "portal-instance".clone()) is .Ok
         assert !portal_leases_active("portal-instance")
+        let stale = handle_request_scoped(IpcRequest.PortalLeaseAcquire { lease_id: "stale-client".clone(), client_pid: 999999999 }, "portal-instance".clone())
+        assert stale is .Ok
+        assert !portal_leases_active("portal-instance")
+        assert handle_request_scoped(IpcRequest.PortalLeaseRelease { lease_id: "stale-client".clone(), client_pid: 999999999 }, "portal-instance".clone()) is .Ok
     }
 }
 

@@ -33,6 +33,7 @@ priv fn failure(response: blooddrive.daemon.IpcResponse, fallback: str) -> blood
 /// an absent daemon is reported as false and never causes a startup or consent.
 priv fn request(req: blooddrive.daemon.IpcRequest, start: bool) -> Option<blooddrive.daemon.IpcResponse> needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Unix, std.sys.Net, std.sys.Clock } {
     let client = client_id()
+    let client_pid = std.os.current_pid().to_u64()
     if start {
         let binary = std.sys.Process.self_path() catch { std.sys.IoError { .. } => "blooddrive" }
         let started = blooddrive.daemon.daemon_start(binary)
@@ -42,12 +43,12 @@ priv fn request(req: blooddrive.daemon.IpcRequest, start: bool) -> Option<bloodd
         if !(probe is .Status) { return .None }
     }
     let lease = lease_id()
-    let acquired = blooddrive.daemon.ipc_request(client.clone(), blooddrive.daemon.IpcRequest.PortalLeaseAcquire { lease_id: lease.clone() })
+    let acquired = blooddrive.daemon.ipc_request(client.clone(), blooddrive.daemon.IpcRequest.PortalLeaseAcquire { lease_id: lease.clone(), client_pid })
     if !(acquired is .Ok) {
         return .Some(blooddrive.daemon.IpcResponse.Error { detail: "cannot borrow the portal owner: ${std.text.show(acquired)}" })
     }
     defer {
-        let _ = blooddrive.daemon.ipc_request(client.clone(), blooddrive.daemon.IpcRequest.PortalLeaseRelease { lease_id: lease.clone() })
+        let _ = blooddrive.daemon.ipc_request(client.clone(), blooddrive.daemon.IpcRequest.PortalLeaseRelease { lease_id: lease.clone(), client_pid })
     }
     .Some(blooddrive.daemon.ipc_request(client, req))
 }
