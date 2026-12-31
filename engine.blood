@@ -571,7 +571,7 @@ pub fn ObservationLedger.observe_at(mut reg: ObservationLedger, id: u64, cfg: bl
     let hash = observation_frame_hash(masked.pixels.view_of())
     let sha256 = observation_frame_sha256(masked.pixels.view_of())
     let entry = store_observation_at(mut reg, id, b, ttl_ns, std.perf.now_ns(), window, hash, sha256)
-    let revision = blooddrive.desktop.Backend.topology_revision()
+    let revision = blooddrive.desktop.backend_topology_revision()
     ObservationLedger.set_topology_revision(mut reg, entry.id, revision)
     entry.topology_revision = revision
     entry
@@ -649,7 +649,10 @@ priv fn validate_action_target(reg: ObservationLedger, id: u64, now_ns: u64, foc
         return .Err { error: Refusal.StaleObservation { id: id } }
     }
     if ObservationLedger.topology_revision(reg, id) is .Some(expected_topology) {
-        if blooddrive.desktop.Backend.topology_revision() != expected_topology {
+        // Zero means the ledger entry predates topology tracking (including
+        // metadata-only entries issued by legacy callers).  Do not invalidate
+        // those entries merely because the backend now has a real revision.
+        if expected_topology != 0 && blooddrive.desktop.backend_topology_revision() != expected_topology {
             return .Err { error: Refusal.StaleObservation { id: id } }
         }
     }

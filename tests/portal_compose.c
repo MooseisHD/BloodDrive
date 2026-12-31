@@ -31,6 +31,63 @@ static void reference_compose(uint8_t *dst, size_t canvas_width, int64_t width, 
 static uint32_t seed = 75431;
 static uint32_t sample(void) { seed = 1664525u * seed + 1013904223u; return seed; }
 
+static void reference_portal_region(uint8_t *dst, size_t dst_len,
+                                    uint32_t dst_w, uint32_t dst_h,
+                                    const uint8_t *src, size_t src_len,
+                                    uint32_t src_w, uint32_t src_h,
+                                    int64_t dx, int64_t dy,
+                                    uint32_t copy_w, uint32_t copy_h) {
+    if (!dst_w || !dst_h || !src_w || !src_h || !copy_w || !copy_h) return;
+    int64_t x0 = dx > 0 ? dx : 0;
+    int64_t y0 = dy > 0 ? dy : 0;
+    int64_t x1 = dx + (int64_t)copy_w;
+    int64_t y1 = dy + (int64_t)copy_h;
+    if (x1 > (int64_t)dst_w) x1 = dst_w;
+    if (y1 > (int64_t)dst_h) y1 = dst_h;
+    if (x0 >= x1 || y0 >= y1) return;
+    if (src_len / 4u / src_w < src_h || dst_len / 4u / dst_w < dst_h) return;
+    if (src_w == copy_w && src_h == copy_h && dx >= 0 && dy >= 0 &&
+        dx + (int64_t)copy_w <= (int64_t)dst_w && dy + (int64_t)copy_h <= (int64_t)dst_h) {
+        for (uint32_t row = 0; row < copy_h; row++) {
+            size_t di = ((size_t)(dy + row) * dst_w + (size_t)dx) * 4u;
+            size_t si = (size_t)row * src_w * 4u;
+            memcpy(dst + di, src + si, (size_t)src_w * 4u);
+        }
+        return;
+    }
+    for (int64_t y = y0; y < y1; y++) {
+        uint64_t row = (uint64_t)(y - dy) * src_h / copy_h * src_w;
+        uint64_t out_row = (uint64_t)y * dst_w;
+        for (int64_t x = x0; x < x1; x++) {
+            uint64_t si = (row + (uint64_t)(x - dx) * src_w / copy_w) * 4u;
+            uint64_t di = (out_row + (uint64_t)x) * 4u;
+            if (si + 3 >= src_len || di + 3 >= dst_len) return;
+            dst[di] = src[si];
+            dst[di + 1] = src[si + 1];
+            dst[di + 2] = src[si + 2];
+            dst[di + 3] = src[si + 3];
+        }
+    }
+}
+
+static void compare_portal_region(void) {
+    enum { SRC_CAP = 4 * 3 * 4, DST_CAP = 8 * 7 * 4 };
+    uint8_t src[SRC_CAP], dst[DST_CAP], ref[DST_CAP];
+    for (size_t i = 0; i < SRC_CAP; ++i) src[i] = (uint8_t)(sample() >> 20);
+    for (int i = 0; i < 20000; ++i) {
+        uint32_t w = 1 + sample() % 9, h = 1 + sample() % 8;
+        int64_t dx = (int64_t)(sample() % 35) - 18;
+        int64_t dy = (int64_t)(sample() % 27) - 14;
+        memset(dst, 0x80, sizeof(dst));
+        memset(ref, 0x80, sizeof(ref));
+        blooddrive_copy_portal_region(dst, sizeof(dst), 8, 7, src, sizeof(src), 4, 3, dx, dy, w, h);
+        reference_portal_region(ref, sizeof(ref), 8, 7, src, sizeof(src), 4, 3, dx, dy, w, h);
+        assert(memcmp(dst, ref, sizeof(dst)) == 0);
+    }
+    assert(blooddrive_copy_portal_region(dst, 3, 8, 7, src, sizeof(src), 4, 3, 0, 0, 4, 3) < 0);
+    puts("20000 native portal region comparisons passed");
+}
+
 static void compare(void) {
     enum { CAP = 4 * 48 * 48 };
     uint8_t src[CAP], dst[CAP], ref[CAP];
@@ -167,10 +224,12 @@ static int fake_gst_main(int argc, char **argv) {
     const char *dir = getenv("BD_PORTAL_TEST_DIR");
     const char *source = NULL;
     const char *caps = NULL;
+    int persistent = 0;
     assert(dir != NULL);
     for (int i = 1; i < argc; ++i) {
         if (!strncmp(argv[i], "target-object=", 14) || !strncmp(argv[i], "path=", 5)) source = argv[i];
         if (!strncmp(argv[i], "video/x-raw,format=RGBA,", 24)) caps = argv[i];
+        if (!strcmp(argv[i], "num-buffers=-1")) persistent = 1;
     }
     assert(source != NULL && caps != NULL);
     char log_path[PATH_MAX];
@@ -187,8 +246,13 @@ static int fake_gst_main(int argc, char **argv) {
     size_t need = (size_t)width * height * 4u;
     uint8_t *frame = malloc(need);
     assert(frame != NULL);
-    for (size_t i = 0; i < need; ++i) frame[i] = (uint8_t)(marker + i * 13u);
-    assert(write_all(1, frame, need) == 0); // fdsink arrives as fd=1
+    for (;;) {
+        for (size_t i = 0; i < need; ++i) frame[i] = (uint8_t)(marker + i * 13u);
+        if (write_all(1, frame, need) != 0) break; // fdsink arrives as fd=1
+        if (!persistent) break;
+        marker++;
+        usleep(1000);
+    }
     free(frame);
     return 0;
 }
@@ -224,6 +288,7 @@ static void make_remote_pair(int sv[2]) {
 }
 
 static void test_gst_spawn(void) {
+    assert(setenv("BLOODDRIVE_DISABLE_PERSISTENT", "1", 1) == 0);
     char dir[] = "/tmp/opencode/portal-gst-XXXXXX";
     assert(mkdtemp(dir) != NULL);
     char exe[PATH_MAX];
@@ -438,7 +503,70 @@ static void test_gst_spawn(void) {
     assert(unlink(exe) == 0);
     assert(rmdir(dir) == 0);
     assert(unsetenv("BD_PORTAL_TEST_DIR") == 0);
+    assert(unsetenv("BLOODDRIVE_DISABLE_PERSISTENT") == 0);
     puts("fake gst spawn, region composition, fd ownership, independent remotes, and fresh frames passed");
+}
+
+static void test_persistent_reader(void) {
+    assert(unsetenv("BLOODDRIVE_DISABLE_PERSISTENT") == 0);
+    char dir[] = "/tmp/opencode/portal-persistent-XXXXXX";
+    assert(mkdtemp(dir) != NULL);
+    char exe[PATH_MAX];
+    assert(snprintf(exe, sizeof(exe), "%s/gst-launch-1.0", dir) > 0);
+    assert(symlink(test_executable, exe) == 0);
+    assert(setenv("BD_PORTAL_TEST_DIR", dir, 1) == 0);
+    assert(setenv("PATH", dir, 1) == 0);
+
+    int remote[2];
+    make_remote_pair(remote);
+    bd_stream_count = 1;
+    bd_stream_node[0] = 71;
+    bd_stream_serial[0] = 7001;
+    bd_stream_x[0] = bd_stream_y[0] = 0;
+    bd_stream_w[0] = bd_stream_h[0] = 2;
+    bd_pw_fd = remote[0];
+    bd_pw_extra_initialized = 0;
+    bd_pw_remote_settle = 0;
+    snprintf(bd_session, sizeof(bd_session), "/blooddrive/persistent-test");
+    blooddrive_portal_batch_scope(0);
+
+    uint8_t marker = 0x91;
+    assert(write_all(remote[1], &marker, 1) == 0);
+    uint8_t frame[16];
+    assert(portal_capture_region_connected(NULL, frame, sizeof(frame), 2, 2, 0, 0) == 16);
+    for (size_t i = 0; i < sizeof(frame); ++i) assert(frame[i] == (uint8_t)(marker + i * 13u));
+    assert(bd_persistent[0].active && bd_persistent[0].sequence > 0);
+
+    char args[4096];
+    read_args(dir, "target-object=7001", args, sizeof(args));
+    assert(strstr(args, "num-buffers=-1\n") != NULL);
+    assert(strstr(args, "max-rate=30\n") != NULL);
+
+    // No new remote write is needed: the reader keeps producing complete frames.
+    assert(portal_capture_region_connected(NULL, frame, sizeof(frame), 2, 2, 0, 0) == 16);
+    bd_persistent_stop_all();
+    assert(!bd_persistent[0].active && !bd_persistent[0].thread_started);
+    assert(bd_persistent[0].read_fd == -1 && bd_persistent[0].pid == -1 && bd_persistent[0].frame == NULL);
+
+    // A later explicit capture restarts the reader with a fresh authorized input.
+    marker = 0xa7;
+    assert(write_all(remote[1], &marker, 1) == 0);
+    assert(portal_capture_region_connected(NULL, frame, sizeof(frame), 2, 2, 0, 0) == 16);
+    for (size_t i = 0; i < sizeof(frame); ++i) assert(frame[i] == (uint8_t)(marker + i * 13u));
+    bd_persistent_stop_all();
+
+    close(remote[0]);
+    close(remote[1]);
+    bd_pw_fd = -1;
+    bd_stream_count = 0;
+    bd_session[0] = '\0';
+    char path[PATH_MAX];
+    assert(snprintf(path, sizeof(path), "%s/target-object=7001.args", dir) > 0);
+    assert(unlink(path) == 0);
+    assert(unlink(exe) == 0);
+    assert(rmdir(dir) == 0);
+    assert(unsetenv("BD_PORTAL_TEST_DIR") == 0);
+    puts("persistent reader cache, cleanup, and restart passed");
 }
 
 int main(int argc,char **argv) {
@@ -447,8 +575,10 @@ int main(int argc,char **argv) {
     if (!strcmp(program, "gst-launch-1.0")) return fake_gst_main(argc, argv);
     assert(save_test_executable(argv[0]) == 0);
     compare();
+    compare_portal_region();
     test_batch_scope();
     test_gst_spawn();
+    test_persistent_reader();
     if (argc>1 && !strcmp(argv[1],"--bench")) benchmark();
     return 0;
 }

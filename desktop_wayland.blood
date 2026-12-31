@@ -123,6 +123,9 @@ shareable extern service PortalSys {
     fn blooddrive_portal_batch_scope(regions: i64) -> i64 = "blooddrive_portal_batch_scope";
     /// Capture one desktop rectangle (including negative origins).
     fn blooddrive_portal_capture_region(mut dst: [u8], width: i64, height: i64, origin_x: i64, origin_y: i64) -> i64 = "blooddrive_portal_capture_region";
+    /// Copy and nearest-neighbour resample one logical portal frame into a
+    /// physical RGBA canvas. Returns 0 on success and negative on invalid input.
+    fn blooddrive_copy_portal_region(mut dst: [u8], dst_w: u32, dst_h: u32, src: [u8], src_w: u32, src_h: u32, dx: i64, dy: i64, copy_w: u32, copy_h: u32) -> i64 = "blooddrive_copy_portal_region";
     /// The cached primary stream: "node=<n> width=<w> height=<h>"; negative
     /// when no session is live.
     fn blooddrive_portal_stream_info(mut dst: [u8]) -> i64 = "blooddrive_portal_stream_info";
@@ -522,6 +525,25 @@ priv fn copy_portal_region(mut canvas: Vec<u8>, bounds: Rect, src: Vec<u8>, logi
             canvas[di + 2] = src[si + 2]
             canvas[di + 3] = src[si + 3]
         }
+    }
+}
+
+/// Use the native region copier when available. The pure implementation remains
+/// the fallback for malformed geometry and for tests that do not provide PortalSys.
+priv fn copy_portal_region_native(mut canvas: Vec<u8>, bounds: Rect, src: Vec<u8>, logical: Rect, physical: Rect) needs { PortalSys } {
+    if logical.width == 0 || logical.height == 0 || physical.width == 0 || physical.height == 0 {
+        copy_portal_region(mut canvas, bounds, src, logical, physical)
+        return
+    }
+    let dx = physical.x.to_i64() - bounds.x.to_i64()
+    let dy = physical.y.to_i64() - bounds.y.to_i64()
+    let n = PortalSys.blooddrive_copy_portal_region(
+        mut canvas, bounds.width, bounds.height,
+        src.view_of(), logical.width, logical.height,
+        dx, dy, physical.width, physical.height,
+    )
+    if n < 0 {
+        copy_portal_region(mut canvas, bounds, src, logical, physical)
     }
 }
 
@@ -1653,7 +1675,7 @@ priv fn capture_portal(bounds: Rect) -> Frame needs { PortalSys, WaylandSys, std
                         if captured_monitors == 0 {
                             pixels = Vec.filled<u8>(bounds.width.to_u64() * 4 * bounds.height.to_u64(), 0)
                         }
-                        copy_portal_region(mut pixels, bounds, logical, logical_bounds, m.bounds)
+                        copy_portal_region_native(mut pixels, bounds, logical, logical_bounds, m.bounds)
                         captured_monitors += 1
                     }
                     if captured_monitors == 0 {

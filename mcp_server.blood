@@ -341,8 +341,8 @@ pub fn tool_catalog() -> Vec<mcp.Tool> fails { McpError } {
     [
         mcp.Tool.new(
             "desktop_observe",
-            "Observe the desktop: a policy-masked PNG or JPEG capture plus honest metadata (observation_id, source bounds, viewport, request correlation, monitor, foreground app, pointer, and stable AT-SPI button bindings with honest discovery status). Optional monitor_id, full_desktop, max_size, normalized ROI crop, image_format and jpeg_quality. include_image=false performs semantic-only observation without capturing pixels and enters the same freshness ledger.",
-            parse_schema("{\"type\":\"object\",\"properties\":{\"monitor_id\":{\"type\":\"string\"},\"include_image\":{\"type\":\"boolean\"},\"image_format\":{\"type\":\"string\",\"enum\":[\"png\",\"jpeg\"]},\"jpeg_quality\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":100},\"full_desktop\":{\"type\":\"boolean\"},\"max_size\":{\"type\":\"integer\",\"minimum\":1},\"request_id\":{\"type\":\"string\"},\"roi\":{\"type\":\"object\",\"properties\":{\"x\":{\"type\":\"number\",\"minimum\":0,\"maximum\":1},\"y\":{\"type\":\"number\",\"minimum\":0,\"maximum\":1},\"width\":{\"type\":\"number\",\"minimum\":0,\"maximum\":1},\"height\":{\"type\":\"number\",\"minimum\":0,\"maximum\":1}},\"additionalProperties\":false}},\"additionalProperties\":false}")?
+            "Observe the desktop: a policy-masked PNG or JPEG capture plus honest metadata (observation_id, source bounds, viewport, request correlation, monitor, foreground app, pointer, and stable AT-SPI button bindings with honest discovery status). Optional monitor_id, full_desktop, max_size, normalized ROI crop, image_format and jpeg_quality. include_image=false performs metadata-only observation without capturing pixels; semantic tree traversal is opt-in with include_semantics=true for both image and metadata calls. Observations enter the same freshness ledger.",
+            parse_schema("{\"type\":\"object\",\"properties\":{\"monitor_id\":{\"type\":\"string\"},\"include_image\":{\"type\":\"boolean\"},\"include_semantics\":{\"type\":\"boolean\"},\"image_format\":{\"type\":\"string\",\"enum\":[\"png\",\"jpeg\"]},\"jpeg_quality\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":100},\"full_desktop\":{\"type\":\"boolean\"},\"max_size\":{\"type\":\"integer\",\"minimum\":1},\"request_id\":{\"type\":\"string\"},\"roi\":{\"type\":\"object\",\"properties\":{\"x\":{\"type\":\"number\",\"minimum\":0,\"maximum\":1},\"y\":{\"type\":\"number\",\"minimum\":0,\"maximum\":1},\"width\":{\"type\":\"number\",\"minimum\":0,\"maximum\":1},\"height\":{\"type\":\"number\",\"minimum\":0,\"maximum\":1}},\"additionalProperties\":false}},\"additionalProperties\":false}")?
         ),
         mcp.Tool.new(
             "desktop_act",
@@ -876,6 +876,8 @@ pub struct ObserveRoi {
 pub struct ObserveArgs {
     monitor_id: Option<str> = .None,
     include_image: Option<bool> = .Some(true),
+    /// Metadata-only calls skip the full semantic tree unless explicitly requested.
+    include_semantics: Option<bool> = .None,
     image_format: Option<str> = .None,
     jpeg_quality: Option<u32> = .None,
     full_desktop: Option<bool> = .Some(false),
@@ -1242,11 +1244,10 @@ priv fn mcp_capture_bounds(req: blooddrive.desktop.CaptureRequest, monitors: Vec
 /// Timestamped captured observation with the exact policy-masked RGBA hash.
 /// The explicit-time seam keeps freshness tests deterministic while using the
 /// same SHA-256 and legacy fingerprint as production capture paths.
-priv fn issue_captured_at(mut ledger: blooddrive.engine.ObservationLedger, frame: blooddrive.desktop.Frame, ttl_ns: u64, now_ns: u64, move expected_window: Option<blooddrive.desktop.WindowInfo>) -> blooddrive.engine.ObservationEntry needs { blooddrive.desktop.Backend } fails { blooddrive.desktop.DesktopError } {
+priv fn issue_captured_at(mut ledger: blooddrive.engine.ObservationLedger, frame: blooddrive.desktop.Frame, ttl_ns: u64, topology_revision: u64, now_ns: u64, move expected_window: Option<blooddrive.desktop.WindowInfo>) -> blooddrive.engine.ObservationEntry fails { blooddrive.desktop.DesktopError } {
     let entry = blooddrive.engine.ObservationLedger.issue_captured_at(mut ledger, frame, ttl_ns, now_ns, expected_window)?
-    let revision = blooddrive.desktop.Backend.topology_revision()
-    blooddrive.engine.ObservationLedger.set_topology_revision(mut ledger, entry.id, revision)
-    entry.topology_revision = revision
+    blooddrive.engine.ObservationLedger.set_topology_revision(mut ledger, entry.id, topology_revision)
+    entry.topology_revision = topology_revision
     entry
 }
 
@@ -1426,6 +1427,7 @@ priv fn encode_observation_image(move frame: blooddrive.desktop.Frame, max_edge:
 /// observation with the same bounds, focus, TTL and correlation contract.
 pub fn observe_desktop_at(args: ObserveArgs, cfg: blooddrive.config.AppConfig, mut state: ServerState, now_ns: u64) -> mcp.Tool.Result needs { blooddrive.desktop.Backend, blooddrive.desktop.AtspiButtonOps } fails { McpError } {
     let monitors = blooddrive.desktop.Backend.monitors() catch { e => fail McpError.Backend { detail: desktop_detail(e) } }
+    let topology_revision = blooddrive.desktop.monitor_topology_revision(monitors.clone())
     let monitor_id: Option<str> = match args.monitor_id { .Some(m) => .Some(m.clone()), .None => cfg.control.monitor_id.clone() }
     let max_size: Option<(u32, u32)> = match args.max_size { .Some(n) => .Some((n, n)), .None => .None }
     let req = blooddrive.desktop.CaptureRequest { monitor_id: monitor_id.clone(), max_size: max_size, full_desktop: args.full_desktop ?? false }
@@ -1439,7 +1441,8 @@ pub fn observe_desktop_at(args: ObserveArgs, cfg: blooddrive.config.AppConfig, m
     } else {
         .None
     }
-    let snapshot_supported = blooddrive.desktop.AtspiButtonOps.observation_snapshot_available()
+    let include_semantics = args.include_semantics ?? false
+    let snapshot_supported = include_semantics && blooddrive.desktop.AtspiButtonOps.observation_snapshot_available()
     let snapshot: Option<blooddrive.desktop.SemanticTree> = if snapshot_supported {
         blooddrive.desktop.AtspiButtonOps.observation_snapshot()
     } else {
@@ -1457,6 +1460,8 @@ pub fn observe_desktop_at(args: ObserveArgs, cfg: blooddrive.config.AppConfig, m
         .Some(tree) => semantic_button_metadata_from_tree(cfg, tree),
         .None => if snapshot_supported {
             std.json.encode(SemanticButtonsJson { status: "unavailable", truncated: false, buttons: [] })
+        } else if !include_semantics {
+            std.json.encode(SemanticButtonsJson { status: "metadata-only", truncated: false, buttons: [] })
         } else {
             semantic_button_metadata(cfg)
         },
@@ -1476,13 +1481,12 @@ pub fn observe_desktop_at(args: ObserveArgs, cfg: blooddrive.config.AppConfig, m
     }
     let ttl_ns = blooddrive.engine.knobs_from_config(cfg.control).observation_ttl_ns
     let entry = if include_image {
-        issue_captured_at(mut state.observations, masked, ttl_ns, now_ns, window.clone()) catch { e => fail McpError.Backend { detail: desktop_detail(e) } }
+        issue_captured_at(mut state.observations, masked, ttl_ns, topology_revision, now_ns, window.clone()) catch { e => fail McpError.Backend { detail: desktop_detail(e) } }
     } else {
         let id = blooddrive.engine.ObservationLedger.next_id(state.observations)
         let entry = blooddrive.engine.ObservationLedger.issue_at(mut state.observations, id, bounds, ttl_ns, now_ns, window.clone())
-        let revision = blooddrive.desktop.Backend.topology_revision()
-        blooddrive.engine.ObservationLedger.set_topology_revision(mut state.observations, id, revision)
-        entry.topology_revision = revision
+        blooddrive.engine.ObservationLedger.set_topology_revision(mut state.observations, id, topology_revision)
+        entry.topology_revision = topology_revision
         entry
     }
     let meta = make_observation_meta(entry, source_bounds, observed, display, window, cfg, semantic, args.request_id, args.roi, args.max_size, include_image)
@@ -1761,7 +1765,7 @@ priv fn fresh_action_observation(state: ServerState, observation_id: u64, now_ns
         return .Err { error: blooddrive.engine.Refusal.StaleObservation { id: observation_id } }
     }
     if blooddrive.engine.ObservationLedger.topology_revision(state.observations, observation_id) is .Some(expected_topology) {
-        if blooddrive.desktop.Backend.topology_revision() != expected_topology {
+        if blooddrive.desktop.backend_topology_revision() != expected_topology {
             return .Err { error: blooddrive.engine.Refusal.StaleObservation { id: observation_id } }
         }
     }
@@ -1842,7 +1846,7 @@ priv fn action_failure(args: ActArgs, action: str, source: Option<ActionObservat
 /// authoritative; otherwise request_id correlation wins over the latest view.
 /// Legacy calls with no delivered view capture one fresh source observation so
 /// their normalized coordinates and receipts remain grounded and correlated.
-priv fn resolve_action_observation(args: ActArgs, cfg: blooddrive.config.AppConfig, bounds: blooddrive.desktop.Rect, display: str, mut state: ServerState, now_ns: u64) -> Result<ActionObservation, ActReceipt> needs { blooddrive.desktop.Backend, blooddrive.desktop.AtspiButtonOps } fails { McpError } {
+priv fn resolve_action_observation(args: ActArgs, cfg: blooddrive.config.AppConfig, bounds: blooddrive.desktop.Rect, topology_revision: u64, display: str, mut state: ServerState, now_ns: u64) -> Result<ActionObservation, ActReceipt> needs { blooddrive.desktop.Backend, blooddrive.desktop.AtspiButtonOps } fails { McpError } {
     let action = args.type.clone() ?? ""
     let knobs = blooddrive.engine.knobs_from_config(cfg.control)
     let correlated: Option<ObservationMeta> = match args.request_id.clone() {
@@ -1909,7 +1913,7 @@ priv fn resolve_action_observation(args: ActArgs, cfg: blooddrive.config.AppConf
         fail McpError.Backend { detail: "capture geometry changed during action preflight" }
     }
     let ttl_ns = knobs.observation_ttl_ns
-    let entry = issue_captured_at(mut state.observations, masked, ttl_ns, now_ns, window.clone()) catch { e => fail McpError.Backend { detail: desktop_detail(e) } }
+    let entry = issue_captured_at(mut state.observations, masked, ttl_ns, topology_revision, now_ns, window.clone()) catch { e => fail McpError.Backend { detail: desktop_detail(e) } }
     let meta = make_observation_meta(entry, bounds, masked, display, window, cfg, semantic_button_metadata(cfg), args.request_id, .None, .None, false)
     meta.state_handle = args.state_handle.clone()
     record_delivered_observation(mut state, meta.clone(), now_ns)
@@ -2305,7 +2309,7 @@ priv fn capture_post_action_at(
     }
     let ttl_ns = blooddrive.engine.knobs_from_config(cfg.control).observation_ttl_ns
     let post_captured_at_ns = if post_now_ns == 0 { std.perf.now_ns() } else { post_now_ns }
-    let post_entry = issue_captured_at(mut state.observations, post_masked.clone(), ttl_ns, post_captured_at_ns, post_window.clone()) catch { e => fail McpError.Backend { detail: desktop_detail(e) } }
+    let post_entry = issue_captured_at(mut state.observations, post_masked.clone(), ttl_ns, blooddrive.desktop.backend_topology_revision(), post_captured_at_ns, post_window.clone()) catch { e => fail McpError.Backend { detail: desktop_detail(e) } }
     let post_meta = make_observation_meta(post_entry.clone(), action_bounds, post_masked, display, post_window, cfg, semantic_button_metadata(cfg), args.request_id, .None, .None, true)
     let post_png = encode_observation_png(move post_masked, .None) catch { e => fail McpError.Backend { detail: std.text.show(e) } }
     post_meta.state_handle = args.state_handle.clone()
@@ -2326,6 +2330,7 @@ fn act_desktop_once_at(args: ActArgs, cfg: blooddrive.config.AppConfig, mut stat
         return receipt_result(ActReceipt { ok: false, action: act.clone(), command_id: action_command_id(args), request_id: args.request_id.clone(), detail: .Some(reason), refused: true }, true)
     }
     let monitors = blooddrive.desktop.Backend.monitors() catch { e => fail McpError.Backend { detail: desktop_detail(e) } }
+    let topology_revision = blooddrive.desktop.monitor_topology_revision(monitors.clone())
     let bounds = mcp_capture_bounds(blooddrive.desktop.CaptureRequest { monitor_id: cfg.control.monitor_id.clone(), max_size: .None, full_desktop: false }, monitors)?
     let display = display_for(cfg, monitors)
     let command_id = action_command_id(args)
@@ -2336,7 +2341,7 @@ fn act_desktop_once_at(args: ActArgs, cfg: blooddrive.config.AppConfig, mut stat
     let source: Option<ActionObservation> = .None
     let action_bounds = bounds
     if observation_action {
-        match resolve_action_observation(args, cfg, bounds, display, mut state, now_ns)? {
+        match resolve_action_observation(args, cfg, bounds, topology_revision, display, mut state, now_ns)? {
             .Ok { value: observed } => {
                 action_bounds = observed.entry.bounds
                 source = .Some(observed)
@@ -2739,9 +2744,10 @@ priv fn run_workflow(
     }
 
     let monitors = blooddrive.desktop.Backend.monitors() catch { e => fail McpError.Backend { detail: desktop_detail(e) } }
+    let topology_revision = blooddrive.desktop.monitor_topology_revision(monitors.clone())
     let bounds = mcp_capture_bounds(blooddrive.desktop.CaptureRequest { monitor_id: cfg.control.monitor_id.clone(), max_size: .None, full_desktop: false }, monitors)?
     let display = display_for(cfg, monitors)
-    let resolved = match resolve_action_observation(base.clone(), cfg, bounds, display, mut state, now_ns)? {
+    let resolved = match resolve_action_observation(base.clone(), cfg, bounds, topology_revision, display, mut state, now_ns)? {
         .Ok { value: observed } => observed,
         .Err { error: refusal } => return WorkflowRun { result: receipt_result(refusal.clone(), true), receipt: refusal, final_image: .None },
     }

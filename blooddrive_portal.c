@@ -81,6 +81,7 @@
 #include <emmintrin.h>
 #include <limits.h>
 #include <poll.h>
+#include <pthread.h>
 #include <signal.h>
 #include <spawn.h>
 #include <stdarg.h>
@@ -127,6 +128,12 @@ static int bd_stream_count = 0;
 static unsigned long bd_handle_seq = 0;
 static int bd_cleanup_registered = 0;
 static void portal_cleanup(void);
+static void bd_persistent_stop_all(void);
+static void bd_persistent_stop_one(int index);
+static void bd_reap_child(pid_t pid);
+static void bd_persistent_mark_scope(void);
+static int bd_persistent_ensure(DBusConnection *conn, const int *indices, int count);
+static int64_t bd_persistent_copy(int index, uint8_t *dst, int64_t cap);
 int64_t blooddrive_portal_remote_close(void);
 /* Authorized PipeWire connection returned by OpenPipeWireRemote.  The
  * descriptor must remain open in the parent and be inherited by gst. */
@@ -167,6 +174,7 @@ static void portal_region_cache_clear(void) {
 // of one observation. A scope boundary always drops leftover pixels.
 int64_t blooddrive_portal_batch_scope(int64_t regions) {
     portal_region_cache_clear();
+    bd_persistent_mark_scope();
     bd_region_batch_enabled = regions > 1;
     return 0;
 }
@@ -200,6 +208,7 @@ static void portal_set_error(const char *fmt, ...) {
 // the session bus has disappeared: the next authorization must not inherit a
 // stale stream list or authorized PipeWire descriptor.
 static void portal_clear_session(void) {
+    bd_persistent_stop_all();
     blooddrive_portal_batch_scope(0);
     bd_session[0] = '\0';
     bd_stream_count = 0;
@@ -988,8 +997,9 @@ int64_t blooddrive_portal_stream_info(char *dst, int64_t cap) {
 // Start one one-shot GStreamer pipeline. The caller retains ownership of
 // pw_fd; only a temporary duplicate is closed here. posix_spawnp keeps all
 // argument formatting in the parent and avoids fork()'s child-side libc calls.
-static int portal_gst_spawn_child(uint32_t node, uint32_t width, uint32_t height,
-                                  int pw_fd, pid_t *out_pid, int *out_read_fd) {
+static int portal_gst_spawn_child_mode(uint32_t node, uint32_t width, uint32_t height,
+                                       int pw_fd, pid_t *out_pid, int *out_read_fd,
+                                       int persistent) {
     if (out_pid == NULL || out_read_fd == NULL || width == 0 || height == 0 ||
         width > INT32_MAX || height > INT32_MAX) {
         portal_set_error("invalid gst spawn geometry or output");
@@ -1061,8 +1071,8 @@ static int portal_gst_spawn_child(uint32_t node, uint32_t width, uint32_t height
     snprintf(caps_arg, sizeof(caps_arg), "video/x-raw,format=RGBA,width=%u,height=%u", width, height);
     char *args[] = {
         "gst-launch-1.0", "-q",
-        "pipewiresrc", "fd=0", src_arg, "keepalive-time=250", "num-buffers=1",
-        "!", "videorate", "drop-only=true", "max-rate=8",
+        "pipewiresrc", "fd=0", src_arg, "keepalive-time=250", persistent ? "num-buffers=-1" : "num-buffers=1",
+        "!", "videorate", "drop-only=true", persistent ? "max-rate=30" : "max-rate=8",
         "!", "videoconvert",
         "!", "videoscale",
         "!", caps_arg,
@@ -1095,6 +1105,11 @@ static int portal_gst_spawn_child(uint32_t node, uint32_t width, uint32_t height
     *out_pid = pid;
     *out_read_fd = pipefd[0];
     return 0;
+}
+
+static int portal_gst_spawn_child(uint32_t node, uint32_t width, uint32_t height,
+                                  int pw_fd, pid_t *out_pid, int *out_read_fd) {
+    return portal_gst_spawn_child_mode(node, width, height, pw_fd, out_pid, out_read_fd, 0);
 }
 
 // Consumes one frame of one stream through gst-launch-1.0 into `dst`
@@ -1281,8 +1296,7 @@ static int portal_consume_gst_batch(const int *indices, int count, uint8_t **fra
         if (children[n].read_fd >= 0) close(children[n].read_fd);
         if (children[n].pid > 0) {
             kill(children[n].pid, 9);
-            int status = 0;
-            (void)waitpid(children[n].pid, &status, 0);
+            bd_reap_child(children[n].pid);
         }
     }
     return failed ? -1 : 0;
@@ -1337,9 +1351,25 @@ static int portal_region_cache_prepare(DBusConnection *conn, int first) {
     for (int i = 0; i < count; i++) {
         if (portal_ensure_stream_remote(conn, i) != 0) goto fail;
     }
+    if (bd_persistent_ensure(conn, indices, count) == 0) {
+        int cached = 1;
+        for (int i = 0; i < count; i++) {
+            int64_t got = bd_persistent_copy(i, bd_region_cache_frames[i], (int64_t)bd_region_cache_needs[i]);
+            if (got != (int64_t)bd_region_cache_needs[i]) {
+                cached = 0;
+                break;
+            }
+            bd_region_cache_got[i] = got;
+        }
+        if (cached) goto ordered;
+    }
+    // A one-shot child must not share a PipeWire remote with a reader that
+    // failed to produce a complete frame.
+    bd_persistent_stop_all();
     if (portal_consume_gst_batch(indices, count, bd_region_cache_frames,
                                  bd_region_cache_needs, bd_region_cache_got) != 0) goto fail;
 
+ordered:
     // Match desktop_wayland.blood's logical (x, y) output ordering.  The
     // node tie-breaker makes the order deterministic for coincident outputs.
     for (int i = 0; i < count; i++) bd_region_cache_order[i] = i;
@@ -1377,6 +1407,49 @@ fail:
     return -1;
 }
 
+// Copy a logical portal frame into a physical RGBA canvas with the same
+// nearest-neighbour mapping and clipping rules as the Blood fallback.
+int64_t blooddrive_copy_portal_region(uint8_t *dst, size_t dst_len,
+                                      uint32_t dst_w, uint32_t dst_h,
+                                      const uint8_t *src, size_t src_len,
+                                      uint32_t src_w, uint32_t src_h,
+                                      int64_t dx, int64_t dy,
+                                      uint32_t copy_w, uint32_t copy_h) {
+    if (dst == NULL || src == NULL || dst_w == 0 || dst_h == 0 ||
+        src_w == 0 || src_h == 0 || copy_w == 0 || copy_h == 0) return -1;
+    if (src_len / 4u / src_w < src_h || dst_len / 4u / dst_w < dst_h) return -1;
+    int64_t x0 = dx > 0 ? dx : 0;
+    int64_t y0 = dy > 0 ? dy : 0;
+    int64_t x1 = dx + (int64_t)copy_w;
+    int64_t y1 = dy + (int64_t)copy_h;
+    if (x1 > (int64_t)dst_w) x1 = dst_w;
+    if (y1 > (int64_t)dst_h) y1 = dst_h;
+    if (x0 >= x1 || y0 >= y1) return 0;
+    if (src_w == copy_w && src_h == copy_h && dx >= 0 && dy >= 0 &&
+        dx + (int64_t)copy_w <= (int64_t)dst_w && dy + (int64_t)copy_h <= (int64_t)dst_h) {
+        for (uint32_t row = 0; row < copy_h; row++) {
+            size_t di = ((size_t)(dy + row) * dst_w + (size_t)dx) * 4u;
+            size_t si = (size_t)row * src_w * 4u;
+            memcpy(dst + di, src + si, (size_t)src_w * 4u);
+        }
+        return 0;
+    }
+    for (int64_t y = y0; y < y1; y++) {
+        uint64_t row = (uint64_t)(y - dy) * src_h / copy_h * src_w;
+        uint64_t out_row = (uint64_t)y * dst_w;
+        for (int64_t x = x0; x < x1; x++) {
+            uint64_t si = (row + (uint64_t)(x - dx) * src_w / copy_w) * 4u;
+            uint64_t di = (out_row + (uint64_t)x) * 4u;
+            if (si + 3 >= src_len || di + 3 >= dst_len) return -1;
+            dst[di] = src[si];
+            dst[di + 1] = src[si + 1];
+            dst[di + 2] = src[si + 2];
+            dst[di + 3] = src[si + 3];
+        }
+    }
+    return 0;
+}
+
 static void portal_compose_frame(uint8_t *dst, size_t canvas_width, int64_t width, int64_t height,
                                  int64_t dx, int64_t dy, uint32_t frame_width, uint32_t frame_height,
                                  const uint8_t *frame, int64_t got, size_t canvas_need) {
@@ -1407,6 +1480,266 @@ static void portal_compose_frame(uint8_t *dst, size_t canvas_width, int64_t widt
         if (n > dst_pixels - dest) n = dst_pixels - dest;
         memcpy(dst + (size_t)dest * 4u, frame + (size_t)src * 4u, (size_t)n * 4u);
     }
+}
+
+// Persistent capture readers keep one GStreamer pipeline per authorized stream.
+// The reader thread continuously replaces a complete-frame cache; callers copy
+// the newest frame without spawning a process per observation.
+typedef struct {
+    int active;
+    int stop;
+    int thread_started;
+    pid_t pid;
+    int read_fd;
+    pthread_t thread;
+    pthread_mutex_t mutex;
+    pthread_cond_t cond;
+    uint8_t *frame;
+    size_t frame_size;
+    uint64_t sequence;
+    uint64_t min_sequence;
+    uint64_t frame_ns;
+} BdPersistentCapture;
+
+static BdPersistentCapture bd_persistent[BD_MAX_STREAMS];
+static int bd_persistent_initialized = 0;
+
+static uint64_t bd_persistent_now_ns(void) {
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return 0;
+    return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
+}
+
+static void bd_persistent_init_once(void) {
+    if (bd_persistent_initialized) return;
+    for (int i = 0; i < BD_MAX_STREAMS; i++) {
+        bd_persistent[i].read_fd = -1;
+        pthread_mutex_init(&bd_persistent[i].mutex, NULL);
+        pthread_cond_init(&bd_persistent[i].cond, NULL);
+    }
+    bd_persistent_initialized = 1;
+}
+
+static int bd_persistent_should_stop(BdPersistentCapture *s) {
+    pthread_mutex_lock(&s->mutex);
+    int stop = s->stop;
+    pthread_mutex_unlock(&s->mutex);
+    return stop;
+}
+
+static void bd_persistent_mark_scope(void) {
+    if (!bd_persistent_initialized) return;
+    for (int i = 0; i < BD_MAX_STREAMS; i++) {
+        BdPersistentCapture *s = &bd_persistent[i];
+        pthread_mutex_lock(&s->mutex);
+        s->min_sequence = s->sequence;
+        pthread_mutex_unlock(&s->mutex);
+    }
+}
+
+static void *bd_persistent_reader(void *arg) {
+    BdPersistentCapture *s = (BdPersistentCapture *)arg;
+    uint8_t *next = (uint8_t *)malloc(s->frame_size);
+    if (next == NULL) {
+        pthread_mutex_lock(&s->mutex);
+        s->stop = 1;
+        pthread_cond_broadcast(&s->cond);
+        pthread_mutex_unlock(&s->mutex);
+        return NULL;
+    }
+    while (!bd_persistent_should_stop(s)) {
+        size_t got = 0;
+        while (got < s->frame_size && !bd_persistent_should_stop(s)) {
+            struct pollfd pfd;
+            pfd.fd = s->read_fd;
+            pfd.events = POLLIN;
+            pfd.revents = 0;
+            int ready = poll(&pfd, 1, 10);
+            if (ready < 0) {
+                if (errno == EINTR) continue;
+                break;
+            }
+            if (ready == 0) continue;
+            if ((pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) != 0) break;
+            ssize_t count = read(s->read_fd, next + got, s->frame_size - got);
+            if (count > 0) {
+                got += (size_t)count;
+            } else if (count == 0) {
+                break;
+            } else if (errno != EINTR) {
+                break;
+            }
+        }
+        if (got != s->frame_size || bd_persistent_should_stop(s)) break;
+        pthread_mutex_lock(&s->mutex);
+        memcpy(s->frame, next, s->frame_size);
+        s->sequence++;
+        s->frame_ns = bd_persistent_now_ns();
+        if (getenv("BLOODDRIVE_TIMING") != NULL) fprintf(stderr, "BD persistent frame index=%d sequence=%llu\n", (int)(s - bd_persistent), (unsigned long long)s->sequence);
+        pthread_cond_broadcast(&s->cond);
+        pthread_mutex_unlock(&s->mutex);
+    }
+    free(next);
+    pthread_mutex_lock(&s->mutex);
+    s->stop = 1;
+    pthread_cond_broadcast(&s->cond);
+    pthread_mutex_unlock(&s->mutex);
+    return NULL;
+}
+
+static int bd_persistent_start_one(int index) {
+    if (index < 0 || index >= bd_stream_count) return -1;
+    BdPersistentCapture *s = &bd_persistent[index];
+    pthread_mutex_lock(&s->mutex);
+    int stopped = s->stop;
+    pthread_mutex_unlock(&s->mutex);
+    if (s->active && !stopped) return 0;
+    if (s->active) bd_persistent_stop_one(index);
+
+    uint64_t needed64 = (uint64_t)bd_stream_w[index] * 4u * (uint64_t)bd_stream_h[index];
+    if (needed64 == 0 || needed64 > (uint64_t)SIZE_MAX || needed64 > (uint64_t)INT64_MAX) {
+        portal_set_error("invalid persistent capture geometry");
+        return -1;
+    }
+    size_t needed = (size_t)needed64;
+    uint8_t *frame = (uint8_t *)malloc(needed);
+    if (frame == NULL) {
+        portal_set_error("out of memory for persistent capture frame");
+        return -1;
+    }
+    pid_t pid = -1;
+    int read_fd = -1;
+    if (portal_gst_spawn_child_mode(bd_stream_node[index], bd_stream_w[index], bd_stream_h[index],
+                                    portal_pw_fd_for_stream(index), &pid, &read_fd, 1) != 0) {
+        if (read_fd >= 0) close(read_fd);
+        free(frame);
+        return -1;
+    }
+    s->frame = frame;
+    s->frame_size = needed;
+    s->sequence = 0;
+    s->min_sequence = 0;
+    s->frame_ns = 0;
+    s->stop = 0;
+    s->pid = pid;
+    s->read_fd = read_fd;
+    s->active = 1;
+    if (pthread_create(&s->thread, NULL, bd_persistent_reader, s) != 0) {
+        s->stop = 1;
+        s->active = 0;
+        close(s->read_fd);
+        s->read_fd = -1;
+        kill(pid, 9);
+        bd_reap_child(pid);
+        s->pid = -1;
+        free(s->frame);
+        s->frame = NULL;
+        portal_set_error("cannot start persistent capture reader");
+        return -1;
+    }
+    s->thread_started = 1;
+    if (getenv("BLOODDRIVE_TIMING") != NULL) fprintf(stderr, "BD persistent start index=%d pid=%d\n", index, (int)pid);
+    return 0;
+}
+
+static int bd_persistent_ensure(DBusConnection *conn, const int *indices, int count) {
+    if (getenv("BLOODDRIVE_DISABLE_PERSISTENT") != NULL) return -1;
+    bd_persistent_init_once();
+    portal_pw_wait_settle();
+    for (int n = 0; n < count; n++) {
+        int index = indices[n];
+        if (portal_ensure_stream_remote(conn, index) != 0) {
+            fprintf(stderr, "BD persistent remote failed index=%d error=%s\n", index, bd_portal_error);
+            return -1;
+        }
+        if (bd_persistent_start_one(index) != 0) {
+            fprintf(stderr, "BD persistent spawn failed index=%d error=%s\n", index, bd_portal_error);
+            return -1;
+        }
+    }
+    return 0;
+}
+
+static int64_t bd_persistent_copy(int index, uint8_t *dst, int64_t cap) {
+    BdPersistentCapture *s = &bd_persistent[index];
+    if (dst == NULL) return -1;
+    uint64_t started = bd_persistent_now_ns();
+    pthread_mutex_lock(&s->mutex);
+    if (!s->active || s->frame == NULL || cap < (int64_t)s->frame_size) {
+        pthread_mutex_unlock(&s->mutex);
+        return -1;
+    }
+    for (;;) {
+        uint64_t now = bd_persistent_now_ns();
+        if (s->stop) {
+            pthread_mutex_unlock(&s->mutex);
+            return -1;
+        }
+        if (s->sequence > s->min_sequence && now >= s->frame_ns && now - s->frame_ns <= 100000000ull) {
+            memcpy(dst, s->frame, s->frame_size);
+            if (getenv("BLOODDRIVE_TIMING") != NULL) fprintf(stderr, "BD persistent copy index=%d sequence=%llu age_ns=%llu\n", index, (unsigned long long)s->sequence, (unsigned long long)(now - s->frame_ns));
+            pthread_mutex_unlock(&s->mutex);
+            return (int64_t)s->frame_size;
+        }
+        if (now - started >= 1000000000ull) {
+            pthread_mutex_unlock(&s->mutex);
+            return -1;
+        }
+        struct timespec deadline;
+        clock_gettime(CLOCK_REALTIME, &deadline);
+        deadline.tv_nsec += 100000000;
+        if (deadline.tv_nsec >= 1000000000) {
+            deadline.tv_sec += 1;
+            deadline.tv_nsec -= 1000000000;
+        }
+        (void)pthread_cond_timedwait(&s->cond, &s->mutex, &deadline);
+    }
+}
+
+static void bd_reap_child(pid_t pid) {
+    if (pid <= 0) return;
+    int status = 0;
+    while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
+}
+
+static void bd_persistent_stop_one(int index) {
+    BdPersistentCapture *s = &bd_persistent[index];
+    pthread_mutex_lock(&s->mutex);
+    if (!s->active && !s->thread_started) {
+        pthread_mutex_unlock(&s->mutex);
+        return;
+    }
+    s->stop = 1;
+    s->active = 0;
+    pthread_cond_broadcast(&s->cond);
+    uint8_t *old_frame = s->frame;
+    s->frame = NULL;
+    pthread_mutex_unlock(&s->mutex);
+    if (s->thread_started) {
+        (void)pthread_join(s->thread, NULL);
+        s->thread_started = 0;
+    }
+    if (s->read_fd >= 0) {
+        close(s->read_fd);
+        s->read_fd = -1;
+    }
+    if (s->pid > 0) {
+        kill(s->pid, 9);
+        bd_reap_child(s->pid);
+        s->pid = -1;
+    }
+    free(old_frame);
+    pthread_mutex_lock(&s->mutex);
+    s->frame_size = 0;
+    s->sequence = 0;
+    s->min_sequence = 0;
+    s->frame_ns = 0;
+    pthread_mutex_unlock(&s->mutex);
+}
+
+static void bd_persistent_stop_all(void) {
+    if (!bd_persistent_initialized) return;
+    for (int i = 0; i < BD_MAX_STREAMS; i++) bd_persistent_stop_one(i);
 }
 
 static int64_t portal_capture_region_connected(DBusConnection *conn, uint8_t *dst, int64_t cap,
@@ -1498,14 +1831,20 @@ static int64_t portal_capture_region_connected(DBusConnection *conn, uint8_t *ds
     // A single selected monitor, including a secondary monitor, needs
     // only its own stream. Multi-output observations share a bounded batch.
     if (active_count == 1 && bd_region_batch_enabled && bd_stream_count > 1) {
-        if (portal_region_cache_prepare(conn, active[0]) != 0) goto fail;
-        int i = active[0];
-        portal_compose_frame(dst, w, width, height,
-                             (int64_t)bd_stream_x[i] - origin_x, (int64_t)bd_stream_y[i] - origin_y,
-                             bd_stream_w[i], bd_stream_h[i], bd_region_cache_frames[i],
-                             bd_region_cache_got[i], canvas_need);
-        portal_region_cache_consume(i);
-        return (int64_t)canvas_need;
+        if (portal_region_cache_prepare(conn, active[0]) == 0) {
+            int i = active[0];
+            portal_compose_frame(dst, w, width, height,
+                                 (int64_t)bd_stream_x[i] - origin_x, (int64_t)bd_stream_y[i] - origin_y,
+                                 bd_stream_w[i], bd_stream_h[i], bd_region_cache_frames[i],
+                                 bd_region_cache_got[i], canvas_need);
+            portal_region_cache_consume(i);
+            return (int64_t)canvas_need;
+        }
+        // Another monitor may be unavailable.  A selected valid monitor can
+        // still use the ordinary one-shot path without retiring the session.
+        portal_region_cache_clear();
+        bd_persistent_stop_all();
+        bd_region_batch_enabled = 0;
     }
 
     for (int n = 0; n < active_count; n++) {
@@ -1517,6 +1856,41 @@ static int64_t portal_capture_region_connected(DBusConnection *conn, uint8_t *ds
             goto fail_local;
         }
     }
+    // Warm persistent readers first. Once a complete frame is cached, subsequent
+    // observations copy it directly instead of spawning another GStreamer child.
+    if (bd_persistent_ensure(conn, active, active_count) == 0) {
+        int cached = 1;
+        for (int n = 0; n < active_count; n++) {
+            int i = active[n];
+            if (direct_single) {
+                if (bd_persistent_copy(i, dst, (int64_t)canvas_need) != (int64_t)canvas_need) cached = 0;
+            } else {
+                int64_t got = bd_persistent_copy(i, frames[i], (int64_t)frame_needs[i]);
+                if (got != (int64_t)frame_needs[i]) {
+                    cached = 0;
+                } else {
+                    frame_got[i] = got;
+                }
+            }
+        }
+        if (cached) {
+            if (!direct_single) {
+                for (int n = 0; n < active_count; n++) {
+                    int i = active[n];
+                    portal_compose_frame(dst, w, width, height,
+                                         (int64_t)bd_stream_x[i] - origin_x, (int64_t)bd_stream_y[i] - origin_y,
+                                         bd_stream_w[i], bd_stream_h[i], frames[i], frame_got[i], canvas_need);
+                }
+            }
+            for (int i = 0; i < BD_MAX_STREAMS; i++) free(frames[i]);
+            return (int64_t)canvas_need;
+        }
+    }
+
+    // Do not let a failed persistent reader share its authorized remote with
+    // the fallback one-shot child.
+    bd_persistent_stop_all();
+
     if (active_count == 1) {
         // Keep the proven one-shot PipeWire path for primary/region captures,
         // but use the selected stream's own authorized remote (including when

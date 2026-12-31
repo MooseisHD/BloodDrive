@@ -171,6 +171,12 @@ pub fn monitor_topology_revision(monitors: Vec<MonitorInfo>) -> u64 {
         (digest[4].to_u64() << 32) | (digest[5].to_u64() << 40) | (digest[6].to_u64() << 48) | (digest[7].to_u64() << 56)
 }
 
+/// Reads the current backend monitor list once and derives its opaque revision.
+pub fn backend_topology_revision() -> u64 needs { Backend } {
+    let monitors = Backend.monitors() catch { e => { let _ = dbg(e); return 0 } }
+    monitor_topology_revision(monitors)
+}
+
 /// Picks the capture rectangle for a request against the monitor list:
 /// `full_desktop` unions every monitor and `monitor_id` selects one. An unknown
 /// specific ID never substitutes another display: checked callers receive an

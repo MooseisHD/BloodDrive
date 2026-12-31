@@ -80,7 +80,8 @@ pub layer McpInputSpy(move state: std.sync.Shared<std.sync.Mutex<McpInputState>>
         blooddrive.desktop.Capabilities { capture: true, input_injection: true, physical_input_monitoring: false, keyboard_confirmation: false }
     }
     fn monitors() -> Vec<blooddrive.desktop.MonitorInfo> fails { blooddrive.desktop.DesktopError } {
-        [blooddrive.desktop.MonitorInfo { id: "primary", bounds: blooddrive.desktop.default_headless_rect(), scale_factor: 1.0, primary: true }]
+        let revision = std.sync.Shared.with_mutex<McpInputState, u64>(state, |mut s: McpInputState| s.topology)
+        [blooddrive.desktop.MonitorInfo { id: "primary-${revision}", bounds: blooddrive.desktop.default_headless_rect(), scale_factor: 1.0, primary: true }]
     }
     fn topology_revision() -> u64 {
         std.sync.Shared.with_mutex<McpInputState, u64>(state, |mut s: McpInputState| s.topology)
@@ -1497,7 +1498,7 @@ test "semantic observation exposes complete stable button bindings" {
     provide { blooddrive.engine.DenyConfirm, blooddrive.overlay.NullHud, blooddrive.desktop.Fake, McpAtspiRichFake, std.sys.Clock.Fixed } {
         let cfg = blooddrive.config.default_config()
         let state = ServerState {}
-        let result = observe_desktop_at(ObserveArgs { include_image: .Some(false) }, cfg, mut state, 1)?
+        let result = observe_desktop_at(ObserveArgs { include_image: .Some(false), include_semantics: .Some(true) }, cfg, mut state, 1)?
         if result.content[0] is .Text { text: text } {
             let meta = std.json.decode<ObservationMeta>(text.clone())?
             let semantic = std.json.decode<SemanticButtonsJson>(meta.semantic ?? "")?
@@ -1518,7 +1519,7 @@ test "semantic observation exposes complete stable button bindings" {
     }
     provide { blooddrive.engine.DenyConfirm, blooddrive.overlay.NullHud, blooddrive.desktop.Fake, McpAtspiTruncated, std.sys.Clock.Fixed } {
         let state = ServerState {}
-        let result = observe_desktop_at(ObserveArgs { include_image: .Some(false) }, blooddrive.config.default_config(), mut state, 1)?
+        let result = observe_desktop_at(ObserveArgs { include_image: .Some(false), include_semantics: .Some(true) }, blooddrive.config.default_config(), mut state, 1)?
         if result.content[0] is .Text { text: text } {
             let meta = std.json.decode<ObservationMeta>(text.clone())?
             let semantic = std.json.decode<SemanticButtonsJson>(meta.semantic ?? "")?
