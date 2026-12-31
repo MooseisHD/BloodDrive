@@ -283,7 +283,7 @@ static void test_panel_intents_and_multiline_payload(void) {
 
 static void test_panel_recording_controls(void) {
     use_panel_fixture();
-    assert(!hud_panel_control_enabled(HUD_PANEL_RECORD_START));
+    assert(hud_panel_control_enabled(HUD_PANEL_RECORD_START));
     assert(blooddrive_hud_set_panel_tab("Automation") == 0);
     HudRect rects[HUD_PANEL_CONTROL_CAP];
     assert(hud_panel_control_rects(rects) == HUD_PANEL_CONTROL_CAP);
@@ -303,6 +303,48 @@ static void test_panel_recording_controls(void) {
     assert(!hud_panel_control_enabled(HUD_PANEL_RECORD_STOP));
     click_panel_control(HUD_PANEL_RECORD_STOP, 121, 231);
     assert(blooddrive_hud_poll_event() == 0);
+}
+
+static void test_panel_context_quick_actions(void) {
+    use_panel_fixture();
+    const char *tabs[HUD_PANEL_TAB_COUNT] = {
+        "Home", "Task", "Models", "Voice", "Desktop", "Automation",
+        "Connections", "Memory", "History", "Settings", "Diagnostics",
+    };
+    const int controls[3] = {
+        HUD_PANEL_RECORD_START, HUD_PANEL_RECORD_STOP, HUD_PANEL_RECORD_STATUS,
+    };
+    for (int tab = 0; tab < HUD_PANEL_TAB_COUNT; tab++) {
+        assert(blooddrive_hud_set_panel_tab(tabs[tab]) == 0);
+        assert(blooddrive_hud_set_panel_prompt("") == 0);
+        for (int slot = 0; slot < 3; slot++) {
+            assert(hud_panel_control_enabled(controls[slot]));
+            assert(hud_quick_labels[tab][slot][0] != '\0');
+            click_panel_control(controls[slot], 120 + slot, 230 + slot);
+            expect_event(HUD_EVENT_PROMPT_SUBMIT, 120 + slot, 230 + slot,
+                         hud_quick_commands[tab][slot]);
+        }
+    }
+
+    assert(blooddrive_hud_set_panel_tab("Memory") == 0);
+    assert(blooddrive_hud_set_panel_prompt("remember this") == 0);
+    click_panel_control(HUD_PANEL_RECORD_START, 120, 230);
+    expect_event(HUD_EVENT_PROMPT_SUBMIT, 120, 230, "memory add remember this");
+    click_panel_control(HUD_PANEL_RECORD_STOP, 121, 231);
+    expect_event(HUD_EVENT_PROMPT_SUBMIT, 121, 231, "memory search remember this");
+    click_panel_control(HUD_PANEL_RECORD_STATUS, 122, 232);
+    expect_event(HUD_EVENT_PROMPT_SUBMIT, 122, 232, "memory edit last remember this");
+
+    assert(blooddrive_hud_set_panel_tab("Models") == 0);
+    click_panel_control(HUD_PANEL_RECORD_STATUS, 122, 232);
+    expect_event(HUD_EVENT_PROMPT_SUBMIT, 122, 232, "model use remember this");
+    assert(blooddrive_hud_set_panel_tab("Desktop") == 0);
+    click_panel_control(HUD_PANEL_RECORD_STATUS, 122, 232);
+    expect_event(HUD_EVENT_PROMPT_SUBMIT, 122, 232, "capture region remember this");
+
+    strcpy(hud_prompt, "Delete this file?");
+    hud_confirmation_pending = 1;
+    assert(!hud_panel_control_enabled(HUD_PANEL_RECORD_START));
 }
 
 static void test_panel_keyboard_editing_and_navigation(void) {
@@ -385,6 +427,7 @@ int main(void) {
     test_panel_geometry_and_disabled_states();
     test_panel_intents_and_multiline_payload();
     test_panel_recording_controls();
+    test_panel_context_quick_actions();
     test_panel_keyboard_editing_and_navigation();
     puts("hud_native_tests: all native HUD event tests passed");
     return 0;

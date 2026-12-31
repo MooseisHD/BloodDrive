@@ -268,10 +268,12 @@ test "print_server_config emits the mcpServers snippet" {
             let args = json_member(d, "args")
             assert args is .Some(_)
             if args is .Some(a) {
-                assert std.json.Value.encode(a) == "[\"mcp\"]"
+                assert std.json.Value.encode(a) == "[\"mcp-dispatch\"]"
+            }
+            let pool = json_member(d, "pool")
+            assert pool == .Some(.Bool { value: false })
             }
         }
-    }
     // The binary is JSON-escaped, so odd paths stay valid.
     let escaped = print_server_config("a\"b\\c")
     let doc2 = std.json.Value.parse(escaped)?
@@ -794,7 +796,7 @@ test "MCP mutation respects another engine owner" {
 
 test "session_stop command ids are idempotent" {
     let env: std.sys.EnvMap = std.sys.EnvMap.from([("HOME", "/home/mcp-stop")])?
-    provide { McpAtspiFake, blooddrive.overlay.NullHud, blooddrive.desktop.Fake, std.sys.Env.Fixed(move env), std.sys.MemFs } {
+    provide { McpAtspiFake, blooddrive.overlay.NullHud, blooddrive.desktop.Fake, std.sys.Env.Fixed(move env), std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Process.Test } {
         let state = ServerState {}
         let first = session_stop_tool_with_id(.Some("stop-1"), mut state)?
         assert !mcp.Tool.Result.is_error(first)
@@ -969,7 +971,7 @@ test "Plan and Guide annotations and refused mutations inject no desktop input" 
 
 test "session_stop writes the control command and releases inputs" {
     let env: std.sys.EnvMap = std.sys.EnvMap.from([("HOME", "/home/mcp")])?
-    provide { McpAtspiFake, blooddrive.overlay.NullHud, blooddrive.desktop.Fake, std.sys.Env.Fixed(move env), std.sys.MemFs } {
+    provide { McpAtspiFake, blooddrive.overlay.NullHud, blooddrive.desktop.Fake, std.sys.Env.Fixed(move env), std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Process.Test } {
         let result = session_stop_tool()?
         assert !mcp.Tool.Result.is_error(result)
         let cmd = std.sys.Fs.read_text("/home/mcp/.local/share/blooddrive/run/control")?
@@ -982,7 +984,7 @@ test "session_stop writes the control command and releases inputs" {
 }
 
 test "session_stop refuses later desktop_act mutations until local resume" {
-    provide { McpAtspiFake, blooddrive.overlay.NullHud, blooddrive.desktop.Fake, std.sys.Clock.Fixed, std.sys.Env.Test, std.sys.MemFs() } {
+    provide { McpAtspiFake, blooddrive.overlay.NullHud, blooddrive.desktop.Fake, std.sys.Clock.Fixed, std.sys.Env.Test, std.sys.MemFs(), std.sys.Process.Test } {
         std.sys.Env.Test.set("HOME", "/home/mcp-stop-gate")
         let cfg = blooddrive.config.default_config()
         let state = ServerState {}

@@ -635,9 +635,9 @@ test "expanded panel geometry contains eleven tabs and all actions" {
     assert controls[15].control == .PauseResume
     assert controls[16].control == .Stop && controls[16].enabled
     assert controls[17].control == .Close && controls[17].enabled
-    assert controls[18].control == .RecordStart && !controls[18].enabled
-    assert controls[19].control == .RecordStop && !controls[19].enabled
-    assert controls[20].control == .RecordStatus && !controls[20].enabled
+    assert controls[18].control == .RecordStart && controls[18].enabled
+    assert controls[19].control == .RecordStop && controls[19].enabled
+    assert controls[20].control == .RecordStatus && controls[20].enabled
     let automation = set_panel_tab(content.clone(), "Automation")
     let recording = panel_control_rects(layout, automation)
     assert recording[18].enabled && recording[19].enabled && recording[20].enabled
@@ -672,6 +672,33 @@ test "panel intents use stable codes and retain multiline text" {
     if tab is .Some(e) {
         assert e.intent == .Some(.Tab) && e.text == "Diagnostics"
     } else { assert false }
+}
+
+test "every panel tab has native and pure quick-action contracts" {
+    let expected: Vec<str> = [
+        "session status", "mode run", "model discover", "mic on", "capture monitor",
+        "record start", "connections status", "memory add", "history refresh",
+        "scale down", "diagnostics health",
+    ]
+    for index in 0..11 {
+        let tab = panel_tab_name(index)
+        for slot in 0..3 {
+            assert panel_quick_label(tab, slot).len() > 0
+            let action = panel_quick_action(tab, slot, "")
+            assert action is .Some(_)
+            if slot == 0 { assert action == .Some(expected[index].clone()) }
+        }
+    }
+    assert panel_quick_action("Automation", 0, "") == .Some("record start")
+    assert panel_quick_action("Automation", 1, "") == .Some("record stop")
+    assert panel_quick_action("Automation", 2, "") == .Some("record status")
+    assert panel_quick_action("Memory", 0, "remember this") == .Some("memory add remember this")
+    assert panel_quick_action("Memory", 1, "needle") == .Some("memory search needle")
+    assert panel_quick_action("Memory", 2, "replacement") == .Some("memory edit last replacement")
+    assert panel_quick_action("Models", 2, "mistral") == .Some("model use mistral")
+    assert panel_quick_action("Desktop", 2, "10 20 300 200") == .Some("capture region 10 20 300 200")
+    assert panel_quick_action("unknown", 0, "") is .None
+    assert panel_quick_action("Home", 3, "") is .None
 }
 
 test "panel hit testing excludes padding and disabled controls" {

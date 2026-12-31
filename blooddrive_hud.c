@@ -256,6 +256,42 @@ static const char *const hud_panel_tab_names[HUD_PANEL_TAB_COUNT] = {
     "Connections", "Memory", "History", "Settings", "Diagnostics",
 };
 
+/* The final three panel slots are shared quick actions. Automation keeps its
+ * recording commands; every other tab gets real natural-command payloads. */
+static const char *const hud_quick_labels[HUD_PANEL_TAB_COUNT][3] = {
+    {"Status", "Retry", "Cancel"},
+    {"Run mode", "Plan mode", "Guide mode"},
+    {"Discover", "Test", "Use model"},
+    {"Mic on", "Mic off", "Test mic"},
+    {"Monitor", "Full", "Region"},
+    {"Record", "Stop rec", "Status"},
+    {"Status", "Reconnect", "OpenCode"},
+    {"Add", "Find", "Edit last"},
+    {"Refresh", "Export", "Recordings"},
+    {"Scale -", "Scale +", "Backup"},
+    {"Health", "Capture", "Audio"},
+};
+
+static const char *const hud_quick_commands[HUD_PANEL_TAB_COUNT][3] = {
+    {"session status", "retry task", "cancel task"},
+    {"mode run", "mode plan", "mode guide"},
+    {"model discover", "model test", "model use"},
+    {"mic on", "mic off", "voice test"},
+    {"capture monitor", "capture full", "capture region"},
+    {"record start", "record stop", "record status"},
+    {"connections status", "daemon reconnect", "opencode reconnect"},
+    {"memory add", "memory search", "memory edit last"},
+    {"history refresh", "history export", "recording history"},
+    {"scale down", "scale up", "backup config"},
+    {"diagnostics health", "diagnostics capture", "diagnostics audio"},
+};
+
+static int hud_quick_uses_prompt(int tab, int slot) {
+    return tab == HUD_PANEL_MEMORY ||
+           (tab == HUD_PANEL_MODELS && slot == 2) ||
+           (tab == HUD_PANEL_DESKTOP && slot == 2);
+}
+
 static const char *hud_panel_tab_name(int control) {
     if (control < HUD_PANEL_HOME || control > HUD_PANEL_DIAGNOSTICS) return "";
     return hud_panel_tab_names[control];
@@ -303,7 +339,7 @@ static int hud_panel_control_enabled(int control) {
     case HUD_PANEL_RECORD_START:
     case HUD_PANEL_RECORD_STOP:
     case HUD_PANEL_RECORD_STATUS:
-        return hud_panel_tab_index(hud_panel_tab) == HUD_PANEL_AUTOMATION && !hud_confirmation_pending;
+        return hud_panel_tab_index(hud_panel_tab) >= 0 && !hud_confirmation_pending;
     default:
         return 0;
     }
@@ -331,8 +367,8 @@ static HudRect hud_panel_rect(int dx, int dy, int dw, int dh) {
 }
 
 /* Order is eleven tabs, prompt, Submit, Approve, Reject, Pause/Resume, Stop,
- * Close, then Automation-only recording controls. Disabled controls remain in
- * ShapeInput so their state is visible, but hit-testing does not arm them. */
+ * Close, then three context-sensitive quick actions. Disabled controls remain
+ * in ShapeInput so their state is visible, but hit-testing does not arm them. */
 static int hud_panel_control_rects(HudRect out[HUD_PANEL_CONTROL_CAP]) {
     if (!hud_is_expanded_panel()) return 0;
     for (int i = 0; i < HUD_PANEL_TAB_COUNT; i++) {
@@ -449,6 +485,20 @@ static void hud_queue_button_event(int button, int32_t x, int32_t y) {
     hud_queue_event(code, x, y);
 }
 
+static void hud_queue_quick_action(int control, int32_t x, int32_t y) {
+    if (!hud_panel_control_enabled(control)) return;
+    int tab = hud_panel_tab_index(hud_panel_tab);
+    int slot = control - HUD_PANEL_RECORD_START;
+    if (tab < 0 || slot < 0 || slot >= 3) return;
+    const char *command = hud_quick_commands[tab][slot];
+    char payload[HUD_PROMPT_CAP + 64];
+    if (hud_quick_uses_prompt(tab, slot) && hud_text_has_nonspace(hud_panel_prompt)) {
+        snprintf(payload, sizeof(payload), "%s %s", command, hud_panel_prompt);
+        command = payload;
+    }
+    hud_queue_event_payload(HUD_EVENT_PROMPT_SUBMIT, x, y, command);
+}
+
 static void hud_queue_panel_event(int control, int32_t x, int32_t y) {
     switch (control) {
     case HUD_PANEL_HOME:
@@ -485,16 +535,9 @@ static void hud_queue_panel_event(int control, int32_t x, int32_t y) {
         hud_queue_event(HUD_EVENT_PANEL_CLOSE, x, y);
         break;
     case HUD_PANEL_RECORD_START:
-        if (hud_panel_control_enabled(control))
-            hud_queue_event_payload(HUD_EVENT_PROMPT_SUBMIT, x, y, "record start");
-        break;
     case HUD_PANEL_RECORD_STOP:
-        if (hud_panel_control_enabled(control))
-            hud_queue_event_payload(HUD_EVENT_PROMPT_SUBMIT, x, y, "record stop");
-        break;
     case HUD_PANEL_RECORD_STATUS:
-        if (hud_panel_control_enabled(control))
-            hud_queue_event_payload(HUD_EVENT_PROMPT_SUBMIT, x, y, "record status");
+        hud_queue_quick_action(control, x, y);
         break;
     default:
         break;
@@ -1226,10 +1269,10 @@ static void hud_draw_panel_chrome(void) {
         if (i == HUD_PANEL_CLOSE) label = "Close";
         hud_draw_panel_button(rects[i], i, label, 0);
     }
-    if (selected == HUD_PANEL_AUTOMATION && !hud_confirmation_pending) {
-        const char *recording_labels[] = { "Record", "Stop rec", "Status" };
+    if (selected >= 0 && !hud_confirmation_pending) {
         for (int i = HUD_PANEL_RECORD_START; i <= HUD_PANEL_RECORD_STATUS; i++) {
-            hud_draw_panel_button(rects[i], i, recording_labels[i - HUD_PANEL_RECORD_START], 0);
+            int slot = i - HUD_PANEL_RECORD_START;
+            hud_draw_panel_button(rects[i], i, hud_quick_labels[selected][slot], 0);
         }
     }
     HudRect bottom_band = hud_panel_rect(0, 572, w, 68);

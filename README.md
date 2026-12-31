@@ -116,7 +116,7 @@ production-ready release.
 
 ## Floating controller and application launcher
 
-Run `blooddrive hud` to open the persistent floating PC-control pill. It provides microphone,
+Run `blooddrive hud` to open the on-demand floating PC-control pill. It provides microphone,
 pause/resume, emergency stop, dragging, and an expanded 11-tab control panel. The pill is draggable
 from any surface and restores its dropped monitor on restart. The private SNI/DBusMenu tray provides
 Activate, Show, Hide, and Quit, with native Wayland presentation as a fallback. The expanded panel
@@ -125,7 +125,8 @@ keeps other content click-through and preserves the previous application's keybo
 The installer adds `blooddrive.desktop` and `blooddrive.svg` under the user's XDG applications and
 icon directories. The desktop entry executes the installed binary as `blooddrive hud`, so the
 application menu opens the floating controller directly. `blooddrive ui` remains the terminal
-console, and `blooddrive mcp` exposes the PC-control function to OpenCode, Basalt, and Claude Code.
+console. `blooddrive mcp` exposes the full PC-control server, while OpenCode uses the lightweight
+`blooddrive mcp-dispatch` catalog/dispatcher and starts the full server only for desktop tool calls.
 
 ## User installation and removal
 
@@ -156,8 +157,15 @@ files, it copies the complete existing BloodDrive config directory, including se
 The installer detects missing Blood, compiler, `pkg-config`, and native development dependencies
 when building. GNOME and offline-voice tools are optional runtime dependencies and produce
 warnings rather than blocking a prebuilt installation. If `systemctl --user` is available, the
-installer reloads the user manager and enables the service; an already-active service is restarted.
-It does not start a previously inactive service automatically.
+installer reloads the user manager and leaves the service **disabled and inactive** by default.
+Installation and upgrades never enable or start BloodDrive automatically. To deliberately choose the
+optional resident service, use `./install.sh install --enable-service` or enable it manually:
+
+```sh
+systemctl --user disable --now blooddrive.service
+systemctl --user daemon-reload
+# Expected: disabled / inactive
+```
 
 Enable and start it explicitly when needed:
 

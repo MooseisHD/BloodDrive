@@ -46,6 +46,40 @@ locally before those pushes.
   sustained multi-client/sleep-wake/hot-plug testing, and capture latency targets remain open. GNOME’s
   lock state was not toggled.
 
+## On-demand startup and crash stabilization — 2026-12-31
+
+- `blooddrive.service` is **disabled and inactive**. Installation now disables and stops the unit by
+  default; only explicit `install --enable-service` enables and starts it. The unit has `Restart=no`,
+  so crash recovery cannot resurrect an intentionally stopped session. Fresh-install and reinstall
+  regression coverage is in `tests/install_on_demand.sh`.
+- OpenCode **2.7.0** was starting the full `blooddrive mcp` process for catalog discovery with
+  `pool=true`. The new `mcp-dispatch` mode keeps only the catalog/framing transport alive and launches
+  one full server per actual `tools/call`, serialized by a cross-dispatcher lock. The live OpenCode
+  registration now uses `mcp-dispatch` and `pool=false`; REA, Basalt, model routing, and the
+  **1,048,576-token** context are unchanged. `tests/on_demand_smoke.py` verifies catalog-only startup,
+  real calls, Watch idle cleanup, Stop non-respawn, and concurrent dispatch.
+- On-demand daemon startup is marked separately from manual foreground/resident operation. Read-only
+  and stop requests probe without starting a daemon; Watch/recording start requests start it on demand.
+  Idle cleanup releases inputs, closes capture, cancels audio, hides the HUD, stops task/voice/Watch/
+  recording workers, and exits after the configured short timeout. Manual sessions and deliberate
+  Watch/recording/voice work remain active.
+- **Tray crash:** inherited child `atexit` cleanup released the parent's SNI name; the test client then
+  received an empty watcher list and hit libdbus's empty/off-end iterator path. `b162c2b` adds fork-child
+  reset and owner-PID guards. Explicit empty watcher/`EventGroup`/`AboutToShowGroup` regressions were
+  added. **100** lifecycle runs and **20** child-traced Valgrind iterations pass with no new journal
+  segmentation fault.
+- **Portal Valgrind failures:** the fixture symlinked `gst-launch-1.0` to `/proc/self/exe`, which is
+  Valgrind's launcher under child tracing, and the closed-fd case closed Valgrind's own stderr. The
+  fixture now resolves the real test binary and preserves only Valgrind's log descriptor. Normal and
+  ASan/UBSan runs close all three standard descriptors. **100** spawn regression runs and **20**
+  child-traced Valgrind iterations pass; no portal application memory defect was established.
+- **X11 observation crash:** `desktop_observe` could query a title for X11 `PointerRoot` (`focus == 1`),
+  causing `BadWindow` in `X_GetProperty` and terminating MCP. `ff0802f` rejects `None` and
+  `PointerRoot` before the property read and adds a focus-sentinel regression. **100/100** capture
+  cancellation cycles and **500/500** post-Stop mutation refusals pass.
+- GNOME remains locked; no lock-state change was made. Native Wayland presentation, target-monitor
+  visuals, physical audio, portal reconnect, and live latency acceptance remain hardware-pending.
+
 ## Blood 0.0.28 migration — previous release verified
 
 - The optional Jarvis port was stopped for this review. Its untracked files were preserved in

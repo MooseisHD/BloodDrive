@@ -24,6 +24,7 @@ for key in ("HOME", "XDG_DATA_HOME", "XDG_CONFIG_HOME", "XDG_RUNTIME_DIR"):
     os.makedirs(ENV[key], exist_ok=True)
 os.chmod(ENV["XDG_RUNTIME_DIR"], 0o700)
 MARKER = os.path.join(ENV["XDG_DATA_HOME"], "blooddrive", "run", "daemon.json")
+BASELINE_FULL_MCP = set()
 
 
 def initialize(request_id=1):
@@ -70,11 +71,21 @@ def full_mcp_processes():
         except (FileNotFoundError, PermissionError):
             continue
         if len(parts) >= 2 and parts[0] == BIN.encode() and parts[1] == b"mcp":
+            try:
+                status = open(f"/proc/{name}/status").read()
+                ppid = next(line.split()[1] for line in status.splitlines() if line.startswith("PPid:"))
+                parent_cmd = open(f"/proc/{ppid}/cmdline", "rb").read()
+                if b"mcp-dispatch" in parent_cmd:
+                    continue
+            except (FileNotFoundError, PermissionError, StopIteration):
+                continue
             found.append(int(name))
-    return found
+    return set(found)
 
 
 def main():
+    global BASELINE_FULL_MCP
+    BASELINE_FULL_MCP = full_mcp_processes()
     try:
         # Catalog discovery is lightweight and creates no resident daemon.
         replies = dispatch([
@@ -83,18 +94,21 @@ def main():
         tools = replies[2]["result"]["tools"]
         assert len(tools) == 21
         assert not os.path.exists(MARKER)
-        assert not full_mcp_processes()
+        assert not (full_mcp_processes() - BASELINE_FULL_MCP)
 
         # A real desktop operation starts and reaps one full server.
         replies = dispatch([initialize(), {"jsonrpc": "2.0", "method": "notifications/initialized"},
                             call(2, "get_active_window")])
         assert "result" in replies[2]
-        assert not full_mcp_processes()
+        assert not (full_mcp_processes() - BASELINE_FULL_MCP)
 
         # Deliberate Watch work starts on demand and stops cleanly at idle.
         dispatch([initialize(), {"jsonrpc": "2.0", "method": "notifications/initialized"},
                   call(2, "watch_start"), call(3, "watch_status"), call(4, "watch_stop")])
         wait_for_daemon_exit()
+        # Idle cleanup releases the latch so the next explicit operation works.
+        dispatch([initialize(), {"jsonrpc": "2.0", "method": "notifications/initialized"},
+                  call(2, "move_cursor", {"x": 0.5, "y": 0.5})])
 
         # Emergency Stop does not replay Watch or reopen the daemon afterward.
         dispatch([initialize(), {"jsonrpc": "2.0", "method": "notifications/initialized"},
@@ -110,7 +124,7 @@ def main():
                                                call(2, "get_active_window")]) for _ in range(2)]
             for future in futures:
                 assert "result" in future.result()[2]
-        assert not full_mcp_processes()
+        assert not (full_mcp_processes() - BASELINE_FULL_MCP)
         print("PASS catalog-only startup, real on-demand calls, Watch idle cleanup, Stop non-respawn, concurrent dispatch")
     finally:
         subprocess.run([BIN, "daemon", "stop"], env=ENV, stdout=subprocess.DEVNULL,

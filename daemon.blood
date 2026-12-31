@@ -3828,18 +3828,18 @@ priv fn stop_task_workers_for_shutdown() -> bool needs { std.sys.Fs, std.sys.Env
     true
 }
 
+/// Stops every daemon-owned worker generation without starting or replaying one.
+pub fn stop_resident_workers() -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    let tasks = stop_task_workers_for_shutdown()
+    let voice = stop_voice_watch_for_shutdown()
+    let desktop = stop_desktop_watch_for_shutdown()
+    let recording = stop_recording_worker_for_shutdown()
+    tasks && voice && desktop && recording
+}
+
 priv fn shutdown_session_resident() needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock, blooddrive.desktop.Backend, blooddrive.audio.Audio, blooddrive.overlay.Hud } {
-    if !stop_task_workers_for_shutdown() {
-        std.sys.Stdio.eprintln("warning: task workers could not be stopped during daemon shutdown")
-    }
-    if !stop_voice_watch_for_shutdown() {
-        std.sys.Stdio.eprintln("warning: voice watch worker could not be stopped during daemon shutdown")
-    }
-    if !stop_desktop_watch_for_shutdown() {
-        std.sys.Stdio.eprintln("warning: passive Watch worker could not be stopped during daemon shutdown")
-    }
-    if !stop_recording_worker_for_shutdown() {
-        std.sys.Stdio.eprintln("warning: recording worker could not be stopped during daemon shutdown")
+    if !stop_resident_workers() {
+        std.sys.Stdio.eprintln("warning: resident workers could not be stopped during daemon shutdown")
     }
     shutdown_session()
 }
@@ -4022,6 +4022,7 @@ priv fn daemon_run_signalled() needs { std.sys.Fs, std.sys.Env, std.sys.Clock, s
     }
     daemon_log("daemon started (pid $pid)")
     let running = true
+    let idle_shutdown = false
     let connection_id = 0u64
     let connections: Vec<SocketConnection> = Vec.new_linear()
     while running {
@@ -4070,6 +4071,7 @@ priv fn daemon_run_signalled() needs { std.sys.Fs, std.sys.Env, std.sys.Clock, s
         }
         if daemon_idle_expired(last_activity_ns) {
             daemon_log("on-demand idle timeout: shutting down")
+            idle_shutdown = true
             running = false
             continue
         }
@@ -4081,6 +4083,11 @@ priv fn daemon_run_signalled() needs { std.sys.Fs, std.sys.Env, std.sys.Clock, s
         std.time.sleep(std.time.millis(5))
     }
     shutdown_session_resident()
+    if idle_shutdown {
+        // Idle cleanup releases resources but must not leave the next explicit
+        // on-demand session stopped. Emergency Stop never takes this path.
+        let _ = write_control(blooddrive.policy.ControlCommand.Resume)
+    }
     connections.drain_with({ move connection => std.sys.Net.close_quiet(move connection.fd) })
     std.sys.Net.close_quiet(move listener)
     let _ = remove_path(socket)
@@ -4148,11 +4155,21 @@ priv fn wait_for_daemon_start(mut child: std.sys.IoChild, pid: u64) -> DaemonSta
     }
 }
 
+/// Starts the normal on-demand detached daemon.
+pub fn daemon_start(binary: str) -> IpcResponse needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Unix, std.sys.Net, std.sys.Clock } {
+    daemon_start_mode(binary, true)
+}
+
+/// Starts the optional persistent resident daemon without an idle timeout.
+pub fn daemon_start_persistent(binary: str) -> IpcResponse needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Unix, std.sys.Net, std.sys.Clock } {
+    daemon_start_mode(binary, false)
+}
+
 /// Starts the resident daemon directly with `spawn_io`, null stdin and
 /// append-only merged log output. Startup is serialized by a separate lock;
 /// the runtime lock excludes foreground peers. The child is detached only
 /// after it is ready, so early failure cannot leave an orphan process.
-pub fn daemon_start(binary: str) -> IpcResponse needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Unix, std.sys.Net, std.sys.Clock } {
+priv fn daemon_start_mode(binary: str, on_demand: bool) -> IpcResponse needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Unix, std.sys.Net, std.sys.Clock } {
     let .Some(d) = daemon_dir() else { return IpcResponse.Error { detail: "no runtime directory (HOME unset)" } }
     std.sys.Fs.make_dir_all("$d/ipc/requests") catch { std.sys.IoError { .. } => return IpcResponse.Error { detail: "cannot create the daemon IPC request directory" } }
     std.sys.Fs.make_dir_all("$d/ipc/responses") catch { std.sys.IoError { .. } => return IpcResponse.Error { detail: "cannot create the daemon IPC response directory" } }
@@ -4189,7 +4206,7 @@ pub fn daemon_start(binary: str) -> IpcResponse needs { std.sys.Process, std.sys
     }
     let .Some(socket) = ipc_socket_path() else { return IpcResponse.Error { detail: "daemon IPC socket path unavailable" } }
     if socket.len() > 100 { return IpcResponse.Error { detail: "runtime path is too long for a Unix socket" } }
-    let cmd = daemon_on_demand_command(binary)
+    let cmd = if on_demand { daemon_on_demand_command(binary) } else { daemon_command(binary) }
     let options = std.sys.SpawnOptions {
         stdin: std.sys.StdinMode.Null,
         stdout: std.sys.Stream.File { path: "$d/logs/daemon-start.log", append: true },

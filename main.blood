@@ -299,7 +299,16 @@ pub fn run_cli(c: cli.Cli, detected: session.Session) -> u8 needs { std.sys.Env,
         },
         .WatchWorker => watch_worker_command(cfg),
         .RecordWorker => record_worker_command(cfg),
-        .SelfCheck => selfcheck_command(detected, c.json)?,
+        .SelfCheck => {
+            match hud_export_worker_request() {
+                .NotRequested => selfcheck_command(detected, c.json)?,
+                .Invalid => {
+                    std.sys.Stdio.eprintln("error: malformed HUD export worker request")
+                    EXIT_USAGE
+                },
+                .Request(request) => hud_export_worker_command(cfg, request)?,
+            }
+        },
         .Doctor { auth, all_routes, list_microphones, test_microphone } => doctor_command(c.json, cfg, detected, auth, all_routes, list_microphones, test_microphone)?,
         .Mcp { print_config, headless } => mcp_command(detected, print_config, headless, c.config)?,
         .McpDispatch { headless } => mcp_dispatch_command(headless, c.config),
@@ -1512,6 +1521,9 @@ priv struct HudDiscoveryState {
     request_provider_name: str,
     request_selected_model: str,
     request_provider_status: str,
+    /// Active bounded worker operation: discover, test, screen, region or window.
+    request_kind: str,
+    request_area: str,
     pid: u64,
     start_ticks: u64,
     started_ns: u64,
@@ -1534,6 +1546,8 @@ priv fn hud_discovery_state_new() -> HudDiscoveryState {
         request_provider_name: "",
         request_selected_model: "",
         request_provider_status: "not started",
+        request_kind: "discover",
+        request_area: "",
         pid: 0,
         start_ticks: 0,
         started_ns: 0,
@@ -1649,6 +1663,41 @@ priv fn hud_discovery_finish(mut state: HudDiscoveryState, result: (str, str, Ve
     hud_cleanup_discovery_files(mut state)
 }
 
+priv enum HudExportWorkerRequest {
+    NotRequested,
+    Invalid,
+    Request(session.ExportRequest),
+}
+
+/// A private self-check child performs the real screenshot export without
+/// blocking the native event loop. The environment is set only by the HUD worker.
+priv fn hud_export_worker_request() -> HudExportWorkerRequest needs { std.sys.Env } {
+    let enabled = std.sys.Env.var("BLOODDRIVE_HUD_EXPORT_WORKER") ?? return .NotRequested
+    if enabled != "1" { return .NotRequested }
+    let .Some(kind) = std.sys.Env.var("BLOODDRIVE_HUD_EXPORT_KIND") else { return .Invalid }
+    if kind == "screen" {
+        return .Request(session.ExportRequest { kind: .Screen, output_dir: .None, area: .None, window_id: .None, redact: true })
+    }
+    if kind == "window" {
+        return .Request(session.ExportRequest { kind: .Window, output_dir: .None, area: .None, window_id: .None, redact: true })
+    }
+    if kind != "region" { return .Invalid }
+    let .Some(area_text) = std.sys.Env.var("BLOODDRIVE_HUD_EXPORT_AREA") else { return .Invalid }
+    let .Some(area) = hud_panel_region(area_text) else { return .Invalid }
+    .Request(session.ExportRequest { kind: .Region, output_dir: .None, area: .Some(area), window_id: .None, redact: true })
+}
+
+priv fn hud_export_worker_command(cfg: config.AppConfig, request: session.ExportRequest) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, desktop.Backend } fails { telemetry.TelemetryError, desktop.DesktopError, std.sys.IoError } {
+    let record = session.export_screenshot(request, cfg)?
+    print_line(std.json.encode(record))?
+    EXIT_OK
+}
+
+priv fn hud_worker_output_detail(output: str) -> str {
+    let text = output.trim()
+    if text.len() > 240 { text[0..240].clone() } else { text }
+}
+
 priv fn hud_read_discovery_result(state: HudDiscoveryState) -> Option<(str, str, Vec<str>)> needs { std.sys.Fs } {
     let exit_bytes = std.sys.Fs.read_regular_bounded(state.exit_path, 64) catch {
         std.sys.IoError { .. } => return .None,
@@ -1661,20 +1710,62 @@ priv fn hud_read_discovery_result(state: HudDiscoveryState) -> Option<(str, str,
         std.sys.IoError { .. } => std.bytes.Bytes.new(),
     }
     let output = std.text.from_utf8_lossy(output_bytes.view_of())
-    if code == 0 {
+    if state.request_kind == "screen" || state.request_kind == "region" || state.request_kind == "window" {
+        if code == 0 {
+            for line in output.lines() {
+                let record: Option<session.ExportRecord> = try { .Some(std.json.decode<session.ExportRecord>(line)?) } catch {
+                    std.json.Bad { .. } => .None,
+                }
+                if record is .Some(exported) {
+                    return .Some((exported.path.clone(), "Desktop export complete: ${exported.path}", Vec.new()))
+                }
+            }
+        }
+        .Some(("", "Desktop export failed: ${hud_worker_output_detail(output)}", Vec.new()))
+    } else if state.request_kind == "test" {
+        if code == 0 {
+            .Some((state.request_selected_model.clone(), "Model test complete: ${hud_worker_output_detail(output)}", Vec.new()))
+        } else {
+            .Some(("", "Model test failed: ${hud_worker_output_detail(output)}", Vec.new()))
+        }
+    } else if code == 0 {
         .Some(hud_discovery_models_from_output(output, state.request_selected_model))
     } else {
         .Some(("", "Ready — model discovery failed", Vec.new()))
     }
 }
 
-/// Schedules at most one detached discovery process. Provider resolution stays
-/// on the HUD thread; only the existing provider-models CLI runs in the child.
-priv fn hud_discovery_schedule(mut state: HudDiscoveryState, cfg: config.AppConfig, config_dir: Option<str>, runtime: str, config_path: Option<str>) needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
-    let (provider, provider_status) = hud_discovery_provider(cfg, config_dir)
+priv fn hud_worker_failure(kind: str) -> str {
+    if kind == "test" { "Ready — model test failed" }
+    else if kind == "screen" || kind == "region" || kind == "window" { "Desktop export failed" }
+    else { "Ready — model discovery failed" }
+}
+
+priv fn hud_worker_timeout_ns(kind: str) -> u64 {
+    if kind == "test" { 15_000_000_000u64 }
+    else if kind == "screen" || kind == "region" || kind == "window" { 30_000_000_000u64 }
+    else { 2_000_000_000u64 }
+}
+
+priv fn hud_worker_started(kind: str) -> str {
+    if kind == "test" { "model test started" }
+    else if kind == "screen" || kind == "region" || kind == "window" { "desktop export started" }
+    else { "discovery started" }
+}
+
+/// Schedules at most one detached worker. Provider resolution stays on the HUD
+/// thread; discovery, inference tests and screenshot exports run in bounded
+/// one-shot children so native events remain responsive.
+priv fn hud_discovery_schedule_kind(mut state: HudDiscoveryState, cfg: config.AppConfig, config_dir: Option<str>, runtime: str, config_path: Option<str>, kind: str, area: str) needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    if state.running && state.request_kind != kind {
+        state.status = "${kind} worker busy; retry when the current worker finishes"
+        return
+    }
+    let export = kind == "screen" || kind == "region" || kind == "window"
+    let (provider, provider_status): (Option<models.ResolvedProvider>, str) = if export { (.None, "Ready") } else { hud_discovery_provider(cfg, config_dir) }
     let (provider_name, selected_model, can_discover) = match provider {
         .Some(resolved) => (resolved.name.clone(), resolved.model.clone(), true),
-        .None => ("", "", false),
+        .None => ("", "", export),
     }
     state.provider_name = provider_name.clone()
     state.selected_model = selected_model.clone()
@@ -1682,9 +1773,11 @@ priv fn hud_discovery_schedule(mut state: HudDiscoveryState, cfg: config.AppConf
     state.generation = state.generation + 1
     if state.running {
         state.refresh = true
-        state.status = "discovery refresh queued"
+        state.status = "${kind} refresh queued"
         return
     }
+    state.request_kind = kind.clone()
+    state.request_area = area.clone()
     state.active_generation = state.generation
     state.request_provider_name = provider_name.clone()
     state.request_selected_model = selected_model.clone()
@@ -1701,13 +1794,13 @@ priv fn hud_discovery_schedule(mut state: HudDiscoveryState, cfg: config.AppConf
     state.exit_path = "$runtime/run/hud-discovery-${state.instance_id}-${state.generation}.exit"
     std.sys.Fs.make_dir_all("$runtime/run") catch {
         std.sys.IoError { .. } => {
-            hud_discovery_fail(mut state, "Ready — model discovery failed")
+            hud_discovery_fail(mut state, hud_worker_failure(state.request_kind))
             return
         },
     }
     let binary = std.sys.Process.self_path() catch {
         std.sys.IoError { .. } => {
-            hud_discovery_fail(mut state, "Ready — model discovery failed")
+            hud_discovery_fail(mut state, hud_worker_failure(state.request_kind))
             return
         },
     }
@@ -1716,14 +1809,34 @@ priv fn hud_discovery_schedule(mut state: HudDiscoveryState, cfg: config.AppConf
     std.sys.arg(mut cmd, "status=$$1; shift; \"$$@\"; code=$$?; printf '%s\\n' \"$$code\" > \"$$status\"; exit \"$$code\"\n")
     std.sys.arg(mut cmd, "blooddrive-discovery")
     std.sys.arg(mut cmd, state.exit_path.clone())
-    std.sys.arg(mut cmd, binary)
+    if export {
+        std.sys.arg(mut cmd, "/usr/bin/env")
+        std.sys.arg(mut cmd, "BLOODDRIVE_HUD_EXPORT_WORKER=1")
+        std.sys.arg(mut cmd, "BLOODDRIVE_HUD_EXPORT_KIND=${state.request_kind}")
+        if state.request_area.len() > 0 {
+            std.sys.arg(mut cmd, "BLOODDRIVE_HUD_EXPORT_AREA=${state.request_area}")
+        }
+        std.sys.arg(mut cmd, binary)
+    } else {
+        std.sys.arg(mut cmd, binary)
+    }
     if config_path is .Some(path) {
         std.sys.arg(mut cmd, "--config")
         std.sys.arg(mut cmd, path)
     }
-    std.sys.arg(mut cmd, "provider")
-    std.sys.arg(mut cmd, "models")
-    std.sys.arg(mut cmd, state.request_provider_name.clone())
+    if export {
+        std.sys.arg(mut cmd, "self-check")
+    } else if kind == "test" {
+        std.sys.arg(mut cmd, "provider")
+        std.sys.arg(mut cmd, "test")
+        std.sys.arg(mut cmd, state.request_provider_name.clone())
+        std.sys.arg(mut cmd, "--role")
+        std.sys.arg(mut cmd, "brain")
+    } else {
+        std.sys.arg(mut cmd, "provider")
+        std.sys.arg(mut cmd, "models")
+        std.sys.arg(mut cmd, state.request_provider_name.clone())
+    }
     let options = std.sys.SpawnOptions {
         stdin: std.sys.StdinMode.Null,
         stdout: std.sys.Stream.File { path: state.output_path.clone(), append: false },
@@ -1734,7 +1847,7 @@ priv fn hud_discovery_schedule(mut state: HudDiscoveryState, cfg: config.AppConf
     }
     let child = std.sys.spawn_io(cmd, options) catch {
         std.sys.IoError { .. } => {
-            hud_discovery_fail(mut state, "Ready — model discovery failed")
+            hud_discovery_fail(mut state, hud_worker_failure(state.request_kind))
             return
         },
     }
@@ -1742,47 +1855,52 @@ priv fn hud_discovery_schedule(mut state: HudDiscoveryState, cfg: config.AppConf
     let start_ticks = hud_process_start_ticks(pid)
     if pid == 0 || start_ticks is .None {
         std.sys.IoChild.abort(move child)
-        hud_discovery_fail(mut state, "Ready — model discovery failed")
+        hud_discovery_fail(mut state, hud_worker_failure(state.request_kind))
         return
     }
     match std.sys.IoChild.detach(move child) {
         .Ok(detached_pid) => {
             if detached_pid == 0 {
-                hud_discovery_fail(mut state, "Ready — model discovery failed")
+                hud_discovery_fail(mut state, hud_worker_failure(state.request_kind))
             } else {
                 state.pid = pid
                 state.start_ticks = start_ticks ?? 0
                 state.started_ns = std.perf.now_ns()
                 state.running = true
-                state.status = "discovery started"
+                state.status = hud_worker_started(state.request_kind.clone())
             }
         },
         .Err(std.sys.IoDetachError { child, .. }) => {
             std.sys.IoChild.abort(move child)
-            hud_discovery_fail(mut state, "Ready — model discovery failed")
+            hud_discovery_fail(mut state, hud_worker_failure(state.request_kind))
         },
     }
 }
 
-priv fn hud_discovery_poll(mut state: HudDiscoveryState) -> (bool, bool, Option<(str, str, Vec<str>)>, str) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+priv fn hud_discovery_schedule(mut state: HudDiscoveryState, cfg: config.AppConfig, config_dir: Option<str>, runtime: str, config_path: Option<str>) needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    hud_discovery_schedule_kind(mut state, cfg, config_dir, runtime, config_path, "discover", "")
+}
+
+priv fn hud_discovery_poll(mut state: HudDiscoveryState) -> (bool, bool, Option<(str, str, Vec<str>)>, str, str) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
     if state.running {
         let exit_exists = std.sys.Fs.exists(state.exit_path) catch { std.sys.IoError { .. } => false }
         if exit_exists {
-            let result = hud_read_discovery_result(state) ?? ("", "Ready — model discovery failed", Vec.new())
+            let result = hud_read_discovery_result(state) ?? ("", hud_worker_failure(state.request_kind), Vec.new())
             hud_discovery_finish(mut state, result)
         } else if !hud_discovery_process_alive(state.pid, state.start_ticks) {
-            hud_discovery_finish(mut state, ("", "Ready — model discovery failed", Vec.new()))
-        } else if std.perf.now_ns().saturating_sub(state.started_ns) >= 2_000_000_000u64 {
+            hud_discovery_finish(mut state, ("", hud_worker_failure(state.request_kind), Vec.new()))
+        } else if std.perf.now_ns().saturating_sub(state.started_ns) >= hud_worker_timeout_ns(state.request_kind) {
             hud_stop_discovery_process(mut state)
             if state.generation == state.active_generation {
-                state.status = "Ready — model discovery timed out"
-                state.result = .Some(("", "Ready — model discovery timed out", Vec.new()))
+                let detail = "${state.request_kind} worker timed out"
+                state.status = detail.clone()
+                state.result = .Some(("", detail, Vec.new()))
             }
         }
     }
     let result = state.result.clone()
     state.result = .None
-    (state.running, state.refresh, result, state.status.clone())
+    (state.running, state.refresh, result, state.status.clone(), state.request_kind.clone())
 }
 
 priv fn hud_position_path(dir: Option<str>) -> Option<str> {
@@ -1847,6 +1965,21 @@ priv fn hud_task_active(status: str) -> bool {
 
 priv fn hud_task_id(instance_id: str, generation: u64) -> str {
     "hud-${instance_id}-${generation}"
+}
+
+priv fn hud_task_submission(current: Option<HudTaskProgress>, instance_id: str, generation: u64, prompt: str, mode: blooddrive.daemon.ExecutionMode) -> (str, str, blooddrive.daemon.IpcRequest, bool, u64) {
+    let continue_task = match current.clone() {
+        .Some(task) => hud_task_active(task.status) && task.mode == mode,
+        .None => false,
+    }
+    if continue_task {
+        let .Some(task) = current else { return ("", "", blooddrive.daemon.IpcRequest.StatusCurrent, false, generation) }
+        (task.task_id.clone(), "task-submit", blooddrive.daemon.IpcRequest.SubmitPrompt { task_id: task.task_id.clone(), prompt: prompt.clone() }, true, generation)
+    } else {
+        let next_generation = generation + 1
+        let task_id = hud_task_id(instance_id, next_generation)
+        (task_id.clone(), "task-start", blooddrive.daemon.IpcRequest.StartTask { task_id, prompt: prompt.clone(), mode }, false, next_generation)
+    }
 }
 
 priv fn hud_task_update(expected_id: str, prompt: str, mode: blooddrive.daemon.ExecutionMode, response: blooddrive.daemon.IpcResponse) -> HudTaskUpdate {
@@ -1918,6 +2051,97 @@ priv fn hud_listening_update(response: blooddrive.daemon.IpcResponse) -> HudList
     }
 }
 
+priv fn hud_ipc_detail(move response: blooddrive.daemon.IpcResponse) -> str {
+    match response {
+        .Error { detail } => "Request failed: $detail",
+        .Ok { detail } => detail,
+        .Status { status, turns, summary, daemon } => "Daemon ${daemon}; session ${status}; turns=${turns}; ${summary}",
+        .Record { recording, detail } => "Recording ${if recording { "active" } else { "inactive" }}: $detail",
+        .Memory { entries } => "Memory: ${entries.len()} entrie(s)",
+        .Result { payload, .. } => "Result: ${hud_worker_output_detail(payload)}",
+    }
+}
+
+priv fn hud_desktop_payload(move response: blooddrive.daemon.IpcResponse) -> Result<blooddrive.daemon.DesktopResponse, str> {
+    if response is .Error { detail } { return .Err(detail.clone()) }
+    let decoded = blooddrive.daemon.decode_desktop_result_payload(response)
+    let .Some(payload) = decoded else { return .Err("daemon returned no typed desktop response") }
+    match payload {
+        .Error { detail } => .Err(detail),
+        .Unsupported { detail, .. } => .Err(detail),
+        other => .Ok { value: other },
+    }
+}
+
+priv fn hud_config_update_result(response: blooddrive.daemon.IpcResponse) -> (bool, str) {
+    match hud_desktop_payload(move response.clone()) {
+        .Err(detail) => (false, "Configuration update failed: $detail"),
+        .Ok { value: payload } => match payload {
+            .ConfigurationUpdated { keys } => (true, "Configuration updated: ${std.text.join(keys, ", ")}"),
+            _ => (false, "Configuration update returned an unexpected response"),
+        },
+    }
+}
+
+priv fn hud_watch_text(response: blooddrive.daemon.IpcResponse) -> str {
+    match hud_desktop_payload(move response.clone()) {
+        .Err(detail) => "Watch request failed: $detail",
+        .Ok { value: payload } => match payload {
+            .Watch { active, pid, generation, detail } => "Watch ${if active { "active" } else { "stopped" }}; pid=${pid ?? 0}; generation=${generation}; $detail",
+            _ => "Watch request returned an unexpected response",
+        },
+    }
+}
+
+priv fn hud_diagnostics_text(response: blooddrive.daemon.IpcResponse) -> str {
+    match hud_desktop_payload(move response.clone()) {
+        .Err(detail) => "Diagnostics unavailable: $detail",
+        .Ok { value: payload } => match payload {
+            .Diagnostics { self_check, recording, daemon } => {
+                let size = self_check.capture_size.clone() ?? "unknown"
+                "Daemon=${daemon}; capture=${self_check.capture_ok} ($size); input=${self_check.input_injection}; recording=${std.text.show(recording.state)}"
+            },
+            _ => "Diagnostics returned an unexpected response",
+        },
+    }
+}
+
+priv fn hud_local_diagnostics_text() -> str needs { desktop.Backend } {
+    let check = blooddrive.doctor.self_check()
+    let size = check.capture_size.clone() ?? "unknown"
+    "Local diagnostics: capture=${check.capture_ok} ($size); input=${check.input_injection}; pointer=${check.pointer ?? "unreadable"}"
+}
+
+priv fn hud_recording_history_text(response: blooddrive.daemon.IpcResponse) -> str {
+    match hud_desktop_payload(move response.clone()) {
+        .Err(detail) => "Recording history unavailable: $detail",
+        .Ok { value: payload } => match payload {
+            .RecordingHistory { records } => {
+                if records.len() == 0 { "Recording history: empty" }
+                else {
+                    let latest = records[records.len() - 1].clone()
+                    "Recording history: ${records.len()} entrie(s); latest=${latest.file}; frames=${latest.frames}; seconds=${latest.elapsed_secs}"
+                }
+            },
+            _ => "Recording history returned an unexpected response",
+        },
+    }
+}
+
+priv fn hud_providers_text(response: blooddrive.daemon.IpcResponse) -> str {
+    match hud_desktop_payload(move response.clone()) {
+        .Err(detail) => "Provider discovery unavailable: $detail",
+        .Ok { value: payload } => match payload {
+            .Providers { providers } => {
+                let names = Vec.new<str>()
+                for entry in providers { names.push(entry.name.clone()) }
+                "Providers: ${std.text.join(names, ", ")}"
+            },
+            _ => "Provider discovery returned an unexpected response",
+        },
+    }
+}
+
 priv enum HudRecordingUpdate {
     Status { status: session.RecordingStatus },
     Error { detail: str },
@@ -1953,6 +2177,299 @@ priv fn hud_recording_request(prompt: str) -> Option<(str, blooddrive.daemon.Ipc
     }
 }
 
+/// One validated natural-language panel command. Quick buttons and typed prompts
+/// share this dispatcher; unknown text remains a task only on Home and Task.
+@derive(std.Eq)
+priv enum HudPanelAction {
+    SessionStatus,
+    RetryTask,
+    CancelTask,
+    ApprovePending,
+    RejectPending,
+    QueuePrompt(str),
+    Mode(blooddrive.daemon.ExecutionMode),
+    DiscoverModels,
+    TestModel,
+    UseProvider(str),
+    UseModel(str),
+    RouteModel(str, str, Option<str>),
+    MicrophoneOn,
+    MicrophoneOff,
+    VoiceTest,
+    ExportScreen,
+    ExportMonitor,
+    ExportRegion(desktop.Rect),
+    ExportWindow,
+    WatchStart,
+    WatchStop,
+    WatchStatus,
+    RecordingStart,
+    RecordingStop,
+    RecordingStatus,
+    ConnectionsStatus,
+    DaemonReconnect,
+    OpenCodeReconnect,
+    MemoryAdd(str),
+    MemorySearch(str),
+    MemoryEditLast(str),
+    MemoryForget(u64),
+    HistoryRefresh,
+    HistoryExport,
+    RecordingHistory,
+    ScaleDown,
+    ScaleUp,
+    BackupConfig,
+    RollbackConfig,
+    OnDemand(bool),
+    ConfigUpdate(str, blooddrive.daemon.ConfigValue),
+    DiagnosticsHealth,
+    DiagnosticsCapture,
+    DiagnosticsAudio,
+    DiagnosticsRecovery,
+    Unknown,
+}
+
+priv fn hud_panel_bool(value: str) -> Option<bool> {
+    if value == "on" || value == "true" || value == "yes" { .Some(true) }
+    else if value == "off" || value == "false" || value == "no" { .Some(false) }
+    else { .None }
+}
+
+priv fn hud_panel_u64(value: str) -> Option<u64> {
+    let parsed: Option<u64> = try { .Some(std.num.parse_u64(value.trim())?) } catch {
+        std.Malformed { .. } | std.Overflow { .. } => .None,
+    }
+    parsed
+}
+
+priv fn hud_panel_f64(value: str) -> Option<f64> {
+    let parsed: Option<f64> = try { .Some(std.num.parse_f64(value.trim())?) } catch {
+        std.Malformed { .. } => .None,
+    }
+    parsed
+}
+
+priv fn hud_panel_region(text: str) -> Option<desktop.Rect> {
+    let fields = text.trim().split(" ")
+    if fields.len() != 4 { return .None }
+    let x = std.num.parse_i32(fields.get_cloned(0) ?? "") catch {
+        std.Malformed { .. } | std.Overflow { .. } => return .None,
+    }
+    let y = std.num.parse_i32(fields.get_cloned(1) ?? "") catch {
+        std.Malformed { .. } | std.Overflow { .. } => return .None,
+    }
+    let width = hud_panel_u64(fields.get_cloned(2) ?? "") ?? return .None
+    let height = hud_panel_u64(fields.get_cloned(3) ?? "") ?? return .None
+    if width == 0 || height == 0 { return .None }
+    .Some(desktop.Rect { x, y, width: width.to_u32(), height: height.to_u32() })
+}
+
+priv fn hud_panel_mode(command: str) -> Option<blooddrive.daemon.ExecutionMode> {
+    if command == "mode run" || command == "automation run" { .Some(.Run) }
+    else if command == "mode plan" || command == "automation plan" { .Some(.Plan) }
+    else if command == "mode guide" || command == "automation guide" { .Some(.Guide) }
+    else { .None }
+}
+
+/// Parses commands without performing I/O. Values retain their original case;
+/// only command keywords are case-insensitive.
+priv fn hud_panel_action(tab: str, input: str) -> HudPanelAction {
+    let original = input.trim()
+    let command = std.text.ascii_lower_str(original)
+    let tab_name = std.text.ascii_lower_str(tab)
+    if hud_panel_mode(command) is .Some(mode) { return HudPanelAction.Mode(mode) }
+    if command == "session status" || command == "task status" { return .SessionStatus }
+    if command == "retry task" || command == "retry" { return .RetryTask }
+    if command == "cancel task" || command == "cancel" { return .CancelTask }
+    if command == "approve" { return .ApprovePending }
+    if command == "reject" { return .RejectPending }
+    if command.starts_with("queue ") { return .QueuePrompt(original["queue ".len()..].trim().clone()) }
+
+    if tab_name == "home" || tab_name == "task" { return .Unknown }
+
+    if tab_name == "models" {
+        if command == "model discover" || command == "discover models" { return .DiscoverModels }
+        if command == "model test" || command == "test model" { return .TestModel }
+        if command.starts_with("provider ") { return .UseProvider(original["provider ".len()..].trim().clone()) }
+        if command.starts_with("model use ") { return .UseModel(original["model use ".len()..].trim().clone()) }
+        if command == "model use" { return .UseModel("") }
+        if command.starts_with("route ") {
+            let fields = original["route ".len()..].trim().split(" ")
+            if fields.len() == 2 {
+                return .RouteModel(fields[0].clone(), fields[1].clone(), .None)
+            }
+            if fields.len() == 3 {
+                return .RouteModel(fields[0].clone(), fields[1].clone(), .Some(fields[2].clone()))
+            }
+        }
+        return .Unknown
+    }
+
+    if tab_name == "voice" {
+        if command == "mic on" || command == "microphone start" || command == "voice start" || command == "listen start" { return .MicrophoneOn }
+        if command == "mic off" || command == "microphone stop" || command == "voice stop" || command == "listen stop" { return .MicrophoneOff }
+        if command == "voice test" || command == "test microphone" || command == "test mic" { return .VoiceTest }
+        if command.starts_with("stt engine ") { return .ConfigUpdate("control.stt_engine", .String { text: original["stt engine ".len()..].trim().clone() }) }
+        if command.starts_with("stt model ") { return .ConfigUpdate("control.stt_model", .String { text: original["stt model ".len()..].trim().clone() }) }
+        if command.starts_with("language ") { return .ConfigUpdate("control.stt_language", .String { text: original["language ".len()..].trim().clone() }) }
+        if command.starts_with("tts engine ") { return .ConfigUpdate("control.tts_engine", .String { text: original["tts engine ".len()..].trim().clone() }) }
+        if command.starts_with("tts voice ") || command.starts_with("voice name ") {
+            let at = if command.starts_with("tts voice ") { "tts voice ".len() } else { "voice name ".len() }
+            return .ConfigUpdate("control.tts_voice", .String { text: original[at..].trim().clone() })
+        }
+        if command == "push to talk on" || command == "push to talk off" {
+            return .ConfigUpdate("control.push_to_talk", .Boolean { value: command.ends_with("on") })
+        }
+        if command == "wake on" || command == "wake off" {
+            return .ConfigUpdate("control.wake_enabled", .Boolean { value: command.ends_with("on") })
+        }
+        if command == "echo suppression on" || command == "echo suppression off" {
+            return .ConfigUpdate("control.echo_suppression", .Boolean { value: command.ends_with("on") })
+        }
+        if command.starts_with("speech speed ") {
+            let .Some(value) = hud_panel_f64(original["speech speed ".len()..]) else { return .Unknown }
+            if value <= 0.0 { return .Unknown }
+            return .ConfigUpdate("control.tts_speed", .Float { number: value })
+        }
+        if command.starts_with("volume ") {
+            let .Some(value) = hud_panel_f64(original["volume ".len()..]) else { return .Unknown }
+            if value < 0.0 || value > 1.0 { return .Unknown }
+            return .ConfigUpdate("control.tts_volume", .Float { number: value })
+        }
+        return .Unknown
+    }
+
+    if tab_name == "desktop" {
+        if command == "capture monitor" { return .ExportMonitor }
+        if command == "capture full" || command == "capture screen" || command == "capture desktop" { return .ExportScreen }
+        if command == "capture window" { return .ExportWindow }
+        if command == "capture region" { return .ExportMonitor }
+        if command.starts_with("capture region ") {
+            let .Some(area) = hud_panel_region(original["capture region ".len()..]) else { return .Unknown }
+            return .ExportRegion(area)
+        }
+        return .Unknown
+    }
+
+    if tab_name == "automation" {
+        if command == "watch start" || command == "automation watch start" { return .WatchStart }
+        if command == "watch stop" || command == "automation watch stop" { return .WatchStop }
+        if command == "watch status" || command == "automation watch status" { return .WatchStatus }
+        if command == "record start" { return .RecordingStart }
+        if command == "record stop" { return .RecordingStop }
+        if command == "record status" { return .RecordingStatus }
+        if command == "recording history" || command == "recordings" { return .RecordingHistory }
+        if command.starts_with("recording limit ") {
+            let rest = original["recording limit ".len()..].trim()
+            let lower = std.text.ascii_lower_str(rest)
+            let fields = lower.split(" ")
+            if fields.len() != 2 { return .Unknown }
+            let .Some(number) = hud_panel_u64(fields[1].clone()) else { return .Unknown }
+            if number == 0 || number > 9_223_372_036_854_775_807u64 { return .Unknown }
+            let key = if fields[0] == "duration" || fields[0] == "max-duration" { "recording.max_duration_secs" }
+                else if fields[0] == "frames" || fields[0] == "max-frames" { "recording.max_frames" }
+                else if fields[0] == "bytes" || fields[0] == "max-bytes" { "recording.max_bytes" }
+                else if fields[0] == "segment-duration" { "recording.segment_duration_secs" }
+                else if fields[0] == "segment-frames" { "recording.segment_frames" }
+                else if fields[0] == "segment-bytes" { "recording.segment_bytes" }
+                else { return .Unknown }
+            return .ConfigUpdate(key.clone(), .Integer { number: number.to_i64() })
+        }
+        if command == "automation confirm on" || command == "automation confirm off" {
+            return .ConfigUpdate("control.confirm_destructive", .Boolean { value: command.ends_with("on") })
+        }
+        if command.starts_with("watch budget ") {
+            let .Some(number) = hud_panel_u64(original["watch budget ".len()..]) else { return .Unknown }
+            if number == 0 || number > 9_223_372_036_854_775_807u64 { return .Unknown }
+            return .ConfigUpdate("watch.call_budget", .Integer { number: number.to_i64() })
+        }
+        return .Unknown
+    }
+
+    if tab_name == "connections" {
+        if command == "connections status" || command == "connection status" { return .ConnectionsStatus }
+        if command == "daemon reconnect" || command == "reconnect daemon" { return .DaemonReconnect }
+        if command == "opencode reconnect" || command == "reconnect opencode" { return .OpenCodeReconnect }
+        return .Unknown
+    }
+
+    if tab_name == "memory" {
+        if command == "memory add" { return .MemoryAdd("") }
+        if command.starts_with("memory add ") || command.starts_with("add ") {
+            let at = if command.starts_with("memory add ") { "memory add ".len() } else { "add ".len() }
+            return .MemoryAdd(original[at..].trim().clone())
+        }
+        if command == "memory search" { return .MemorySearch("") }
+        if command.starts_with("memory search ") || command.starts_with("search ") {
+            let at = if command.starts_with("memory search ") { "memory search ".len() } else { "search ".len() }
+            return .MemorySearch(original[at..].trim().clone())
+        }
+        if command == "memory edit last" || command == "edit last" { return .MemoryEditLast("") }
+        if command.starts_with("memory edit last ") || command.starts_with("edit last ") {
+            let at = if command.starts_with("memory edit last ") { "memory edit last ".len() } else { "edit last ".len() }
+            return .MemoryEditLast(original[at..].trim().clone())
+        }
+        if command.starts_with("memory edit ") || command.starts_with("edit ") {
+            let at = if command.starts_with("memory edit ") { "memory edit ".len() } else { "edit ".len() }
+            let rest = original[at..].trim()
+            let fields = rest.split(" ")
+            if fields.len() >= 2 {
+                let .Some(index) = hud_panel_u64(fields[0].clone()) else { return .Unknown }
+                return .ConfigUpdate("memory.edit.${index}", .String { text: rest[fields[0].len()..].trim().clone() })
+            }
+        }
+        if command.starts_with("forget ") || command.starts_with("memory forget ") {
+            let at = if command.starts_with("forget ") { "forget ".len() } else { "memory forget ".len() }
+            let .Some(index) = hud_panel_u64(original[at..]) else { return .Unknown }
+            return .MemoryForget(index)
+        }
+        if command == "memory reload" { return .HistoryRefresh }
+        return .Unknown
+    }
+
+    if tab_name == "history" {
+        if command == "history refresh" || command == "refresh history" { return .HistoryRefresh }
+        if command == "history export" || command == "export history" { return .HistoryExport }
+        if command == "recording history" { return .RecordingHistory }
+        return .Unknown
+    }
+
+    if tab_name == "settings" {
+        if command == "scale down" { return .ScaleDown }
+        if command == "scale up" { return .ScaleUp }
+        if command == "backup config" || command == "backup settings" { return .BackupConfig }
+        if command == "rollback config" || command == "rollback settings" { return .RollbackConfig }
+        if command == "on-demand on" || command == "on-demand off" { return .OnDemand(command.ends_with("on")) }
+        if command == "auto hide on" || command == "auto hide off" {
+            return .ConfigUpdate("ui.hud_auto_hide", .Boolean { value: command.ends_with("on") })
+        }
+        if command.starts_with("scale ") {
+            let .Some(value) = hud_panel_f64(original["scale ".len()..]) else { return .Unknown }
+            if value < 0.5 || value > 3.0 { return .Unknown }
+            return .ConfigUpdate("ui.hud_scale", .Float { number: value })
+        }
+        if command.starts_with("opacity ") {
+            let .Some(value) = hud_panel_f64(original["opacity ".len()..]) else { return .Unknown }
+            if value < 0.2 || value > 1.0 { return .Unknown }
+            return .ConfigUpdate("ui.hud_opacity", .Float { number: value })
+        }
+        if command.starts_with("offset ") {
+            let .Some(value) = hud_panel_u64(original["offset ".len()..]) else { return .Unknown }
+            return .ConfigUpdate("ui.hud_top_offset", .Integer { number: value.to_i64() })
+        }
+        return .Unknown
+    }
+
+    if tab_name == "diagnostics" {
+        if command == "diagnostics health" || command == "health check" { return .DiagnosticsHealth }
+        if command == "diagnostics capture" || command == "capture diagnostics" { return .DiagnosticsCapture }
+        if command == "diagnostics audio" || command == "audio diagnostics" { return .DiagnosticsAudio }
+        if command == "diagnostics recovery" || command == "recover diagnostics" { return .DiagnosticsRecovery }
+        return .Unknown
+    }
+    .Unknown
+}
+
 priv fn hud_recording_status_text(status: session.RecordingStatus) -> str {
     let output = status.output_dir.clone() ?? "none"
     let file = status.last_file.clone() ?? "none"
@@ -1962,9 +2479,9 @@ priv fn hud_recording_status_text(status: session.RecordingStatus) -> str {
 
 /// Sends one real recording IPC request and returns a user-visible status or
 /// error. A non-recording prompt returns `.None` and is handled as a task.
-priv fn hud_recording_prompt(prompt: str) -> Option<str> needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Unix, std.sys.Net, std.sys.Clock } {
+priv fn hud_recording_prompt(config_path: Option<str>, prompt: str) -> Option<str> needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Unix, std.sys.Net, std.sys.Clock } {
     let .Some((operation, request)) = hud_recording_request(prompt) else { return .None }
-    let response = hud_request(operation, request)
+    let response = hud_request(config_path, operation, request)
     match hud_recording_update(response) {
         HudRecordingUpdate.Status { status } => .Some(hud_recording_status_text(status)),
         HudRecordingUpdate.Error { detail } => .Some("Recording request failed: $detail"),
@@ -1978,11 +2495,47 @@ priv fn hud_ipc(operation: str, req: blooddrive.daemon.IpcRequest) -> blooddrive
     blooddrive.daemon.ipc_request(client_id, req)
 }
 
-priv fn hud_ensure_daemon() -> blooddrive.daemon.IpcResponse needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Unix, std.sys.Net, std.sys.Clock } {
+priv fn hud_on_demand_path(config_path: Option<str>) -> Option<str> needs { std.sys.Env } {
+    let .Some(path) = save_path_for(config_path) else { return .None }
+    let parent = std.path.parent(path) catch { std.NotFound { .. } => "." }
+    if parent.len() == 0 { .Some("hud-on-demand-default") } else { .Some("$parent/hud-on-demand-default") }
+}
+
+/// On-demand remains the default. A sibling private preference file selects a
+/// persistent resident daemon without changing the shared AppConfig schema.
+priv fn hud_on_demand_default(config_path: Option<str>) -> bool needs { std.sys.Fs, std.sys.Env } {
+    let .Some(path) = hud_on_demand_path(config_path) else { return true }
+    let text = std.sys.Fs.read_text(path) catch { std.sys.IoError { .. } | std.Malformed { .. } => return true }
+    text.trim() != "persistent"
+}
+
+priv fn hud_set_on_demand_default(config_path: Option<str>, enabled: bool) -> (bool, str) needs { std.sys.Fs, std.sys.Env } {
+    let .Some(path) = hud_on_demand_path(config_path) else { return (false, "On-demand preference unavailable") }
+    let parent = std.path.parent(path) catch { std.NotFound { .. } => "." }
+    if parent.len() > 0 {
+        std.sys.Fs.make_dir_all(parent) catch { std.sys.IoError { .. } => return (false, "Cannot save on-demand preference") }
+    }
+    let value = if enabled { "on-demand\n" } else { "persistent\n" }
+    config.atomic_write_private(path, value) catch {
+        e => return (false, "Cannot save on-demand preference: ${std.text.show(e)}")
+    }
+    (true, if enabled { "On-demand daemon default enabled" } else { "Persistent daemon default enabled" })
+}
+
+priv fn hud_start_persistent_daemon() -> blooddrive.daemon.IpcResponse needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Unix, std.sys.Net, std.sys.Clock } {
+    let binary = std.sys.Process.self_path() catch { std.sys.IoError { .. } => return blooddrive.daemon.IpcResponse.Error { detail: "cannot resolve blooddrive executable" } }
+    blooddrive.daemon.daemon_start_persistent(binary)
+}
+
+priv fn hud_ensure_daemon(config_path: Option<str>) -> blooddrive.daemon.IpcResponse needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Unix, std.sys.Net, std.sys.Clock } {
     let probe = hud_ipc("probe", blooddrive.daemon.IpcRequest.StatusCurrent)
     if !(probe is .Error) { return probe }
-    let binary = std.sys.Process.self_path() catch { std.sys.IoError { .. } => "blooddrive" }
-    let started = blooddrive.daemon.daemon_start(binary)
+    let started = if hud_on_demand_default(config_path) {
+        let binary = std.sys.Process.self_path() catch { std.sys.IoError { .. } => "blooddrive" }
+        blooddrive.daemon.daemon_start(binary)
+    } else {
+        hud_start_persistent_daemon()
+    }
     if started is .Error { detail } { return started }
     hud_ipc("ready", blooddrive.daemon.IpcRequest.StatusCurrent)
 }
@@ -1998,9 +2551,9 @@ priv fn hud_request_probes_only(req: blooddrive.daemon.IpcRequest) -> bool {
     req is .Cancel || req is .EmergencyStop || req is .Stop || req is .Shutdown
 }
 
-priv fn hud_request(operation: str, req: blooddrive.daemon.IpcRequest) -> blooddrive.daemon.IpcResponse needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Unix, std.sys.Net, std.sys.Clock } {
+priv fn hud_request(config_path: Option<str>, operation: str, req: blooddrive.daemon.IpcRequest) -> blooddrive.daemon.IpcResponse needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Unix, std.sys.Net, std.sys.Clock } {
     if hud_request_probes_only(req) { return hud_ipc(operation, req) }
-    let ready = hud_ensure_daemon()
+    let ready = hud_ensure_daemon(config_path)
     if ready is .Error { detail } {
         return blooddrive.daemon.IpcResponse.Error { detail: "daemon unavailable: $detail" }
     }
@@ -2027,6 +2580,40 @@ priv fn hud_models_status(discovered: Vec<str>, discovery_status: str) -> str {
     "Models: ${std.text.join(discovered, ", ")}"
 }
 
+priv fn hud_process_present(pattern: str) -> bool needs { std.sys.Process } {
+    let cmd = std.sys.command("pgrep")
+    std.sys.arg(mut cmd, "-f")
+    std.sys.arg(mut cmd, pattern)
+    let found = try {
+        let output = std.sys.Process.run(cmd)?
+        output.status is .Code { code } && code == 0
+    } catch {
+        std.sys.IoError { .. } | std.sys.Nonzero { .. } => false,
+    }
+    found
+}
+
+priv fn hud_connections_status(daemon: str, models: str) -> str needs { std.sys.Process } {
+    let opencode = if hud_process_present("opencode") { "process running" } else { "process not found" }
+    let rea = if hud_process_present("(^|/)rea( |$)") { "process running" } else { "process not found" }
+    let basalt = if hud_process_present("basalt|llama.cpp|ollama") { "process running" } else { "process not found" }
+    "Daemon=${daemon}; OpenCode=${opencode}; REA=${rea}; Basalt=${basalt}; ${models}"
+}
+
+priv fn hud_audio_test() -> str needs { audio.Audio } {
+    let inputs = audio.Audio.list_input_devices() catch {
+        e => return "Audio test unavailable: ${std.text.show(e)}"
+    }
+    let outputs = audio.Audio.list_output_devices() catch {
+        e => return "Audio test unavailable: ${std.text.show(e)}"
+    }
+    let frame = audio.Audio.capture_ms(audio.default_audio_format(), 1000) catch {
+        e => return "Microphone test failed: ${std.text.show(e)}"
+    }
+    let rms = blooddrive.audio.frame_rms(frame)
+    "Audio: inputs=${inputs.len()} outputs=${outputs.len()}; microphone captured 1000 ms; rms=${rms}"
+}
+
 priv fn hud_memory_status(config_dir: Option<str>) -> str needs { std.sys.Fs } {
     let entries = config.load_memory(config_dir ?? ".") catch {
         config.ConfigError.Missing { .. } | config.ConfigError.InvalidValue { .. } | config.ConfigError.Parse { .. } | config.ConfigError.Io { .. } => return "Memory: read failed"
@@ -2039,7 +2626,27 @@ priv fn hud_history_status() -> str needs { std.sys.Env, std.sys.Fs, std.sys.Clo
     let rows = blooddrive.telemetry.history_records(ledger, 30) catch {
         blooddrive.telemetry.TelemetryError.Io { .. } | blooddrive.telemetry.TelemetryError.Bad { .. } => return "History: read failed"
     }
-    "History: ${rows.len()} recent record(s)"
+    if rows.len() == 0 { return "History: empty" }
+    let latest = rows[rows.len() - 1].clone()
+    "History: ${rows.len()} recent record(s); latest=${latest.task} ${latest.status} turns=${latest.turns}"
+}
+
+priv fn hud_history_export() -> (bool, str) needs { std.sys.Env, std.sys.Fs } {
+    let .Some(ledger) = blooddrive.telemetry.ledger() else { return (false, "History export unavailable") }
+    let .Some(runtime) = blooddrive.telemetry.runtime_dir() else { return (false, "History export unavailable") }
+    let source = blooddrive.telemetry.history_path(ledger)
+    let rows = blooddrive.telemetry.read_jsonl_rows(source) catch {
+        blooddrive.telemetry.TelemetryError.Io { .. } | blooddrive.telemetry.TelemetryError.Bad { .. } => return (false, "History export read failed")
+    }
+    let retained = Vec.new<str>()
+    let first = if rows.len() > 256 { rows.len() - 256 } else { 0 }
+    for index in first..rows.len() { retained.push(rows[index].clone()) }
+    let output = "$runtime/exports/history.jsonl"
+    std.sys.Fs.make_dir_all("$runtime/exports") catch { std.sys.IoError { .. } => return (false, "History export directory failed") }
+    blooddrive.telemetry.write_jsonl_rows(output, retained) catch {
+        blooddrive.telemetry.TelemetryError.Io { .. } | blooddrive.telemetry.TelemetryError.Bad { .. } => return (false, "History export write failed")
+    }
+    (true, "History exported: ${retained.len()} record(s) to $output")
 }
 
 priv fn hud_setting_parts(input: str) -> Option<(str, str)> {
@@ -2137,6 +2744,41 @@ priv fn hud_apply_setting(move cfg: config.AppConfig, config_path: Option<str>, 
             let .Some(parsed) = hud_setting_bool(value) else { return (cfg, "Expected a boolean") }
             updated.ui.hud_always_on_top = .Some(parsed)
         },
+        "max_frames" | "recording.max_frames" => {
+            let .Some(parsed) = hud_panel_u64(value) else { return (cfg, "Invalid recording frame limit") }
+            if parsed == 0 { return (cfg, "Recording frame limit must be positive") }
+            updated.recording.limits.max_frames = parsed
+        },
+        "max_bytes" | "recording.max_bytes" => {
+            let .Some(parsed) = hud_panel_u64(value) else { return (cfg, "Invalid recording byte limit") }
+            if parsed == 0 { return (cfg, "Recording byte limit must be positive") }
+            updated.recording.limits.max_bytes = parsed
+        },
+        "max_duration_secs" | "recording.max_duration_secs" => {
+            let .Some(parsed) = hud_panel_u64(value) else { return (cfg, "Invalid recording duration") }
+            if parsed == 0 { return (cfg, "Recording duration must be positive") }
+            updated.recording.limits.max_duration_secs = parsed
+        },
+        "segment_frames" | "recording.segment_frames" => {
+            let .Some(parsed) = hud_panel_u64(value) else { return (cfg, "Invalid segment frame limit") }
+            if parsed == 0 { return (cfg, "Segment frame limit must be positive") }
+            updated.recording.limits.segment_frames = parsed
+        },
+        "segment_bytes" | "recording.segment_bytes" => {
+            let .Some(parsed) = hud_panel_u64(value) else { return (cfg, "Invalid segment byte limit") }
+            if parsed == 0 { return (cfg, "Segment byte limit must be positive") }
+            updated.recording.limits.segment_bytes = parsed
+        },
+        "segment_duration_secs" | "recording.segment_duration_secs" => {
+            let .Some(parsed) = hud_panel_u64(value) else { return (cfg, "Invalid segment duration") }
+            if parsed == 0 { return (cfg, "Segment duration must be positive") }
+            updated.recording.limits.segment_duration_secs = parsed
+        },
+        "call_budget" | "watch.call_budget" => {
+            let .Some(parsed) = hud_panel_u64(value) else { return (cfg, "Invalid watch call budget") }
+            if parsed == 0 { return (cfg, "Watch call budget must be positive") }
+            updated.watch.limits.call_budget = parsed
+        },
         _ => return (cfg, "Unknown setting '$key'"),
     }
     let .Some(path) = save_path_for(config_path) else { return (cfg, "No configuration path") }
@@ -2149,18 +2791,139 @@ priv fn hud_apply_setting(move cfg: config.AppConfig, config_path: Option<str>, 
     (reloaded, "Saved $key=$value")
 }
 
+priv fn hud_apply_config_update(move cfg: config.AppConfig, config_path: Option<str>, key: str, value: blooddrive.daemon.ConfigValue) -> (config.AppConfig, str) needs { std.sys.Fs, std.sys.Env } {
+    let text = match value {
+        .String { text } => text,
+        .Integer { number } => std.text.show(number),
+        .Float { number } => std.text.show(number),
+        .Boolean { value: boolean } => if boolean { "true" } else { "false" },
+        .Null => "",
+    }
+    let short = if key.starts_with("control.") { key["control.".len()..].clone() }
+        else if key.starts_with("ui.") { key["ui.".len()..].clone() }
+        else if key.starts_with("recording.") { key["recording.".len()..].clone() }
+        else if key.starts_with("watch.") { key["watch.".len()..].clone() }
+        else { key }
+    hud_apply_setting(cfg, config_path, "${short}=${text}")
+}
+
+priv fn hud_reload_config(config_path: Option<str>, move cfg: config.AppConfig) -> (config.AppConfig, str) needs { std.sys.Fs, std.sys.Env } {
+    let .Some(path) = save_path_for(config_path) else { return (cfg, "Configuration reload unavailable") }
+    let loaded = config.load_config(.Some(path)) catch {
+        e => return (cfg, "Configuration reload failed: ${std.text.show(e)}")
+    }
+    (loaded, "Configuration reloaded")
+}
+
+priv fn hud_backup_config(config_path: Option<str>) -> (bool, str) needs { std.sys.Fs, std.sys.Env } {
+    let .Some(path) = save_path_for(config_path) else { return (false, "Backup unavailable: no config path") }
+    let exists = std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => false }
+    if !exists { return (false, "Backup unavailable: config does not exist") }
+    let text = std.sys.Fs.read_text(path) catch { std.sys.IoError { .. } | std.Malformed { .. } => return (false, "Backup unavailable: config read failed") }
+    config.atomic_write_private("$path.bak", text) catch {
+        e => return (false, "Backup failed: ${std.text.show(e)}")
+    }
+    (true, "Configuration backup saved to $path.bak")
+}
+
+priv fn hud_rollback_config(config_path: Option<str>) -> (bool, str) needs { std.sys.Fs, std.sys.Env } {
+    let .Some(path) = save_path_for(config_path) else { return (false, "Rollback unavailable: no config path") }
+    let backup = std.sys.Fs.read_text("$path.bak") catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => return (false, "Rollback unavailable: no readable .bak")
+    }
+    let current = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => return (false, "Rollback could not read the current configuration")
+    }
+    if current.len() > 0 {
+        config.atomic_write_private("$path.rollback-backup", current) catch {
+            e => return (false, "Rollback could not preserve current config: ${std.text.show(e)}")
+        }
+    }
+    config.atomic_write_private(path, backup) catch {
+        e => return (false, "Rollback failed: ${std.text.show(e)}")
+    }
+    (true, "Configuration rolled back from .bak; current saved to .rollback-backup")
+}
+
+priv fn hud_memory_save(dir: str, entries: Vec<str>) -> str needs { std.sys.Fs } {
+    try {
+        config.save_memory(dir, entries)?
+        "Memory: saved"
+    } catch {
+        config.ConfigError.Missing { .. } | config.ConfigError.InvalidValue { .. } | config.ConfigError.Parse { .. } | config.ConfigError.Io { .. } => "Memory: save failed"
+    }
+}
+
+priv fn hud_memory_listing(entries: Vec<str>) -> str {
+    if entries.len() == 0 { return "Memory: empty; use 'add TEXT'" }
+    let lines = Vec.new<str>()
+    let index: u64 = 0
+    for entry in entries.clone() {
+        if index >= 4 { break }
+        lines.push("${index}: ${entry}")
+        index = index + 1
+    }
+    "Memory: ${entries.len()} entrie(s); ${std.text.join(lines, "; ")}"
+}
+
 priv fn hud_memory_command(config_dir: Option<str>, input: str) -> str needs { std.sys.Fs } {
     let dir = config_dir ?? "."
     let entries = config.load_memory(dir) catch {
         config.ConfigError.Missing { .. } | config.ConfigError.InvalidValue { .. } | config.ConfigError.Parse { .. } | config.ConfigError.Io { .. } => return "Memory: read failed"
     }
-    if input.starts_with("add ") {
-        let entry = input["add ".len()..].trim().clone()
+    let command = input.trim()
+    let lower = std.text.ascii_lower_str(command)
+    if command.len() == 0 || lower == "memory reload" || lower == "memory list" {
+        return hud_memory_listing(entries)
+    }
+    if lower == "memory add" || lower == "add" { return "Memory: add needs text in the prompt" }
+    if lower.starts_with("memory add ") || lower.starts_with("add ") {
+        let at = if lower.starts_with("memory add ") { "memory add ".len() } else { "add ".len() }
+        let entry = command[at..].trim().clone()
         if entry.len() == 0 { return "Memory: empty entry" }
         entries.push(entry)
-    } else if input.starts_with("forget ") {
-        let raw = input["forget ".len()..].trim().clone()
-        let index = std.num.parse_u64(raw) catch { std.Malformed { .. } | std.Overflow { .. } => return "Memory: invalid index" }
+        return hud_memory_save(dir, entries)
+    }
+    if lower == "memory search" || lower == "search" { return hud_memory_listing(entries) }
+    if lower.starts_with("memory search ") || lower.starts_with("search ") {
+        let at = if lower.starts_with("memory search ") { "memory search ".len() } else { "search ".len() }
+        let needle = std.text.ascii_lower_str(command[at..].trim())
+        let matches = Vec.new<str>()
+        let index: u64 = 0
+        for entry in entries {
+            if std.text.ascii_lower_str(entry).contains(needle) {
+                matches.push("${index}: ${entry}")
+            }
+            index = index + 1
+        }
+        if matches.len() == 0 { return "Memory: no matching entries" }
+        return "Memory matches: ${std.text.join(matches, "; ")}"
+    }
+    if lower == "memory edit last" || lower == "edit last" { return "Memory: edit last needs replacement text" }
+    if lower.starts_with("memory edit last ") || lower.starts_with("edit last ") {
+        if entries.len() == 0 { return "Memory: no entry to edit" }
+        let at = if lower.starts_with("memory edit last ") { "memory edit last ".len() } else { "edit last ".len() }
+        let replacement = command[at..].trim().clone()
+        if replacement.len() == 0 { return "Memory: empty replacement" }
+        let last = entries.len() - 1
+        entries[last] = replacement
+        return hud_memory_save(dir, entries)
+    }
+    if lower.starts_with("memory edit ") || lower.starts_with("edit ") {
+        let at = if lower.starts_with("memory edit ") { "memory edit ".len() } else { "edit ".len() }
+        let rest = command[at..].trim()
+        let fields = rest.split(" ")
+        if fields.len() < 2 { return "Memory: edit INDEX TEXT" }
+        let index = hud_panel_u64(fields[0].clone()) ?? return "Memory: invalid index"
+        if index >= entries.len() { return "Memory: index out of range" }
+        let replacement = rest[fields[0].len()..].trim().clone()
+        if replacement.len() == 0 { return "Memory: empty replacement" }
+        entries[index] = replacement
+        return hud_memory_save(dir, entries)
+    }
+    if lower.starts_with("forget ") || lower.starts_with("memory forget ") {
+        let at = if lower.starts_with("forget ") { "forget ".len() } else { "memory forget ".len() }
+        let index = hud_panel_u64(command[at..]) ?? return "Memory: invalid index"
         if index >= entries.len() { return "Memory: index out of range" }
         let kept = Vec.new<str>()
         let i: u64 = 0
@@ -2168,21 +2931,9 @@ priv fn hud_memory_command(config_dir: Option<str>, input: str) -> str needs { s
             if i != index { kept.push(entry.clone()) }
             i = i + 1
         }
-        return try {
-            config.save_memory(dir, kept)?
-            "Memory: entry forgotten"
-        } catch {
-            config.ConfigError.Missing { .. } | config.ConfigError.InvalidValue { .. } | config.ConfigError.Parse { .. } | config.ConfigError.Io { .. } => "Memory: save failed"
-        }
-    } else {
-        return "Memory commands: add TEXT or forget INDEX"
+        return hud_memory_save(dir, kept)
     }
-    try {
-        config.save_memory(dir, entries)?
-        "Memory: entry added"
-    } catch {
-        config.ConfigError.Missing { .. } | config.ConfigError.InvalidValue { .. } | config.ConfigError.Parse { .. } | config.ConfigError.Io { .. } => "Memory: save failed"
-    }
+    "Memory: add TEXT | search TEXT | edit INDEX TEXT | edit last TEXT | forget INDEX"
 }
 
 priv fn hud_present_layout(cfg: config.AppConfig, monitor: desktop.Rect, expanded: bool, model: str, status: str, tab: str, position: Option<(i32, i32)>) -> bool needs { overlay.Hud } {
@@ -2217,7 +2968,7 @@ priv fn hud_present_layout(cfg: config.AppConfig, monitor: desktop.Rect, expande
 /// Runs the persistent native pill. Intents are dispatched to the same control
 /// plane used by CLI, daemon and MCP; native presentation never approves a
 /// sensitive action by itself.
-pub fn hud_command(config_path: Option<str>, move cfg: config.AppConfig, detected: session.Session, dir: Option<str>, config_dir: Option<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Unix, std.sys.Net, desktop.Backend, overlay.Hud } fails { std.sys.IoError } {
+pub fn hud_command(config_path: Option<str>, move cfg: config.AppConfig, detected: session.Session, dir: Option<str>, config_dir: Option<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Unix, std.sys.Net, audio.Audio, desktop.Backend, overlay.Hud } fails { std.sys.IoError } {
     if detected is session.Session.Headless {
         std.sys.Stdio.eprintln("error: the floating controller requires X11 or Wayland")
         return EXIT_UNAVAILABLE
@@ -2302,7 +3053,7 @@ pub fn hud_command(config_path: Option<str>, move cfg: config.AppConfig, detecte
                     let _ = overlay.Hud.set_status(hud_status) catch { e => { let _ = dbg(e); () } }
                 },
                 .Some(.Pause) => {
-                    match hud_request("pause", blooddrive.daemon.IpcRequest.Pause) {
+                    match hud_request(config_path, "pause", blooddrive.daemon.IpcRequest.Pause) {
                         blooddrive.daemon.IpcResponse.Ok { .. } => {
                             hud_paused = true
                             hud_status = "Paused"
@@ -2314,7 +3065,7 @@ pub fn hud_command(config_path: Option<str>, move cfg: config.AppConfig, detecte
                     let _ = overlay.Hud.set_status(hud_status) catch { e => { let _ = dbg(e); () } }
                 },
                 .Some(.Resume) => {
-                    match hud_request("resume", blooddrive.daemon.IpcRequest.Resume) {
+                    match hud_request(config_path, "resume", blooddrive.daemon.IpcRequest.Resume) {
                         blooddrive.daemon.IpcResponse.Ok { .. } => {
                             hud_paused = false
                             hud_status = "Ready"
@@ -2326,7 +3077,7 @@ pub fn hud_command(config_path: Option<str>, move cfg: config.AppConfig, detecte
                     let _ = overlay.Hud.set_status(hud_status) catch { e => { let _ = dbg(e); () } }
                 },
                 .Some(.MicrophoneOn) => {
-                    let response = hud_request("listen-start", blooddrive.daemon.IpcRequest.ListeningStart)
+                    let response = hud_request(config_path, "listen-start", blooddrive.daemon.IpcRequest.ListeningStart)
                     match hud_listening_update(response) {
                         HudListeningUpdate.Listening { active } => {
                             voice_active = active
@@ -2341,7 +3092,7 @@ pub fn hud_command(config_path: Option<str>, move cfg: config.AppConfig, detecte
                     let _ = overlay.Hud.set_status(hud_status) catch { e => { let _ = dbg(e); () } }
                 },
                 .Some(.MicrophoneOff) => {
-                    let response = hud_request("listen-stop", blooddrive.daemon.IpcRequest.ListeningStop)
+                    let response = hud_request(config_path, "listen-stop", blooddrive.daemon.IpcRequest.ListeningStop)
                     match hud_listening_update(response) {
                         HudListeningUpdate.Listening { active } => {
                             voice_active = active
@@ -2408,7 +3159,7 @@ pub fn hud_command(config_path: Option<str>, move cfg: config.AppConfig, detecte
                                 }
                                 "BloodDrive MCP: ${daemon}; tray=${overlay.Hud.tray_status()}; OpenCode/REA: not queried"
                             },
-                            _ => hud_status,
+                            _ => "",
                         }
                         if !hud_present_layout(cfg, monitor, true, model_name, hud_status, panel_tab, read_hud_position(hud_position_path(dir))) {
                             hud_status = "Cannot redraw the panel"
@@ -2417,27 +3168,335 @@ pub fn hud_command(config_path: Option<str>, move cfg: config.AppConfig, detecte
                     let _ = overlay.Hud.set_status(hud_status) catch { e => { let _ = dbg(e); () } }
                 },
                 .Some(.PromptSubmit) => {
+                    let command_confirmation = displayed
                     displayed = .None
                     let prompt = event.text.clone()
-                    let recording_prompt_status = hud_recording_prompt(prompt)
+                    let next_status = ""
+                    let recording_prompt_status = hud_recording_prompt(config_path, prompt)
                     if prompt.trim().len() == 0 {
-                        hud_status = "Enter a task or setting before submitting"
+                        next_status = "Enter a task or command before submitting"
                     } else if recording_prompt_status is .Some(text) {
-                        hud_status = text
-                    } else if panel_tab == "memory" {
-                        hud_status = hud_memory_command(config_dir, prompt)
-                        if panel_open && !hud_present_layout(cfg, monitor, true, model_name, hud_status, panel_tab, read_hud_position(hud_position_path(dir))) {
-                            hud_status = "Cannot redraw the panel"
+                        next_status = text
+                    } else {
+                        let action = hud_panel_action(panel_tab, prompt)
+                        let task_prompt: Option<(str, blooddrive.daemon.ExecutionMode)> = .None
+                        let route_changed = false
+                        match action {
+                            .SessionStatus => {
+                                let response = hud_request(config_path, "session-status", blooddrive.daemon.IpcRequest.StatusCurrent)
+                                next_status = hud_ipc_detail(response)
+                            },
+                            .RetryTask => {
+                                match hud_task.clone() {
+                                    .Some(current) => {
+                                        task_prompt = .Some((current.prompt.clone(), current.mode))
+                                        next_status = "Retry queued"
+                                    },
+                                    .None => next_status = "No task to retry; submit a prompt first",
+                                }
+                            },
+                            .CancelTask => {
+                                let response = hud_request(config_path, "task-cancel", blooddrive.daemon.IpcRequest.Cancel)
+                                next_status = hud_ipc_detail(response)
+                                voice_active = false
+                                hud_paused = false
+                            },
+                            .ApprovePending => {
+                                next_status = if blooddrive.confirm_ui.answer_displayed(command_confirmation, true) { "Approval recorded for the pending action" } else { "No pending local confirmation" }
+                            },
+                            .RejectPending => {
+                                next_status = if blooddrive.confirm_ui.answer_displayed(command_confirmation, false) { "Rejection recorded for the pending action" } else { "No pending local confirmation" }
+                            },
+                            .QueuePrompt(text) => {
+                                if text.trim().len() == 0 { next_status = "Queue needs a non-empty prompt" }
+                                else {
+                                    task_prompt = .Some((text, hud_execution_mode(cfg.control.task_kind)))
+                                    next_status = "Prompt queued"
+                                }
+                            },
+                            .Mode(mode) => {
+                                let response = hud_request(config_path, "settings.mode", blooddrive.daemon.IpcRequest.SetExecutionMode { mode })
+                                let (updated, status) = hud_config_update_result(response)
+                                next_status = status
+                                if updated {
+                                    let (reloaded, _) = hud_reload_config(config_path, move cfg)
+                                    cfg = reloaded
+                                }
+                            },
+                            .DiscoverModels => {
+                                hud_discovery_schedule(mut discovery_state, cfg, config_dir, runtime, config_path)
+                                discovery_active = discovery_state.running
+                                discovery_status = discovery_state.status.clone()
+                                next_status = "Models: ${discovery_state.status}"
+                            },
+                            .TestModel => {
+                                hud_discovery_schedule_kind(mut discovery_state, cfg, config_dir, runtime, config_path, "test", "")
+                                discovery_active = discovery_state.running
+                                discovery_status = discovery_state.status.clone()
+                                next_status = "Model test: ${discovery_state.status}"
+                            },
+                            .UseProvider(provider) => {
+                                if provider.trim().len() == 0 { next_status = "Provider needs a name" }
+                                else {
+                                    let response = hud_request(config_path, "model.provider", blooddrive.daemon.IpcRequest.SetModel { provider: provider.clone(), model: .None })
+                                    let (updated, status) = hud_config_update_result(response)
+                                    next_status = status
+                                    if updated {
+                                        let (reloaded, _) = hud_reload_config(config_path, move cfg)
+                                        cfg = reloaded
+                                        route_changed = true
+                                    }
+                                }
+                            },
+                            .UseModel(requested) => {
+                                let selected = if requested.trim().len() > 0 { requested } else if model_options.len() > 0 { model_options[0].clone() } else { "" }
+                                if selected.len() == 0 { next_status = "Discover models first or type 'model use NAME'" }
+                                else {
+                                    let response = hud_request(config_path, "model.use", blooddrive.daemon.IpcRequest.SetModel { provider: cfg.routing.brain.provider.clone(), model: .Some(selected.clone()) })
+                                    let (updated, status) = hud_config_update_result(response)
+                                    next_status = status
+                                    if updated {
+                                        model_name = selected
+                                        let (reloaded, _) = hud_reload_config(config_path, move cfg)
+                                        cfg = reloaded
+                                        route_changed = true
+                                    }
+                                }
+                            },
+                            .RouteModel(role, provider, model) => {
+                                let valid = role == "speech" || role == "brain" || role == "decide" || role == "motor" || role == "verify"
+                                if !valid || provider.trim().len() == 0 { next_status = "Route needs a valid role and provider" }
+                                else {
+                                    let response = hud_request(config_path, "model.route", blooddrive.daemon.IpcRequest.ProviderRoute { role: role.clone(), provider: provider.clone(), model })
+                                    let (updated, status) = hud_config_update_result(response)
+                                    next_status = status
+                                    if updated {
+                                        let (reloaded, _) = hud_reload_config(config_path, move cfg)
+                                        cfg = reloaded
+                                        if role == "brain" { route_changed = true }
+                                    }
+                                }
+                            },
+                            .MicrophoneOn => {
+                                let response = hud_request(config_path, "listen-start", blooddrive.daemon.IpcRequest.ListeningStart)
+                                match hud_listening_update(response) {
+                                    HudListeningUpdate.Listening { active } => {
+                                        voice_active = active
+                                        next_status = if active { "Listening" } else { "Microphone stopped" }
+                                    },
+                                    HudListeningUpdate.Error { detail } => next_status = "Microphone unavailable: $detail",
+                                }
+                                let _ = overlay.Hud.set_state(if voice_active { overlay.HudState.Listening } else { overlay.HudState.Idle }) catch { e => { let _ = dbg(e); () } }
+                            },
+                            .MicrophoneOff => {
+                                let response = hud_request(config_path, "listen-stop", blooddrive.daemon.IpcRequest.ListeningStop)
+                                match hud_listening_update(response) {
+                                    HudListeningUpdate.Listening { active } => {
+                                        voice_active = active
+                                        next_status = if active { "Microphone still active" } else { "Microphone stopped" }
+                                    },
+                                    HudListeningUpdate.Error { detail } => next_status = "Microphone stop failed: $detail",
+                                }
+                                let _ = overlay.Hud.set_state(if voice_active { overlay.HudState.Listening } else { overlay.HudState.Idle }) catch { e => { let _ = dbg(e); () } }
+                            },
+                            .VoiceTest => next_status = hud_audio_test(),
+                            .ExportScreen | .DiagnosticsCapture => {
+                                hud_discovery_schedule_kind(mut discovery_state, cfg, config_dir, runtime, config_path, "screen", "")
+                                discovery_active = discovery_state.running
+                                discovery_status = discovery_state.status.clone()
+                                next_status = "Desktop export: ${discovery_state.status}"
+                            },
+                            .ExportMonitor => {
+                                let area = "${monitor.x} ${monitor.y} ${monitor.width} ${monitor.height}"
+                                hud_discovery_schedule_kind(mut discovery_state, cfg, config_dir, runtime, config_path, "region", area)
+                                discovery_active = discovery_state.running
+                                discovery_status = discovery_state.status.clone()
+                                next_status = "Monitor export: ${discovery_state.status}"
+                            },
+                            .ExportRegion(area_rect) => {
+                                let area = "${area_rect.x} ${area_rect.y} ${area_rect.width} ${area_rect.height}"
+                                hud_discovery_schedule_kind(mut discovery_state, cfg, config_dir, runtime, config_path, "region", area)
+                                discovery_active = discovery_state.running
+                                discovery_status = discovery_state.status.clone()
+                                next_status = "Region export: ${discovery_state.status}"
+                            },
+                            .ExportWindow => {
+                                hud_discovery_schedule_kind(mut discovery_state, cfg, config_dir, runtime, config_path, "window", "")
+                                discovery_active = discovery_state.running
+                                discovery_status = discovery_state.status.clone()
+                                next_status = "Window export: ${discovery_state.status}"
+                            },
+                            .WatchStart => {
+                                let response = hud_request(config_path, "automation.watch", blooddrive.daemon.IpcRequest.WatchStart)
+                                next_status = hud_watch_text(response)
+                            },
+                            .WatchStop => {
+                                let response = hud_request(config_path, "automation.watch", blooddrive.daemon.IpcRequest.WatchStop)
+                                next_status = hud_watch_text(response)
+                            },
+                            .WatchStatus => {
+                                let response = hud_request(config_path, "automation.watch", blooddrive.daemon.IpcRequest.WatchStatus)
+                                next_status = hud_watch_text(response)
+                            },
+                            .RecordingStart => {
+                                match hud_recording_prompt(config_path, "record start") {
+                                    .Some(text) => next_status = text,
+                                    .None => next_status = "Recording request failed",
+                                }
+                            },
+                            .RecordingStop => {
+                                match hud_recording_prompt(config_path, "record stop") {
+                                    .Some(text) => next_status = text,
+                                    .None => next_status = "Recording request failed",
+                                }
+                            },
+                            .RecordingStatus => {
+                                match hud_recording_prompt(config_path, "record status") {
+                                    .Some(text) => next_status = text,
+                                    .None => next_status = "Recording request failed",
+                                }
+                            },
+                            .ConnectionsStatus => {
+                                let daemon = match blooddrive.daemon.daemon_status() {
+                                    blooddrive.daemon.IpcResponse.Status { daemon, .. } => daemon,
+                                    _ => "unavailable",
+                                }
+                                let providers = hud_providers_text(hud_request(config_path, "connections.providers", blooddrive.daemon.IpcRequest.ProviderList))
+                                let models = if model_options.len() > 0 { hud_models_status(model_options, discovery_status) } else { discovery_status.clone() }
+                                next_status = hud_connections_status(daemon, "${providers}; ${models}")
+                            },
+                            .DaemonReconnect => {
+                                let response = hud_ensure_daemon(config_path)
+                                next_status = hud_ipc_detail(response)
+                            },
+                            .OpenCodeReconnect => {
+                                let binary = std.sys.Process.self_path() catch { std.sys.IoError { .. } => "blooddrive" }
+                                let outcome = connect.connect(.Opencode, binary, .None) catch { e => connect.ConnectOutcome.Removed { path: "connection failed: ${std.text.show(e)}", changed: false } }
+                                match outcome {
+                                    connect.ConnectOutcome.Registered { path, changed } => next_status = "OpenCode reconnected: $path (changed=${changed})",
+                                    connect.ConnectOutcome.Removed { path, changed } => next_status = "OpenCode reconnect failed: $path (changed=${changed})",
+                                }
+                            },
+                            .MemoryAdd(text) => next_status = hud_memory_command(config_dir, "memory add ${text}"),
+                            .MemorySearch(text) => next_status = hud_memory_command(config_dir, "memory search ${text}"),
+                            .MemoryEditLast(text) => next_status = hud_memory_command(config_dir, "memory edit last ${text}"),
+                            .MemoryForget(index) => next_status = hud_memory_command(config_dir, "memory forget ${index}"),
+                            .HistoryRefresh => {
+                                if panel_tab == "memory" { next_status = hud_memory_command(config_dir, "memory reload") }
+                                else { next_status = hud_history_status() }
+                            },
+                            .HistoryExport => {
+                                let (exported, status) = hud_history_export()
+                                next_status = status
+                                if !exported { next_status = "History export failed" }
+                            },
+                            .RecordingHistory => {
+                                let response = hud_request(config_path, "recording.history", blooddrive.daemon.IpcRequest.RecordingHistory { max_rows: 20 })
+                                next_status = hud_recording_history_text(response)
+                            },
+                            .ScaleDown => {
+                                let current = cfg.ui.hud_scale ?? 1.0
+                                let scale = std.num.clamp(current - 0.1, 0.5, 3.0)
+                                let (updated, status) = hud_apply_config_update(cfg, config_path, "ui.hud_scale", .Float { number: scale })
+                                cfg = updated
+                                next_status = status
+                            },
+                            .ScaleUp => {
+                                let current = cfg.ui.hud_scale ?? 1.0
+                                let scale = std.num.clamp(current + 0.1, 0.5, 3.0)
+                                let (updated, status) = hud_apply_config_update(cfg, config_path, "ui.hud_scale", .Float { number: scale })
+                                cfg = updated
+                                next_status = status
+                            },
+                            .BackupConfig => {
+                                let (_, status) = hud_backup_config(config_path)
+                                next_status = status
+                            },
+                            .RollbackConfig => {
+                                let (rolled_back, status) = hud_rollback_config(config_path)
+                                next_status = status.clone()
+                                if rolled_back {
+                                    let (reloaded, reload_status) = hud_reload_config(config_path, move cfg)
+                                    cfg = reloaded
+                                    next_status = "${status}; ${reload_status}"
+                                }
+                            },
+                            .OnDemand(enabled) => {
+                                let (_, status) = hud_set_on_demand_default(config_path, enabled)
+                                next_status = status
+                            },
+                            .ConfigUpdate(key, value) => {
+                                if key.starts_with("memory.edit.") {
+                                    let index = key["memory.edit.".len()..].clone()
+                                    let replacement = match value.clone() { .String { text } => text, other => std.text.show(other) }
+                                    next_status = hud_memory_command(config_dir, "edit ${index} ${replacement}")
+                                } else {
+                                    let (updated, status) = hud_apply_config_update(cfg, config_path, key, value)
+                                    cfg = updated
+                                    next_status = status
+                                }
+                            },
+                            .DiagnosticsHealth => {
+                                let response = hud_request(config_path, "diagnostics.health", blooddrive.daemon.IpcRequest.Diagnostics)
+                                if response is .Error { .. } { next_status = hud_local_diagnostics_text() }
+                                else { next_status = hud_diagnostics_text(response) }
+                            },
+                            .DiagnosticsAudio => next_status = hud_audio_test(),
+                            .DiagnosticsRecovery => {
+                                desktop.Backend.close_capture() catch { e => { let _ = dbg(e); () } }
+                                audio.Audio.cancel() catch { e => { let _ = dbg(e); () } }
+                                let ready = hud_ensure_daemon(config_path)
+                                if ready is .Error { detail } { next_status = "Recovery daemon unavailable: $detail" }
+                                else {
+                                    let response = hud_request(config_path, "diagnostics.recovery", blooddrive.daemon.IpcRequest.Diagnostics)
+                                    next_status = "Recovery requested; ${hud_diagnostics_text(response)}"
+                                }
+                            },
+                            .Unknown => {
+                                if panel_tab == "home" || panel_tab == "task" {
+                                    task_prompt = .Some((prompt.clone(), hud_execution_mode(cfg.control.task_kind)))
+                                    next_status = "Task submitted"
+                                } else if panel_tab == "memory" {
+                                    next_status = hud_memory_command(config_dir, prompt)
+                                } else if panel_tab == "settings" || panel_tab == "models" || panel_tab == "voice" || panel_tab == "automation" {
+                                    let previous_provider = cfg.routing.brain.provider.clone()
+                                    let previous_model = cfg.routing.brain.model.clone()
+                                    let (updated, save_status) = hud_apply_setting(cfg, config_path, prompt)
+                                    cfg = updated
+                                    next_status = save_status
+                                    if previous_provider != cfg.routing.brain.provider || previous_model != cfg.routing.brain.model { route_changed = true }
+                                } else {
+                                    next_status = "Unknown ${panel_tab} command; use a quick action or a natural command"
+                                }
+                            },
                         }
-                    } else if panel_tab == "settings" || panel_tab == "models" || panel_tab == "voice" || panel_tab == "automation" {
-                        let previous_provider = cfg.routing.brain.provider.clone()
-                        let previous_model = cfg.routing.brain.model.clone()
-                        let (updated, save_status) = hud_apply_setting(move cfg, config_path, prompt)
-                        cfg = updated
-                        hud_status = save_status
-                        if hud_current_monitor(cfg) is .Some(fresh_monitor) { monitor = fresh_monitor }
-                        let model_route_changed = previous_provider != cfg.routing.brain.provider || previous_model != cfg.routing.brain.model
-                        if model_route_changed {
+                        if task_prompt is .Some((submit_text, mode)) {
+                            if voice_active {
+                                let stopped = hud_request(config_path, "listen-stop", blooddrive.daemon.IpcRequest.ListeningStop)
+                                match hud_listening_update(stopped) {
+                                    HudListeningUpdate.Listening { active } => voice_active = active,
+                                    HudListeningUpdate.Error { .. } => (),
+                                }
+                            }
+                            let (task_id, operation, request, continue_task, next_generation) = hud_task_submission(hud_task, hud_instance, task_generation, submit_text, mode)
+                            task_generation = next_generation
+                            let response = hud_request(config_path, operation, request)
+                            match hud_task_update(task_id, submit_text, mode, response) {
+                                HudTaskUpdate.Progress { progress } => {
+                                    next_status = hud_task_status_text(progress)
+                                    hud_task = .Some(progress.clone())
+                                    last_task_poll = std.perf.now_ns()
+                                    let task_state = if hud_paused { overlay.HudState.Paused } else { hud_task_hud_state(progress.status) }
+                                    let _ = overlay.Hud.set_state(task_state) catch { e => { let _ = dbg(e); () } }
+                                    if hud_paused { next_status = "Paused — ${next_status.clone()}" }
+                                },
+                                HudTaskUpdate.Error { detail } => {
+                                    next_status = if continue_task { "Prompt could not be queued: $detail" } else { "Task could not start: $detail" }
+                                },
+                            }
+                        }
+                        if route_changed {
+                            let command_status = next_status.clone()
                             let (live_model, model_status) = hud_configured_model_context(cfg, config_dir)
                             model_name = live_model
                             model_options = Vec.new()
@@ -2445,49 +3504,15 @@ pub fn hud_command(config_path: Option<str>, move cfg: config.AppConfig, detecte
                             hud_discovery_schedule(mut discovery_state, cfg, config_dir, runtime, config_path)
                             discovery_active = discovery_state.running
                             discovery_status = discovery_state.status.clone()
-                            if hud_status.starts_with("Saved") && model_status != "Ready" {
-                                hud_status = "${hud_status}; ${model_status}"
-                            }
+                            next_status = "${command_status}; ${discovery_state.status}"
                         }
-                        if panel_open && !hud_present_layout(cfg, monitor, true, model_name, hud_status, panel_tab, read_hud_position(hud_position_path(dir))) {
-                            hud_status = "Setting saved but panel redraw failed"
+                        if hud_current_monitor(cfg) is .Some(fresh_monitor) { monitor = fresh_monitor }
+                        if panel_open && !hud_present_layout(cfg, monitor, true, model_name.clone(), next_status.clone(), panel_tab, read_hud_position(hud_position_path(dir))) {
+                            next_status = "Command completed but panel redraw failed"
                         }
-                    } else if panel_tab == "home" || panel_tab == "task" {
-                        if voice_active {
-                            let stopped = hud_request("listen-stop", blooddrive.daemon.IpcRequest.ListeningStop)
-                            match hud_listening_update(stopped) {
-                                HudListeningUpdate.Listening { active } => voice_active = active,
-                                HudListeningUpdate.Error { .. } => (),
-                            }
-                        }
-                        let mode = hud_execution_mode(cfg.control.task_kind)
-                        let (task_id, operation, request, continue_task) = match hud_task.clone() {
-                            .Some(current) if hud_task_active(current.status) && current.mode == mode => {
-                                (current.task_id.clone(), "task-submit", blooddrive.daemon.IpcRequest.SubmitPrompt { task_id: current.task_id.clone(), prompt: prompt.clone() }, true)
-                            },
-                            _ => {
-                                task_generation = task_generation + 1
-                                let task_id = hud_task_id(hud_instance, task_generation)
-                                (task_id.clone(), "task-start", blooddrive.daemon.IpcRequest.StartTask { task_id, prompt: prompt.clone(), mode }, false)
-                            },
-                        }
-                        let response = hud_request(operation, request)
-                        match hud_task_update(task_id, prompt, mode, response) {
-                            HudTaskUpdate.Progress { progress } => {
-                                hud_status = hud_task_status_text(progress)
-                                hud_task = .Some(progress.clone())
-                                last_task_poll = std.perf.now_ns()
-                                let task_state = if hud_paused { overlay.HudState.Paused } else { hud_task_hud_state(progress.status) }
-                                let _ = overlay.Hud.set_state(task_state) catch { e => { let _ = dbg(e); () } }
-                                if hud_paused { hud_status = "Paused — ${hud_status}" }
-                            },
-                            HudTaskUpdate.Error { detail } => {
-                                hud_status = if continue_task { "Prompt could not be queued: $detail" } else { "Task could not start: $detail" }
-                            },
-                        }
-                    } else {
-                        hud_status = "Switch to Home to submit a desktop task"
                     }
+                    let completed_status = std.mem.replace(mut next_status, "")
+                    hud_status = completed_status
                     let _ = overlay.Hud.set_panel(panel_tab, "") catch { e => { let _ = dbg(e); () } }
                     let _ = overlay.Hud.set_status(hud_status) catch { e => { let _ = dbg(e); () } }
                 },
@@ -2509,25 +3534,28 @@ pub fn hud_command(config_path: Option<str>, move cfg: config.AppConfig, detecte
             }
         }
         if close_requested { break EXIT_OK }
-        let (discovery_running, discovery_refresh, finished_discovery, latest_discovery_status) = hud_discovery_poll(mut discovery_state)
+        let (discovery_running, discovery_refresh, finished_discovery, latest_discovery_status, completed_kind) = hud_discovery_poll(mut discovery_state)
         discovery_active = discovery_running
         discovery_status = latest_discovery_status
         if !discovery_running && discovery_refresh {
-            hud_discovery_schedule(mut discovery_state, cfg, config_dir, runtime, config_path)
+            let kind = discovery_state.request_kind.clone()
+            let area = discovery_state.request_area.clone()
+            hud_discovery_schedule_kind(mut discovery_state, cfg, config_dir, runtime, config_path, kind, area)
             discovery_active = discovery_state.running
             discovery_status = discovery_state.status.clone()
         }
         if finished_discovery is .Some((live_model, model_status, models)) {
-            model_name = live_model
-            model_options = models
-            discovery_status = model_status.clone()
-            if panel_tab == "models" {
-                hud_status = hud_models_status(model_options, model_status)
-            } else if model_status != "Ready" {
-                hud_status = model_status
+            if completed_kind == "discover" {
+                model_name = live_model
+                model_options = models
+                if panel_tab == "models" { hud_status = hud_models_status(model_options, model_status) }
+                else if model_status != "Ready" { hud_status = model_status.clone() }
+            } else {
+                hud_status = model_status.clone()
             }
+            discovery_status = model_status.clone()
             if !hud_present_layout(cfg, monitor, panel_open, model_name, hud_status, panel_tab, read_hud_position(hud_position_path(dir))) {
-                hud_status = "Model discovered but HUD redraw failed"
+                hud_status = "Worker finished but HUD redraw failed"
             }
             let _ = overlay.Hud.set_status(hud_status) catch { e => { let _ = dbg(e); () } }
         }
@@ -2548,7 +3576,7 @@ pub fn hud_command(config_path: Option<str>, move cfg: config.AppConfig, detecte
             if now.saturating_sub(last_task_poll) >= 500_000_000u64 {
                 last_task_poll = now
                 let .Some(current) = hud_task.clone() else { continue }
-                let response = hud_request("task-result", blooddrive.daemon.IpcRequest.TaskResult { task_id: current.task_id.clone() })
+                let response = hud_request(config_path, "task-result", blooddrive.daemon.IpcRequest.TaskResult { task_id: current.task_id.clone() })
                 match hud_task_update(current.task_id, current.prompt, current.mode, response) {
                     HudTaskUpdate.Progress { progress } => {
                         hud_task = .Some(progress.clone())
@@ -3167,5 +4195,145 @@ test "legacy record commands use the offline session fallback honestly" {
         assert record_command(cli.RecordCommand.Status, .None)? == EXIT_OK
         // No frames were captured; stop must not invent an MP4.
         assert record_command(cli.RecordCommand.Stop, .None)? == EXIT_RUNTIME
+    }
+}
+
+test "HUD quick actions cover every tab without key-value input" {
+    for index in 0..11 {
+        let tab = overlay.panel_tab_name(index)
+        for slot in 0..3 {
+            let command = overlay.panel_quick_action(tab, slot, "") ?? ""
+            assert command.len() > 0
+            assert hud_panel_action(tab, command) != .Unknown
+        }
+    }
+    assert hud_panel_action("models", "model use mistral") == .UseModel("mistral")
+    assert hud_panel_action("models", "route brain basalt mistral") == .RouteModel("brain", "basalt", .Some("mistral"))
+    assert hud_panel_action("desktop", "capture region 10 -20 300 200") == .ExportRegion(desktop.Rect { x: 10, y: -20, width: 300, height: 200 })
+    assert hud_panel_action("automation", "recording limit duration 60") == .ConfigUpdate("recording.max_duration_secs", .Integer { number: 60 })
+    assert hud_panel_action("settings", "opacity 0.85") == .ConfigUpdate("ui.hud_opacity", .Float { number: 0.85 })
+    assert hud_panel_action("settings", "on-demand off") == .OnDemand(false)
+    assert hud_panel_action("memory", "edit 1 replacement") == .ConfigUpdate("memory.edit.1", .String { text: "replacement" })
+    assert hud_panel_action("home", "an ordinary desktop task") == .Unknown
+}
+
+test "HUD task submission preserves queue retry and mode identity" {
+    let current = HudTaskProgress { task_id: "hud-existing", prompt: "original", mode: .Plan, status: "running", turns: 2, summary: "working", queued: 1 }
+    let (id, operation, request, continued, generation) = hud_task_submission(.Some(current), "hud-test", 4, "retry", .Plan)
+    assert id == "hud-existing" && operation == "task-submit" && continued && generation == 4
+    assert request is .SubmitPrompt { task_id: "hud-existing", prompt: "retry" }
+    let (new_id, new_operation, new_request, new_continued, new_generation) = hud_task_submission(.None, "hud-test", 4, "new task", .Guide)
+    assert new_id == "hud-hud-test-5" && new_operation == "task-start" && !new_continued && new_generation == 5
+    assert new_request is .StartTask { task_id: "hud-hud-test-5", prompt: "new task", mode: .Guide }
+}
+
+test "HUD typed desktop payloads drive configuration and watch status" {
+    let updated = blooddrive.daemon.DesktopResponse.ConfigurationUpdated { keys: ["ui.hud_scale"] }
+    let response = blooddrive.daemon.IpcResponse.Result { request_id: "1", payload: std.json.encode(updated) }
+    let (ok, status) = hud_config_update_result(response)
+    assert ok && status.contains("ui.hud_scale")
+    let watch = blooddrive.daemon.DesktopResponse.Watch { active: true, pid: .Some(42), generation: 7, detail: "capturing" }
+    let watch_response = blooddrive.daemon.IpcResponse.Result { request_id: "2", payload: std.json.encode(watch) }
+    assert hud_watch_text(watch_response).contains("generation=7")
+}
+
+test "HUD memory search edit and forget use the real profile store" {
+    provide { std.sys.MemFs } {
+        config.save_memory("/home/hud-memory", ["alpha", "beta needle"])?
+        assert hud_memory_command(.Some("/home/hud-memory"), "memory search needle").contains("1: beta needle")
+        assert hud_memory_command(.Some("/home/hud-memory"), "memory edit last gamma").contains("saved")
+        assert hud_memory_command(.Some("/home/hud-memory"), "memory edit 0 delta").contains("saved")
+        assert hud_memory_command(.Some("/home/hud-memory"), "memory forget 1").contains("saved")
+        let entries = config.load_memory("/home/hud-memory")?
+        assert entries.len() == 1 && entries[0] == "delta"
+    }
+}
+
+test "HUD on-demand preference defaults on and persists persistent mode" {
+    let env: std.sys.EnvMap = std.sys.EnvMap.from([("HOME", "/home/hud-on-demand")])?
+    provide { std.sys.Env.Fixed(move env), std.sys.MemFs } {
+        let path: Option<str> = .Some("/home/hud-on-demand/config.toml")
+        assert hud_on_demand_default(path)
+        let (saved, _) = hud_set_on_demand_default(path, false)
+        assert saved && !hud_on_demand_default(path)
+        assert std.sys.Fs.read_text("/home/hud-on-demand/hud-on-demand-default")? == "persistent\n"
+    }
+}
+
+test "HUD config backup and rollback preserve both documents" {
+    let env: std.sys.EnvMap = std.sys.EnvMap.from([("HOME", "/home/hud-settings")])?
+    provide { std.sys.Env.Fixed(move env), std.sys.MemFs } {
+        let path = "/home/hud-settings/config.toml"
+        std.sys.Fs.make_dir_all("/home/hud-settings")?
+        std.sys.write_text(path, "scale = 1\n")?
+        let (backed_up, _) = hud_backup_config(.Some(path.clone()))
+        assert backed_up
+        std.sys.write_text(path, "scale = 2\n")?
+        let (rolled_back, _) = hud_rollback_config(.Some(path.clone()))
+        assert rolled_back
+        assert std.sys.Fs.read_text(path)? == "scale = 1\n"
+        assert std.sys.Fs.read_text("$path.rollback-backup")? == "scale = 2\n"
+    }
+}
+
+test "HUD export worker decodes full and bounded region requests" {
+    let env: std.sys.EnvMap = std.sys.EnvMap.from([
+        ("BLOODDRIVE_HUD_EXPORT_WORKER", "1"),
+        ("BLOODDRIVE_HUD_EXPORT_KIND", "region"),
+        ("BLOODDRIVE_HUD_EXPORT_AREA", "10 -20 300 200"),
+    ])?
+    provide { std.sys.Env.Fixed(move env) } {
+        match hud_export_worker_request() {
+            .Request(request) => {
+                assert request.kind is .Region
+                let area = request.area ?? blooddrive.desktop.default_headless_rect()
+                assert area == blooddrive.desktop.Rect { x: 10, y: -20, width: 300, height: 200 }
+            },
+            _ => assert false,
+        }
+    }
+    let screen_env: std.sys.EnvMap = std.sys.EnvMap.from([
+        ("BLOODDRIVE_HUD_EXPORT_WORKER", "1"),
+        ("BLOODDRIVE_HUD_EXPORT_KIND", "screen"),
+    ])?
+    provide { std.sys.Env.Fixed(move screen_env) } {
+        match hud_export_worker_request() {
+            .Request(request) => assert request.kind is .Screen && request.area is .None,
+            _ => assert false,
+        }
+    }
+}
+
+test "HUD probes preserve on-demand startup rules" {
+    assert hud_request_probes_only(blooddrive.daemon.IpcRequest.StatusCurrent)
+    assert hud_request_probes_only(blooddrive.daemon.IpcRequest.Diagnostics)
+    assert hud_request_probes_only(blooddrive.daemon.IpcRequest.ProviderList)
+    assert hud_request_probes_only(blooddrive.daemon.IpcRequest.WatchStatus)
+    assert hud_request_probes_only(blooddrive.daemon.IpcRequest.RecordingHistory { max_rows: 20 })
+    assert !hud_request_probes_only(blooddrive.daemon.IpcRequest.SetExecutionMode { mode: .Plan })
+    assert !hud_request_probes_only(blooddrive.daemon.IpcRequest.WatchStart)
+    assert !hud_request_probes_only(blooddrive.daemon.IpcRequest.RecordingStart { output_dir: .None, monitor_id: .None })
+    assert !hud_request_probes_only(blooddrive.daemon.IpcRequest.ConfigUpdate { key: "ui.hud_scale", value: .Float { number: 1.2 } })
+}
+
+test "HUD local diagnostics use the real desktop backend" {
+    provide { desktop.Fake } {
+        let report = hud_local_diagnostics_text()
+        assert report.contains("capture=true")
+        assert report.contains("input=true")
+    }
+}
+
+test "HUD history export writes bounded telemetry JSONL" {
+    let env: std.sys.EnvMap = std.sys.EnvMap.from([("HOME", "/home/hud-history")])?
+    provide { std.sys.Env.Fixed(move env), std.sys.MemFs } {
+        let runtime = "/home/hud-history/.local/share/blooddrive"
+        std.sys.Fs.make_dir_all(runtime)?
+        let row = "{\"ts\":\"2026-12-31T00:00:00Z\",\"task\":\"run\",\"status\":\"completed\",\"turns\":1}"
+        blooddrive.telemetry.write_jsonl_rows("$runtime/history.jsonl", [row])?
+        let (exported, _) = hud_history_export()
+        assert exported
+        let exported_text = std.sys.Fs.read_text("$runtime/exports/history.jsonl")?
+        assert exported_text.contains("\"task\":\"run\"")
     }
 }

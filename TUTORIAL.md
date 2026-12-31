@@ -46,7 +46,10 @@ Or let the installer run the same checks and build for you:
 
 The installer writes the executable to `$HOME/.local/bin/blooddrive`, installs the user systemd
 unit and desktop launcher, and backs up the existing BloodDrive configuration before changing it.
-Configuration, credentials, memory, voice models, and portal restore state are preserved.
+Configuration, credentials, memory, voice models, and portal restore state are preserved. Installation
+and upgrades leave `blooddrive.service` **disabled and inactive** by default. To deliberately enable
+the optional resident service, run `./install.sh install --enable-service` or
+`systemctl --user enable --now blooddrive.service`.
 
 ## 3. Open the floating controller
 
@@ -81,12 +84,15 @@ Print an OpenCode-compatible server snippet:
 blooddrive mcp --print-config
 ```
 
-Then start the server for a client that supports stdio MCP:
+For OpenCode, use the lightweight dispatcher:
 
 ```sh
-blooddrive mcp
+blooddrive mcp-dispatch
 ```
 
+It discovers the same 21-tool catalog without starting the full application. Each actual desktop
+`tools/call` starts one full `blooddrive mcp` server, serializes the call, and closes that server
+afterward. Direct stdio clients that want a persistent full server can still run `blooddrive mcp`.
 The server exposes desktop capture, pointer, keyboard, window, URL, session, annotation, resident
 Watch lifecycle (`watch_start`, `watch_stop`, `watch_status`), and semantic AT-SPI button actions.
 Existing normalized MCP actions remain available. Sensitive mutations still pass through the same
@@ -126,7 +132,8 @@ Model downloads are never implicit; select and test a provider before routing wo
 - `blooddrive doctor` checks desktop capture, audio tools, and model configuration.
 - `blooddrive self-check` performs a local desktop/capture smoke check.
 - `blooddrive session status` shows the active session state.
-- `systemctl --user status blooddrive.service` shows the resident daemon.
+- `systemctl --user is-enabled blooddrive.service` and `systemctl --user is-active blooddrive.service`
+  report `disabled` and `inactive` when BloodDrive is fully closed.
 - `journalctl --user -u blooddrive.service -b` shows daemon logs.
 
 The integrated 0.0.28 candidate passed `blood check --all-errors`, **601/601** uncached tests, and

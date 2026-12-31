@@ -2084,7 +2084,7 @@ pub fn session_resume_tool() -> mcp.Tool.Result needs { std.sys.Env, std.sys.Fs 
 
 /// session_stop with an optional idempotency token. Repeating a token returns
 /// the original successful receipt without writing or releasing inputs again.
-pub fn session_stop_tool_with_id(command_id: Option<str>, mut state: ServerState) -> mcp.Tool.Result needs { std.sys.Env, std.sys.Fs, blooddrive.desktop.Backend } fails { McpError } {
+pub fn session_stop_tool_with_id(command_id: Option<str>, mut state: ServerState) -> mcp.Tool.Result needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, blooddrive.desktop.Backend } fails { McpError } {
     if command_id is .Some(id) {
         for previous in state.completed_commands.view_of() {
             if previous.id == id {
@@ -2113,6 +2113,10 @@ pub fn session_stop_tool_with_id(command_id: Option<str>, mut state: ServerState
     }
     blooddrive.policy.write_control_command(.Some(path), blooddrive.policy.ControlCommand.Stop) catch { e => fail McpError.Backend { detail: std.text.show(e) } }
     blooddrive.desktop.Backend.release_all_inputs() catch { e => fail McpError.Backend { detail: desktop_detail(e) } }
+    // Stop the resident lifecycle as well as the control latch. This reaps
+    // Watch, recording, voice and task workers instead of leaving them active
+    // and preventing the on-demand daemon from reaching its idle shutdown.
+    let _ = blooddrive.daemon.stop_resident_workers()
     let receipt = ActReceipt { ok: true, action: "stop", command_id: command_id.clone(), detail: .Some("held inputs released; audio flush is the voice-pipeline seam") }
     if command_id is .Some(id) {
         state.completed_commands.push(StoredCommand {
@@ -2129,7 +2133,7 @@ pub fn session_stop_tool_with_id(command_id: Option<str>, mut state: ServerState
 /// session_stop: stop automation immediately — write the stop control
 /// command and release every held input (audio flush is the voice-pipeline
 /// seam). The no-argument form remains available to existing integrations.
-pub fn session_stop_tool() -> mcp.Tool.Result needs { std.sys.Env, std.sys.Fs, blooddrive.desktop.Backend } fails { McpError } {
+pub fn session_stop_tool() -> mcp.Tool.Result needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, blooddrive.desktop.Backend } fails { McpError } {
     let state = ServerState {}
     session_stop_tool_with_id(.None, mut state)?
 }
@@ -2330,13 +2334,13 @@ pub fn handle_tool_call(call: mcp.Tool.Call, cfg: blooddrive.config.AppConfig, m
 
 // --- Config printing ---
 
-/// Prints the `mcpServers` registration snippet for `binary` as pretty JSON:
-/// `{"mcpServers":{"blooddrive":{"command":"<binary>","args":["mcp"]}}}`.
+/// Prints the lazy OpenCode registration snippet for `binary` as pretty JSON:
+/// `{"mcpServers":{"blooddrive":{"command":"<binary>","args":["mcp-dispatch"]}}}`.
 pub fn print_server_config(binary: str) -> str {
     let out = std.bytes.Bytes.new()
     out.push_str("{\n  \"mcpServers\": {\n    \"blooddrive\": {\n      \"command\": ")
     out.push_str(std.json.encode(binary))
-    out.push_str(",\n      \"args\": [\n        \"mcp\"\n      ]\n    }\n  }\n}")
+    out.push_str(",\n      \"args\": [\n        \"mcp-dispatch\"\n      ],\n      \"pool\": false\n    }\n  }\n}")
     out.to_str() ?? ""
 }
 
