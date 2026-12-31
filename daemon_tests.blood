@@ -87,6 +87,19 @@ fn wait_for_task_completion(task_id: str, expected_summary: str) -> bool needs {
     false
 }
 
+fn wait_for_recording_idle() -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, blooddrive.desktop.Backend } {
+    for _ in 0..500 {
+        supervise_recording_worker("instance-a")
+        let response = desktop_payload(handle_request(IpcRequest.RecordingStatus))
+        if response is .RecordingStatus { status } {
+            if status.state == blooddrive.session.RecordingState.Idle { return true }
+            if status.state == blooddrive.session.RecordingState.Failed { return false }
+        }
+        std.time.sleep(std.time.millis(10))
+    }
+    false
+}
+
 test "desktop IPC v2 requests and typed payloads round-trip" {
     let requests: Vec<IpcRequest> = [
         IpcRequest.StartTask { task_id: "task-1", prompt: "open editor", mode: .Run },
@@ -609,5 +622,110 @@ test "remote confirmation requires a genuine instance-scoped local token" {
         } else {
             assert false
         }
+    }
+}
+
+test "recording config patches preserve limits, audio and unknown source keys" {
+    let env: std.sys.EnvMap = std.sys.EnvMap.from([("HOME", "/home/daemon-recording-config")])?
+    provide { std.sys.Env.Fixed(move env), std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Process.Test, blooddrive.desktop.Fake } {
+        let path = "/home/daemon-recording-config/.config/blooddrive/blooddrive.toml"
+        let source = "# keep recording comment\nfuture_root = 'keep-root'\n[recording]\nmax_frames = 7\nmax_bytes = 1234\nmax_duration_secs = 56\nsegment_frames = 2\nsegment_bytes = 789\nsegment_duration_secs = 10\naudio_path = '/tmp/audio.wav'\noutput_dir = '/keep-output'\nfuture_recording = 'keep-recording'\n[ui]\nlocale = 'en'\n"
+        std.sys.Fs.make_dir_all("/home/daemon-recording-config/.config/blooddrive")?
+        std.sys.write_text(path, source)?
+        let updated = desktop_payload(handle_request(IpcRequest.ConfigUpdate { key: "recording.max_frames", value: ConfigValue.Integer { number: 9 } }))
+        assert updated is .ConfigurationUpdated { .. }
+        let cleared = desktop_payload(handle_request(IpcRequest.ConfigUpdate { key: "recording.audio_path", value: ConfigValue.Null }))
+        assert cleared is .ConfigurationUpdated { .. }
+        let after = std.sys.Fs.read_text(path)?
+        assert after.contains("# keep recording comment")
+        assert after.contains("future_root = 'keep-root'")
+        assert after.contains("output_dir = '/keep-output'")
+        assert after.contains("future_recording = 'keep-recording'")
+        assert after.contains("max_frames = 9")
+        assert after.contains("segment_frames = 2")
+        assert !after.contains("audio_path")
+        let cfg = blooddrive.config.load_config_file(path)?
+        assert cfg.recording.limits.max_frames == 9
+        assert cfg.recording.limits.max_bytes == 1234
+        assert cfg.recording.limits.max_duration_secs == 56
+        assert cfg.recording.limits.segment_frames == 2
+        assert cfg.recording.limits.segment_bytes == 789
+        assert cfg.recording.limits.segment_duration_secs == 10
+        assert cfg.recording.audio_path is .None
+        let before_invalid = std.sys.Fs.read_text(path)?
+        let wrong = desktop_payload(handle_request(IpcRequest.ConfigUpdate { key: "recording.audio_path", value: ConfigValue.Integer { number: 4 } }))
+        assert wrong is .Error { .. }
+        assert std.sys.Fs.read_text(path)? == before_invalid
+        let got = desktop_payload(handle_request(IpcRequest.ConfigGet))
+        if got is .Configuration { text } {
+            assert text.contains("max_frames = 9")
+            assert text.contains("segment_duration_secs")
+        } else {
+            assert false
+        }
+    }
+}
+
+@target(os: "linux")
+test "resident recording starts once, stops idempotently, cancels and never replays" {
+    let root = "/tmp/opencode/dd-recording-worker-${std.os.current_pid().to_u64()}"
+    let script = "$root/fake blooddrive"
+    let env: std.sys.EnvMap = std.sys.EnvMap.from([("HOME", root.clone()), ("BLOODDRIVE_DAEMON_EXECUTABLE", script.clone())])?
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Env.Fixed(move env), std.sys.Clock.Live, blooddrive.desktop.Fake } {
+        let _ = std.sys.Fs.remove_tree(root) catch { e => { let _ = dbg(e); () } }
+        defer {
+            let _ = std.sys.write_text("$root/fail", "go") catch { e => { let _ = dbg(e); () } }
+            let _ = std.sys.write_text("$root/.local/share/blooddrive/run/control", "stop") catch { e => { let _ = dbg(e); () } }
+            let _ = stop_recording_worker_any()
+            let _ = std.sys.Fs.remove_tree(root) catch { e => { let _ = dbg(e); () } }
+        }
+        std.sys.Fs.make_dir_all(root)?
+        let run = "$root/.local/share/blooddrive/run"
+        std.sys.Fs.make_dir_all("$run/ipc")?
+        std.sys.write_text("$run/ipc/auth.token", "instance-a")?
+        std.sys.write_text("$run/daemon.json", std.json.encode(DaemonProcess { pid: std.os.current_pid().to_u64(), started_ns: 1, state: "running" }))?
+        let idle = blooddrive.session.RecordingStatus { state: .Idle, output_dir: .Some("$root/recordings"), last_file: .Some("$root/recordings/done.mp4"), ..blooddrive.session.RecordingStatus.idle() }
+        std.sys.write_text("$root/idle.json", std.json.encode(idle))?
+        let body = "#!/bin/sh\nprintf 'start\\n' >> '$root/starts'\nprintf '%s\\n' \"$$$$\" > '$root/worker-child.pid'\nprintf 'ready\\n' > \"$$BLOODDRIVE_RECORDING_READY\"\ntrap 'exit 0' TERM INT\nwhile [ ! -f \"$$BLOODDRIVE_RECORDING_STOP\" ]; do\nif [ -f '$root/fail' ]; then exit 9; fi\nif [ -f '$run/control' ] && [ \"$$(cat '$run/control')\" = stop ]; then break; fi\nsleep 0.02\ndone\ncp '$root/idle.json' '$run/record.json'\nprintf 'finalized\\n' >> '$root/finalized'\nexit 0\n"
+        std.sys.write_text(script, body)?
+        make_task_test_executable(script)?
+
+        std.sys.write_text("$run/control", "resume")?
+        let started = desktop_payload(handle_request(IpcRequest.RecordingStart { output_dir: .Some("$root/recordings"), monitor_id: .None }))
+        assert started is .RecordingStatus { status: blooddrive.session.RecordingStatus { state: blooddrive.session.RecordingState.Recording, .. } }
+        let duplicate = desktop_payload(handle_request(IpcRequest.RecordingStart { output_dir: .Some("$root/recordings"), monitor_id: .None }))
+        assert duplicate is .RecordingStatus { status: blooddrive.session.RecordingStatus { state: blooddrive.session.RecordingState.Recording, .. } }
+        assert std.sys.Fs.read_text("$root/starts")?.lines().len() == 1
+        assert desktop_payload(handle_request(IpcRequest.RecordingStatus)) is .RecordingStatus { status: blooddrive.session.RecordingStatus { state: blooddrive.session.RecordingState.Recording, .. } }
+        assert desktop_payload(handle_request(IpcRequest.RecordingStop)) is .RecordingStatus { .. }
+        assert desktop_payload(handle_request(IpcRequest.RecordingStop)) is .RecordingStatus { .. }
+        assert wait_for_recording_idle()
+        assert desktop_payload(handle_request(IpcRequest.RecordingStop)) is .RecordingStatus { status: blooddrive.session.RecordingStatus { state: blooddrive.session.RecordingState.Idle, .. } }
+        assert std.sys.Fs.read_text("$root/finalized")?.lines().len() == 1
+
+        let lifecycle: Vec<IpcRequest> = [IpcRequest.Cancel, IpcRequest.EmergencyStop, IpcRequest.Shutdown]
+        for request in lifecycle {
+            std.sys.write_text("$run/control", "resume")?
+            assert desktop_payload(handle_request(IpcRequest.RecordingStart { output_dir: .Some("$root/recordings"), monitor_id: .None })) is .RecordingStatus { status: blooddrive.session.RecordingStatus { state: blooddrive.session.RecordingState.Recording, .. } }
+            assert handle_request(request) is .Ok
+            assert wait_for_recording_idle()
+        }
+        assert std.sys.Fs.read_text("$root/finalized")?.lines().len() == 4
+
+        std.sys.write_text("$run/control", "resume")?
+        assert desktop_payload(handle_request(IpcRequest.RecordingStart { output_dir: .Some("$root/recordings"), monitor_id: .None })) is .RecordingStatus { status: blooddrive.session.RecordingStatus { state: blooddrive.session.RecordingState.Recording, .. } }
+        std.sys.write_text("$root/fail", "go")?
+        let reaped = false
+        for _ in 0..500 {
+            supervise_recording_worker("instance-a")
+            if !recording_worker_state_present() { reaped = true; break }
+            std.time.sleep(std.time.millis(10))
+        }
+        assert reaped
+        assert desktop_payload(handle_request(IpcRequest.RecordingStatus)) is .RecordingStatus { status: blooddrive.session.RecordingStatus { state: blooddrive.session.RecordingState.Failed, .. } }
+        supervise_recording_worker("instance-a")
+        supervise_recording_worker("instance-a")
+        assert std.sys.Fs.read_text("$root/starts")?.lines().len() == 5
+        assert std.sys.Fs.read_text("$root/finalized")?.lines().len() == 4
     }
 }

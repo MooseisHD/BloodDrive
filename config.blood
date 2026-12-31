@@ -99,6 +99,14 @@ pub struct WatchSettings {
     scope: blooddrive.watch.WatchScope,
 }
 
+/// Recording limits and optional audio input (`[recording]`). The core type
+/// remains in `blooddrive.session`; this is the configuration-facing wrapper.
+@derive(std.Eq, std.Show)
+pub struct RecordingSettings {
+    limits: blooddrive.session.RecordingLimits,
+    audio_path: Option<str>,
+}
+
 /// HUD and presentation defaults (`[ui]`), phase-1 subset. The overlay
 /// itself lands in phase 2.
 @derive(std.Eq, std.Show, std.Json)
@@ -157,6 +165,11 @@ pub struct AppConfig {
     watch: WatchSettings = WatchSettings {
         limits: blooddrive.watch.WatchLimits { call_budget: 1000, idle_interval_ns: 250_000_000, max_frame_age_ns: 2_000_000_000 },
         scope: .FullDesktop,
+    },
+    /// Recording defaults are filled in for older configuration literals.
+    recording: RecordingSettings = RecordingSettings {
+        limits: blooddrive.session.RecordingLimits {},
+        audio_path: .None,
     },
     blocked_apps: Vec<str>,
     allowed_apps: Vec<str> = [],
@@ -224,6 +237,7 @@ pub fn default_config() -> AppConfig {
             limits: blooddrive.watch.default_watch_limits(),
             scope: .FullDesktop,
         },
+        recording: default_recording_settings(),
         blocked_apps: [],
         allowed_apps: [],
         allowed_urls: [],
@@ -331,6 +345,20 @@ pub fn decode_watch_limits(v: toml.Value, prefix: str) -> blooddrive.watch.Watch
     }
 }
 
+/// Decodes the `[recording]` ceilings while retaining the session defaults for
+/// omitted keys. Zero is preserved here; the session normalizes it when starting.
+pub fn decode_recording_limits(v: toml.Value, prefix: str) -> blooddrive.session.RecordingLimits fails { ConfigError } {
+    let defaults = blooddrive.session.default_recording_limits()
+    blooddrive.session.RecordingLimits {
+        max_frames: opt_u64(v, "max_frames", prefix)? ?? defaults.max_frames,
+        max_bytes: opt_u64(v, "max_bytes", prefix)? ?? defaults.max_bytes,
+        max_duration_secs: opt_u64(v, "max_duration_secs", prefix)? ?? defaults.max_duration_secs,
+        segment_frames: opt_u64(v, "segment_frames", prefix)? ?? defaults.segment_frames,
+        segment_bytes: opt_u64(v, "segment_bytes", prefix)? ?? defaults.segment_bytes,
+        segment_duration_secs: opt_u64(v, "segment_duration_secs", prefix)? ?? defaults.segment_duration_secs,
+    }
+}
+
 /// Adapts flat `[watch]` scope keys to the pure core's physical-pixel scope.
 /// `monitor` selects the primary monitor when `monitor_id` is omitted;
 /// `region` additionally requires positive width and height during validation.
@@ -379,6 +407,13 @@ pub fn default_watch_settings() -> WatchSettings {
     WatchSettings {
         limits: blooddrive.watch.default_watch_limits(),
         scope: .FullDesktop,
+    }
+}
+
+pub fn default_recording_settings() -> RecordingSettings {
+    RecordingSettings {
+        limits: blooddrive.session.default_recording_limits(),
+        audio_path: .None,
     }
 }
 
@@ -610,6 +645,9 @@ priv fn validate_config(cfg: AppConfig) fails { ConfigError } {
     if cfg.ui.hud_scale is .Some(s) && (!s.is_finite() || s < 0.5 || s > 3.0) {
         fail ConfigError.InvalidValue { key: "ui.hud_scale", detail: "expected a scale from 0.5 to 3.0" }
     }
+    if cfg.recording.audio_path is .Some(path) && path.trim().is_empty() {
+        fail ConfigError.InvalidValue { key: "recording.audio_path", detail: "audio path must not be empty" }
+    }
     match cfg.watch.scope.clone() {
         blooddrive.watch.WatchScope.Region { monitor_id, bounds } => {
             if monitor_id is .Some(id) && id.trim().is_empty() {
@@ -830,6 +868,23 @@ pub fn decode_config(doc: toml.Value) -> AppConfig fails { ConfigError } {
             d.scope
         }
         cfg.watch = WatchSettings { limits, scope }
+    }
+
+    // [recording] is additive: omitted limits and audio inherit the conservative
+    // session defaults, while partially populated tables remain supported.
+    let recording = optional_table(doc, "recording", "root")?
+    if recording is .Some(t) {
+        let d = cfg.recording
+        let limits = if t.get("max_frames") is .Some(_) || t.get("max_bytes") is .Some(_) || t.get("max_duration_secs") is .Some(_) || t.get("segment_frames") is .Some(_) || t.get("segment_bytes") is .Some(_) || t.get("segment_duration_secs") is .Some(_) {
+            decode_recording_limits(t, "recording")?
+        } else {
+            d.limits
+        }
+        let audio_path = opt_str(t, "audio_path", "recording")?
+        cfg.recording = RecordingSettings {
+            limits,
+            audio_path: if audio_path is .Some(v) { .Some(v) } else { d.audio_path },
+        }
     }
 
     // Privacy subset (phase 1): top-level arrays.
@@ -1130,6 +1185,14 @@ pub fn encode_config(cfg: AppConfig) -> str {
     out.push_str("call_budget = ${cfg.watch.limits.call_budget}\n")
     out.push_str("idle_interval_ns = ${cfg.watch.limits.idle_interval_ns}\n")
     out.push_str("max_frame_age_ns = ${cfg.watch.limits.max_frame_age_ns}\n")
+    out.push_str("\n[recording]\n")
+    out.push_str("max_frames = ${cfg.recording.limits.max_frames}\n")
+    out.push_str("max_bytes = ${cfg.recording.limits.max_bytes}\n")
+    out.push_str("max_duration_secs = ${cfg.recording.limits.max_duration_secs}\n")
+    out.push_str("segment_frames = ${cfg.recording.limits.segment_frames}\n")
+    out.push_str("segment_bytes = ${cfg.recording.limits.segment_bytes}\n")
+    out.push_str("segment_duration_secs = ${cfg.recording.limits.segment_duration_secs}\n")
+    if cfg.recording.audio_path is .Some(path) { out.push_str("audio_path = ${toml.format_toml_string(path)}\n") }
     out.push_str("\n[ui]\n")
     if cfg.ui.locale is .Some(l) { out.push_str("locale = ${toml.format_toml_string(l)}\n") }
     if cfg.ui.hud_anchor is .Some(a) { out.push_str("hud_anchor = ${toml.format_toml_string(a)}\n") }
@@ -1507,6 +1570,15 @@ priv fn merge_document(
         doc_table(default_doc, "watch"),
         "watch",
         ["scope", "monitor_id", "x", "y", "width", "height", "call_budget", "idle_interval_ns", "max_frame_age_ns"],
+    )?
+    let out = sync_known_table(
+        out,
+        current_doc,
+        doc_table(base_doc, "recording"),
+        doc_table(desired_doc, "recording"),
+        doc_table(default_doc, "recording"),
+        "recording",
+        ["max_frames", "max_bytes", "max_duration_secs", "segment_frames", "segment_bytes", "segment_duration_secs", "audio_path"],
     )?
     let out = sync_known_table(
         out,

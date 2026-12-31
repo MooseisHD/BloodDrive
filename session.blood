@@ -789,6 +789,19 @@ priv fn copy_recording_staged(staged: std.sys.AtomicFile, source: str) -> Result
 /// Muxes an audio stream into an MP4 through a sibling staging file. A failed
 /// or cancelled ffmpeg process removes the staging file and leaves any prior
 /// destination untouched.
+/// Audio finalization seam. Production uses ffmpeg; deterministic worker tests
+/// can supply a muxer without spawning a process.
+pub service RecordingAudioMuxer {
+    /// Muxs one finalized video and returns the published output path.
+    fn mux(video_path: str, audio_path: str, output_path: str) -> str fails { blooddrive.telemetry.TelemetryError, blooddrive.desktop.DesktopError };
+}
+
+pub layer FfmpegAudioMuxer: RecordingAudioMuxer needs { std.sys.Fs, std.sys.Process } {
+    fn mux(video_path: str, audio_path: str, output_path: str) -> str fails { blooddrive.telemetry.TelemetryError, blooddrive.desktop.DesktopError } {
+        ffmpeg_mux_audio(video_path, audio_path, output_path)?
+    }
+}
+
 pub fn ffmpeg_mux_audio(video_path: str, audio_path: str, output_path: str) -> str needs { std.sys.Fs, std.sys.Process } fails { blooddrive.telemetry.TelemetryError, blooddrive.desktop.DesktopError } {
     if video_path.trim().len() == 0 || audio_path.trim().len() == 0 || output_path.trim().len() == 0 {
         fail blooddrive.telemetry.TelemetryError.Bad { detail: "audio mux paths must be non-empty" }
@@ -1215,21 +1228,24 @@ priv fn publish_recording_segment(segment: RecordingSegment, width: u32, height:
     segment.output_path.clone()
 }
 
-/// Stops the active recording, validates every raw part, atomically publishes
-/// each MP4, removes the parts, and appends bounded metadata history. Empty or
-/// malformed recordings fail before a new output is published.
-pub fn recording_stop() -> RecordingStatus needs { std.sys.Env, std.sys.Fs, std.sys.Clock, RecordingEncoder } fails { blooddrive.telemetry.TelemetryError } {
+/// Validates and publishes every raw video part. Published segments remain in
+/// the active status so a later audio-mux failure can be retried without
+/// re-encoding or losing frames.
+priv fn finalize_recording_video() -> RecordingStatus needs { std.sys.Env, std.sys.Fs, RecordingEncoder } fails { blooddrive.telemetry.TelemetryError } {
     let status = read_recording_status()
-    if status.state != .Recording && status.state != .ProtectedPaused && status.state != .Stopping {
+    // Failed retains the raw/published segment metadata for an explicit stop
+    // retry. The frame, geometry and raw-part checks below still reject empty
+    // or malformed failures; polling a Failed worker never replays capture.
+    if status.state != .Recording && status.state != .ProtectedPaused && status.state != .Stopping && status.state != .Failed {
         fail blooddrive.telemetry.TelemetryError.Bad { detail: "recording is not active" }
     }
     if status.frames == 0 {
         fail blooddrive.telemetry.TelemetryError.Bad { detail: "cannot stop a recording with no captured frames" }
     }
-    let .Some(output) = status.output_dir.clone() else {
+    let .Some(_output) = status.output_dir.clone() else {
         fail blooddrive.telemetry.TelemetryError.Bad { detail: "active recording has no output directory" }
     }
-    let .Some(started) = status.started_ns else {
+    let .Some(_started) = status.started_ns else {
         fail blooddrive.telemetry.TelemetryError.Bad { detail: "active recording has no monotonic start" }
     }
     let bounds = blooddrive.desktop.Rect { x: status.origin_x, y: status.origin_y, width: status.width, height: status.height }
@@ -1286,8 +1302,20 @@ pub fn recording_stop() -> RecordingStatus needs { std.sys.Env, std.sys.Fs, std.
             }
         }
     }
+    status
+}
+
+/// Publishes idle metadata and bounded history only after every requested
+/// video and audio finalization step has succeeded.
+priv fn finish_recording(status: RecordingStatus) -> RecordingStatus needs { std.sys.Env, std.sys.Fs, std.sys.Clock } fails { blooddrive.telemetry.TelemetryError } {
+    let .Some(output) = status.output_dir.clone() else {
+        fail blooddrive.telemetry.TelemetryError.Bad { detail: "finalized recording has no output directory" }
+    }
+    let .Some(started) = status.started_ns else {
+        fail blooddrive.telemetry.TelemetryError.Bad { detail: "finalized recording has no monotonic start" }
+    }
     let last_file = status.segments[status.segments.len() - 1].output_path.clone()
-    let idle = RecordingStatus { state: .Idle, started_ns: .None, elapsed_secs: .None, output_dir: .Some(output), last_file: .Some(last_file), include_hud: false, error_detail: .None, ..status }
+    let idle = RecordingStatus { state: .Idle, started_ns: .None, elapsed_secs: .None, output_dir: .Some(output), last_file: .Some(last_file), include_hud: false, error_detail: .None, ..status.clone() }
     write_recording_status(idle.clone())?
     if recording_history_path() is .Some(path) {
         for segment in idle.segments.clone() {
@@ -1298,6 +1326,153 @@ pub fn recording_stop() -> RecordingStatus needs { std.sys.Env, std.sys.Fs, std.
         recording_history(100)?
     }
     idle
+}
+
+/// Stops the active recording and publishes every video part without audio.
+pub fn recording_stop() -> RecordingStatus needs { std.sys.Env, std.sys.Fs, std.sys.Clock, RecordingEncoder } fails { blooddrive.telemetry.TelemetryError } {
+    finish_recording(finalize_recording_video()?)?
+}
+
+/// Finalizes all video segments first, then muxes the configured audio into
+/// each segment. A mux failure leaves the finalized videos and published
+/// segment metadata intact for an explicit retry.
+pub fn recording_stop_with_audio(audio_path: Option<str>) -> RecordingStatus needs { std.sys.Env, std.sys.Fs, std.sys.Clock, RecordingEncoder, RecordingAudioMuxer } fails { blooddrive.telemetry.TelemetryError } {
+    let status = finalize_recording_video()?
+    if audio_path is .Some(audio) {
+        for i in 0..status.segments.len() {
+            let segment = status.segments[i].clone()
+            let _ = RecordingAudioMuxer.mux(segment.output_path, audio, segment.output_path) catch {
+                blooddrive.telemetry.TelemetryError.Io { detail } => fail blooddrive.telemetry.TelemetryError.Io { detail },
+                blooddrive.telemetry.TelemetryError.Bad { detail } => fail blooddrive.telemetry.TelemetryError.Bad { detail },
+                blooddrive.desktop.DesktopError.Unavailable { detail } => fail blooddrive.telemetry.TelemetryError.Bad { detail: "audio mux unavailable: $detail" },
+                blooddrive.desktop.DesktopError.StaleObservation { observation_id } => fail blooddrive.telemetry.TelemetryError.Bad { detail: "audio mux stale observation $observation_id" },
+                blooddrive.desktop.DesktopError.InvalidInput { detail } => fail blooddrive.telemetry.TelemetryError.Bad { detail: "audio mux invalid input: $detail" },
+                blooddrive.desktop.DesktopError.Cancelled => fail blooddrive.telemetry.TelemetryError.Bad { detail: "audio mux cancelled" },
+                blooddrive.desktop.DesktopError.Backend { detail } => fail blooddrive.telemetry.TelemetryError.Bad { detail: "audio mux backend failed: $detail" },
+            }
+        }
+    }
+    finish_recording(status)?
+}
+
+/// Records a terminal worker/finalization error without discarding segment
+/// metadata or any already published MP4.
+pub fn recording_fail(detail: str) -> RecordingStatus needs { std.sys.Env, std.sys.Fs } fails { blooddrive.telemetry.TelemetryError } {
+    let status = read_recording_status()
+    if status.state != .Recording && status.state != .ProtectedPaused && status.state != .Stopping { return status }
+    let failed = RecordingStatus { state: .Failed, error_detail: .Some(detail.clone()), ..status }
+    write_recording_status(failed)?
+    failed
+}
+
+/// One deterministic step of the resident recording worker. Capture and
+/// finalization are separate so tests and the process loop share exactly the
+/// same limit, rotation, cancellation and automatic-finalization behavior.
+@derive(Copy, std.Eq, std.Show)
+pub enum RecordingWorkerPoll { Capture, Finalize, Stopped, Failed }
+
+priv fn recording_worker_failed(detail: str) -> RecordingWorkerPoll needs { std.sys.Env, std.sys.Fs } {
+    let _failed = recording_fail(detail) catch { e => { let _ = dbg(e); RecordingStatus.idle() } }
+    RecordingWorkerPoll.Failed
+}
+
+priv fn recording_worker_capture_failed(detail: str) -> RecordingWorkerPoll needs { std.sys.Env, std.sys.Fs } {
+    if recording_status().state == .Stopping { return RecordingWorkerPoll.Finalize }
+    recording_worker_failed(detail)
+}
+
+priv fn finalize_recording_worker(audio_path: Option<str>) -> RecordingWorkerPoll needs { std.sys.Env, std.sys.Fs, std.sys.Clock, RecordingEncoder, RecordingAudioMuxer } {
+    let _finalized = recording_stop_with_audio(audio_path) catch {
+        blooddrive.telemetry.TelemetryError.Io { detail } => return recording_worker_failed("recording finalization failed: $detail"),
+        blooddrive.telemetry.TelemetryError.Bad { detail } => return recording_worker_failed("recording finalization failed: $detail"),
+    }
+    RecordingWorkerPoll.Stopped
+}
+
+/// Polls one worker step without injecting desktop input. An idle/failed
+/// worker stays stopped: polling never implicitly starts or replays recording.
+priv fn recording_worker_poll(daemon_alive: bool, stop_requested: bool) -> RecordingWorkerPoll needs { std.sys.Env, std.sys.Fs, std.sys.Clock, blooddrive.desktop.Backend, RecordingEncoder, RecordingAudioMuxer } {
+    recording_worker_poll_with_audio(daemon_alive, stop_requested, .None)
+}
+
+priv fn recording_resident_pid_alive(pid: u64) -> bool needs { std.sys.Fs } {
+    if pid == 0 { return false }
+    let exists = std.sys.Fs.exists("/proc/$pid") catch { std.sys.IoError { .. } => return true }
+    if !exists { return false }
+    let status = std.sys.Fs.read_text("/proc/$pid/status") catch {
+        std.sys.IoError { .. } => return true,
+        std.Malformed { .. } => return true,
+    }
+    for line in status.lines() {
+        if line.starts_with("State:") {
+            return !line.contains("Z (zombie)") && !line.contains("X (dead)")
+        }
+    }
+    true
+}
+
+priv fn publish_recording_ready() -> bool needs { std.sys.Fs, std.sys.Env } {
+    match std.sys.Env.var("BLOODDRIVE_RECORDING_READY") {
+        .Some(path) => {
+            let pid = std.os.current_pid().to_u64()
+            std.sys.write_text(path, "${pid}\n") catch { e => { let _ = dbg(e); return false } }
+            true
+        },
+        .None => true,
+    }
+}
+
+priv fn recording_stop_requested() -> bool needs { std.sys.Fs, std.sys.Env } {
+    if std.sys.Env.var("BLOODDRIVE_RECORDING_STOP") is .Some(path) {
+        let present = std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => false }
+        if present { return true }
+    }
+    let .Some(runtime) = blooddrive.telemetry.runtime_dir() else { return false }
+    let control = std.sys.Fs.read_text("$runtime/run/control") ?? ""
+    control.trim() == "stop"
+}
+
+/// Process entry for the daemon's single recording worker. The daemon has
+/// already called `recording_start_with_limits`; this loop only captures,
+/// finalizes and exits. It never restarts itself after a stop or failure.
+pub fn resident_recording_loop(daemon_pid: u64, audio_path: Option<str>) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Clock, blooddrive.desktop.Backend, RecordingEncoder, RecordingAudioMuxer } {
+    let initial = recording_status()
+    if initial.state != .Recording && initial.state != .ProtectedPaused && initial.state != .Stopping { return false }
+    if !publish_recording_ready() { return false }
+    loop {
+        let daemon_alive = recording_resident_pid_alive(daemon_pid)
+        let stop = !daemon_alive || recording_stop_requested()
+        match recording_worker_poll_with_audio(daemon_alive, stop, audio_path) {
+            RecordingWorkerPoll.Capture => std.time.sleep(std.time.millis(500)),
+            RecordingWorkerPoll.Finalize => (),
+            RecordingWorkerPoll.Stopped => return true,
+            RecordingWorkerPoll.Failed => return false,
+        }
+    }
+}
+
+/// Audio-aware poll used by the process loop. The public no-audio poll remains
+/// convenient for embedders and deterministic video-only tests.
+priv fn recording_worker_poll_with_audio(daemon_alive: bool, stop_requested: bool, audio_path: Option<str>) -> RecordingWorkerPoll needs { std.sys.Env, std.sys.Fs, std.sys.Clock, blooddrive.desktop.Backend, RecordingEncoder, RecordingAudioMuxer } {
+    let status = recording_status()
+    if status.state == .Idle || status.state == .Failed || status.state == .Unavailable { return RecordingWorkerPoll.Stopped }
+    if !daemon_alive || stop_requested || status.state == .Stopping {
+        return finalize_recording_worker(audio_path)
+    }
+    if status.state == .ProtectedPaused { return RecordingWorkerPoll.Capture }
+    if status.state != .Recording {
+        return recording_worker_failed("recording worker found an invalid active state")
+    }
+    let _frames = record_frame() catch {
+        blooddrive.telemetry.TelemetryError.Io { detail } => return recording_worker_capture_failed("recording capture failed: $detail"),
+        blooddrive.telemetry.TelemetryError.Bad { detail } => return recording_worker_capture_failed("recording capture failed: $detail"),
+        blooddrive.desktop.DesktopError.Unavailable { detail } => return recording_worker_capture_failed("recording capture failed: $detail"),
+        blooddrive.desktop.DesktopError.StaleObservation { observation_id } => return recording_worker_capture_failed("recording capture failed: stale observation $observation_id"),
+        blooddrive.desktop.DesktopError.InvalidInput { detail } => return recording_worker_capture_failed("recording capture failed: $detail"),
+        blooddrive.desktop.DesktopError.Cancelled => return recording_worker_capture_failed("recording capture cancelled"),
+        blooddrive.desktop.DesktopError.Backend { detail } => return recording_worker_capture_failed("recording capture failed: $detail"),
+    }
+    if recording_status().state == .Stopping { RecordingWorkerPoll.Finalize } else { RecordingWorkerPoll.Capture }
 }
 
 /// Reads recording metadata history and compacts it to `max_rows` newest rows.
@@ -2088,6 +2263,14 @@ test "audio mux publishes atomically and reports process errors" {
             let published = ffmpeg_mux_audio("/mux/video.mp4", "/mux/audio.wav", "/mux/published.mp4")?
             assert published == "/mux/published.mp4"
             assert std.sys.Fs.read_text(published)? == "muxed"
+            recording_test_no_temps("/mux")?
+        }
+        // Recording finalization muxes in place after the video is published.
+        std.sys.write_text("/mux/video.mp4", "video")?
+        provide { RecordingMuxProcessFake(0), std.sys.Process.Test } {
+            let replaced = ffmpeg_mux_audio("/mux/video.mp4", "/mux/audio.wav", "/mux/video.mp4")?
+            assert replaced == "/mux/video.mp4"
+            assert std.sys.Fs.read_text(replaced)? == "muxed"
             recording_test_no_temps("/mux")?
         }
         provide { RecordingMuxProcessFake(1), std.sys.Process.Test } {

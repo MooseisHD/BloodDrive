@@ -420,7 +420,8 @@ priv fn cleanup_orphans_locked() -> bool needs { std.sys.Fs, std.sys.Env } {
 priv fn cleanup_orphans_resident_locked() -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
     let voice_cleaned = stop_voice_watch_any()
     let desktop_cleaned = stop_desktop_watch_any()
-    cleanup_orphans_locked() && voice_cleaned && desktop_cleaned
+    let recording_cleaned = stop_recording_worker_any()
+    cleanup_orphans_locked() && voice_cleaned && desktop_cleaned && recording_cleaned
 }
 
 /// Removes socket/auth/legacy-slot/marker orphans only when the runtime lock
@@ -1211,6 +1212,13 @@ priv fn apply_config_patch(mut cfg: blooddrive.config.AppConfig, key: str, value
         "watch.call_budget" => { cfg.watch.limits.call_budget = config_u64(value, key)?; },
         "watch.idle_interval_ns" => { cfg.watch.limits.idle_interval_ns = config_u64(value, key)?; },
         "watch.max_frame_age_ns" => { cfg.watch.limits.max_frame_age_ns = config_u64(value, key)?; },
+        "recording.max_frames" => { cfg.recording.limits.max_frames = config_u64(value, key)?; },
+        "recording.max_bytes" => { cfg.recording.limits.max_bytes = config_u64(value, key)?; },
+        "recording.max_duration_secs" => { cfg.recording.limits.max_duration_secs = config_u64(value, key)?; },
+        "recording.segment_frames" => { cfg.recording.limits.segment_frames = config_u64(value, key)?; },
+        "recording.segment_bytes" => { cfg.recording.limits.segment_bytes = config_u64(value, key)?; },
+        "recording.segment_duration_secs" => { cfg.recording.limits.segment_duration_secs = config_u64(value, key)?; },
+        "recording.audio_path" => { cfg.recording.audio_path = config_optional_string(value, key)?; },
         "routing.prompt_target" => { cfg.routing.prompt_target = config_string(value, key)?; },
         "routing.brain.provider" => { cfg.routing.brain.provider = config_string(value, key)?; },
         "routing.brain.model" => { cfg.routing.brain.model = config_optional_string(value, key)?; },
@@ -2890,6 +2898,461 @@ priv fn lifecycle_desktop_watch_error(instance_id: str) -> Option<str> needs { s
     if response is .Error { detail } { .Some(detail) } else { .None }
 }
 
+// --- Resident recording worker supervision ---
+
+/// Durable identity for the one recording process. The process wrapper owns
+/// the group; the worker itself only captures and finalizes, never injects input.
+@derive(std.Json)
+priv struct RecordingWorkerRecord {
+    instance_id: str,
+    pid: u64,
+    start_ticks: u64,
+}
+
+priv fn recording_worker_state_path() -> Option<str> needs { std.sys.Env } {
+    match daemon_dir() { .Some(d) => .Some("$d/ipc/recording-worker.json"), .None => .None }
+}
+
+priv fn recording_worker_ready_path() -> Option<str> needs { std.sys.Env } {
+    match daemon_dir() { .Some(d) => .Some("$d/ipc/recording-worker.ready"), .None => .None }
+}
+
+priv fn recording_worker_stop_path() -> Option<str> needs { std.sys.Env } {
+    match daemon_dir() { .Some(d) => .Some("$d/ipc/recording-worker.stop"), .None => .None }
+}
+
+priv fn recording_worker_lock_target() -> Option<str> needs { std.sys.Env } {
+    match daemon_dir() { .Some(d) => .Some("$d/ipc/recording-worker"), .None => .None }
+}
+
+priv fn recording_worker_lock_sentinel() -> Option<str> needs { std.sys.Env } {
+    match daemon_dir() { .Some(d) => .Some("$d/ipc/.recording-worker.lock"), .None => .None }
+}
+
+priv fn recording_worker_log_path() -> Option<str> needs { std.sys.Env } {
+    match blooddrive.telemetry.runtime_dir() { .Some(d) => .Some("$d/logs/recording-worker.log"), .None => .None }
+}
+
+priv fn try_acquire_recording_worker_lock() -> Option<std.sys.Fs.Lock> needs { std.sys.Fs, std.sys.Env } {
+    let .Some(target) = recording_worker_lock_target() else { return .None }
+    let .Some(sentinel) = recording_worker_lock_sentinel() else { return .None }
+    if daemon_dir() is .Some(d) {
+        std.sys.Fs.make_dir_all("$d/ipc") catch { std.sys.IoError { .. } => return .None }
+    }
+    if !prepare_private_file(sentinel) { return .None }
+    let attempt = try { std.sys.Fs.try_lock_path(target)? } catch { std.sys.IoError { .. } => return .None }
+    match move attempt {
+        .Some(guard) => {
+            if !prepare_private_file(sentinel) {
+                guard.release()
+                return .None
+            }
+            .Some(guard)
+        },
+        .None => .None,
+    }
+}
+
+priv fn acquire_recording_worker_lock() -> Option<std.sys.Fs.Lock> needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    for _ in 0..200 {
+        let attempt = try_acquire_recording_worker_lock()
+        match move attempt {
+            .Some(lock) => return .Some(lock),
+            .None => (),
+        }
+        std.time.sleep(std.time.millis(10))
+    }
+    .None
+}
+
+priv fn recording_worker_state_present() -> bool needs { std.sys.Fs, std.sys.Env } {
+    let .Some(path) = recording_worker_state_path() else { return false }
+    std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => false }
+}
+
+priv fn read_recording_worker_record() -> Option<RecordingWorkerRecord> needs { std.sys.Fs, std.sys.Env } {
+    let .Some(path) = recording_worker_state_path() else { return .None }
+    let text = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => return .None,
+    }
+    if text.len() == 0 || text.len() > 4096 { return .None }
+    let record = std.json.decode<RecordingWorkerRecord>(text) catch { std.json.Bad { .. } => return .None }
+    if record.instance_id.len() == 0 || record.pid == 0 || record.start_ticks == 0 { return .None }
+    .Some(record)
+}
+
+priv fn recording_worker_record_alive(record: RecordingWorkerRecord) -> bool needs { std.sys.Fs } {
+    pid_alive(record.pid) && process_start_ticks(record.pid) == .Some(record.start_ticks)
+}
+
+priv fn clear_recording_worker_record(record: RecordingWorkerRecord) needs { std.sys.Fs, std.sys.Env } {
+    let current = read_recording_worker_record()
+    if current is .Some(saved)
+        && saved.instance_id == record.instance_id
+        && saved.pid == record.pid
+        && saved.start_ticks == record.start_ticks
+    {
+        if recording_worker_state_path() is .Some(path) { let _ = remove_path(path) }
+        if recording_worker_ready_path() is .Some(path) { let _ = remove_path(path) }
+        if recording_worker_stop_path() is .Some(path) { let _ = remove_path(path) }
+    }
+}
+
+/// The wrapper supplies the child entry point and a watchdog. On supervisor
+/// death it writes the same stop latch as IPC, allowing finalization before the
+/// bounded process-group kill.
+priv fn recording_worker_command(binary: str, daemon_pid: u64, ready_path: str, stop_path: str, audio_path: str) -> std.sys.Command {
+    let cmd = std.sys.command("/bin/sh")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "BLOODDRIVE_DAEMON_PID=$$1\nexport BLOODDRIVE_DAEMON_PID\nBLOODDRIVE_RECORDING_READY=$$2\nexport BLOODDRIVE_RECORDING_READY\nBLOODDRIVE_RECORDING_STOP=$$3\nexport BLOODDRIVE_RECORDING_STOP\nBLOODDRIVE_RECORDING_AUDIO=$$4\nexport BLOODDRIVE_RECORDING_AUDIO\ndaemon_pid=$$1\nshift 4\n\"$$@\" &\nworker=$$!\n(\n while kill -0 \"$$daemon_pid\" 2>/dev/null; do sleep 0.05; done\n printf 'stop\\n' > \"$$BLOODDRIVE_RECORDING_STOP\"\n sleep 5\n kill -TERM \"-$$$$\" 2>/dev/null\n) &\nwatchdog=$$!\nwait \"$$worker\"\ncode=$$?\nkill \"$$watchdog\" 2>/dev/null\nwait \"$$watchdog\" 2>/dev/null\nexit \"$$code\"\n")
+    std.sys.arg(mut cmd, "blooddrive-recording-worker")
+    std.sys.arg(mut cmd, "${daemon_pid}")
+    std.sys.arg(mut cmd, ready_path)
+    std.sys.arg(mut cmd, stop_path)
+    std.sys.arg(mut cmd, audio_path)
+    std.sys.arg(mut cmd, binary)
+    std.sys.arg(mut cmd, "record-worker")
+    cmd
+}
+
+fn wait_recording_worker_exit(record: RecordingWorkerRecord, timeout_ns: u64) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let began = std.perf.now_ns()
+    loop {
+        if !recording_worker_record_alive(record) { return true }
+        if std.perf.now_ns().saturating_sub(began) >= timeout_ns { return false }
+        std.time.sleep(std.time.millis(10))
+    }
+}
+
+priv fn request_recording_worker_stop(record: RecordingWorkerRecord) -> bool needs { std.sys.Fs, std.sys.Env } {
+    let .Some(path) = recording_worker_stop_path() else { return false }
+    write_private_text_atomic(path, "stop\n")
+}
+
+/// Requests graceful finalization first, then bounds process-group cleanup.
+priv fn stop_recording_worker_record(record: RecordingWorkerRecord) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    if !recording_worker_record_alive(record) {
+        let ticks = process_start_ticks(record.pid)
+        if !pid_alive(record.pid) && (ticks is .None || ticks == .Some(record.start_ticks)) {
+            let _ = signal_process_group(record.pid, 9)
+        }
+        clear_recording_worker_record(record)
+        return true
+    }
+    if !request_recording_worker_stop(record) { return false }
+    if !wait_recording_worker_exit(record, 1_000_000_000u64) {
+        let _ = signal_process_group(record.pid, std.os.SIGTERM)
+        if !wait_recording_worker_exit(record, 500_000_000u64) {
+            let _ = signal_process_group(record.pid, 9)
+            if !wait_recording_worker_exit(record, 500_000_000u64) { return false }
+        }
+    }
+    if !pid_alive(record.pid) { let _ = signal_process_group(record.pid, 9) }
+    clear_recording_worker_record(record)
+    true
+}
+
+priv fn stop_recording_worker_any() -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    let .Some(_lock) = acquire_recording_worker_lock() else { return false }
+    defer _lock.release()
+    if !recording_worker_state_present() {
+        if recording_worker_ready_path() is .Some(path) { let _ = remove_path(path) }
+        if recording_worker_stop_path() is .Some(path) { let _ = remove_path(path) }
+        return true
+    }
+    let record = match read_recording_worker_record() {
+        .Some(record) => record,
+        .None => return false,
+    }
+    stop_recording_worker_record(record)
+}
+
+priv fn stop_recording_worker_for_shutdown() -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    if stop_recording_worker_any() { return true }
+    if !recording_worker_state_present() { return true }
+    let record = match read_recording_worker_record() {
+        .Some(record) => record,
+        .None => return false,
+    }
+    stop_recording_worker_record(record)
+}
+
+/// Reaps a failed worker without creating a replacement. Explicit start is the
+/// only operation that can create another recording generation.
+priv fn supervise_recording_worker(instance_id: str) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    let .Some(_lock) = try_acquire_recording_worker_lock() else { return }
+    defer _lock.release()
+    if !recording_worker_state_present() { return }
+    let record = match read_recording_worker_record() {
+        .Some(record) => record,
+        .None => return,
+    }
+    if record.instance_id == instance_id && recording_worker_record_alive(record) { return }
+    if !stop_recording_worker_record(record) { return }
+    let status = blooddrive.session.recording_status()
+    if status.state == .Recording || status.state == .ProtectedPaused || status.state == .Stopping {
+        let _failed = blooddrive.session.recording_fail("recording worker exited before finalization; no automatic replay") catch { e => { let _ = dbg(e); blooddrive.session.RecordingStatus.idle() } }
+    }
+}
+
+priv fn abort_recording_worker_start(move child: std.sys.IoChild, pid: u64, state_path: str, ready_path: str, stop_path: str) needs { std.sys.Process, std.sys.Fs } {
+    let _ = signal_process_group(pid, 9)
+    std.sys.IoChild.abort(move child)
+    let _ = remove_path(state_path)
+    let _ = remove_path(ready_path)
+    let _ = remove_path(stop_path)
+}
+
+priv fn recording_start_with_limits_for_daemon(output_dir: Option<str>, monitor_id: Option<str>, limits: blooddrive.session.RecordingLimits) -> blooddrive.session.RecordingStatus needs { std.sys.Env, std.sys.Fs, blooddrive.desktop.Backend } fails { blooddrive.telemetry.TelemetryError } {
+    blooddrive.session.recording_start_with_limits(output_dir, monitor_id, limits) catch {
+        blooddrive.telemetry.TelemetryError.Io { detail } => fail blooddrive.telemetry.TelemetryError.Io { detail },
+        blooddrive.telemetry.TelemetryError.Bad { detail } => fail blooddrive.telemetry.TelemetryError.Bad { detail },
+        blooddrive.desktop.DesktopError.Unavailable { detail } => fail blooddrive.telemetry.TelemetryError.Bad { detail: "recording backend unavailable: $detail" },
+        blooddrive.desktop.DesktopError.StaleObservation { observation_id } => fail blooddrive.telemetry.TelemetryError.Bad { detail: "recording stale observation $observation_id" },
+        blooddrive.desktop.DesktopError.InvalidInput { detail } => fail blooddrive.telemetry.TelemetryError.Bad { detail: "recording invalid input: $detail" },
+        blooddrive.desktop.DesktopError.Cancelled => fail blooddrive.telemetry.TelemetryError.Bad { detail: "recording start cancelled" },
+        blooddrive.desktop.DesktopError.Backend { detail } => fail blooddrive.telemetry.TelemetryError.Bad { detail: "recording backend failed: $detail" },
+    }
+}
+
+priv fn recording_start_error(move detail: str) -> DesktopResponse needs { std.sys.Fs, std.sys.Env } {
+    let _failed = blooddrive.session.recording_fail(detail) catch { e => { let _ = dbg(e); blooddrive.session.RecordingStatus.idle() } }
+    DesktopResponse.Error { detail }
+}
+
+priv fn recording_status_response(instance_id: str) -> DesktopResponse needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } {
+    if instance_id.len() == 0 {
+        return DesktopResponse.RecordingStatus { status: blooddrive.session.recording_status() }
+    }
+    // Status never waits for a competing finalizer or dispatcher.
+    let .Some(_lock) = try_acquire_recording_worker_lock() else {
+        return DesktopResponse.RecordingStatus { status: blooddrive.session.recording_status() }
+    }
+    defer _lock.release()
+    if recording_worker_state_present() {
+        let record = match read_recording_worker_record() {
+            .Some(record) => record,
+            .None => return DesktopResponse.Error { detail: "recording worker state is malformed" },
+        }
+        if recording_worker_record_alive(record) {
+            if record.instance_id != instance_id {
+                return DesktopResponse.Error { detail: "recording worker belongs to a different daemon generation" }
+            }
+            return DesktopResponse.RecordingStatus { status: blooddrive.session.recording_status() }
+        }
+        if !stop_recording_worker_record(record) {
+            return DesktopResponse.Error { detail: "stale recording worker process group could not be reaped" }
+        }
+        let status = blooddrive.session.recording_status()
+        if status.state == .Recording || status.state == .ProtectedPaused || status.state == .Stopping {
+            let failed = blooddrive.session.recording_fail("recording worker exited before finalization; no automatic replay") catch {
+                e => { let _ = dbg(e); blooddrive.session.RecordingStatus.idle() }
+            }
+            return DesktopResponse.RecordingStatus { status: failed }
+        }
+    }
+    DesktopResponse.RecordingStatus { status: blooddrive.session.recording_status() }
+}
+
+priv fn recording_worker_start_response(instance_id: str, output_dir: Option<str>, monitor_id: Option<str>) -> DesktopResponse needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, blooddrive.desktop.Backend } {
+    if instance_id.len() == 0 {
+        return DesktopResponse.Unsupported { operation: "recording.start", detail: "no resident recording worker is available" }
+    }
+    let .Some(state_path) = recording_worker_state_path() else {
+        return DesktopResponse.Error { detail: "recording worker state path unavailable (HOME unset)" }
+    }
+    let .Some(ready_path) = recording_worker_ready_path() else {
+        return DesktopResponse.Error { detail: "recording worker readiness path unavailable" }
+    }
+    let .Some(stop_path) = recording_worker_stop_path() else {
+        return DesktopResponse.Error { detail: "recording worker stop path unavailable" }
+    }
+    let .Some(log_path) = recording_worker_log_path() else {
+        return DesktopResponse.Error { detail: "recording worker log path unavailable" }
+    }
+    let .Some(_lock) = acquire_recording_worker_lock() else {
+        return DesktopResponse.Error { detail: "recording worker supervisor is busy with another dispatcher" }
+    }
+    defer _lock.release()
+    if recording_worker_state_present() {
+        let record = match read_recording_worker_record() {
+            .Some(record) => record,
+            .None => return DesktopResponse.Error { detail: "recording worker state is malformed; refusing a duplicate start" },
+        }
+        if recording_worker_record_alive(record) {
+            if record.instance_id != instance_id {
+                return DesktopResponse.Error { detail: "a previous daemon generation still owns the recording worker" }
+            }
+            let current = blooddrive.session.recording_status()
+            if current.state == .Recording || current.state == .ProtectedPaused || current.state == .Stopping {
+                return DesktopResponse.RecordingStatus { status: current }
+            }
+        }
+        if !stop_recording_worker_record(record) {
+            return DesktopResponse.Error { detail: "stale recording worker process group could not be reaped" }
+        }
+    }
+    let cfg = blooddrive.config.load_config(.None) catch {
+        e => return DesktopResponse.Error { detail: "recording configuration read failed: ${std.text.show(e)}" },
+    }
+    let current = blooddrive.session.recording_status()
+    if current.state == .Recording || current.state == .ProtectedPaused || current.state == .Stopping {
+        return DesktopResponse.Error { detail: "a previous recording is still active; stop and finalize it before an explicit new start" }
+    }
+    let _status = recording_start_with_limits_for_daemon(output_dir, monitor_id, cfg.recording.limits) catch {
+        e => return recording_start_error("recording start failed: ${std.text.show(e)}")
+    }
+    let binary = task_executable() ?? ""
+    if binary.len() == 0 {
+        return recording_start_error("blooddrive executable is unavailable for the recording worker")
+    }
+    if daemon_dir() is .Some(d) {
+        std.sys.Fs.make_dir_all("$d/ipc") catch { std.sys.IoError { .. } => return recording_start_error("cannot create the recording IPC directory") }
+        let parent = std.path.parent(log_path) catch { std.NotFound { .. } => "." }
+        if parent.len() > 0 {
+            std.sys.Fs.make_dir_all(parent) catch { std.sys.IoError { .. } => return recording_start_error("cannot create the recording worker log directory") }
+        }
+    }
+    let _ = remove_path(ready_path)
+    let _ = remove_path(stop_path)
+    let audio = cfg.recording.audio_path.clone() ?? ""
+    let cmd = recording_worker_command(binary, std.os.current_pid().to_u64(), ready_path, stop_path, audio)
+    let options = std.sys.SpawnOptions {
+        stdin: std.sys.StdinMode.Null,
+        stdout: std.sys.Stream.File { path: log_path, append: true },
+        stderr: std.sys.Stream.MergeStdout,
+        own_group: true,
+        reset_sigpipe: true,
+        detached: false,
+    }
+    let child = std.sys.spawn_io(cmd, options) catch {
+        e => return recording_start_error("cannot start the resident recording worker: ${std.text.show(e)}")
+    }
+    let pid = std.sys.IoChild.pid(child).to_u64()
+    if pid == 0 {
+        abort_recording_worker_start(move child, pid, state_path, ready_path, stop_path)
+        return recording_start_error("recording worker exited during spawn")
+    }
+    let start_ticks = match process_start_ticks(pid) {
+        .Some(ticks) => ticks,
+        .None => {
+            abort_recording_worker_start(move child, pid, state_path, ready_path, stop_path)
+            return recording_start_error("cannot verify the recording worker process identity")
+        },
+    }
+    let record = RecordingWorkerRecord { instance_id: instance_id.clone(), pid, start_ticks }
+    if !write_private_text_atomic(state_path, std.json.encode(record)) {
+        abort_recording_worker_start(move child, pid, state_path, ready_path, stop_path)
+        return recording_start_error("recording worker state could not be persisted; worker aborted")
+    }
+    let began = std.perf.now_ns()
+    loop {
+        let ready_text = std.sys.Fs.read_text(ready_path) ?? ""
+        if ready_text.trim().len() > 0 { break }
+        let exited = std.sys.IoChild.try_wait(mut child) catch {
+            e => {
+                abort_recording_worker_start(move child, pid, state_path, ready_path, stop_path)
+                return recording_start_error("recording worker readiness wait failed: ${std.text.show(e)}")
+            }
+        }
+        if exited is .Some(_) {
+            abort_recording_worker_start(move child, pid, state_path, ready_path, stop_path)
+            return recording_start_error("recording worker exited before becoming ready")
+        }
+        if std.perf.now_ns().saturating_sub(began) >= 2_000_000_000u64 {
+            abort_recording_worker_start(move child, pid, state_path, ready_path, stop_path)
+            return recording_start_error("recording worker did not become ready within two seconds; process group aborted")
+        }
+        std.time.sleep(std.time.millis(10))
+    }
+    match std.sys.IoChild.detach(move child) {
+        .Ok(detached_pid) => {
+            if detached_pid == 0 {
+                let _ = signal_process_group(pid, 9)
+                let _ = remove_path(state_path)
+                let _ = remove_path(ready_path)
+                let _ = remove_path(stop_path)
+                recording_start_error("recording worker exited before it could be detached")
+            } else {
+                DesktopResponse.RecordingStatus { status: blooddrive.session.recording_status() }
+            }
+        },
+        .Err(std.sys.IoDetachError { child, .. }) => {
+            abort_recording_worker_start(move child, pid, state_path, ready_path, stop_path)
+            recording_start_error("cannot detach the resident recording worker")
+        },
+    }
+}
+
+priv fn recording_worker_stop_response(instance_id: str) -> DesktopResponse needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } {
+    if instance_id.len() == 0 {
+        return DesktopResponse.Unsupported { operation: "recording.stop", detail: "no resident recording worker is available" }
+    }
+    let .Some(_lock) = acquire_recording_worker_lock() else {
+        return DesktopResponse.Error { detail: "recording worker supervisor is busy with another dispatcher" }
+    }
+    defer _lock.release()
+    if recording_worker_state_present() {
+        let record = match read_recording_worker_record() {
+            .Some(record) => record,
+            .None => return DesktopResponse.Error { detail: "recording worker state is malformed; stop could not identify the worker" },
+        }
+        if recording_worker_record_alive(record) {
+            if record.instance_id != instance_id {
+                return DesktopResponse.Error { detail: "recording worker belongs to a different daemon generation" }
+            }
+            if !request_recording_worker_stop(record) {
+                return DesktopResponse.Error { detail: "cannot write the recording stop latch" }
+            }
+            // Finalization happens in the child; IPC never waits for ffmpeg.
+            return DesktopResponse.RecordingStatus { status: blooddrive.session.recording_status() }
+        }
+        if !stop_recording_worker_record(record) {
+            return DesktopResponse.Error { detail: "stale recording worker process group could not be reaped" }
+        }
+    } else {
+        if recording_worker_ready_path() is .Some(path) { let _ = remove_path(path) }
+        if recording_worker_stop_path() is .Some(path) { let _ = remove_path(path) }
+    }
+    let status = blooddrive.session.recording_status()
+    if status.state == .Recording || status.state == .ProtectedPaused || status.state == .Stopping {
+        let failed = blooddrive.session.recording_fail("recording worker is not active; recording was not replayed") catch {
+            e => { let _ = dbg(e); blooddrive.session.RecordingStatus.idle() }
+        }
+        return DesktopResponse.RecordingStatus { status: failed }
+    }
+    // Idle and failed are deliberate idempotent stop results.
+    DesktopResponse.RecordingStatus { status }
+}
+
+/// Explicit recording stop may retry finalization after a worker or audio-mux
+/// failure. Lifecycle Stop/Cancel use the asynchronous stop response above and
+/// never block on ffmpeg. A failed recording with no captured frames remains an
+/// idempotent failed status rather than inventing an output.
+priv fn recording_worker_stop_with_retry_response(instance_id: str) -> DesktopResponse needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } {
+    let response = recording_worker_stop_response(instance_id)
+    if response is .RecordingStatus { status } {
+        if status.state == .Failed && status.frames > 0 && status.segments.len() > 0 {
+            let cfg = blooddrive.config.load_config(.None) catch {
+                e => return DesktopResponse.Error { detail: "recording configuration read failed during finalization retry: ${std.text.show(e)}" }
+            }
+            let retried = provide { blooddrive.session.FfmpegEncoder, blooddrive.session.FfmpegAudioMuxer } {
+                blooddrive.session.recording_stop_with_audio(cfg.recording.audio_path) catch {
+                    e => return DesktopResponse.Error { detail: "recording finalization retry failed: ${std.text.show(e)}" }
+                }
+            }
+            return DesktopResponse.RecordingStatus { status: retried }
+        }
+    }
+    response
+}
+
+priv fn lifecycle_recording_error(instance_id: str) -> Option<str> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } {
+    if instance_id.len() == 0 { return .None }
+    let response = recording_worker_stop_response(instance_id)
+    if response is .Error { detail } { .Some(detail) } else { .None }
+}
+
 // --- Request handling ---
 
 /// Handles one IPC request: the session lifecycle writes control commands,
@@ -2899,8 +3362,9 @@ pub fn handle_request(req: IpcRequest) -> IpcResponse needs { std.sys.Fs, std.sy
     let instance_id = read_ipc_auth() ?? ""
     let listening_request = req is .ListeningStart || req is .ListeningStop
     let watch_request = req is .WatchStart || req is .WatchStop || req is .WatchStatus
+    let recording_request = req is .RecordStart || req is .RecordStop || req is .RecordStatus || req is .RecordingStart || req is .RecordingStop || req is .RecordingStatus
     let lifecycle_request = req is .Cancel || req is .EmergencyStop || req is .Stop || req is .Shutdown
-    let resident = if listening_request || watch_request || lifecycle_request {
+    let resident = if listening_request || watch_request || recording_request || lifecycle_request {
         match read_daemon_process() {
             .Some(process) => pid_alive(process.pid),
             .None => false,
@@ -2911,7 +3375,7 @@ pub fn handle_request(req: IpcRequest) -> IpcResponse needs { std.sys.Fs, std.sy
     // A stale auth file is not proof of a resident loop. Other requests keep
     // their existing instance-scoped behavior; listening and voice cancellation
     // need this gate. Lifecycle requests use no other instance-scoped data.
-    let scoped_instance = if (listening_request || watch_request || lifecycle_request) && !resident { "" } else { instance_id }
+    let scoped_instance = if (listening_request || watch_request || recording_request || lifecycle_request) && !resident { "" } else { instance_id }
     handle_request_scoped(req, scoped_instance)
 }
 
@@ -2943,6 +3407,7 @@ fn handle_request_scoped(req: IpcRequest, instance_id: str) -> IpcResponse needs
         .Cancel => {
             let voice_error = lifecycle_voice_error(instance_id)
             let watch_error = lifecycle_desktop_watch_error(instance_id)
+            let recording_error = lifecycle_recording_error(instance_id)
             if write_control(blooddrive.policy.ControlCommand.Stop) {
                 let (_, turns, summary) = read_session_state()
                 let _ = write_session_state("stopped", turns, summary)
@@ -2950,8 +3415,10 @@ fn handle_request_scoped(req: IpcRequest, instance_id: str) -> IpcResponse needs
                     IpcResponse.Error { detail: "cancel requested, but the voice watch worker could not stop: $detail" }
                 } else if watch_error is .Some(detail) {
                     IpcResponse.Error { detail: "cancel requested, but the passive Watch worker could not stop: $detail" }
+                } else if recording_error is .Some(detail) {
+                    IpcResponse.Error { detail: "cancel requested, but the recording worker could not stop: $detail" }
                 } else {
-                    IpcResponse.Ok { detail: "cancel requested; active session, voice listening and passive Watch stopped" }
+                    IpcResponse.Ok { detail: "cancel requested; active session, voice listening, passive Watch and recording stopped" }
                 }
             } else {
                 IpcResponse.Error { detail: "cannot write the cancel control command" }
@@ -2960,6 +3427,7 @@ fn handle_request_scoped(req: IpcRequest, instance_id: str) -> IpcResponse needs
         .EmergencyStop => {
             let voice_error = lifecycle_voice_error(instance_id)
             let watch_error = lifecycle_desktop_watch_error(instance_id)
+            let recording_error = lifecycle_recording_error(instance_id)
             let controlled = write_control(blooddrive.policy.ControlCommand.Stop)
             let released = try { blooddrive.desktop.Backend.release_all_inputs()?; true } catch {
                 e => { let _ = dbg(e); false },
@@ -2970,8 +3438,10 @@ fn handle_request_scoped(req: IpcRequest, instance_id: str) -> IpcResponse needs
                 IpcResponse.Error { detail: "emergency stop requested, but the voice watch worker could not stop: $detail" }
             } else if watch_error is .Some(detail) {
                 IpcResponse.Error { detail: "emergency stop requested, but the passive Watch worker could not stop: $detail" }
+            } else if recording_error is .Some(detail) {
+                IpcResponse.Error { detail: "emergency stop requested, but the recording worker could not stop: $detail" }
             } else if controlled && released {
-                IpcResponse.Ok { detail: "emergency stop requested; voice listening and passive Watch stopped, and all held desktop inputs released" }
+                IpcResponse.Ok { detail: "emergency stop requested; voice listening, passive Watch and recording stopped, and all held desktop inputs released" }
             } else if !controlled && !released {
                 IpcResponse.Error { detail: "emergency stop failed to write the control latch and release held inputs" }
             } else if !controlled {
@@ -2983,6 +3453,7 @@ fn handle_request_scoped(req: IpcRequest, instance_id: str) -> IpcResponse needs
         .Stop | .Shutdown => {
             let voice_error = lifecycle_voice_error(instance_id)
             let watch_error = lifecycle_desktop_watch_error(instance_id)
+            let recording_error = lifecycle_recording_error(instance_id)
             if write_control(blooddrive.policy.ControlCommand.Stop) {
                 let (turns, summary) = match read_session_state() {
                     (_, turns, summary) => (turns, summary),
@@ -2992,8 +3463,10 @@ fn handle_request_scoped(req: IpcRequest, instance_id: str) -> IpcResponse needs
                     IpcResponse.Error { detail: "stop requested, but the voice watch worker could not stop: $detail" }
                 } else if watch_error is .Some(detail) {
                     IpcResponse.Error { detail: "stop requested, but the passive Watch worker could not stop: $detail" }
+                } else if recording_error is .Some(detail) {
+                    IpcResponse.Error { detail: "stop requested, but the recording worker could not stop: $detail" }
                 } else {
-                    IpcResponse.Ok { detail: "stop requested; voice listening and passive Watch stopped, and held inputs will be released by the active session" }
+                    IpcResponse.Ok { detail: "stop requested; voice listening, passive Watch and recording stopped, and held inputs will be released by the active session" }
                 }
             } else {
                 IpcResponse.Error { detail: "cannot write the control file" }
@@ -3077,35 +3550,91 @@ fn handle_request_scoped(req: IpcRequest, instance_id: str) -> IpcResponse needs
             IpcResponse.Memory { entries: entries }
         }
         .RecordStart => {
-            let status = blooddrive.session.recording_start(.None, .None) catch {
-                e => { let _ = dbg(e); return IpcResponse.Error { detail: "recording start failed" } }
+            if instance_id.len() > 0 {
+                let response = recording_worker_start_response(instance_id, .None, .None)
+                if response is .RecordingStatus { status } {
+                    IpcResponse.Record { recording: true, detail: "recording started: ${std.text.show(status.state)}" }
+                } else if response is .Error { detail } {
+                    IpcResponse.Error { detail }
+                } else {
+                    IpcResponse.Error { detail: "recording start returned an unexpected response" }
+                }
+            } else {
+                let cfg = blooddrive.config.load_config(.None) catch {
+                    e => return IpcResponse.Error { detail: "recording configuration read failed: ${std.text.show(e)}" }
+                }
+                let status = recording_start_with_limits_for_daemon(.None, .None, cfg.recording.limits) catch {
+                    e => return IpcResponse.Error { detail: "recording start failed: ${std.text.show(e)}" }
+                }
+                IpcResponse.Record { recording: true, detail: "recording started: ${std.text.show(status.state)}" }
             }
-            IpcResponse.Record { recording: true, detail: "recording started: ${std.text.show(status.state)}" }
         }
         .RecordStop => {
-            let status = provide { blooddrive.session.FfmpegEncoder } {
-                blooddrive.session.recording_stop() catch { e => { let _ = dbg(e); return IpcResponse.Error { detail: "recording stop failed" } } }
+            if instance_id.len() > 0 {
+                let response = recording_worker_stop_with_retry_response(instance_id)
+                if response is .RecordingStatus { status } {
+                    IpcResponse.Record { recording: false, detail: "recording stop requested: ${std.text.show(status.state)}" }
+                } else if response is .Error { detail } {
+                    IpcResponse.Error { detail }
+                } else {
+                    IpcResponse.Error { detail: "recording stop returned an unexpected response" }
+                }
+            } else {
+                let cfg = blooddrive.config.load_config(.None) catch {
+                    e => return IpcResponse.Error { detail: "recording configuration read failed: ${std.text.show(e)}" }
+                }
+                let status = provide { blooddrive.session.FfmpegEncoder, blooddrive.session.FfmpegAudioMuxer } {
+                    blooddrive.session.recording_stop_with_audio(cfg.recording.audio_path) catch { e => return IpcResponse.Error { detail: "recording stop failed: ${std.text.show(e)}" } }
+                }
+                IpcResponse.Record { recording: false, detail: "recording stopped: ${status.last_file ?? "none"}" }
             }
-            IpcResponse.Record { recording: false, detail: "recording stopped: ${status.last_file ?? "none"}" }
         }
         .RecordStatus => {
-            let status = blooddrive.session.recording_status()
-            let recording = status.state == blooddrive.session.RecordingState.Recording
-            IpcResponse.Record { recording: recording, detail: "recording ${std.text.show(status.state)}; frames=${status.frames}" }
+            if instance_id.len() > 0 {
+                let response = recording_status_response(instance_id)
+                if response is .RecordingStatus { status } {
+                    let recording = status.state == .Recording || status.state == .ProtectedPaused || status.state == .Stopping
+                    IpcResponse.Record { recording, detail: "recording ${std.text.show(status.state)}; frames=${status.frames}" }
+                } else if response is .Error { detail } {
+                    IpcResponse.Error { detail }
+                } else {
+                    IpcResponse.Error { detail: "recording status returned an unexpected response" }
+                }
+            } else {
+                let status = blooddrive.session.recording_status()
+                let recording = status.state == .Recording || status.state == .ProtectedPaused || status.state == .Stopping
+                IpcResponse.Record { recording, detail: "recording ${std.text.show(status.state)}; frames=${status.frames}" }
+            }
         }
         .RecordingStart { output_dir, monitor_id } => {
-            let status = blooddrive.session.recording_start(output_dir, monitor_id) catch {
-                e => { let _ = dbg(e); return desktop_ipc_response("recording.start", DesktopResponse.Error { detail: "recording start failed" }) }
+            if instance_id.len() > 0 {
+                let response = recording_worker_start_response(instance_id, output_dir, monitor_id)
+                desktop_ipc_response("recording.start", response)
+            } else {
+                let cfg = blooddrive.config.load_config(.None) catch {
+                    e => return desktop_ipc_response("recording.start", DesktopResponse.Error { detail: "recording configuration read failed: ${std.text.show(e)}" })
+                }
+                let status = recording_start_with_limits_for_daemon(output_dir, monitor_id, cfg.recording.limits) catch {
+                    e => return desktop_ipc_response("recording.start", DesktopResponse.Error { detail: "recording start failed: ${std.text.show(e)}" })
+                }
+                desktop_ipc_response("recording.start", DesktopResponse.RecordingStatus { status })
             }
-            desktop_ipc_response("recording.start", DesktopResponse.RecordingStatus { status })
         }
         .RecordingStop => {
-            let status = provide { blooddrive.session.FfmpegEncoder } {
-                blooddrive.session.recording_stop() catch { e => { let _ = dbg(e); return desktop_ipc_response("recording.stop", DesktopResponse.Error { detail: "recording stop failed" }) } }
+            if instance_id.len() > 0 {
+                let response = recording_worker_stop_with_retry_response(instance_id)
+                desktop_ipc_response("recording.stop", response)
+            } else {
+                let cfg = blooddrive.config.load_config(.None) catch {
+                    e => return desktop_ipc_response("recording.stop", DesktopResponse.Error { detail: "recording configuration read failed: ${std.text.show(e)}" })
+                }
+                let status = provide { blooddrive.session.FfmpegEncoder, blooddrive.session.FfmpegAudioMuxer } {
+                    blooddrive.session.recording_stop_with_audio(cfg.recording.audio_path) catch { e => return desktop_ipc_response("recording.stop", DesktopResponse.Error { detail: "recording stop failed: ${std.text.show(e)}" }) }
+                }
+                desktop_ipc_response("recording.stop", DesktopResponse.RecordingStatus { status })
             }
-            desktop_ipc_response("recording.stop", DesktopResponse.RecordingStatus { status })
         }
-        .RecordingStatus => desktop_ipc_response("recording.status", DesktopResponse.RecordingStatus { status: blooddrive.session.recording_status() }),
+        .RecordingStatus => desktop_ipc_response("recording.status", recording_status_response(instance_id)),
         .RecordingHistory { max_rows } => {
             let records = blooddrive.session.recording_history(max_rows) catch {
                 e => { let _ = dbg(e); return desktop_ipc_response("recording.history", DesktopResponse.Error { detail: "recording history unavailable" }) },
@@ -3189,6 +3718,9 @@ priv fn shutdown_session_resident() needs { std.sys.Fs, std.sys.Env, std.sys.Std
     }
     if !stop_desktop_watch_for_shutdown() {
         std.sys.Stdio.eprintln("warning: passive Watch worker could not be stopped during daemon shutdown")
+    }
+    if !stop_recording_worker_for_shutdown() {
+        std.sys.Stdio.eprintln("warning: recording worker could not be stopped during daemon shutdown")
     }
     shutdown_session()
 }
@@ -3412,6 +3944,7 @@ priv fn daemon_run_signalled() needs { std.sys.Fs, std.sys.Env, std.sys.Clock, s
         // WatchStart alone explicitly create new worker generations.
         supervise_voice_watch(token)
         supervise_desktop_watch(token)
+        supervise_recording_worker(token)
         std.time.sleep(std.time.millis(5))
     }
     shutdown_session_resident()

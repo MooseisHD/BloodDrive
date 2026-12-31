@@ -230,7 +230,7 @@ test "observation display honors requested monitor and fallback" {
 
 test "tool catalog preserves all six upstream tools and extensions" {
     let tools = tool_catalog()?
-    assert tools.len() == 17
+    assert tools.len() == 21
     for tool in tools.view_of() {
         assert tool.meta is .None
         assert tool.output_schema is .None
@@ -246,7 +246,7 @@ test "tool catalog preserves all six upstream tools and extensions" {
         }
         assert found
     }
-    for wanted in ["watch_start", "watch_stop", "watch_status"] {
+    for wanted in ["watch_start", "watch_stop", "watch_status", "recording_start", "recording_stop", "recording_status", "recording_history"] {
         let found = false
         for tool in tools.view_of() {
             if tool.name == wanted { found = true }
@@ -446,7 +446,7 @@ test "run_mcp_server answers a tools/call over stdio" {
                         assert tools is .Some(_)
                         assert json_member(r, "nextCursor") is .None
                         if tools is .Some(t) {
-                            assert t.len() == 17
+                            assert t.len() == 21
                         }
                     }
                 }
@@ -1039,6 +1039,43 @@ test "watch lifecycle results preserve typed daemon payloads" {
     let unsupported = watch_desktop_result(move blooddrive.daemon.DesktopResponse.Unsupported { operation: "watch.start", detail: "no resident daemon" })
     assert mcp.Tool.Result.is_error(unsupported)
     let wrong = watch_desktop_result(move blooddrive.daemon.DesktopResponse.Configuration { text: "not a watch" })
+    assert mcp.Tool.Result.is_error(wrong)
+}
+
+test "recording results preserve typed status and history payloads" {
+    let status = blooddrive.session.RecordingStatus.idle()
+    let status_response = blooddrive.daemon.DesktopResponse.RecordingStatus { status: status.clone() }
+    let outer = blooddrive.daemon.IpcResponse.Result { request_id: "recording.status", payload: std.json.encode(status_response.clone()) }
+    let result = recording_ipc_result(move outer)
+    assert !mcp.Tool.Result.is_error(result)
+    if result.content[0] is .Text { text: text } {
+        let decoded: blooddrive.daemon.DesktopResponse = std.json.decode(text.clone())?
+        assert decoded == status_response
+    } else {
+        assert false
+    }
+
+    let history = blooddrive.daemon.DesktopResponse.RecordingHistory {
+        records: [blooddrive.session.RecordingHistoryRecord {
+            ts: "2026-01-01T00:00:00Z",
+            file: "/recordings/done.mp4",
+            frames: 2,
+            elapsed_secs: 3,
+            redacted: true,
+        }],
+    }
+    let history_result = recording_desktop_result(move history.clone())
+    assert !mcp.Tool.Result.is_error(history_result)
+    if history_result.content[0] is .Text { text: text } {
+        let decoded: blooddrive.daemon.DesktopResponse = std.json.decode(text.clone())?
+        assert decoded == history
+    } else {
+        assert false
+    }
+
+    let unsupported = recording_desktop_result(move blooddrive.daemon.DesktopResponse.Unsupported { operation: "recording.start", detail: "offline" })
+    assert mcp.Tool.Result.is_error(unsupported)
+    let wrong = recording_desktop_result(move blooddrive.daemon.DesktopResponse.Configuration { text: "not recording" })
     assert mcp.Tool.Result.is_error(wrong)
 }
 

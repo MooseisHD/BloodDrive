@@ -198,3 +198,136 @@ test "export publication refuses a destination directory identity change" {
         }
     }
 }
+
+@derive(Copy)
+priv struct RecordingMuxTestState {
+    calls: u64,
+}
+
+priv fn release_recording_mux_test_state(move st: std.sync.Shared<std.sync.Mutex<RecordingMuxTestState>>) {
+    std.sync.Shared.release_mutex<RecordingMuxTestState>(move st)
+}
+
+priv fn recording_mux_test_calls(st: std.sync.Shared<std.sync.Mutex<RecordingMuxTestState>>) -> u64 {
+    std.sync.Shared.with_mutex<RecordingMuxTestState, u64>(st, |mut s: RecordingMuxTestState| -> u64 { s.calls })
+}
+
+priv fn recording_mux_test_increment(st: std.sync.Shared<std.sync.Mutex<RecordingMuxTestState>>) {
+    std.sync.Shared.with_mutex<RecordingMuxTestState, ()>(st, |mut s: RecordingMuxTestState| -> () { s.calls += 1 })
+}
+
+layer RecordingWorkerMuxFake(mode: u64, move st: std.sync.Shared<std.sync.Mutex<RecordingMuxTestState>>): RecordingAudioMuxer needs { std.sys.Fs } {
+    let state: std.sync.Shared<std.sync.Mutex<RecordingMuxTestState>> = move st
+    defer release_recording_mux_test_state(move state)
+    fn mux(video_path: str, audio_path: str, output_path: str) -> str fails { blooddrive.telemetry.TelemetryError, blooddrive.desktop.DesktopError } {
+        recording_mux_test_increment(state)
+        let video = std.sys.Fs.read(video_path) catch {
+            e => fail blooddrive.telemetry.TelemetryError.Io { detail: "mux fake could not read finalized video: ${e.path}" },
+        }
+        if video.len() == 0 || audio_path.len() == 0 {
+            fail blooddrive.telemetry.TelemetryError.Bad { detail: "mux fake received an empty input" }
+        }
+        if mode == 1 && recording_mux_test_calls(state) == 1 {
+            fail blooddrive.telemetry.TelemetryError.Bad { detail: "synthetic audio mux failure" }
+        }
+        std.sys.Fs.write(output_path, std.bytes.of_str("muxed-video")) catch {
+            e => fail blooddrive.telemetry.TelemetryError.Io { detail: "mux fake could not publish output: ${e.path}" },
+        }
+        output_path.clone()
+    }
+}
+
+fn new_recording_mux_test_state() -> std.sync.Shared<std.sync.Mutex<RecordingMuxTestState>> {
+    std.sync.Shared.new_mutex<RecordingMuxTestState>(RecordingMuxTestState { calls: 0 })
+}
+
+test "recording worker rotates, automatically finalizes, muxes audio and never replays" {
+    let env: std.sys.EnvMap = std.sys.EnvMap.from([("HOME", "/home/recording-worker")])?
+    let mux_state = new_recording_mux_test_state()
+    defer std.sync.Shared.release_mutex<RecordingMuxTestState>(move mux_state)
+    provide { std.sys.Env.Fixed(move env), std.sys.MemFs, std.sys.Clock.Fixed, CaptureRecoveryFake(0), RecordingFinalizeFakeEncoder(0) } {
+        let limits = RecordingLimits { max_frames: 3, segment_frames: 2, ..RecordingLimits{} }
+        recording_start_with_limits(.Some("/recordings"), .None, limits)?
+        let mux_l = mux_state.share()
+        provide { RecordingWorkerMuxFake(0, move mux_l) } {
+            assert recording_worker_poll_with_audio(true, false, .Some("/audio.wav")) == RecordingWorkerPoll.Capture
+            assert recording_worker_poll_with_audio(true, false, .Some("/audio.wav")) == RecordingWorkerPoll.Capture
+            assert recording_worker_poll_with_audio(true, false, .Some("/audio.wav")) == RecordingWorkerPoll.Finalize
+            let stopping = recording_status()
+            assert stopping.state == .Stopping
+            assert stopping.segments.len() == 2
+            assert stopping.segments[0].frames == 2 && stopping.segments[1].frames == 1
+            assert recording_worker_poll_with_audio(true, false, .Some("/audio.wav")) == RecordingWorkerPoll.Stopped
+            let stopped = recording_status()
+            assert stopped.state == .Idle && stopped.started_ns is .None
+            assert stopped.segments.len() == 2 && stopped.last_file is .Some
+            assert recording_mux_test_calls(mux_state) == 2
+            assert recording_history(10)?.len() == 2
+            for segment in stopped.segments.clone() {
+                assert std.sys.Fs.read(segment.output_path)? == std.bytes.of_str("muxed-video")
+                assert !std.sys.Fs.exists(segment.raw_path)?
+            }
+            recording_test_no_temps("/recordings")?
+            // Polling an idle worker is a no-op, not an implicit replay.
+            assert recording_worker_poll_with_audio(true, false, .Some("/audio.wav")) == RecordingWorkerPoll.Stopped
+            assert recording_mux_test_calls(mux_state) == 2
+            assert recording_status().started_ns is .None
+        }
+    }
+}
+
+test "recording worker cancellation finalizes once and stays stopped" {
+    let env: std.sys.EnvMap = std.sys.EnvMap.from([("HOME", "/home/recording-cancel")])?
+    let mux_state = new_recording_mux_test_state()
+    defer std.sync.Shared.release_mutex<RecordingMuxTestState>(move mux_state)
+    provide { std.sys.Env.Fixed(move env), std.sys.MemFs, std.sys.Clock.Fixed, CaptureRecoveryFake(0), RecordingFinalizeFakeEncoder(0) } {
+        recording_start_with_limits(.Some("/recordings"), .None, RecordingLimits{})?
+        let mux_l = mux_state.share()
+        provide { RecordingWorkerMuxFake(0, move mux_l) } {
+            assert recording_worker_poll_with_audio(true, false, .None) == RecordingWorkerPoll.Capture
+            assert recording_worker_poll_with_audio(false, true, .None) == RecordingWorkerPoll.Stopped
+            assert recording_status().state == .Idle
+            assert recording_mux_test_calls(mux_state) == 0
+            assert recording_worker_poll_with_audio(true, false, .None) == RecordingWorkerPoll.Stopped
+            assert recording_history(10)?.len() == 1
+        }
+    }
+}
+
+test "audio mux failure preserves finalized video for an explicit retry" {
+    let env: std.sys.EnvMap = std.sys.EnvMap.from([("HOME", "/home/recording-mux-failure")])?
+    let mux_state = new_recording_mux_test_state()
+    defer std.sync.Shared.release_mutex<RecordingMuxTestState>(move mux_state)
+    provide { std.sys.Env.Fixed(move env), std.sys.MemFs, std.sys.Clock.Fixed, CaptureRecoveryFake(0), RecordingFinalizeFakeEncoder(0) } {
+        recording_start_with_limits(.Some("/recordings"), .None, RecordingLimits{})?
+        assert record_frame()? == 1
+        let before = recording_status()
+        assert before.segments.len() == 1
+        let video_path = before.segments[0].output_path.clone()
+        let raw_path = before.segments[0].raw_path.clone()
+        let mux_l = mux_state.share()
+        provide { RecordingWorkerMuxFake(1, move mux_l) } {
+            let failed = try {
+                let _ = recording_stop_with_audio(.Some("/audio.wav"))?
+                false
+            } catch {
+                blooddrive.telemetry.TelemetryError.Bad { .. } => true,
+                _ => assert false,
+            }
+            assert failed
+            assert recording_mux_test_calls(mux_state) == 1
+            assert std.sys.Fs.read(video_path)? == Vec.filled<u8>(8, 0x80)
+            assert !std.sys.Fs.exists(raw_path)?
+            assert recording_history(10)?.len() == 0
+            // The resident worker records a terminal mux failure. An explicit
+            // stop retries only finalization, never another capture.
+            let _ = recording_fail("synthetic audio mux failure")?
+            assert recording_status().state == .Failed
+            let stopped = recording_stop_with_audio(.Some("/audio.wav"))?
+            assert stopped.state == .Idle && stopped.last_file is .Some
+            assert recording_mux_test_calls(mux_state) == 2
+            assert std.sys.Fs.read(video_path)? == std.bytes.of_str("muxed-video")
+            assert recording_history(10)?.len() == 1
+        }
+    }
+}

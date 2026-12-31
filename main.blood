@@ -130,7 +130,7 @@ pub fn main() -> u8 needs { std.sys.Host } {
     // Local-first HTTP: plain http (Basalt/llama.cpp/ollama on the loopback)
     // and private addresses are allowed; every other http default stays
     // fail-closed.
-    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, std.mem.Arena, tls.Unaudited, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }), blooddrive.confirm_ui.UiConfirm, overlay.NativeHud, desktop.AtspiButtonOps.Native } {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, std.mem.Arena, tls.Unaudited, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }), blooddrive.confirm_ui.UiConfirm, overlay.NativeHud, desktop.AtspiButtonOps.Native, session.FfmpegEncoder, session.FfmpegAudioMuxer } {
         // Backend selection (phase 4): a Wayland session gets the native
         // Wayland layer (wlr-screencopy capture with portal/KWin seams and
         // XTEST input through XWayland), an X11 session the X11 layer, and
@@ -176,7 +176,34 @@ pub fn watch_worker_command(cfg: config.AppConfig) -> u8 needs { std.sys.Env, st
     }
 }
 
-pub fn run_cli(c: cli.Cli, detected: session.Session) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Unix, std.sys.Net, http.Client, audio.Audio, voice.WatchSpeechToText, desktop.Backend, std.tasks.Tasks, blooddrive.engine.ConfirmGate, blooddrive.engine.Engine, overlay.Hud, desktop.AtspiButtonOps } fails { config.ConfigError, desktop.DesktopError, models.ModelError, control.ControlError, connect.ConnectError, mcp_server.McpError, telemetry.TelemetryError, std.sys.IoError, std.sys.Nonzero, std.json.Bad, std.Malformed } {
+/// The daemon exports an empty audio value when no mux input is configured.
+/// An absent variable retains the configured fallback for direct embedders.
+priv fn recording_audio_from_env(fallback: Option<str>) -> Option<str> needs { std.sys.Env } {
+    match std.sys.Env.var("BLOODDRIVE_RECORDING_AUDIO") {
+        .Some(text) => if text.trim().len() == 0 { .None } else { .Some(text) },
+        .None => fallback.clone(),
+    }
+}
+
+/// Process entry for the daemon's single resident recording worker. The daemon
+/// initializes recording state before spawning this command; the loop only
+/// captures, finalizes and exits without replaying work.
+pub fn record_worker_command(cfg: config.AppConfig) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, desktop.Backend, session.RecordingEncoder, session.RecordingAudioMuxer } {
+    let .Some(daemon_pid) = daemon_pid_from_env() else {
+        std.sys.Stdio.eprintln("error: record-worker requires a positive BLOODDRIVE_DAEMON_PID")
+        return EXIT_USAGE
+    }
+    let audio_path = recording_audio_from_env(cfg.recording.audio_path)
+    let completed = session.resident_recording_loop(daemon_pid, audio_path)
+    if completed {
+        EXIT_OK
+    } else {
+        std.sys.Stdio.eprintln("error: resident recording worker could not complete its capture/finalization loop")
+        EXIT_UNAVAILABLE
+    }
+}
+
+pub fn run_cli(c: cli.Cli, detected: session.Session) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Unix, std.sys.Net, http.Client, audio.Audio, voice.WatchSpeechToText, desktop.Backend, std.tasks.Tasks, blooddrive.engine.ConfirmGate, blooddrive.engine.Engine, overlay.Hud, desktop.AtspiButtonOps, session.RecordingEncoder, session.RecordingAudioMuxer } fails { config.ConfigError, desktop.DesktopError, models.ModelError, control.ControlError, connect.ConnectError, mcp_server.McpError, telemetry.TelemetryError, std.sys.IoError, std.sys.Nonzero, std.json.Bad, std.Malformed } {
     // Logging: the --log spec and --log-format/--log-file flags override the
     // defaults (the config [logging] section lands with the config phase).
     let log_overrides = match c.log {
@@ -264,6 +291,7 @@ pub fn run_cli(c: cli.Cli, detected: session.Session) -> u8 needs { std.sys.Env,
             if watch_ok { EXIT_OK } else { EXIT_UNAVAILABLE }
         },
         .WatchWorker => watch_worker_command(cfg),
+        .RecordWorker => record_worker_command(cfg),
         .SelfCheck => selfcheck_command(detected, c.json)?,
         .Doctor { auth, all_routes, list_microphones, test_microphone } => doctor_command(c.json, cfg, detected, auth, all_routes, list_microphones, test_microphone)?,
         .Mcp { print_config, headless } => mcp_command(detected, print_config, headless, c.config)?,
@@ -288,7 +316,7 @@ pub fn run_cli(c: cli.Cli, detected: session.Session) -> u8 needs { std.sys.Env,
 
 /// Runs one CLI command and maps every failure to a friendly stderr message
 /// plus the Rust `ExitStatusCode` contract.
-priv fn run_cli_mapped(c: cli.Cli, detected: session.Session) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Unix, std.sys.Net, http.Client, audio.Audio, voice.WatchSpeechToText, desktop.Backend, std.tasks.Tasks, blooddrive.engine.ConfirmGate, blooddrive.engine.Engine, overlay.Hud, desktop.AtspiButtonOps } {
+priv fn run_cli_mapped(c: cli.Cli, detected: session.Session) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Unix, std.sys.Net, http.Client, audio.Audio, voice.WatchSpeechToText, desktop.Backend, std.tasks.Tasks, blooddrive.engine.ConfirmGate, blooddrive.engine.Engine, overlay.Hud, desktop.AtspiButtonOps, session.RecordingEncoder, session.RecordingAudioMuxer } {
     try {
         run_cli(c, detected)?
     } catch {
@@ -1864,6 +1892,59 @@ priv fn hud_listening_update(response: blooddrive.daemon.IpcResponse) -> HudList
     }
 }
 
+priv enum HudRecordingUpdate {
+    Status { status: session.RecordingStatus },
+    Error { detail: str },
+}
+
+/// Decodes only real typed recording responses. Unsupported operations and
+/// malformed/legacy envelopes are errors rather than simulated status.
+priv fn hud_recording_update(response: blooddrive.daemon.IpcResponse) -> HudRecordingUpdate {
+    if response is .Error { detail } { return HudRecordingUpdate.Error { detail: detail.clone() } }
+    let decoded = blooddrive.daemon.decode_desktop_result_payload(response)
+    let .Some(payload) = decoded else {
+        return HudRecordingUpdate.Error { detail: "daemon returned no typed recording result" }
+    }
+    match payload {
+        .RecordingStatus { status } => HudRecordingUpdate.Status { status },
+        .Error { detail } | .Unsupported { detail, .. } => HudRecordingUpdate.Error { detail },
+        _ => HudRecordingUpdate.Error { detail: "daemon returned an unexpected recording response" },
+    }
+}
+
+/// Recording controls use the existing prompt-submit intent because the native
+/// HUD ABI has no recording-specific event codes. Unknown prompts remain tasks.
+priv fn hud_recording_request(prompt: str) -> Option<(str, blooddrive.daemon.IpcRequest)> {
+    let command = prompt.trim()
+    if command == "record start" || command == "recording start" {
+        .Some(("recording.start", blooddrive.daemon.IpcRequest.RecordingStart { output_dir: .None, monitor_id: .None }))
+    } else if command == "record stop" || command == "recording stop" {
+        .Some(("recording.stop", blooddrive.daemon.IpcRequest.RecordingStop))
+    } else if command == "record status" || command == "recording status" {
+        .Some(("recording.status", blooddrive.daemon.IpcRequest.RecordingStatus))
+    } else {
+        .None
+    }
+}
+
+priv fn hud_recording_status_text(status: session.RecordingStatus) -> str {
+    let output = status.output_dir.clone() ?? "none"
+    let file = status.last_file.clone() ?? "none"
+    let error = status.error_detail.clone() ?? "none"
+    "Recording ${std.text.show(status.state)}; frames=${status.frames}; output=$output; file=$file; error=$error"
+}
+
+/// Sends one real recording IPC request and returns a user-visible status or
+/// error. A non-recording prompt returns `.None` and is handled as a task.
+priv fn hud_recording_prompt(prompt: str) -> Option<str> needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Unix, std.sys.Net, std.sys.Clock } {
+    let .Some((operation, request)) = hud_recording_request(prompt) else { return .None }
+    let response = hud_request(operation, request)
+    match hud_recording_update(response) {
+        HudRecordingUpdate.Status { status } => .Some(hud_recording_status_text(status)),
+        HudRecordingUpdate.Error { detail } => .Some("Recording request failed: $detail"),
+    }
+}
+
 /// Every request uses a fresh authenticated socket connection. Startup and the
 /// IPC implementation bound their waits; no unbounded model call is made here.
 priv fn hud_ipc(operation: str, req: blooddrive.daemon.IpcRequest) -> blooddrive.daemon.IpcResponse needs { std.sys.Unix, std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Clock } {
@@ -2300,8 +2381,11 @@ pub fn hud_command(config_path: Option<str>, move cfg: config.AppConfig, detecte
                 .Some(.PromptSubmit) => {
                     displayed = .None
                     let prompt = event.text.clone()
+                    let recording_prompt_status = hud_recording_prompt(prompt)
                     if prompt.trim().len() == 0 {
                         hud_status = "Enter a task or setting before submitting"
+                    } else if recording_prompt_status is .Some(text) {
+                        hud_status = text
                     } else if panel_tab == "memory" {
                         hud_status = hud_memory_command(config_dir, prompt)
                         if panel_open && !hud_present_layout(cfg, monitor, true, model_name, hud_status, panel_tab, read_hud_position(hud_position_path(dir))) {
@@ -2750,28 +2834,50 @@ pub fn daemon_command(sub: cli.DaemonCommand) -> u8 needs { std.sys.Stdio, std.s
     }
 }
 
-pub fn record_command(sub: cli.RecordCommand, dir: Option<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, desktop.Backend } fails { std.sys.IoError, blooddrive.telemetry.TelemetryError, desktop.DesktopError } {
-    let _ = dir
+priv fn print_recording_status(status: session.RecordingStatus, sub: cli.RecordCommand) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    print_kv("recording", std.text.show(status.state))?
     match sub {
-        .Start => {
-            let status = blooddrive.session.recording_start(.None, .None)?
-            print_kv("recording", std.text.show(status.state))?
-            print_kv("output", status.output_dir ?? "unknown")?
-            EXIT_OK
-        }
-        .Stop => {
-            let status = provide { blooddrive.session.FfmpegEncoder } { blooddrive.session.recording_stop()? }
-            print_kv("recording", std.text.show(status.state))?
-            print_kv("file", status.last_file ?? "none")?
-            EXIT_OK
-        }
+        .Start => print_kv("output", status.output_dir ?? "unknown")?,
+        .Stop => print_kv("file", status.last_file ?? "none")?,
         .Status => {
-            let status = blooddrive.session.recording_status()
-            print_kv("recording", std.text.show(status.state))?
             print_kv("frames", "${status.frames}")?
             print_kv("output", status.output_dir ?? "none")?
-            EXIT_OK
-        }
+        },
+    }
+    EXIT_OK
+}
+
+priv fn recording_command_error(detail: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("error: $detail")
+    EXIT_RUNTIME
+}
+
+/// Legacy record commands use the same typed daemon operations as MCP and the
+/// HUD. With a resident daemon these requests start/stop its single worker;
+/// without one, the daemon retains the offline session-API fallback.
+pub fn record_command(sub: cli.RecordCommand, dir: Option<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, desktop.Backend } fails { std.sys.IoError } {
+    let _ = dir
+    let request = match sub {
+        .Start => blooddrive.daemon.IpcRequest.RecordingStart { output_dir: .None, monitor_id: .None },
+        .Stop => blooddrive.daemon.IpcRequest.RecordingStop,
+        .Status => blooddrive.daemon.IpcRequest.RecordingStatus,
+    }
+    let response = blooddrive.daemon.handle_request(request)
+    match response {
+        .Error { detail } => recording_command_error(detail),
+        .Result { payload, .. } => {
+            let decoded = blooddrive.daemon.decode_desktop_result_payload(blooddrive.daemon.IpcResponse.Result { request_id: "recording", payload })
+            if decoded is .Some(desktop) {
+                match desktop {
+                    .RecordingStatus { status } => print_recording_status(status, sub)?,
+                    .Error { detail } | .Unsupported { detail, .. } => recording_command_error(detail),
+                    _ => recording_command_error("daemon returned an unexpected recording response"),
+                }
+            } else {
+                recording_command_error("daemon returned a malformed recording response")
+            }
+        },
+        _ => recording_command_error("daemon returned a non-result recording response"),
     }
 }
 
@@ -2845,7 +2951,7 @@ layer MainAtspiFake: desktop.AtspiButtonOps {
 /// prints annotations, and headless runs say the backend is simulated.
 test "regression 1/3/15: plan and guide dispatch, headless is explicit" {
     let env: std.sys.EnvMap = std.sys.EnvMap.from([("HOME", "/home/plan"), ("STUB_KEY", "sk-test")])?
-    provide { desktop.Fake, audio.Silent, http.Client.Stub(.empty()), voice.LocalWatchSpeechToText, std.tasks.Tasks.Deterministic, std.sys.Stdio.Capture, std.sys.Env.Fixed(move env), std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Process.Test, std.sys.Random.Fixed, std.sys.Unix.Live, std.sys.Net.Live, blooddrive.engine.ConsoleConfirm, blooddrive.engine.Permissive, overlay.NullHud, MainAtspiFake } {
+    provide { desktop.Fake, audio.Silent, http.Client.Stub(.empty()), voice.LocalWatchSpeechToText, std.tasks.Tasks.Deterministic, std.sys.Stdio.Capture, std.sys.Env.Fixed(move env), std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Process.Test, std.sys.Random.Fixed, std.sys.Unix.Live, std.sys.Net.Live, blooddrive.engine.ConsoleConfirm, blooddrive.engine.Permissive, overlay.NullHud, MainAtspiFake, session.FfmpegEncoder, session.FfmpegAudioMuxer } {
         let cfg_text = """
 [providers.stub]
 kind = "openai-compatible"
@@ -2964,5 +3070,64 @@ test "watch-worker validates its supervisor and reports honest exit codes" {
             bounds: blooddrive.desktop.Rect { x: 0, y: 0, width: 0, height: 10 },
         }
         assert watch_worker_command(cfg) == EXIT_UNAVAILABLE
+    }
+}
+
+test "record-worker validates its supervisor and audio environment" {
+    let missing: std.sys.EnvMap = std.sys.EnvMap.from([("HOME", "/home/record-worker-missing")])?
+    provide { desktop.Fake, std.sys.Env.Fixed(move missing), std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Null, std.sys.Process.Test, session.FfmpegEncoder, session.FfmpegAudioMuxer } {
+        assert record_worker_command(config.default_config()) == EXIT_USAGE
+    }
+    let malformed: std.sys.EnvMap = std.sys.EnvMap.from([("HOME", "/home/record-worker-malformed"), ("BLOODDRIVE_DAEMON_PID", "not-a-pid")])?
+    provide { desktop.Fake, std.sys.Env.Fixed(move malformed), std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Null, std.sys.Process.Test, session.FfmpegEncoder, session.FfmpegAudioMuxer } {
+        assert record_worker_command(config.default_config()) == EXIT_USAGE
+    }
+    let empty_audio: std.sys.EnvMap = std.sys.EnvMap.from([("HOME", "/home/record-worker-empty"), ("BLOODDRIVE_DAEMON_PID", "999999999"), ("BLOODDRIVE_RECORDING_AUDIO", "")])?
+    provide { desktop.Fake, std.sys.Env.Fixed(move empty_audio), std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Null, std.sys.Process.Test, session.FfmpegEncoder, session.FfmpegAudioMuxer } {
+        // No recording was initialized, so the worker honestly exits unavailable
+        // instead of replaying an idle recording.
+        assert record_worker_command(config.default_config()) == EXIT_UNAVAILABLE
+    }
+    let audio_env: std.sys.EnvMap = std.sys.EnvMap.from([("BLOODDRIVE_RECORDING_AUDIO", "")])?
+    provide { std.sys.Env.Fixed(move audio_env) } {
+        assert recording_audio_from_env(.Some("fallback.wav")) is .None
+    }
+    let path_env: std.sys.EnvMap = std.sys.EnvMap.from([("BLOODDRIVE_RECORDING_AUDIO", "/tmp/input.wav")])?
+    provide { std.sys.Env.Fixed(move path_env) } {
+        assert recording_audio_from_env(.None) == .Some("/tmp/input.wav")
+    }
+    let no_env: std.sys.EnvMap = std.sys.EnvMap.from([])?
+    provide { std.sys.Env.Fixed(move no_env) } {
+        assert recording_audio_from_env(.Some("fallback.wav")) == .Some("fallback.wav")
+    }
+}
+
+test "HUD recording commands parse and decode typed status" {
+    assert hud_recording_request("record start") == .Some(("recording.start", blooddrive.daemon.IpcRequest.RecordingStart { output_dir: .None, monitor_id: .None }))
+    assert hud_recording_request("recording stop") == .Some(("recording.stop", blooddrive.daemon.IpcRequest.RecordingStop))
+    assert hud_recording_request("record status") == .Some(("recording.status", blooddrive.daemon.IpcRequest.RecordingStatus))
+    assert hud_recording_request("open editor") is .None
+
+    let status = session.RecordingStatus.idle()
+    let response = blooddrive.daemon.DesktopResponse.RecordingStatus { status: status.clone() }
+    let outer = blooddrive.daemon.IpcResponse.Result { request_id: "recording.status", payload: std.json.encode(response) }
+    let update = hud_recording_update(outer)
+    if update is .Status { status: decoded } {
+        assert decoded == status
+    } else {
+        assert false
+    }
+    assert hud_recording_update(blooddrive.daemon.IpcResponse.Error { detail: "offline" }) is .Error { .. }
+}
+
+test "legacy record commands use the offline session fallback honestly" {
+    let env: std.sys.EnvMap = std.sys.EnvMap.from([("HOME", "/home/record-cli")])?
+    provide { desktop.Fake, std.sys.Env.Fixed(move env), std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Process.Test, std.sys.Stdio.Capture } {
+        assert record_command(cli.RecordCommand.Start, .None)? == EXIT_OK
+        let started = std.sys.Stdio.CaptureControl.stdout_text()?
+        assert started.contains("Recording")
+        assert record_command(cli.RecordCommand.Status, .None)? == EXIT_OK
+        // No frames were captured; stop must not invent an MP4.
+        assert record_command(cli.RecordCommand.Stop, .None)? == EXIT_RUNTIME
     }
 }

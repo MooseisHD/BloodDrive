@@ -103,6 +103,24 @@ pub struct UrlArgs {
 @derive(Copy, std.Json)
 pub struct WatchArgs {}
 
+/// Optional recording destination and monitor selection.
+@derive(std.Json)
+pub struct RecordingStartArgs {
+    output_dir: Option<str> = .None,
+    monitor_id: Option<str> = .None,
+}
+
+/// Recording stop/status tools have no arguments.
+@derive(Copy, std.Json)
+pub struct RecordingArgs {}
+
+/// Optional bound for recording-history reads. The daemon retains the hard
+/// retention ceiling; zero is a valid request for an empty history view.
+@derive(Copy, std.Json)
+pub struct RecordingHistoryArgs {
+    max_rows: Option<u64> = .None,
+}
+
 /// A stable native AT-SPI push-button binding. All six fields are required so
 /// repeated labels cannot be collapsed onto the wrong accessible object.
 @derive(std.Eq, std.Json)
@@ -238,8 +256,8 @@ fn parse_schema(raw: str) -> mcp.Schema fails { McpError } {
 // --- Tool catalog ---
 
 /// Builds the BloodDrive desktop tools with their input schemas: the six
-/// upstream-compatible tools, nine wave-1 extensions and three resident Watch
-/// lifecycle tools (17 total).
+/// upstream-compatible tools, nine wave-1 extensions, three resident Watch
+/// lifecycle tools and four resident recording tools (21 total).
 pub fn tool_catalog() -> Vec<mcp.Tool> fails { McpError } {
     [
         mcp.Tool.new(
@@ -286,6 +304,26 @@ pub fn tool_catalog() -> Vec<mcp.Tool> fails { McpError } {
             "watch_status",
             "Read the resident daemon's passive desktop Watch worker through daemon IPC. Returns active, pid, generation and detail without starting or replaying a worker.",
             parse_schema("{\"type\":\"object\",\"properties\":{},\"additionalProperties\":false}")?,
+        ),
+        mcp.Tool.new(
+            "recording_start",
+            "Start the resident daemon's single supervised recording worker. Optional output_dir and monitor_id select the capture destination; duplicate starts return the existing typed RecordingStatus and never replay work.",
+            parse_schema("{\"type\":\"object\",\"properties\":{\"output_dir\":{\"type\":\"string\"},\"monitor_id\":{\"type\":\"string\"}},\"additionalProperties\":false}")?,
+        ),
+        mcp.Tool.new(
+            "recording_stop",
+            "Request finalization of the resident recording worker through its stop latch. Active stops return immediately; an explicit stop of a failed recording retries only recoverable finalization and never replays capture.",
+            parse_schema("{\"type\":\"object\",\"properties\":{},\"additionalProperties\":false}")?,
+        ),
+        mcp.Tool.new(
+            "recording_status",
+            "Read the resident recording worker's real RecordingStatus through daemon IPC. Status never starts or replays a worker and includes segment, frame and finalization metadata.",
+            parse_schema("{\"type\":\"object\",\"properties\":{},\"additionalProperties\":false}")?,
+        ),
+        mcp.Tool.new(
+            "recording_history",
+            "Read bounded privacy-safe recording history metadata through daemon IPC. Optional max_rows defaults to 20 and is capped by the daemon's 8192-row retention ceiling; no raster or audio payload is returned.",
+            parse_schema("{\"type\":\"object\",\"properties\":{\"max_rows\":{\"type\":\"integer\",\"minimum\":0,\"maximum\":8192}},\"additionalProperties\":false}")?,
         ),
         mcp.Tool.new(
             "screen_capture",
@@ -2135,6 +2173,48 @@ pub fn watch_daemon(request: blooddrive.daemon.IpcRequest) -> mcp.Tool.Result ne
     watch_ipc_result(move response)
 }
 
+// --- Resident recording lifecycle and history payloads ---
+
+/// Converts real recording status and history payloads without synthesizing
+/// metadata. Capability gaps and transport/application failures remain errors.
+pub fn recording_desktop_result(move response: blooddrive.daemon.DesktopResponse) -> mcp.Tool.Result {
+    match move response {
+        .RecordingStatus { status } => {
+            let payload = blooddrive.daemon.DesktopResponse.RecordingStatus { status }
+            mcp.Tool.Result.structured(payload) catch { e => { let _ = dbg(e); mcp.Tool.Result.error("cannot encode the daemon RecordingStatus payload") } }
+        },
+        .RecordingHistory { records } => {
+            let payload = blooddrive.daemon.DesktopResponse.RecordingHistory { records }
+            mcp.Tool.Result.structured(payload) catch { e => { let _ = dbg(e); mcp.Tool.Result.error("cannot encode the daemon RecordingHistory payload") } }
+        },
+        .Unsupported { operation, detail } => mcp.Tool.Result.error("$operation is unsupported: $detail"),
+        .Error { detail } => mcp.Tool.Result.error(detail.clone()),
+        _ => mcp.Tool.Result.error("daemon returned a non-recording payload for a recording request"),
+    }
+}
+
+priv fn recording_ipc_result(move response: blooddrive.daemon.IpcResponse) -> mcp.Tool.Result {
+    match move response {
+        .Result { payload, .. } => {
+            let decoded = blooddrive.daemon.decode_desktop_result_payload(blooddrive.daemon.IpcResponse.Result { request_id: "recording", payload })
+            if decoded is .Some(desktop) {
+                recording_desktop_result(move desktop)
+            } else {
+                mcp.Tool.Result.error("daemon returned a malformed recording payload")
+            }
+        },
+        .Error { detail } => mcp.Tool.Result.error(detail.clone()),
+        _ => mcp.Tool.Result.error("daemon returned a non-result response for a recording request"),
+    }
+}
+
+/// One fresh authenticated daemon IPC exchange. The daemon bounds socket and
+/// worker waits; recording stop itself only writes the asynchronous latch.
+pub fn recording_daemon(request: blooddrive.daemon.IpcRequest) -> mcp.Tool.Result needs { std.sys.Unix, std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    let response = blooddrive.daemon.ipc_request("mcp-recording", request)
+    recording_ipc_result(move response)
+}
+
 // --- Dispatch ---
 
 /// Decodes a `tools/call` and runs the matching tool. Tool-level failures
@@ -2180,6 +2260,22 @@ pub fn handle_tool_call(call: mcp.Tool.Call, cfg: blooddrive.config.AppConfig, m
         "watch_status" | "WatchStatus" => {
             let _args: WatchArgs = call.decode() catch { bad => fail McpError.BadArguments { detail: bad.format() } }
             watch_daemon(blooddrive.daemon.IpcRequest.WatchStatus)
+        }
+        "recording_start" | "RecordStart" | "record_start" => {
+            let args: RecordingStartArgs = call.decode() catch { bad => fail McpError.BadArguments { detail: bad.format() } }
+            recording_daemon(blooddrive.daemon.IpcRequest.RecordingStart { output_dir: args.output_dir, monitor_id: args.monitor_id })
+        }
+        "recording_stop" | "RecordStop" | "record_stop" => {
+            let _args: RecordingArgs = call.decode() catch { bad => fail McpError.BadArguments { detail: bad.format() } }
+            recording_daemon(blooddrive.daemon.IpcRequest.RecordingStop)
+        }
+        "recording_status" | "RecordStatus" | "record_status" => {
+            let _args: RecordingArgs = call.decode() catch { bad => fail McpError.BadArguments { detail: bad.format() } }
+            recording_daemon(blooddrive.daemon.IpcRequest.RecordingStatus)
+        }
+        "recording_history" | "RecordingHistory" | "record_history" => {
+            let args: RecordingHistoryArgs = call.decode() catch { bad => fail McpError.BadArguments { detail: bad.format() } }
+            recording_daemon(blooddrive.daemon.IpcRequest.RecordingHistory { max_rows: args.max_rows ?? 20 })
         }
         "screen_capture" => {
             let args: CaptureArgs = call.decode() catch { bad => fail McpError.BadArguments { detail: bad.format() } }
