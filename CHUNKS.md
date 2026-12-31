@@ -53,7 +53,7 @@ Updated 2026-12-30 by the integration lead. Status levels: 0 missing, 1 designed
 - Focused integration suites pass: model streaming **46/46**, MCP observation/tools **38/38**, portable
   voice **62/62**, and atomic screenshot publication **5/5**. The full workspace gate is rerun after
   the HUD discovery ownership fix.
-- Integrated candidate `b82ac4a`: `blood check --all-errors` **PASS**, uncached tests **601/601 PASS**, lint
+- Integrated candidate `a6e26bf`: `blood check --all-errors` **PASS**, uncached tests **601/601 PASS**, lint
   **0 findings**, release build **PASS**, and installer/native checks **PASS**. Source and installed
   SHA-256 match at `a0822437f45a0ff0191df1cb67fbdfd1fc0b2df63dd0250b08e4491cf841504b`; active config
   hash `7b8deaa04c2d34ff77969c55f4eaafce50947f87504e3eb7cabba0ff6fbf6831` is unchanged. Final stress:

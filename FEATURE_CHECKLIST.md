@@ -8,7 +8,7 @@ BloodDrive is an **in-progress** port of [lymvista/DeskDive](https://github.com/
 `hardware verified` require the named evidence; `production ready` requires all acceptance gates.
 No subsystem is currently production ready.
 
-The current Blood 0.0.28 integrated candidate `b82ac4a` passed `blood check --all-errors`, **601/601** uncached
+The current Blood 0.0.28 integrated candidate `a6e26bf` passed `blood check --all-errors`, **601/601** uncached
 project tests, completed a release build and user installation, and reported **0 lint findings**
 under the documented allowances in `blood-lint.json`. The source and installed binary SHA-256 match
 at `a0822437f45a0ff0191df1cb67fbdfd1fc0b2df63dd0250b08e4491cf841504b`. Earlier unlocked self-check

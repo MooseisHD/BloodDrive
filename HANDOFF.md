@@ -66,7 +66,7 @@ without pushing. The previous code milestones `56c46f1` and `617e1a7` were commi
 
 ## Integrated candidate — final local validation
 
-- Integrated milestone commit: `b82ac4a` (`Complete Guide ACP and passive Watch milestones`),
+- Integrated milestone commit: `a6e26bf` (`Complete resident Watch and semantic MCP integration`),
   committed locally without pushing.
 - Full workspace validation passed `blood check --all-errors`, **601/601** uncached tests, and
   `blood lint` with **0 findings**. The release build succeeded. Native C syntax, HUD event,
