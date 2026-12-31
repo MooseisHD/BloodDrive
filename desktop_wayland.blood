@@ -1686,15 +1686,14 @@ priv fn x11_input_available() -> bool needs { WaylandX11Sys, std.sys.Env } {
 /// Probes each capture/input mechanism without creating a portal session.
 priv fn runtime_wayland_capabilities() -> Capabilities needs { WaylandSys, PortalSys, WaylandX11Sys, std.sys.Env, std.sys.Fs } {
     let native = WaylandSys.blooddrive_wl_capabilities()
-    portal_session_seed()
     let portal = PortalSys.blooddrive_portal_capabilities()
-    if portal > 0 && (portal & 4) != 0 { portal_session_persist() }
     let shm = native > 0 && (native & 1) != 0
     let kms = native > 0 && (native & 2) != 0
-    // Interface-presence bits alone are not enough while GNOME is locked;
-    // only a live combined session advertises portal capture/input.
-    let portal_capture = portal > 0 && (portal & 4) != 0
-    let portal_input = portal > 0 && (portal & 4) != 0
+    // Interface presence advertises a potential capture/input mechanism without
+    // creating a session or displaying consent.  Authorization is still required
+    // for every actual operation and is never inferred from this probe.
+    let portal_capture = portal > 0 && (portal & 1) != 0
+    let portal_input = portal > 0 && (portal & 2) != 0
     let capabilities = wayland_capabilities_from_probe(shm, kms, portal_capture, portal_input, x11_input_available())
     // evdev works for native Wayland keyboards and pointers without requiring
     // XWayland. Probe lazily; no monitor thread or capture session is started.

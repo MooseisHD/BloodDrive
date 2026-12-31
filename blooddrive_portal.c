@@ -1881,9 +1881,9 @@ int64_t blooddrive_portal_restore_token(char *dst, int64_t cap) {
 }
 
 // --- Resident MCP dispatcher pipes -----------------------------------------
-// One child per dispatcher process.  Keeping the PipeChild outside Blood avoids
-// exposing its linear ownership to the layer system while retaining ordered
-// newline framing and deterministic EOF cleanup.
+// One child per dispatcher process.  The shim owns the PID, pipes, line buffer,
+// diagnostics, and bounded graceful shutdown so Blood never stores a linear
+// PipeChild in a layer.
 static pid_t bd_dispatch_pid = -1;
 static int bd_dispatch_in = -1;
 static int bd_dispatch_out = -1;
@@ -1891,6 +1891,9 @@ static int bd_dispatch_err = -1;
 static char *bd_dispatch_pending = NULL;
 static size_t bd_dispatch_pending_len = 0;
 static size_t bd_dispatch_pending_cap = 0;
+static size_t bd_dispatch_scan = 0;
+static char bd_dispatch_error_log[65536];
+static size_t bd_dispatch_error_len = 0;
 
 static void bd_dispatch_close_fds(void) {
     if (bd_dispatch_in >= 0) close(bd_dispatch_in);
@@ -1899,32 +1902,75 @@ static void bd_dispatch_close_fds(void) {
     bd_dispatch_in = bd_dispatch_out = bd_dispatch_err = -1;
     free(bd_dispatch_pending);
     bd_dispatch_pending = NULL;
-    bd_dispatch_pending_len = bd_dispatch_pending_cap = 0;
+    bd_dispatch_pending_len = bd_dispatch_pending_cap = bd_dispatch_scan = 0;
+    bd_dispatch_error_len = 0;
+    bd_dispatch_error_log[0] = '\0';
 }
 
-static int bd_dispatch_append(const char *data, size_t count) {
+static int bd_dispatch_append(char **buffer, size_t *len, size_t *cap,
+                              const char *data, size_t count, size_t limit) {
     if (count == 0) return 0;
-    size_t needed = bd_dispatch_pending_len + count;
-    if (needed > bd_dispatch_pending_cap) {
-        size_t cap = bd_dispatch_pending_cap ? bd_dispatch_pending_cap : 4096;
-        while (cap < needed) cap *= 2;
-        char *next = realloc(bd_dispatch_pending, cap);
+    if (*len + count > limit) return -1;
+    size_t needed = *len + count;
+    if (needed > *cap) {
+        size_t next_cap = *cap ? *cap : 4096;
+        while (next_cap < needed) next_cap *= 2;
+        char *next = realloc(*buffer, next_cap);
         if (next == NULL) return -1;
-        bd_dispatch_pending = next;
-        bd_dispatch_pending_cap = cap;
+        *buffer = next;
+        *cap = next_cap;
     }
-    memcpy(bd_dispatch_pending + bd_dispatch_pending_len, data, count);
-    bd_dispatch_pending_len = needed;
+    memcpy(*buffer + *len, data, count);
+    *len = needed;
     return 0;
+}
+
+static void bd_dispatch_append_error(const char *data, size_t count) {
+    size_t room = sizeof(bd_dispatch_error_log) - 1 - bd_dispatch_error_len;
+    if (count > room) count = room;
+    if (count == 0) return;
+    memcpy(bd_dispatch_error_log + bd_dispatch_error_len, data, count);
+    bd_dispatch_error_len += count;
+    bd_dispatch_error_log[bd_dispatch_error_len] = '\0';
+}
+
+static void bd_dispatch_drain_fd(int fd) {
+    if (fd < 0) return;
+    int flags = fcntl(fd, F_GETFL, 0);
+    if (flags >= 0) (void)fcntl(fd, F_SETFL, flags | O_NONBLOCK);
+    char chunk[4096];
+    for (;;) {
+        ssize_t count = read(fd, chunk, sizeof(chunk));
+        if (count > 0) {
+            if (fd == bd_dispatch_err) bd_dispatch_append_error(chunk, (size_t)count);
+            continue;
+        }
+        if (count < 0 && errno == EINTR) continue;
+        break;
+    }
+}
+
+static void bd_dispatch_kill_and_reap(void) {
+    if (bd_dispatch_pid <= 0) return;
+    (void)kill(bd_dispatch_pid, SIGKILL);
+    int status = 0;
+    while (waitpid(bd_dispatch_pid, &status, 0) < 0 && errno == EINTR) {}
 }
 
 int64_t blooddrive_dispatch_start(const char *binary, const char *config,
                                   int headless, const char *state_path) {
     if (binary == NULL || state_path == NULL) return -1;
+    struct sigaction ignore;
+    memset(&ignore, 0, sizeof(ignore));
+    ignore.sa_handler = SIG_IGN;
+    sigemptyset(&ignore.sa_mask);
+    (void)sigaction(SIGPIPE, &ignore, NULL);
     if (bd_dispatch_pid > 0) {
         int status = 0;
-        pid_t result = waitpid(bd_dispatch_pid, &status, WNOHANG);
+        pid_t result;
+        do { result = waitpid(bd_dispatch_pid, &status, WNOHANG); } while (result < 0 && errno == EINTR);
         if (result == 0) return 0; /* reuse the resident child */
+        if (result < 0 && errno != ECHILD) bd_dispatch_kill_and_reap();
         bd_dispatch_close_fds();
         bd_dispatch_pid = -1;
     }
@@ -1973,10 +2019,22 @@ int64_t blooddrive_dispatch_start(const char *binary, const char *config,
     return 1;
 }
 
-int64_t blooddrive_dispatch_write(const uint8_t *data, int64_t len) {
+int64_t blooddrive_dispatch_write(const uint8_t *data, int64_t len, int64_t timeout_ms) {
     if (bd_dispatch_in < 0 || data == NULL || len < 0) return -1;
+    time_t deadline = time(NULL) + (timeout_ms > 0 ? timeout_ms / 1000 : 0);
     int64_t written = 0;
     while (written < len) {
+        time_t now = time(NULL);
+        if (now >= deadline) return -2;
+        int remaining = (int)((deadline - now) * 1000);
+        if (remaining <= 0) remaining = 1;
+        struct pollfd pfd = {.fd = bd_dispatch_in, .events = POLLOUT, .revents = 0};
+        int ready = poll(&pfd, 1, remaining);
+        if (ready < 0) {
+            if (errno == EINTR) continue;
+            return -1;
+        }
+        if (ready == 0) return -2;
         ssize_t n = write(bd_dispatch_in, data + written, (size_t)(len - written));
         if (n < 0 && errno == EINTR) continue;
         if (n <= 0) return -1;
@@ -1989,7 +2047,7 @@ int64_t blooddrive_dispatch_read_line(char *dst, int64_t cap, int64_t timeout_ms
     if (dst == NULL || cap <= 0 || bd_dispatch_out < 0) return -1;
     time_t deadline = time(NULL) + (timeout_ms > 0 ? timeout_ms / 1000 : 0);
     for (;;) {
-        for (size_t i = 0; i < bd_dispatch_pending_len; i++) {
+        for (size_t i = bd_dispatch_scan; i < bd_dispatch_pending_len; i++) {
             if (bd_dispatch_pending[i] == '\n') {
                 size_t line_len = i + 1;
                 if (line_len > (size_t)cap) return -2;
@@ -1997,29 +2055,53 @@ int64_t blooddrive_dispatch_read_line(char *dst, int64_t cap, int64_t timeout_ms
                 size_t remaining = bd_dispatch_pending_len - line_len;
                 memmove(bd_dispatch_pending, bd_dispatch_pending + line_len, remaining);
                 bd_dispatch_pending_len = remaining;
+                bd_dispatch_scan = 0;
                 return (int64_t)line_len;
             }
         }
+        if (bd_dispatch_pending_len >= (size_t)cap) return -2;
+        bd_dispatch_scan = bd_dispatch_pending_len ? bd_dispatch_pending_len - 1 : 0;
         time_t now = time(NULL);
         if (now >= deadline) return 0;
         int remaining_ms = (int)((deadline - now) * 1000);
         if (remaining_ms <= 0) remaining_ms = 1;
-        struct pollfd pfd = {.fd = bd_dispatch_out, .events = POLLIN, .revents = 0};
-        int ready = poll(&pfd, 1, remaining_ms);
+        struct pollfd fds[2] = {
+            {.fd = bd_dispatch_out, .events = POLLIN, .revents = 0},
+            {.fd = bd_dispatch_err, .events = POLLIN, .revents = 0},
+        };
+        int ready = poll(fds, 2, remaining_ms);
         if (ready < 0) {
             if (errno == EINTR) continue;
             return -1;
         }
         if (ready == 0) return 0;
-        char chunk[4096];
-        ssize_t count = read(bd_dispatch_out, chunk, sizeof(chunk));
-        if (count < 0) {
-            if (errno == EINTR) continue;
-            return -1;
+        if (fds[1].revents != 0) {
+            char error_chunk[4096];
+            ssize_t error_count = read(bd_dispatch_err, error_chunk, sizeof(error_chunk));
+            if (error_count > 0) bd_dispatch_append_error(error_chunk, (size_t)error_count);
         }
-        if (count == 0) return 0;
-        if (bd_dispatch_append(chunk, (size_t)count) != 0) return -1;
+        if (fds[0].revents != 0) {
+            char chunk[4096];
+            ssize_t count = read(bd_dispatch_out, chunk, sizeof(chunk));
+            if (count < 0) {
+                if (errno == EINTR) continue;
+                return -1;
+            }
+            if (count == 0) return 0;
+            if (bd_dispatch_append(&bd_dispatch_pending, &bd_dispatch_pending_len,
+                                   &bd_dispatch_pending_cap, chunk, (size_t)count,
+                                   (size_t)cap) != 0) return -2;
+        }
     }
+}
+
+int64_t blooddrive_dispatch_error(char *dst, int64_t cap) {
+    if (dst == NULL || cap <= 0) return 0;
+    size_t count = bd_dispatch_error_len;
+    if (count >= (size_t)cap) count = (size_t)cap - 1;
+    memcpy(dst, bd_dispatch_error_log, count);
+    dst[count] = '\0';
+    return (int64_t)count;
 }
 
 int64_t blooddrive_dispatch_close(void) {
@@ -2028,8 +2110,26 @@ int64_t blooddrive_dispatch_close(void) {
         bd_dispatch_in = -1;
     }
     if (bd_dispatch_pid > 0) {
+        /* Drain both pipes while the child persists state at stdin EOF. */
+        for (int attempt = 0; attempt < 200; attempt++) {
+            bd_dispatch_drain_fd(bd_dispatch_out);
+            bd_dispatch_drain_fd(bd_dispatch_err);
+            int status = 0;
+            pid_t result = waitpid(bd_dispatch_pid, &status, WNOHANG);
+            if (result == bd_dispatch_pid || (result < 0 && errno == ECHILD)) break;
+            if (result < 0 && errno != EINTR) break;
+            struct pollfd fds[2] = {
+                {.fd = bd_dispatch_out, .events = POLLIN, .revents = 0},
+                {.fd = bd_dispatch_err, .events = POLLIN, .revents = 0},
+            };
+            (void)poll(fds, 2, 10);
+        }
         int status = 0;
-        while (waitpid(bd_dispatch_pid, &status, 0) < 0 && errno == EINTR) {}
+        pid_t result = waitpid(bd_dispatch_pid, &status, WNOHANG);
+        if (result == 0) bd_dispatch_kill_and_reap();
+        else if (result < 0 && errno == EINTR) {
+            do { result = waitpid(bd_dispatch_pid, &status, 0); } while (result < 0 && errno == EINTR);
+        }
     }
     bd_dispatch_close_fds();
     bd_dispatch_pid = -1;
@@ -2037,11 +2137,7 @@ int64_t blooddrive_dispatch_close(void) {
 }
 
 int64_t blooddrive_dispatch_abort(void) {
-    if (bd_dispatch_pid > 0) {
-        (void)kill(bd_dispatch_pid, SIGKILL);
-        int status = 0;
-        while (waitpid(bd_dispatch_pid, &status, 0) < 0 && errno == EINTR) {}
-    }
+    bd_dispatch_kill_and_reap();
     bd_dispatch_close_fds();
     bd_dispatch_pid = -1;
     return 0;

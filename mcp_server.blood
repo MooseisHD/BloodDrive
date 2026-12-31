@@ -3867,10 +3867,18 @@ priv fn dispatch_resident_payload(input: [u8]) -> [u8] {
 /// linear PipeChild to Blood's layer ownership system.
 shareable extern service DispatchSys {
     fn blooddrive_dispatch_start(binary: std.ffi.CStr, config: Option<std.ffi.CStr>, headless: i64, state_path: std.ffi.CStr) -> i64 = "blooddrive_dispatch_start";
-    fn blooddrive_dispatch_write(data: [u8], len: i64) -> i64 = "blooddrive_dispatch_write";
-    fn blooddrive_dispatch_read_line(mut dst: [u8], cap: i64, timeout_ms: i64) -> i64 = "blooddrive_dispatch_read_line";
+    fn blooddrive_dispatch_write(data: [u8], timeout_ms: i64) -> i64 = "blooddrive_dispatch_write";
+    fn blooddrive_dispatch_read_line(mut dst: [u8], timeout_ms: i64) -> i64 = "blooddrive_dispatch_read_line";
+    fn blooddrive_dispatch_error(mut dst: [u8]) -> i64 = "blooddrive_dispatch_error";
     fn blooddrive_dispatch_close() -> i64 = "blooddrive_dispatch_close";
     fn blooddrive_dispatch_abort() -> i64 = "blooddrive_dispatch_abort";
+}
+
+priv fn dispatch_error_text() -> str needs { DispatchSys } {
+    let buffer = Vec.filled<u8>(65536, 0)
+    let count = DispatchSys.blooddrive_dispatch_error(mut buffer)
+    if count <= 0 { return "" }
+    std.text.from_utf8(buffer.slice(0, count.to_u64())) ?? ""
 }
 
 /// The live runner keeps one full MCP child per dispatcher.  Portal operations
@@ -3911,25 +3919,40 @@ pub layer McpDispatchLive: McpDispatchRunner needs { std.sys.Process, std.sys.En
             fail McpError.Transport { detail: "cannot start the resident full MCP server" }
         }
         let outbound = if started == 1 { input } else { payload }
-        let written = DispatchSys.blooddrive_dispatch_write(outbound, outbound.len().to_i64())
+        let written = DispatchSys.blooddrive_dispatch_write(outbound, 120000)
         if written != outbound.len().to_i64() {
-            let _ = DispatchSys.blooddrive_dispatch_abort()
-            fail McpError.Transport { detail: "could not write the full MCP request" }
+            let detail = dispatch_error_text()
+            let _ = DispatchSys.blooddrive_dispatch_close()
+            if detail.len() == 0 { fail McpError.Transport { detail: "could not write the full MCP request" } }
+            fail McpError.Transport { detail }
         }
+        let skip_initialize = started == 1
+        let began = std.perf.now_ns()
         loop {
+            let elapsed = std.perf.now_ns().saturating_sub(began)
+            if elapsed >= 120_000_000_000u64 {
+                let _ = DispatchSys.blooddrive_dispatch_close()
+                fail McpError.Transport { detail: "full MCP response loop exceeded 120 seconds" }
+            }
+            let remaining_ms = 120000u64 - (elapsed / 1_000_000u64)
             let line = Vec.filled<u8>(8_388_608, 0)
-            let line_cap = line.len().to_i64()
-            let count = DispatchSys.blooddrive_dispatch_read_line(mut line, line_cap, 120000)
+            let count = DispatchSys.blooddrive_dispatch_read_line(mut line, remaining_ms.to_i64())
             if count <= 0 {
-                let _ = DispatchSys.blooddrive_dispatch_abort()
-                fail McpError.Transport { detail: "full MCP server closed or timed out waiting for a response" }
+                let detail = dispatch_error_text()
+                let _ = DispatchSys.blooddrive_dispatch_close()
+                if detail.len() == 0 { fail McpError.Transport { detail: "full MCP server closed or timed out waiting for a response" } }
+                fail McpError.Transport { detail }
             }
             let text = std.text.from_utf8(line.slice(0, count.to_u64())) ?? ""
             let .Some(doc) = dispatch_parse_response_line(text.clone()) else { continue }
             let has_result = json_member(doc.clone(), "result") is .Some(_)
             let has_error = json_member(doc.clone(), "error") is .Some(_)
+            if skip_initialize && (has_result || has_error) {
+                skip_initialize = false
+                continue
+            }
             if (has_result || has_error) && json_member(doc, "id") is .Some(actual) && actual == wanted {
-                return std.sys.Output { status: .Code { code: 0 }, stdout: text.clone(), stderr: "" }
+                return std.sys.Output { status: .Code { code: 0 }, stdout: text.clone(), stderr: dispatch_error_text() }
             }
         }
     }
