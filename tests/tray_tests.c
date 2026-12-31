@@ -71,6 +71,7 @@ int64_t blooddrive_tray_shutdown(void);
 
 static pid_t daemon_pid = -1;
 static pid_t watcher_pid = -1;
+static pid_t fixture_pid = -1;
 static DBusConnection *other_connection;
 static uint32_t collected_events;
 static char *original_bus_address;
@@ -364,7 +365,7 @@ static int start_watcher(void) {
             if (!dbus_connection_read_write_dispatch(conn, 100)) break;
         dbus_connection_close(conn);
         dbus_connection_unref(conn);
-        _exit(0);
+        exit(0);
     }
     close(ready[1]);
     char byte = 0;
@@ -391,13 +392,25 @@ static void stop_watcher(void) {
 }
 
 static void cleanup_fixture(void) {
-    stop_watcher();
+    /* atexit handlers are inherited by forked children.  Only the process
+     * which created the fixture may stop its children.  Every process closes
+     * its own inherited connection copy before releasing libdbus globals. */
+    int owner = fixture_pid == getpid();
+    if (owner) {
+        (void)blooddrive_tray_shutdown();
+        stop_watcher();
+    }
     if (other_connection != NULL) {
         dbus_connection_close(other_connection);
         dbus_connection_unref(other_connection);
         other_connection = NULL;
     }
-    stop_daemon();
+    if (owner) stop_daemon();
+    free(original_bus_address);
+    original_bus_address = NULL;
+    /* Release libdbus process-global allocations after every private
+     * connection has been closed.  The tray shim itself never calls this. */
+    dbus_shutdown();
 }
 
 // ---------------------------------------------------------------------------
@@ -813,7 +826,7 @@ static int client_operation(ClientOperation operation, const char *argument) {
 static int run_client_status(ClientOperation operation, const char *argument) {
     pid_t pid = fork();
     CHECK(pid >= 0);
-    if (pid == 0) _exit(client_operation(operation, argument));
+    if (pid == 0) exit(client_operation(operation, argument));
     int status = 0;
     pid_t waited;
     do {
@@ -985,6 +998,24 @@ static void test_registered_host(void) {
     CHECK(blooddrive_tray_activation_count() == 4);
 }
 
+static void test_forked_child_exit(void) {
+    char service[160];
+    CHECK(blooddrive_tray_service_name(service, sizeof(service)) > 0);
+    pid_t pid = fork();
+    CHECK(pid >= 0);
+    if (pid == 0) {
+        /* Deliberately run inherited atexit handlers.  The child must not
+         * release the parent's SNI name or stop the fixture's children. */
+        exit(0);
+    }
+    int status = 0;
+    CHECK(waitpid(pid, &status, 0) == pid);
+    CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    pump_tray(0);
+    run_client(CLIENT_NAME_HAS_OWNER, service);
+    run_client(CLIENT_SNI_TITLE, service);
+}
+
 static void test_watcher_loss_and_restart(void) {
     stop_watcher();
     collected_events = 0;
@@ -1016,6 +1047,24 @@ static void test_watcher_loss_and_restart(void) {
     char service[160];
     CHECK(blooddrive_tray_service_name(service, sizeof(service)) > 0);
     run_client(CLIENT_WATCHER_ITEMS_PRESENT, service);
+}
+
+static void test_repeated_lifecycle(void) {
+    for (int i = 0; i < 100; i++) {
+        CHECK(blooddrive_tray_initialize() == 0);
+        char service[160];
+        CHECK(blooddrive_tray_service_name(service, sizeof(service)) > 0);
+        CHECK(blooddrive_tray_show(1) == 0);
+        run_client(CLIENT_SNI_STATUS_ACTIVE, service);
+        CHECK(blooddrive_tray_menu_event(MENU_SHOW) == 0);
+        CHECK(blooddrive_tray_menu_event(MENU_HIDE) == 0);
+        uint32_t before = blooddrive_tray_activation_count();
+        run_client(CLIENT_MENU_EVENT_ACTIVATE, service);
+        CHECK(blooddrive_tray_activation_count() == before + 1);
+        CHECK(blooddrive_tray_shutdown() == 0);
+    }
+    /* Leave a live registration for the watcher-loss and shutdown tests. */
+    CHECK(blooddrive_tray_initialize() == 0);
 }
 
 static void test_shutdown(void) {
@@ -1061,8 +1110,10 @@ static void open_other_client(void) {
 }
 
 int main(int argc, char **argv) {
+    fixture_pid = getpid();
     if (argc > 0 && argv[0] != NULL) test_program_path = argv[0];
     if (argc == 2 && strcmp(argv[1], "--unavailable-only") == 0) {
+        CHECK(atexit(cleanup_fixture) == 0);
         test_unavailable_bus();
         return 0;
     }
@@ -1072,17 +1123,14 @@ int main(int argc, char **argv) {
     CHECK(atexit(cleanup_fixture) == 0);
 
     run_unavailable_test();
-    if (!start_daemon()) {
-        puts("tray_tests: unavailable-bus tests passed; dbus-daemon unavailable, bus integration skipped");
-        restore_bus_address();
-        free(original_bus_address);
-        return 0;
-    }
+    CHECK(start_daemon() == 1);
     open_other_client();
     test_watcher_absent();
     CHECK(start_watcher() == 0);
     test_registered_host();
+    test_forked_child_exit();
     test_watcher_loss_and_restart();
+    test_repeated_lifecycle();
     test_shutdown();
 
     // A bus which disappears after a successful lifecycle is also honest.  Use
@@ -1097,7 +1145,6 @@ int main(int argc, char **argv) {
     }
     stop_daemon();
     restore_bus_address();
-    free(original_bus_address);
     puts("tray_tests: private bus, watcher registration, SNI, DBusMenu, cleanup, and unavailable paths passed");
     return 0;
 }

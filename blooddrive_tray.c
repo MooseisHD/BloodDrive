@@ -4,6 +4,8 @@
 // dbus_bus_get(), never calls dbus_shutdown(), and never releases a name owned
 // by another client.  It is a single-threaded shim: call blooddrive_tray_poll()
 // from the same thread/event loop which calls the other tray ABI functions.
+// Fork children discard their inherited connection without releasing the
+// parent's well-known name; explicit shutdown remains idempotent.
 //
 // C ABI (all integer arguments/returns are int64_t unless noted):
 //
@@ -62,6 +64,7 @@
 
 #include <errno.h>
 #include <limits.h>
+#include <pthread.h>
 #include <stdarg.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -120,6 +123,8 @@ typedef struct {
 static BdTray bd_tray;
 static unsigned long bd_tray_sequence;
 static int bd_tray_atexit_registered;
+static int bd_tray_fork_registered;
+static pid_t bd_tray_owner_pid;
 
 static void bd_set_error(const char *fmt, ...) {
     va_list ap;
@@ -1085,6 +1090,23 @@ static void bd_reset_state(void) {
     bd_tray.pending_events = 0;
 }
 
+/*
+ * A forked child inherits the connection object and its atexit handler, but it
+ * must not release the parent's well-known name through the shared socket.
+ * Close only the child's descriptor/object copy and discard all inherited
+ * state.  The parent keeps its connection and registration intact.
+ */
+static void bd_tray_fork_child(void) {
+    DBusConnection *conn = bd_tray.conn;
+    bd_tray.conn = NULL;
+    if (conn != NULL) {
+        dbus_connection_close(conn);
+        dbus_connection_unref(conn);
+    }
+    bd_reset_state();
+    bd_tray_owner_pid = getpid();
+}
+
 static int bd_shutdown_inner(int preserve_error) {
     int result = 0;
     DBusConnection *conn = bd_tray.conn;
@@ -1151,6 +1173,11 @@ static int bd_shutdown_inner(int preserve_error) {
 }
 
 static void bd_tray_at_exit(void) {
+    /* Do not release a parent-owned name from an inherited child handler. */
+    if (bd_tray_owner_pid != 0 && bd_tray_owner_pid != getpid()) {
+        bd_reset_state();
+        return;
+    }
     (void)bd_shutdown_inner(1);
 }
 
@@ -1221,6 +1248,13 @@ int64_t blooddrive_tray_initialize(void) {
         }
         bd_tray_atexit_registered = 1;
     }
+    if (!bd_tray_fork_registered) {
+        if (pthread_atfork(NULL, NULL, bd_tray_fork_child) != 0) {
+            bd_set_error("could not register tray fork handler");
+            return -1;
+        }
+        bd_tray_fork_registered = 1;
+    }
     int saved_fallback = bd_tray.x11_fallback;
     if (bd_tray.conn != NULL) (void)bd_shutdown_inner(1);
     bd_tray.x11_fallback = saved_fallback;
@@ -1235,6 +1269,7 @@ int64_t blooddrive_tray_initialize(void) {
         return -1;
     }
     bd_tray.conn = conn;
+    bd_tray_owner_pid = getpid();
     dbus_connection_set_exit_on_disconnect(conn, FALSE);
     if (!dbus_connection_add_filter(conn, bd_connection_filter, NULL, NULL)) {
         bd_set_error("could not install private D-Bus filter");
