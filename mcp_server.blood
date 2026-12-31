@@ -470,7 +470,7 @@ pub fn capture_screen(full_desktop: bool, cfg: blooddrive.config.AppConfig) -> m
 /// Applies one MCP mutation through the authoritative engine. Plan and Guide
 /// are observation-only; every input primitive gets the same app, region,
 /// drag-path and cancellation checks as a session action.
-priv fn apply_mcp_primitive_at(p: blooddrive.desktop.Primitive, cfg: blooddrive.config.AppConfig, bounds: blooddrive.desktop.Rect, display: str) -> Result<(), str> needs { blooddrive.desktop.Backend, std.sys.Fs, std.sys.Env } fails { McpError } {
+priv fn apply_mcp_primitive_at(p: blooddrive.desktop.Primitive, cfg: blooddrive.config.AppConfig, bounds: blooddrive.desktop.Rect, display: str) -> Result<(), str> needs { blooddrive.desktop.Backend, std.sys.Fs, std.sys.Env, blooddrive.engine.ConfirmGate } fails { McpError } {
     if mcp_control_refusal() is .Some(reason) { return .Err { error: reason } }
     if cfg.control.task_kind != "run" {
         return .Err { error: "refused: desktop mutations require Run mode" }
@@ -482,8 +482,11 @@ priv fn apply_mcp_primitive_at(p: blooddrive.desktop.Primitive, cfg: blooddrive.
         return .Err { error: blooddrive.engine.refusal_to_str(refusal) }
     }
     if blooddrive.engine.prim_is_destructive(p) {
-        let refusal = blooddrive.engine.Refusal.NotConfirmed { prompt: "local operator confirmation required for this sensitive action" }
-        return .Err { error: blooddrive.engine.refusal_to_str(refusal) }
+        let prompt = "local operator confirmation required for this sensitive action"
+        if !blooddrive.engine.ConfirmGate.confirm(prompt) {
+            let refusal = blooddrive.engine.Refusal.NotConfirmed { prompt: prompt.clone() }
+            return .Err { error: blooddrive.engine.refusal_to_str(refusal) }
+        }
     }
     let execution_fd = match blooddrive.engine.acquire_execution_lock() {
         .Ok { value: fd } => fd,
@@ -508,13 +511,13 @@ priv fn apply_mcp_primitive_at(p: blooddrive.desktop.Primitive, cfg: blooddrive.
     }
 }
 
-priv fn apply_mcp_primitive(p: blooddrive.desktop.Primitive, cfg: blooddrive.config.AppConfig) -> Result<(), str> needs { blooddrive.desktop.Backend, std.sys.Fs, std.sys.Env } fails { McpError } {
+priv fn apply_mcp_primitive(p: blooddrive.desktop.Primitive, cfg: blooddrive.config.AppConfig) -> Result<(), str> needs { blooddrive.desktop.Backend, std.sys.Fs, std.sys.Env, blooddrive.engine.ConfirmGate } fails { McpError } {
     let monitors = blooddrive.desktop.Backend.monitors() catch { e => fail McpError.Backend { detail: desktop_detail(e) } }
     let bounds = blooddrive.desktop.capture_bounds(blooddrive.desktop.CaptureRequest { monitor_id: cfg.control.monitor_id.clone(), max_size: .None, full_desktop: false }, monitors)
     apply_mcp_primitive_at(p, cfg, bounds, display_for(cfg, monitors))?
 }
 
-priv fn mcp_action_error_at(p: blooddrive.desktop.Primitive, cfg: blooddrive.config.AppConfig, bounds: blooddrive.desktop.Rect, display: str) -> Option<str> needs { blooddrive.desktop.Backend, std.sys.Fs, std.sys.Env } fails { McpError } {
+priv fn mcp_action_error_at(p: blooddrive.desktop.Primitive, cfg: blooddrive.config.AppConfig, bounds: blooddrive.desktop.Rect, display: str) -> Option<str> needs { blooddrive.desktop.Backend, std.sys.Fs, std.sys.Env, blooddrive.engine.ConfirmGate } fails { McpError } {
     match apply_mcp_primitive_at(p, cfg, bounds, display)? {
         .Ok { .. } => .None,
         .Err { error } => .Some(error),
@@ -522,7 +525,7 @@ priv fn mcp_action_error_at(p: blooddrive.desktop.Primitive, cfg: blooddrive.con
 }
 
 /// Clicks at a normalized point: move, then press/release `count` times.
-pub fn click_point(args: ClickArgs, cfg: blooddrive.config.AppConfig) -> mcp.Tool.Result needs { blooddrive.desktop.Backend, std.sys.Fs, std.sys.Env } fails { McpError } {
+pub fn click_point(args: ClickArgs, cfg: blooddrive.config.AppConfig) -> mcp.Tool.Result needs { blooddrive.desktop.Backend, std.sys.Fs, std.sys.Env, blooddrive.engine.ConfirmGate } fails { McpError } {
     if args.count < 1 || args.count > 3 {
         return mcp.Tool.Result.error("count must be between 1 and 3")
     }
@@ -543,7 +546,7 @@ pub fn click_point(args: ClickArgs, cfg: blooddrive.config.AppConfig) -> mcp.Too
 }
 
 /// Moves the pointer to a normalized point.
-pub fn move_cursor(args: PointArgs, cfg: blooddrive.config.AppConfig) -> mcp.Tool.Result needs { blooddrive.desktop.Backend, std.sys.Fs, std.sys.Env } fails { McpError } {
+pub fn move_cursor(args: PointArgs, cfg: blooddrive.config.AppConfig) -> mcp.Tool.Result needs { blooddrive.desktop.Backend, std.sys.Fs, std.sys.Env, blooddrive.engine.ConfirmGate } fails { McpError } {
     let point = blooddrive.desktop.NormPoint { x: args.x, y: args.y }
     if !blooddrive.desktop.norm_point_valid(point) {
         return mcp.Tool.Result.error("x and y must be within 0..1")
@@ -558,7 +561,7 @@ pub fn move_cursor(args: PointArgs, cfg: blooddrive.config.AppConfig) -> mcp.Too
 
 /// Types literal text through the backend. Blocked foreground apps refuse
 /// typing (defect 9: the same app policy as sessions).
-pub fn type_text(text: str, cfg: blooddrive.config.AppConfig) -> mcp.Tool.Result needs { blooddrive.desktop.Backend, std.sys.Fs, std.sys.Env } fails { McpError } {
+pub fn type_text(text: str, cfg: blooddrive.config.AppConfig) -> mcp.Tool.Result needs { blooddrive.desktop.Backend, std.sys.Fs, std.sys.Env, blooddrive.engine.ConfirmGate } fails { McpError } {
     if text.len() == 0 {
         return mcp.Tool.Result.error("text must not be empty")
     }
@@ -572,7 +575,7 @@ pub fn type_text(text: str, cfg: blooddrive.config.AppConfig) -> mcp.Tool.Result
 
 /// Presses a chord: every key down in order, then up in reverse. Blocked
 /// foreground apps refuse key input (defect 9).
-pub fn press_chord(args: PressKeyArgs, cfg: blooddrive.config.AppConfig) -> mcp.Tool.Result needs { blooddrive.desktop.Backend, std.sys.Fs, std.sys.Env } fails { McpError } {
+pub fn press_chord(args: PressKeyArgs, cfg: blooddrive.config.AppConfig) -> mcp.Tool.Result needs { blooddrive.desktop.Backend, std.sys.Fs, std.sys.Env, blooddrive.engine.ConfirmGate } fails { McpError } {
     let keys: Vec<str> = if args.keys is .Some(ks) {
         ks.clone()
     } else if args.chord is .Some(cs) {
@@ -592,7 +595,7 @@ pub fn press_chord(args: PressKeyArgs, cfg: blooddrive.config.AppConfig) -> mcp.
 }
 
 /// Scrolls the wheel at a normalized point.
-pub fn scroll_point(args: ScrollArgs, cfg: blooddrive.config.AppConfig) -> mcp.Tool.Result needs { blooddrive.desktop.Backend, std.sys.Fs, std.sys.Env } fails { McpError } {
+pub fn scroll_point(args: ScrollArgs, cfg: blooddrive.config.AppConfig) -> mcp.Tool.Result needs { blooddrive.desktop.Backend, std.sys.Fs, std.sys.Env, blooddrive.engine.ConfirmGate } fails { McpError } {
     if args.delta == 0 {
         return mcp.Tool.Result.error("delta must not be zero")
     }
@@ -2146,7 +2149,7 @@ priv fn capture_post_action_at(
 
 /// Executes one desktop action without idempotency handling. The public
 /// `act_desktop` wrapper adds replay and structured-refusal behavior.
-fn act_desktop_once_at(args: ActArgs, cfg: blooddrive.config.AppConfig, mut state: ServerState, now_ns: u64, post_now_ns: u64) -> mcp.Tool.Result needs { blooddrive.desktop.Backend, blooddrive.desktop.AtspiButtonOps, blooddrive.overlay.Hud, std.sys.Clock, std.sys.Fs, std.sys.Env } fails { McpError } {
+fn act_desktop_once_at(args: ActArgs, cfg: blooddrive.config.AppConfig, mut state: ServerState, now_ns: u64, post_now_ns: u64) -> mcp.Tool.Result needs { blooddrive.desktop.Backend, blooddrive.desktop.AtspiButtonOps, blooddrive.overlay.Hud, std.sys.Clock, std.sys.Fs, std.sys.Env, blooddrive.engine.ConfirmGate } fails { McpError } {
     let act = match args.type {
         .Some(s) => s.clone(),
         .None => return mcp.Tool.Result.error("desktop_act requires a 'type'"),
@@ -2527,7 +2530,7 @@ priv fn run_workflow(
     mut state: ServerState,
     now_ns: u64,
     post_now_ns: u64,
-) -> WorkflowRun needs { blooddrive.desktop.Backend, blooddrive.desktop.AtspiButtonOps, blooddrive.overlay.Hud, std.sys.Clock, std.sys.Fs, std.sys.Env } fails { McpError } {
+) -> WorkflowRun needs { blooddrive.desktop.Backend, blooddrive.desktop.AtspiButtonOps, blooddrive.overlay.Hud, std.sys.Clock, std.sys.Fs, std.sys.Env, blooddrive.engine.ConfirmGate } fails { McpError } {
     if !valid_workflow_request_id(base.request_id.clone()) {
         return workflow_error_run(base, action, "workflow requires a decimal request_id")
     }
@@ -2693,7 +2696,7 @@ priv fn act_workflow_at(
     mut state: ServerState,
     now_ns: u64,
     post_now_ns: u64,
-) -> mcp.Tool.Result needs { blooddrive.desktop.Backend, blooddrive.desktop.AtspiButtonOps, blooddrive.overlay.Hud, std.sys.Clock, std.sys.Fs, std.sys.Env } fails { McpError } {
+) -> mcp.Tool.Result needs { blooddrive.desktop.Backend, blooddrive.desktop.AtspiButtonOps, blooddrive.overlay.Hud, std.sys.Clock, std.sys.Fs, std.sys.Env, blooddrive.engine.ConfirmGate } fails { McpError } {
     let command_id = action_command_id(base.clone())
     let fingerprint = std.json.encode(base.clone())
     if command_id is .Some(id) {
@@ -2731,7 +2734,7 @@ priv fn act_workflow_at(
 /// idempotent. Successful tokens replay their original receipt; reusing a token
 /// for a different action is refused. Every validation/policy error is returned
 /// as a structured `ActReceipt` with `refused: true` and MCP `isError` set.
-priv fn act_desktop_flat_at(args: ActArgs, cfg: blooddrive.config.AppConfig, mut state: ServerState, now_ns: u64, post_now_ns: u64, fingerprint: str) -> mcp.Tool.Result needs { blooddrive.desktop.Backend, blooddrive.desktop.AtspiButtonOps, blooddrive.overlay.Hud, std.sys.Clock, std.sys.Fs, std.sys.Env } fails { McpError } {
+priv fn act_desktop_flat_at(args: ActArgs, cfg: blooddrive.config.AppConfig, mut state: ServerState, now_ns: u64, post_now_ns: u64, fingerprint: str) -> mcp.Tool.Result needs { blooddrive.desktop.Backend, blooddrive.desktop.AtspiButtonOps, blooddrive.overlay.Hud, std.sys.Clock, std.sys.Fs, std.sys.Env, blooddrive.engine.ConfirmGate } fails { McpError } {
     let action = args.type.clone() ?? ""
     let command_id: Option<str> = match args.command_id.clone() {
         .Some(id) => .Some(id),
@@ -2863,7 +2866,7 @@ priv fn retry_post_action_capture(
 /// Accepts the legacy flat form and the upstream action/update/workflow union.
 /// The original union JSON is the idempotency fingerprint, so equivalent flat
 /// and union calls cannot accidentally replay one another's receipt.
-priv fn act_desktop_impl(args: ActArgs, cfg: blooddrive.config.AppConfig, mut state: ServerState, now_ns: u64, post_now_ns: u64) -> mcp.Tool.Result needs { blooddrive.desktop.Backend, blooddrive.desktop.AtspiButtonOps, blooddrive.overlay.Hud, std.sys.Clock, std.sys.Fs, std.sys.Env } fails { McpError } {
+priv fn act_desktop_impl(args: ActArgs, cfg: blooddrive.config.AppConfig, mut state: ServerState, now_ns: u64, post_now_ns: u64) -> mcp.Tool.Result needs { blooddrive.desktop.Backend, blooddrive.desktop.AtspiButtonOps, blooddrive.overlay.Hud, std.sys.Clock, std.sys.Fs, std.sys.Env, blooddrive.engine.ConfirmGate } fails { McpError } {
     let fingerprint = std.json.encode(args.clone())
     let normalized_attempt: Result<NormalizedAct, McpError> = try {
         .Ok { value: normalize_act(args.clone())? }
@@ -2892,13 +2895,13 @@ priv fn act_desktop_impl(args: ActArgs, cfg: blooddrive.config.AppConfig, mut st
 
 /// Explicit-time entry point used by deterministic freshness tests. Both the
 /// action preflight and its post-capture use the same supplied instant.
-pub fn act_desktop_at(args: ActArgs, cfg: blooddrive.config.AppConfig, mut state: ServerState, now_ns: u64) -> mcp.Tool.Result needs { blooddrive.desktop.Backend, blooddrive.desktop.AtspiButtonOps, blooddrive.overlay.Hud, std.sys.Clock, std.sys.Fs, std.sys.Env } fails { McpError } {
+pub fn act_desktop_at(args: ActArgs, cfg: blooddrive.config.AppConfig, mut state: ServerState, now_ns: u64) -> mcp.Tool.Result needs { blooddrive.desktop.Backend, blooddrive.desktop.AtspiButtonOps, blooddrive.overlay.Hud, std.sys.Clock, std.sys.Fs, std.sys.Env, blooddrive.engine.ConfirmGate } fails { McpError } {
     act_desktop_impl(args, cfg, mut state, now_ns, now_ns)?
 }
 
 /// Production `desktop_act` wrapper. The explicit-time form is public for
 /// deterministic freshness tests; existing callers retain this exact API.
-pub fn act_desktop(args: ActArgs, cfg: blooddrive.config.AppConfig, mut state: ServerState) -> mcp.Tool.Result needs { blooddrive.desktop.Backend, blooddrive.desktop.AtspiButtonOps, blooddrive.overlay.Hud, std.sys.Clock, std.sys.Fs, std.sys.Env } fails { McpError } {
+pub fn act_desktop(args: ActArgs, cfg: blooddrive.config.AppConfig, mut state: ServerState) -> mcp.Tool.Result needs { blooddrive.desktop.Backend, blooddrive.desktop.AtspiButtonOps, blooddrive.overlay.Hud, std.sys.Clock, std.sys.Fs, std.sys.Env, blooddrive.engine.ConfirmGate } fails { McpError } {
     act_desktop_impl(args, cfg, mut state, std.perf.now_ns(), 0)?
 }
 
@@ -3276,7 +3279,7 @@ priv fn attach_call_state_handle(move result: mcp.Tool.Result, handle: str) -> m
 /// become `isError` results; only schema/argument problems and backend
 /// refusals raise `McpError`. The server state (observation ledger and delivery
 /// correlation, annotation buffer) threads through the upstream-compatible tools.
-pub fn handle_tool_call(call: mcp.Tool.Call, cfg: blooddrive.config.AppConfig, mut state: ServerState) -> mcp.Tool.Result needs { blooddrive.desktop.Backend, blooddrive.desktop.AtspiButtonOps, blooddrive.overlay.Hud, std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Unix, std.sys.Net } fails { McpError } {
+pub fn handle_tool_call(call: mcp.Tool.Call, cfg: blooddrive.config.AppConfig, mut state: ServerState) -> mcp.Tool.Result needs { blooddrive.desktop.Backend, blooddrive.desktop.AtspiButtonOps, blooddrive.overlay.Hud, std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Unix, std.sys.Net, blooddrive.engine.ConfirmGate } fails { McpError } {
     if !modern_request(call.clone()) {
         return handle_tool_call_legacy(call, cfg, mut state)?
     }
@@ -3300,7 +3303,7 @@ pub fn handle_tool_call(call: mcp.Tool.Call, cfg: blooddrive.config.AppConfig, m
     attach_call_state_handle(move result, handle)
 }
 
-priv fn handle_tool_call_legacy(call: mcp.Tool.Call, cfg: blooddrive.config.AppConfig, mut state: ServerState) -> mcp.Tool.Result needs { blooddrive.desktop.Backend, blooddrive.desktop.AtspiButtonOps, blooddrive.overlay.Hud, std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Unix, std.sys.Net } fails { McpError } {
+priv fn handle_tool_call_legacy(call: mcp.Tool.Call, cfg: blooddrive.config.AppConfig, mut state: ServerState) -> mcp.Tool.Result needs { blooddrive.desktop.Backend, blooddrive.desktop.AtspiButtonOps, blooddrive.overlay.Hud, std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Unix, std.sys.Net, blooddrive.engine.ConfirmGate } fails { McpError } {
     let name = call.name.clone()
     let flat_mutation = name == "click" || name == "move_cursor" || name == "type_text" || name == "press_key" || name == "scroll" || name == "open_url"
     if flat_mutation && mcp_control_refusal() is .Some(reason) {
@@ -3413,7 +3416,7 @@ pub fn print_server_config(binary: str) -> str {
 /// frames to stdout. Returns false when the transport broke (broken pipe), so
 /// the caller stops. Tool and handler failures are handled here (an `isError`
 /// result), so this helper is total.
-fn serve_line(mut session: mcp.Session, line: [u8], cfg: blooddrive.config.AppConfig, mut state: ServerState, mut wire: std.bytes.Bytes) -> bool needs { std.sys.Stdio, blooddrive.desktop.Backend, blooddrive.desktop.AtspiButtonOps, blooddrive.overlay.Hud, std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Unix, std.sys.Net } {
+fn serve_line(mut session: mcp.Session, line: [u8], cfg: blooddrive.config.AppConfig, mut state: ServerState, mut wire: std.bytes.Bytes) -> bool needs { std.sys.Stdio, blooddrive.desktop.Backend, blooddrive.desktop.AtspiButtonOps, blooddrive.overlay.Hud, std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Unix, std.sys.Net, blooddrive.engine.ConfirmGate } {
     let normalized = normalize_modern_request_line(line)
     let event = session.feed(normalized.view_of())
     if event is .Some(ev) {
@@ -3465,7 +3468,7 @@ priv fn new_server_session() -> mcp.Session fails { McpError } {
 /// the dependency note). The `headless` flag only matters for the phase-2
 /// HUD; the desktop tools are the same either way, and the backend is
 /// supplied by the caller.
-pub fn run_mcp_server(headless: bool, cfg_path: Option<str>) needs { std.sys.Stdio, blooddrive.desktop.Backend, blooddrive.desktop.AtspiButtonOps, blooddrive.overlay.Hud, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Unix, std.sys.Net } fails { McpError } {
+pub fn run_mcp_server(headless: bool, cfg_path: Option<str>) needs { std.sys.Stdio, blooddrive.desktop.Backend, blooddrive.desktop.AtspiButtonOps, blooddrive.overlay.Hud, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Unix, std.sys.Net, blooddrive.engine.ConfirmGate } fails { McpError } {
     let _ = headless
     let cfg = blooddrive.config.load_config(cfg_path) catch { e => fail McpError.Config { detail: std.text.show(e) } }
     let session = new_server_session()?

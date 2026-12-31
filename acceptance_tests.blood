@@ -542,7 +542,7 @@ test "18 PASS mcp.catalog-and-config" {
 // 19 — MCP desktop tools share capture/input policy with sessions.
 test "19 PASS mcp.desktop-tools-policy" {
     let ok = try {
-        provide { blooddrive.desktop.Fake, std.sys.Env.Test, std.sys.MemFs } {
+        provide { blooddrive.desktop.Fake, blooddrive.engine.DenyConfirm, std.sys.Env.Test, std.sys.MemFs } {
             let cfg = blooddrive.config.default_config()
             let captured = blooddrive.mcp_server.capture_screen(true, cfg)?
             assert !mcp.Tool.Result.is_error(captured) && captured.content.len() == 1
@@ -572,7 +572,7 @@ test "19 PASS mcp.desktop-tools-policy" {
 test "20 PASS mcp.stdio-and-session-stop" {
     let ok = try {
         let env = acceptance_env("/home/acceptance-mcp")?
-        provide { blooddrive.desktop.Fake, blooddrive.overlay.NullHud, AcceptanceAtspiFake, std.sys.Stdio.Capture, std.sys.Env.Fixed(move env), std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Unix.Live, std.sys.Net.Live } {
+        provide { blooddrive.desktop.Fake, blooddrive.overlay.NullHud, AcceptanceAtspiFake, blooddrive.engine.DenyConfirm, std.sys.Stdio.Capture, std.sys.Env.Fixed(move env), std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Unix.Live, std.sys.Net.Live } {
             std.sys.Stdio.Capture.feed_text("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-11-25\",\"capabilities\":{},\"clientInfo\":{\"name\":\"acceptance\",\"version\":\"1\"}}}\n{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\",\"params\":{}}\n{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"get_active_window\",\"arguments\":{}}}\n{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"session_stop\",\"arguments\":{}}}\n")
             blooddrive.mcp_server.run_mcp_server(false, .None)?
             let out = std.sys.Stdio.Capture.stdout_text()?
