@@ -3266,8 +3266,19 @@ priv fn recording_worker_start_response(instance_id: str, output_dir: Option<str
         e => return DesktopResponse.Error { detail: "recording configuration read failed: ${std.text.show(e)}" },
     }
     let current = blooddrive.session.recording_status()
-    if current.state == .Recording || current.state == .ProtectedPaused || current.state == .Stopping {
-        return DesktopResponse.Error { detail: "a previous recording is still active; stop and finalize it before an explicit new start" }
+    let active = current.state == .Recording || current.state == .ProtectedPaused || current.state == .Stopping
+    if (active || current.state == .Failed) && current.frames > 0 {
+        // A worker may have exited after its record was reaped but before the
+        // session reached Idle. Finalize that orphaned recording before a new
+        // generation; never discard its raw frames or replay capture.
+        let finalized = provide { blooddrive.session.FfmpegEncoder, blooddrive.session.FfmpegAudioMuxer } {
+            blooddrive.session.recording_stop_with_audio(cfg.recording.audio_path) catch {
+                e => return recording_start_error("recording finalization before restart failed: ${std.text.show(e)}")
+            }
+        }
+        if finalized.state == .Recording || finalized.state == .ProtectedPaused || finalized.state == .Stopping || finalized.state == .Failed {
+            return DesktopResponse.Error { detail: "a previous recording is still active; stop and finalize it before an explicit new start" }
+        }
     }
     let _status = recording_start_with_limits_for_daemon(output_dir, monitor_id, cfg.recording.limits) catch {
         e => return recording_start_error("recording start failed: ${std.text.show(e)}")
