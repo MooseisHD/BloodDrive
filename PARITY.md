@@ -20,7 +20,24 @@ hardware verification, and hardware verification is not production readiness.
 
 ## Verification evidence ledger
 
-### Current integrated candidate — `6278f51`
+### Current native optimization candidate — `fd412d4`
+
+- `blood check --all-errors`, **715/715** uncached tests, and **0** lint findings passed after the
+  final source edits. Native scalar-equivalence, guard-byte, fragmented dispatcher, PNG golden,
+  persistent-reader, and cleanup/restart tests passed with GCC ASan/UBSan.
+- GNOME `RemoteDesktop.Start` now accepts a valid X11 parent handle and returns a three-stream
+  **6432x2560** session. Separate monitor regions and the full canvas produced complete non-black
+  RGBA frames; the full canvas was **65,863,680 bytes**. Live native capture passed ASan/UBSan.
+- Direct native evidence (`/tmp/opencode/blooddrive_native_wayland_optimization.json`) contains
+  **35/35** cached primary-region samples (**0.341 ms p50 / 0.430 ms p95**) and **5/5** full-desktop
+  samples (**18.580 ms p50 / 160.467 ms p95**). The live **636,582-byte** primary PNG passed
+  independent CRC and inflation checks. These are not updated MCP or raw-X11 measurements.
+- The release/installed binary remains the prior `6278f51` build at SHA-256
+  `a4901a1e0c123c93401e439f003d23466cf13875ce359de85108ed58dd5f8028`. The lead integration build,
+  updated MCP benchmark, physical multi-monitor/mixed-scale/rotation acceptance, and remaining
+  reliability reruns are still pending. No production-readiness claim is made.
+
+### Previous integrated candidate — `6278f51`
 
 - `blood check --all-errors`, **715/715** uncached tests and **0** lint findings passed with isolated
   XDG data/config/runtime directories. Native C syntax, 20,000 clipped composition comparisons,
@@ -34,9 +51,10 @@ hardware verification, and hardware verification is not production readiness.
 - Metadata-only observations skip semantic traversal unless explicitly requested with
   `include_semantics=true`. Topology revisions come from the monitor list already fetched for the
   observation; legacy zero revisions remain valid.
-- GNOME authorization remains blocked at `RemoteDesktop.Start`: selection calls complete, Start
-  times out, and no valid screenshot or full-desktop sample was produced. The sub-10 ms target and
-  physical multi-monitor acceptance remain open. Actions run `53031761847` is queued for this commit.
+- Historical GNOME authorization blocker at `6278f51`: selection calls completed but `Start` timed
+  out, so that commit produced no valid screenshot or full-desktop sample. The `fd412d4` candidate
+  above records the parent-handle fix and subsequent native evidence. The sub-10 ms MCP target and
+  physical multi-monitor acceptance remain open.
 
 ### Previous integrated candidate — `82f446e`
 
@@ -212,7 +230,7 @@ production-ready claim is made from the tests or smoke tests above.
 |---|---|---|---|
 | X11 capture, XTEST input, RandR/EWMH identity | `desktop_x11.blood`, `blooddrive_x11.c` | Implemented and unit tested: RandR output names/origins/scale, actual window ID/app/PID/lifetime/bounds, topology revision; native Xvfb and ASan/UBSan harness passed | Physical multi-monitor and native Wayland-window acceptance remain |
 | Fake desktop backend | `desktop_fake.blood` | Implemented; historical unit and Fake-backend integration coverage | Keep pointer-following and takeover regressions in the current suite |
-| GNOME ScreenCast portal capture | `desktop_wayland.blood`, `blooddrive_portal.c` | Implemented; three consecutive 1920x1080 self-check/doctor cycles and real 7680x2920 changing full-desktop MCP captures passed | Denial/cancellation, negative-origin gaps, and remaining region/reconnect cases need hardware verification |
+| GNOME ScreenCast portal capture | `desktop_wayland.blood`, `blooddrive_portal.c` | Implemented; `fd412d4` GNOME Start accepted with an X11 parent handle, and direct native three-monitor/full-canvas RGBA captures passed | Updated release/MCP benchmark, denial/cancellation, negative-origin gaps, and remaining region/reconnect cases need verification |
 | Region-origin capture and cropping | `desktop_wayland.blood`, `blooddrive_portal.c` | Implemented; full-desktop and DP-4/DP-5/rotated HDMI-3 MCP captures passed with correct labels | Verify negative origins, gaps, and every remaining region/scale case |
 | Portal RemoteDesktop input | `desktop_wayland.blood`, `blooddrive_portal.c`, `blooddrive_wayland.c` | DP-4 `(6912,1728)`, DP-5 `(1920,2376)`, rotated HDMI-3 `(11424,3136)` centers verified; left/right click and scroll passed on all three; AT-SPI editor save/reopen passed | Drag selection and repeated native-focus acceptance remain |
 | GNOME session inhibition recovery | `blooddrive_portal.c` | Implemented process-exit `Close` cleanup | GNOME inhibits new RemoteDesktop sessions while earlier sessions remain live; repeated-session and restart behavior is unverified |
@@ -287,5 +305,6 @@ same current workspace:
 5. Real STT/TTS, mid-task cancellation, local confirmation, and config preservation pass acceptance.
 6. Release packaging, installer/uninstall behavior, and upstream third-party notices are reviewed.
 
-The current GNOME portal inhibition blocker and the unverified region refactor prevent a
-general production-ready claim.
+The GNOME Start parent-handle fix is verified natively at `fd412d4`, but the updated release/MCP
+benchmark, portal inhibition/reconnect cases, region refactor, and physical-hardware acceptance
+still prevent a general production-ready claim.

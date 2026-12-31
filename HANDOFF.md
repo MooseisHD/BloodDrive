@@ -1,8 +1,38 @@
 # BloodDrive handoff: current state and next work
 
-Current integration handoff: 2026-12-31, integrated Blood 0.0.28 candidate; see [TUTORIAL.md](TUTORIAL.md)
-for the quickstart and [README.md](README.md) for build/release commands. The verified milestone
-`6278f51679a1aad830851cf8262439ff8aa12df9` is pushed to `origin/main`; local and remote `main` match.
+Current integration handoff: 2026-12-31, Blood 0.0.28 optimization candidate
+`fd412d4105ed364a7af9c4b9ee64f5101dfaf2a0`; see [TUTORIAL.md](TUTORIAL.md) for the quickstart and
+[README.md](README.md) for build/release commands. The source commit is pushed to `origin/main`.
+The release/installed binary remains at the prior `6278f51` build until the lead performs the
+integration build; see the native evidence and remaining MCP gate below.
+
+## Native optimization and GNOME Start milestone — `fd412d4`
+
+- The final source gates passed `blood check --all-errors`, **715/715** uncached tests, and **0**
+  lint findings with isolated XDG directories, `BLOOD_JOBS=2`, `nice -n 10`, and `ionice -c3`.
+  Native composition, guard-byte, fragmented-dispatch, persistent-reader, and restart tests passed
+  in normal and GCC ASan/UBSan builds. Opaque RGB and translucent RGBA PNGs match independent
+  scalar/zlib golden encodings byte-for-byte.
+- Dispatcher response reads now go directly into the native pending allocation, consumed lines use
+  an offset instead of a per-line `memmove`, response buffers grow in place, and redundant response
+  string clones are removed. PNG deflation writes directly at `dst + 41`, removing the overlapping
+  IDAT `memmove`. Temporary timing logs were removed.
+- GNOME `RemoteDesktop.Start` no longer times out in the explicit live harness. The portal now
+  supplies a valid X11 root parent handle (`x11:<XID>`) when XWayland is available, with the
+  empty-string fallback preserved. `Start` returned a three-stream **6432x2560** canvas; separate
+  primary, secondary, and rotated-monitor region captures all returned complete non-black RGBA
+  frames. The full canvas returned **65,863,680 bytes**, and the live capture passed ASan/UBSan.
+- Direct native Wayland evidence is saved in
+  `/tmp/opencode/blooddrive_native_wayland_optimization.json`: **35/35** cached primary-region
+  samples at **0.341 ms p50 / 0.430 ms p95**, and **5/5** full-desktop samples at **18.580 ms p50 /
+  160.467 ms p95 / 160.467 ms max**. These are native persistent-reader measurements, not MCP
+  screenshot latency or raw X11 capture measurements. The live primary PNG was **636,582 bytes**
+  and passed independent chunk-CRC and zlib-inflation validation.
+- The release and installed binaries still have the prior SHA-256
+  `a4901a1e0c123c93401e439f003d23466cf13875ce359de85108ed58dd5f8028`; they do **not** include
+  `fd412d4`. The lead integration build and updated MCP benchmark remain required before claiming
+  the primary-MCP, full-MCP, or release gates. No autostart or service-enablement change was made,
+  and all temporary capture harnesses closed their portal sessions.
 
 ## Persistent capture and observation milestone — `6278f51`
 
