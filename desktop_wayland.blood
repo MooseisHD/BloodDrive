@@ -65,6 +65,13 @@ shareable extern service WaylandSys {
     fn blooddrive_atspi_tree(mut dst: [u8]) -> i64 = "blooddrive_atspi_tree";
     fn blooddrive_atspi_focus(mut dst: [u8]) -> i64 = "blooddrive_atspi_focus";
     fn blooddrive_atspi_foreground(mut dst: [u8]) -> i64 = "blooddrive_atspi_foreground";
+    /// Bounded native push-button records, using the same H/N wire format as
+    /// the full tree with the stable binding suffix enabled.
+    fn blooddrive_atspi_buttons(mut dst: [u8]) -> i64 = "blooddrive_atspi_buttons";
+    /// Recheck all six binding fields in a fresh native walk, then invoke the
+    /// push button's Action interface. 0=pressed, -2=stale, -3=ambiguous,
+    /// -4=incomplete, -1=other failure.
+    fn blooddrive_atspi_press_button(application: std.ffi.CStr, pid: i64, label: std.ffi.CStr, window: std.ffi.CStr, element_token: std.ffi.CStr, press_index: i64) -> i64 = "blooddrive_atspi_press_button";
     fn blooddrive_atspi_insert_text(text: std.ffi.CStr) -> i64 = "blooddrive_atspi_insert_text";
     fn blooddrive_atspi_key_event(text: std.ffi.CStr, pressed: i64) -> i64 = "blooddrive_atspi_key_event";
     fn blooddrive_atspi_focus_editable() -> i64 = "blooddrive_atspi_focus_editable";
@@ -748,6 +755,35 @@ pub struct SemanticNode {
     showing: bool,
     visible: bool,
     bounds: Option<Rect>,
+    /// Native process id inherited from the AT-SPI application root.
+    pid: u64 = 0,
+    /// Nearest containing frame/window/dialog/alert label.
+    window: str = "",
+    /// Stable AT-SPI accessible id (or the shim's structural fallback).
+    element_token: str = "",
+    /// Zero-based occurrence among equal app/PID/window/label push buttons.
+    press_index: u64 = 0,
+}
+
+/// Copies a borrowed semantic node into an owned value for target matching.
+pub fn SemanticNode.owned(node: view SemanticNode) -> SemanticNode {
+    SemanticNode {
+        id: node.id.clone(),
+        app: node.app.clone(),
+        role: node.role.clone(),
+        name: node.name.clone(),
+        description: node.description.clone(),
+        depth: node.depth,
+        active: node.active,
+        focused: node.focused,
+        showing: node.showing,
+        visible: node.visible,
+        bounds: node.bounds,
+        pid: node.pid,
+        window: node.window.clone(),
+        element_token: node.element_token.clone(),
+        press_index: node.press_index,
+    }
 }
 
 /// A native tree walk. `truncated` is true when the node/depth bound stopped
@@ -767,8 +803,51 @@ pub struct SemanticTreeRoot {
     note: str,
 }
 
-/// Parses one `N`-record emitted by blooddrive_wayland.c. The wire fields are
-/// depth,id,app,role,name,description,active,focused,showing,visible,x,y,w,h.
+/// A complete, stable binding for one native AT-SPI push button. All fields
+/// are checked again immediately before the native Action is invoked.
+@derive(std.Eq, std.Show)
+pub struct DesktopButtonTarget {
+    application: str,
+    pid: u64,
+    label: str,
+    window: str,
+    element_token: str,
+    press_index: u64,
+}
+
+/// The result of rechecking a binding against a fresh semantic snapshot.
+@derive(Copy, std.Eq, std.Show)
+pub enum AtspiButtonRecheck {
+    Ready,
+    Stale,
+    Ambiguous,
+    Incomplete,
+}
+
+/// Outcome of the two-stage (Blood recheck + native recheck) press operation.
+@derive(Copy, std.Eq, std.Show)
+pub enum AtspiPressOutcome {
+    Pressed,
+    Stale,
+    Ambiguous,
+    Incomplete,
+    Unavailable,
+    Failed,
+}
+
+/// Testable seam over the existing native AT-SPI shim. The native layer is the
+/// default; MCP and other callers can provide this service without calling FFI.
+pub service AtspiButtonOps default AtspiButtonOps.Native {
+    /// Discover only native push buttons, retaining tree truncation status.
+    fn buttons() -> Option<SemanticTree>;
+    /// Recheck and press one binding; negative values are native shim errors.
+    fn press(target: DesktopButtonTarget) -> i64;
+}
+
+/// Parses one `N`-record emitted by blooddrive_wayland.c. The original wire
+/// fields are depth,id,app,role,name,description,active,focused,showing,visible,
+/// x,y,w,h. New shims append pid,window,element_token,press_index; older records
+/// remain accepted with zero/empty binding metadata.
 pub fn parse_atspi_node(record: str) -> Option<SemanticNode> {
     if !record.starts_with("N\x1f") { return .None }
     let fields = record.split("\x1f")
@@ -778,6 +857,8 @@ pub fn parse_atspi_node(record: str) -> Option<SemanticNode> {
     let y = std.num.parse_i32(fields.get_cloned(12) ?? "") catch { std.Malformed { .. } | std.Overflow { .. } => 0 }
     let w = std.num.parse_i32(fields.get_cloned(13) ?? "") catch { std.Malformed { .. } | std.Overflow { .. } => 0 }
     let h = std.num.parse_i32(fields.get_cloned(14) ?? "") catch { std.Malformed { .. } | std.Overflow { .. } => 0 }
+    let pid = std.num.parse_u64(fields.get_cloned(15) ?? "0") catch { std.Malformed { .. } | std.Overflow { .. } => 0 }
+    let press_index = std.num.parse_u64(fields.get_cloned(18) ?? "0") catch { std.Malformed { .. } | std.Overflow { .. } => 0 }
     let bounds: Option<Rect> = .None
     if w > 0 && h > 0 && x != -2147483648 && y != -2147483648 {
         bounds = .Some(Rect { x: x, y: y, width: w.to_u32(), height: h.to_u32() })
@@ -794,6 +875,10 @@ pub fn parse_atspi_node(record: str) -> Option<SemanticNode> {
         showing: (fields.get_cloned(9) ?? "0") == "1",
         visible: (fields.get_cloned(10) ?? "0") == "1",
         bounds: bounds,
+        pid: pid,
+        window: fields.get_cloned(16) ?? "",
+        element_token: fields.get_cloned(17) ?? "",
+        press_index: press_index,
     })
 }
 
@@ -841,6 +926,113 @@ pub fn atspi_foreground_from_text(text: str) -> Option<SemanticNode> {
         if window && (node.active || node.focused) { return .Some(node) }
     }
     .None
+}
+
+/// True for AT-SPI's push-button role and the generic ATK/GNOME "button"
+/// alias; toggle, radio and check roles are never pressed as ordinary buttons.
+pub fn atspi_push_button(node: SemanticNode) -> bool {
+    node.role == "push button" || node.role == "button"
+}
+
+/// Bind one push button to every stable semantic identity field. Incomplete
+/// legacy records (which have no native element token) are not press targets.
+pub fn atspi_target_from_node(node: SemanticNode) -> Option<DesktopButtonTarget> {
+    if !atspi_push_button(node) || node.app.len() == 0 || node.element_token.len() == 0 { return .None }
+    .Some(DesktopButtonTarget {
+        application: node.app.clone(),
+        pid: node.pid,
+        label: node.name.clone(),
+        window: node.window.clone(),
+        element_token: node.element_token.clone(),
+        press_index: node.press_index,
+    })
+}
+
+/// Bind all complete push-button records in a snapshot. Callers must honor
+/// `tree.truncated`; the native discovery convenience below refuses partial
+/// snapshots rather than presenting them as complete target sets.
+pub fn bind_atspi_button_targets(tree: SemanticTree) -> Vec<DesktopButtonTarget> {
+    let targets = Vec.new<DesktopButtonTarget>()
+    for i in 0..tree.nodes.len() {
+        let .Some(node) = tree.nodes.get_cloned(i) else { continue }
+        let .Some(target) = atspi_target_from_node(node) else { continue }
+        targets.push(target)
+    }
+    targets
+}
+
+/// Exact six-field binding comparison, including the duplicate-label index.
+pub fn atspi_target_matches(target: DesktopButtonTarget, node: SemanticNode) -> bool {
+    atspi_push_button(node) &&
+        target.application == node.app && target.pid == node.pid &&
+        target.label == node.name && target.window == node.window &&
+        target.element_token == node.element_token && target.press_index == node.press_index
+}
+
+/// Recheck a target against a fresh snapshot. No match is stale, multiple
+/// identical bindings are ambiguous, and a truncated tree is never pressed.
+pub fn recheck_atspi_button(target: DesktopButtonTarget, tree: SemanticTree) -> AtspiButtonRecheck {
+    if tree.truncated { return .Incomplete }
+    let matches: u64 = 0
+    for i in 0..tree.nodes.len() {
+        let .Some(node) = tree.nodes.get_view(i) else { continue }
+        if atspi_target_matches(target, node) {
+            matches += 1
+            if matches > 1 { return .Ambiguous }
+        }
+    }
+    if matches == 1 { .Ready } else { .Stale }
+}
+
+/// Native bounded push-button discovery through the existing AT-SPI shim.
+pub fn semantic_button_tree() -> Option<SemanticTree> needs { WaylandSys } {
+    let buf = Vec.filled<u8>(4194304, 0)
+    let n = WaylandSys.blooddrive_atspi_buttons(mut buf)
+    if n <= 0 { return .None }
+    let text = std.text.from_utf8(buf.slice(0, n.to_u64())) ?? ""
+    parse_atspi_tree(text)
+}
+
+/// Discover complete target bindings through the mockable native service.
+pub fn discover_atspi_button_targets() -> Option<Vec<DesktopButtonTarget>> needs { AtspiButtonOps } {
+    let .Some(tree) = AtspiButtonOps.buttons() else { return .None }
+    if tree.truncated { return .None }
+    .Some(bind_atspi_button_targets(tree))
+}
+
+/// Convert a binding to the C shim's string/scalar ABI. The native shim walks
+/// the tree again, so this call is a second stale check before Action.do_action.
+priv fn atspi_native_press(target: DesktopButtonTarget) -> i64 needs { WaylandSys, std.mem.Arena } {
+    if target.pid > 2147483647 || target.press_index > 2147483647 { return -1 }
+    let application = std.ffi.CStr.from_str(target.application) catch { std.Malformed { .. } => return -1 }
+    let label = std.ffi.CStr.from_str(target.label) catch { std.Malformed { .. } => return -1 }
+    let window = std.ffi.CStr.from_str(target.window) catch { std.Malformed { .. } => return -1 }
+    let element_token = std.ffi.CStr.from_str(target.element_token) catch { std.Malformed { .. } => return -1 }
+    WaylandSys.blooddrive_atspi_press_button(application, target.pid.to_i64(), label, window, element_token, target.press_index.to_i64())
+}
+
+/// Production implementation of the semantic-button service.
+pub layer AtspiButtonOps.Native: AtspiButtonOps needs { WaylandSys, std.mem.Arena } {
+    fn buttons() -> Option<SemanticTree> { semantic_button_tree() }
+    fn press(target: DesktopButtonTarget) -> i64 { atspi_native_press(target) }
+}
+
+/// Recheck in Blood, then ask the native shim to recheck and press. A stale,
+/// ambiguous or truncated snapshot never reaches the native Action call.
+pub fn press_atspi_button(target: DesktopButtonTarget) -> AtspiPressOutcome needs { AtspiButtonOps } {
+    let .Some(tree) = AtspiButtonOps.buttons() else { return .Unavailable }
+    match recheck_atspi_button(target, tree) {
+        .Ready => (),
+        .Stale => return .Stale,
+        .Ambiguous => return .Ambiguous,
+        .Incomplete => return .Incomplete,
+    }
+    let rc = AtspiButtonOps.press(target)
+    if rc == 0 { .Pressed }
+    else if rc == -2 { .Stale }
+    else if rc == -3 { .Ambiguous }
+    else if rc == -4 { .Incomplete }
+    else { .Failed }
 }
 
 /// Native bounded tree walk through libatspi. .None means unavailable or an

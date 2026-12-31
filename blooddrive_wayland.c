@@ -2074,6 +2074,13 @@ typedef struct {
     int (*state_contains)(void *, int);
     void *(*get_component)(void *); // atspi_accessible_get_component has no GError parameter
     void *(*component_extents)(void *, int, void **);
+    char *(*accessible_id)(void *, void **);
+    int (*process_id)(void *, void **);
+    void *(*get_action)(void *);
+    int (*action_get_n_actions)(void *, void **);
+    char *(*action_get_action_name)(void *, int, void **);
+    char *(*action_get_localized_name)(void *, int, void **);
+    int (*action_do_action)(void *, int, void **);
     void *(*get_editable_text)(void *);
     void *(*get_text)(void *);
     int (*editable_insert_text)(void *, int, const char *, int, void **);
@@ -2129,6 +2136,18 @@ static int bd_atspi_load(void) {
     BD_ATSPI_LOAD(state_contains, bd_atspi.atspi, "atspi_state_set_contains");
     BD_ATSPI_LOAD(get_component, bd_atspi.atspi, "atspi_accessible_get_component");
     BD_ATSPI_LOAD(component_extents, bd_atspi.atspi, "atspi_component_get_extents");
+    // Stable object identifiers and process ids are optional on older
+    // libatspi releases. The shim has a structural-path fallback for ids and
+    // simply reports pid=0 when the process-id query is unavailable.
+    *(void **)(&bd_atspi.accessible_id) = dlsym(bd_atspi.atspi, "atspi_accessible_get_accessible_id");
+    *(void **)(&bd_atspi.process_id) = dlsym(bd_atspi.atspi, "atspi_accessible_get_process_id");
+    // Action support is optional too: tree/focus queries and editable-text
+    // insertion must continue to work when no Action interface is exposed.
+    *(void **)(&bd_atspi.get_action) = dlsym(bd_atspi.atspi, "atspi_accessible_get_action");
+    *(void **)(&bd_atspi.action_get_n_actions) = dlsym(bd_atspi.atspi, "atspi_action_get_n_actions");
+    *(void **)(&bd_atspi.action_get_action_name) = dlsym(bd_atspi.atspi, "atspi_action_get_action_name");
+    *(void **)(&bd_atspi.action_get_localized_name) = dlsym(bd_atspi.atspi, "atspi_action_get_localized_name");
+    *(void **)(&bd_atspi.action_do_action) = dlsym(bd_atspi.atspi, "atspi_action_do_action");
     // Editable-text insertion is optional: tree/focus queries remain available
     // on AT-SPI implementations without the EditableText interface.
     *(void **)(&bd_atspi.get_editable_text) = dlsym(bd_atspi.atspi, "atspi_accessible_get_editable_text");
@@ -2222,7 +2241,17 @@ typedef enum {
     BD_ATSPI_FOCUS,
     BD_ATSPI_FOREGROUND_ACTIVE,
     BD_ATSPI_FOREGROUND_FOCUSED,
+    BD_ATSPI_BUTTONS,
+    BD_ATSPI_PRESS,
 } BdAtSpiMode;
+
+typedef struct {
+    char *application;
+    char *window;
+    char *label;
+    uint64_t pid;
+    uint64_t count;
+} BdAtSpiPressKey;
 
 typedef struct {
     BdAtSpiMode mode;
@@ -2230,6 +2259,18 @@ typedef struct {
     unsigned nodes;
     int truncated;
     int found;
+    BdAtSpiPressKey *press_keys;
+    size_t press_key_count;
+    size_t press_key_cap;
+    const char *wanted_application;
+    const char *wanted_label;
+    const char *wanted_window;
+    const char *wanted_element_token;
+    uint64_t wanted_pid;
+    uint64_t wanted_press_index;
+    unsigned matches;
+    void *press_object;
+    int press_object_refed;
 } BdAtSpiWalk;
 
 typedef struct {
@@ -2239,6 +2280,67 @@ typedef struct {
 static int bd_atspi_window_role(const char *role) {
     return strcmp(role, "frame") == 0 || strcmp(role, "window") == 0 ||
            strcmp(role, "dialog") == 0 || strcmp(role, "alert") == 0;
+}
+
+static int bd_atspi_push_button_role(const char *role) {
+    // AT-SPI names the push-button role "push button" on most toolkits, but
+    // GNOME Shell and some ATK bridges expose the generic "button" role.
+    return role && (strcmp(role, "push button") == 0 || strcmp(role, "button") == 0);
+}
+
+static void bd_atspi_walk_clear(BdAtSpiWalk *walk) {
+    for (size_t i = 0; i < walk->press_key_count; i++) {
+        free(walk->press_keys[i].application);
+        free(walk->press_keys[i].window);
+        free(walk->press_keys[i].label);
+    }
+    free(walk->press_keys);
+    walk->press_keys = NULL;
+    walk->press_key_count = 0;
+    walk->press_key_cap = 0;
+}
+
+// Press indices are assigned in native tree order within one application,
+// process, window and label. They disambiguate repeated labels without making
+// the element token depend on a snapshot's walk index.
+static uint64_t bd_atspi_next_press_index(BdAtSpiWalk *walk, const char *application,
+                                          uint64_t pid, const char *window,
+                                          const char *label) {
+    for (size_t i = 0; i < walk->press_key_count; i++) {
+        BdAtSpiPressKey *key = &walk->press_keys[i];
+        if (key->pid == pid && strcmp(key->application, application) == 0 &&
+            strcmp(key->window, window) == 0 && strcmp(key->label, label) == 0) {
+            uint64_t index = key->count++;
+            return index;
+        }
+    }
+    if (walk->press_key_count == walk->press_key_cap) {
+        size_t cap = walk->press_key_cap ? walk->press_key_cap * 2 : 16;
+        BdAtSpiPressKey *keys = realloc(walk->press_keys, cap * sizeof(*keys));
+        if (!keys) {
+            walk->truncated = 1;
+            return 0;
+        }
+        walk->press_keys = keys;
+        walk->press_key_cap = cap;
+    }
+    BdAtSpiPressKey *key = &walk->press_keys[walk->press_key_count];
+    memset(key, 0, sizeof(*key));
+    key->application = strdup(application);
+    key->window = strdup(window);
+    key->label = strdup(label);
+    if (!key->application || !key->window || !key->label) {
+        free(key->application);
+        free(key->window);
+        free(key->label);
+        memset(key, 0, sizeof(*key));
+        walk->truncated = 1;
+        return 0;
+    }
+    key->pid = pid;
+    key->count = 1;
+    walk->press_key_count++;
+    return 0;
 }
 
 static BdAtSpiRect bd_atspi_extents(void *object) {
@@ -2259,7 +2361,8 @@ static BdAtSpiRect bd_atspi_extents(void *object) {
 }
 
 static void bd_atspi_walk(BdAtSpiWalk *walk, void *object, int depth,
-                          const char *inherited_app) {
+                          const char *inherited_app, const char *inherited_window,
+                          uint64_t inherited_pid, const char *path) {
     if (!object || walk->found || walk->truncated) return;
     if (walk->nodes >= BD_ATSPI_MAX_NODES) {
         walk->truncated = 1;
@@ -2277,8 +2380,51 @@ static void bd_atspi_walk(BdAtSpiWalk *walk, void *object, int depth,
     bd_atspi_clean(role);
     bd_atspi_clean(name);
     bd_atspi_clean(description);
+
+    // Prefer the native stable accessible id. The path fallback remains stable
+    // for older libatspi versions as long as the native tree order is stable;
+    // press-index binding still handles repeated labels in that case.
+    char fallback_token[1200];
+    int path_len = snprintf(fallback_token, sizeof(fallback_token), "path:%s", path);
+    if (path_len < 0 || (size_t)path_len >= sizeof(fallback_token)) {
+        free(role); free(name); free(description);
+        walk->truncated = 1;
+        return;
+    }
+    char *native_id = NULL;
+    const char *element_token = fallback_token;
+    if (bd_atspi.accessible_id) {
+        native_id = bd_atspi_take_string(bd_atspi.accessible_id(object, NULL));
+        if (native_id && native_id[0]) {
+            bd_atspi_clean(native_id);
+            element_token = native_id;
+        }
+    }
+
     const char *app = inherited_app;
-    if (strcmp(role, "application") == 0) app = name;
+    const char *window = inherited_window;
+    uint64_t pid = inherited_pid;
+    if (strcmp(role, "application") == 0) {
+        app = name;
+        window = "";
+        if (bd_atspi.process_id) {
+            int native_pid = bd_atspi.process_id(object, NULL);
+            pid = native_pid > 0 ? (uint64_t)native_pid : 0;
+        }
+    }
+    if (bd_atspi_window_role(role)) window = name[0] ? name : fallback_token;
+
+    int is_button = bd_atspi_push_button_role(role);
+    uint64_t press_index = 0;
+    if (is_button) {
+        press_index = bd_atspi_next_press_index(walk, app ? app : "", pid,
+                                                window ? window : "", name);
+        if (walk->truncated) {
+            free(native_id);
+            free(role); free(name); free(description);
+            return;
+        }
+    }
 
     int active = 0, focused = 0, showing = 0, visible = 0;
     void *states = bd_atspi.state_set(object);
@@ -2289,20 +2435,45 @@ static void bd_atspi_walk(BdAtSpiWalk *walk, void *object, int depth,
         visible = bd_atspi.state_contains(states, BD_ATSPI_STATE_VISIBLE);
         bd_atspi.object_unref(states);
     }
-    int window = bd_atspi_window_role(role);
+    int window_node = bd_atspi_window_role(role);
     int match = (walk->mode == BD_ATSPI_FOCUS && focused) ||
-                (walk->mode == BD_ATSPI_FOREGROUND_ACTIVE && window && active) ||
-                (walk->mode == BD_ATSPI_FOREGROUND_FOCUSED && window && focused);
-    if (walk->mode == BD_ATSPI_TREE || match) {
+                (walk->mode == BD_ATSPI_FOREGROUND_ACTIVE && window_node && active) ||
+                (walk->mode == BD_ATSPI_FOREGROUND_FOCUSED && window_node && focused);
+    int emit = walk->mode == BD_ATSPI_TREE ||
+               (walk->mode == BD_ATSPI_BUTTONS && is_button) || match;
+    if (emit) {
         BdAtSpiRect rect = bd_atspi_extents(object);
+        // Keep the original 15 fields unchanged. The optional suffix carries
+        // pid, window, stable element token and press index (fields 15..18).
         bd_atspi_text_append(&walk->text,
-            "N\x1f%d\x1f" "atspi-%06u\x1f%s\x1f%s\x1f%s\x1f%s\x1f%d\x1f%d\x1f%d\x1f%d\x1f%d\x1f%d\x1f%d\x1f%d\x1e",
+            "N\x1f%d\x1f" "atspi-%06u\x1f%s\x1f%s\x1f%s\x1f%s\x1f%d\x1f%d\x1f%d\x1f%d\x1f%d\x1f%d\x1f%d\x1f%d",
             depth, walk->nodes, app ? app : "", role, name, description,
             active != 0, focused != 0, showing != 0, visible != 0,
             rect.x, rect.y, rect.width, rect.height);
+        bd_atspi_text_append(&walk->text, "\x1f%llu\x1f%s\x1f%s\x1f%llu\x1e",
+                             (unsigned long long)pid, window ? window : "",
+                             element_token, (unsigned long long)press_index);
         if (walk->text.failed) walk->truncated = 1;
     }
     if (match) walk->found = 1;
+
+    if (walk->mode == BD_ATSPI_PRESS && is_button &&
+        strcmp(app ? app : "", walk->wanted_application) == 0 &&
+        strcmp(name, walk->wanted_label) == 0 &&
+        strcmp(window ? window : "", walk->wanted_window) == 0 &&
+        strcmp(element_token, walk->wanted_element_token) == 0 &&
+        pid == walk->wanted_pid && press_index == walk->wanted_press_index) {
+        walk->matches++;
+        if (walk->matches == 1) {
+            if (bd_atspi.object_ref) {
+                walk->press_object = bd_atspi.object_ref(object);
+                walk->press_object_refed = walk->press_object != NULL;
+            } else {
+                // The desktop and its parents remain alive until do_action.
+                walk->press_object = object;
+            }
+        }
+    }
 
     if (!walk->found && !walk->truncated) {
         int children = bd_atspi.child_count(object, NULL);
@@ -2312,11 +2483,19 @@ static void bd_atspi_walk(BdAtSpiWalk *walk, void *object, int depth,
             for (int i = 0; i < children && !walk->found && !walk->truncated; i++) {
                 void *child = bd_atspi.child_at(object, i, NULL);
                 if (!child) continue;
-                bd_atspi_walk(walk, child, depth + 1, app);
+                char child_path[1024];
+                int child_len = snprintf(child_path, sizeof(child_path), "%s/%d", path, i);
+                if (child_len < 0 || (size_t)child_len >= sizeof(child_path)) {
+                    bd_atspi.object_unref(child);
+                    walk->truncated = 1;
+                    break;
+                }
+                bd_atspi_walk(walk, child, depth + 1, app, window, pid, child_path);
                 bd_atspi.object_unref(child);
             }
         }
     }
+    free(native_id);
     free(role);
     free(name);
     free(description);
@@ -2493,6 +2672,8 @@ static const char *bd_atspi_mode_name(BdAtSpiMode mode) {
         case BD_ATSPI_FOCUS: return "focus";
         case BD_ATSPI_FOREGROUND_ACTIVE: return "foreground-active";
         case BD_ATSPI_FOREGROUND_FOCUSED: return "foreground-focused";
+        case BD_ATSPI_BUTTONS: return "buttons";
+        case BD_ATSPI_PRESS: return "press";
         default: return "tree";
     }
 }
@@ -2512,8 +2693,9 @@ static long bd_atspi_run(BdAtSpiMode mode, char *dst, size_t cap, int *found) {
     BdAtSpiWalk walk;
     memset(&walk, 0, sizeof(walk));
     walk.mode = mode;
-    bd_atspi_walk(&walk, desktop, 0, "");
+    bd_atspi_walk(&walk, desktop, 0, "", "", 0, "root");
     bd_atspi.object_unref(desktop);
+    bd_atspi_walk_clear(&walk);
 
     BdAtSpiText out = {0};
     bd_atspi_text_append(&out, "H\x1f" "atspi-v1\x1f" "backend=libatspi\x1f" "mode=%s\x1f" "truncated=%d\x1e",
@@ -2546,6 +2728,102 @@ long blooddrive_atspi_foreground(char *dst, size_t cap) {
     long n = bd_atspi_run(BD_ATSPI_FOREGROUND_ACTIVE, dst, cap, &found);
     if (n < 0 || found) return n;
     return bd_atspi_run(BD_ATSPI_FOREGROUND_FOCUSED, dst, cap, NULL);
+}
+
+long blooddrive_atspi_buttons(char *dst, size_t cap) {
+    return bd_atspi_run(BD_ATSPI_BUTTONS, dst, cap, NULL);
+}
+
+static int bd_atspi_action_name_is(void *action, int index, const char *wanted) {
+    char *name = NULL;
+    char *localized = NULL;
+    if (bd_atspi.action_get_action_name)
+        name = bd_atspi_take_string(bd_atspi.action_get_action_name(action, index, NULL));
+    if (bd_atspi.action_get_localized_name)
+        localized = bd_atspi_take_string(bd_atspi.action_get_localized_name(action, index, NULL));
+    int match = (name && strcasecmp(name, wanted) == 0) ||
+                (localized && strcasecmp(localized, wanted) == 0);
+    free(name);
+    free(localized);
+    return match;
+}
+
+// Invoke the native Action interface only after the fresh PRESS walk has
+// proved that exactly one push button matches every binding field.
+static int bd_atspi_do_press(void *object) {
+    if (!bd_atspi.get_action || !bd_atspi.action_get_n_actions ||
+        !bd_atspi.action_do_action) return -1;
+    void *action = bd_atspi.get_action(object);
+    if (!action) return -1;
+    int count = bd_atspi.action_get_n_actions(action, NULL);
+    int selected = -1;
+    // Prefer the canonical press action; click is a compatibility fallback
+    // for toolkits that expose the same operation under that name.
+    for (int pass = 0; pass < 2 && selected < 0; pass++) {
+        const char *wanted = pass == 0 ? "press" : "click";
+        for (int i = 0; i < count; i++) {
+            if (bd_atspi_action_name_is(action, i, wanted)) {
+                selected = i;
+                break;
+            }
+        }
+    }
+    int ok = selected >= 0 && bd_atspi.action_do_action(action, selected, NULL);
+    bd_atspi.object_unref(action);
+    return ok ? 0 : -1;
+}
+
+// Return 0 on a native press, -2 for a stale/missing binding, -3 for an
+// ambiguous binding, -4 for an incomplete recheck, and -1 for other errors.
+long blooddrive_atspi_press_button(const char *application, int64_t pid,
+                                   const char *label, const char *window,
+                                   const char *element_token, int64_t press_index) {
+    if (!application || !label || !window || !element_token || pid < 0 || press_index < 0) {
+        bd_set_error("AT-SPI button binding contains a null or negative field");
+        return -1;
+    }
+    if (!bd_atspi_load()) return -1;
+    if (!bd_atspi.get_action || !bd_atspi.action_get_n_actions ||
+        !bd_atspi.action_do_action) {
+        bd_set_error("AT-SPI Action interface is unavailable");
+        return -1;
+    }
+    void *desktop = bd_atspi.get_desktop(0);
+    if (!desktop) {
+        bd_set_error("libatspi returned no desktop for button press");
+        return -1;
+    }
+    BdAtSpiWalk walk;
+    memset(&walk, 0, sizeof(walk));
+    walk.mode = BD_ATSPI_PRESS;
+    walk.wanted_application = application;
+    walk.wanted_label = label;
+    walk.wanted_window = window;
+    walk.wanted_element_token = element_token;
+    walk.wanted_pid = (uint64_t)pid;
+    walk.wanted_press_index = (uint64_t)press_index;
+    bd_atspi_walk(&walk, desktop, 0, "", "", 0, "root");
+
+    int result = -1;
+    if (walk.truncated) {
+        result = -4;
+        bd_set_error("AT-SPI button recheck was truncated");
+    } else if (walk.matches == 0) {
+        result = -2;
+        bd_set_error("AT-SPI button binding is stale or missing");
+    } else if (walk.matches > 1) {
+        result = -3;
+        bd_set_error("AT-SPI button binding is ambiguous (%u matches)", walk.matches);
+    } else if (!walk.press_object) {
+        bd_set_error("AT-SPI button recheck returned no accessible object");
+    } else {
+        result = bd_atspi_do_press(walk.press_object);
+        if (result != 0) bd_set_error("AT-SPI push-button Action failed");
+    }
+    if (walk.press_object_refed) bd_atspi.object_unref(walk.press_object);
+    bd_atspi.object_unref(desktop);
+    bd_atspi_walk_clear(&walk);
+    return result;
 }
 
 // =====================================================================

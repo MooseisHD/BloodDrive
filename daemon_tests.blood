@@ -56,6 +56,25 @@ fn make_task_test_executable(path: str) needs { std.sys.Fs } fails { std.sys.IoE
     ()
 }
 
+fn desktop_watch_test_record(instance_id: str, pid: u64, start_ticks: u64) -> DesktopWatchRecord {
+    DesktopWatchRecord { instance_id: instance_id.clone(), pid, start_ticks, generation: 1 }
+}
+
+fn desktop_watch_test_write_record(record: DesktopWatchRecord) needs { std.sys.Fs, std.sys.Env } {
+    let .Some(path) = desktop_watch_state_path() else { assert false; return }
+    let .Some(d) = daemon_dir() else { assert false; return }
+    std.sys.Fs.make_dir_all("$d/ipc") catch { std.sys.IoError { .. } => assert false }
+    assert write_private_text_atomic(path, std.json.encode(record))
+}
+
+fn desktop_watch_test_proc(pid: u64, state: str, start_ticks: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("/proc/$pid")?
+    let status_state = if state == "Z" { "Z (zombie)" } else { "$state (test)" }
+    std.sys.write_text("/proc/$pid/status", "State:\t$status_state\n")?
+    let stat = "123 (desktop watch) $state 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 $start_ticks\n"
+    std.sys.write_text("/proc/$pid/stat", stat)?
+}
+
 fn wait_for_task_completion(task_id: str, expected_summary: str) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, blooddrive.desktop.Backend } {
     for _ in 0..500 {
         let response = desktop_payload(handle_request(IpcRequest.TaskResult { task_id: task_id.clone() }))
@@ -79,6 +98,9 @@ test "desktop IPC v2 requests and typed payloads round-trip" {
         IpcRequest.SetVoice { engine: "piper", voice: .Some("alice"), stt_engine: .Some("local"), stt_model: .Some("whisper"), stt_language: .Some("en") },
         IpcRequest.ListeningStart,
         IpcRequest.ListeningStop,
+        IpcRequest.WatchStart,
+        IpcRequest.WatchStop,
+        IpcRequest.WatchStatus,
         IpcRequest.Approve { confirmation_id: "confirm-1", approval_token: .Some("local-token") },
         IpcRequest.Reject { confirmation_id: "confirm-1", approval_token: .None },
         IpcRequest.ConfigUpdate { key: "control.task_kind", value: ConfigValue.String { text: "guide" } },
@@ -119,9 +141,138 @@ test "desktop IPC v2 requests and typed payloads round-trip" {
         assert false
     }
 
+    let watch = DesktopResponse.Watch { active: true, pid: .Some(42), generation: 1, detail: "active" }
+    let watch_outer = IpcResponse.Result { request_id: "watch.status", payload: std.json.encode(watch.clone()) }
+    assert decode_desktop_result_payload(std.json.decode<IpcResponse>(std.json.encode(watch_outer))?) == .Some(watch)
+
     let unsupported = DesktopResponse.Unsupported { operation: "task.start", detail: "no executor" }
     let encoded = std.json.encode(unsupported.clone())
     assert std.json.decode<DesktopResponse>(encoded)? == unsupported
+}
+
+test "desktop Watch state, stale rows and cancellation are deterministic" {
+    let env: std.sys.EnvMap = std.sys.EnvMap.from([("HOME", "/home/desktop-watch-state")])?
+    provide { std.sys.Env.Fixed(move env), std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Process.Test, blooddrive.desktop.Fake } {
+        desktop_watch_test_proc(42, "S", 123456)?
+        desktop_watch_test_write_record(desktop_watch_test_record("instance-a", 42, 123456))
+
+        let first = desktop_payload(handle_request_scoped(IpcRequest.WatchStart, "instance-a"))
+        assert first is .Watch { active: true, pid: .Some(42), generation: 1, .. }
+        let duplicate = desktop_payload(handle_request_scoped(IpcRequest.WatchStart, "instance-a"))
+        assert duplicate is .Watch { active: true, pid: .Some(42), generation: 1, .. }
+        let .Some(ready_path) = desktop_watch_ready_path() else { assert false; return }
+        std.sys.write_text(ready_path, "42 7 100\n")?
+        assert desktop_payload(handle_request_scoped(IpcRequest.WatchStatus, "instance-a")) is .Watch { active: true, pid: .Some(42), generation: 7, .. }
+
+        desktop_watch_test_proc(42, "Z", 123456)?
+        assert desktop_payload(handle_request_scoped(IpcRequest.WatchStop, "instance-a")) is .Watch { active: false, pid: .None, generation: 0, .. }
+        assert !desktop_watch_state_present()
+        assert desktop_payload(handle_request_scoped(IpcRequest.WatchStop, "instance-a")) is .Watch { active: false, .. }
+        assert desktop_payload(handle_request_scoped(IpcRequest.WatchStatus, "instance-a")) is .Watch { active: false, .. }
+
+        // Supervision reaps an old generation but never creates a replacement.
+        desktop_watch_test_write_record(desktop_watch_test_record("instance-old", 43, 999))
+        supervise_desktop_watch("instance-a")
+        assert !desktop_watch_state_present()
+
+        let .Some(path) = desktop_watch_state_path() else { assert false; return }
+        std.sys.write_text(path, "{not-json")?
+        assert desktop_payload(handle_request_scoped(IpcRequest.WatchStart, "instance-a")) is .Error { .. }
+        assert desktop_watch_state_present()
+        let _ = remove_path(path)
+
+        // Every lifecycle request converges on the same stale-worker cleanup.
+        let lifecycle: Vec<IpcRequest> = [IpcRequest.Cancel, IpcRequest.EmergencyStop, IpcRequest.Shutdown]
+        for request in lifecycle {
+            desktop_watch_test_proc(44, "Z", 999)?
+            desktop_watch_test_write_record(desktop_watch_test_record("instance-a", 44, 999))
+            assert handle_request_scoped(request, "instance-a") is .Ok
+            assert !desktop_watch_state_present()
+        }
+    }
+}
+
+@target(os: "linux")
+test "resident passive Watch starts once, cancels and never replays" {
+    let root = "/tmp/opencode/dd-desktop-watch-${std.os.current_pid().to_u64()}"
+    let script = "$root/fake watch.sh"
+    let env: std.sys.EnvMap = std.sys.EnvMap.from([("HOME", root.clone()), ("BLOODDRIVE_DAEMON_EXECUTABLE", script.clone())])?
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Env.Fixed(move env), std.sys.Clock.Live, blooddrive.desktop.Fake } {
+        let _ = std.sys.Fs.remove_tree(root) catch { e => { let _ = dbg(e); () } }
+        defer {
+            let _ = std.sys.write_text("$root/fail", "go") catch { e => { let _ = dbg(e); () } }
+            let _ = stop_desktop_watch_any()
+            let _ = std.sys.Fs.remove_tree(root) catch { e => { let _ = dbg(e); () } }
+        }
+        std.sys.Fs.make_dir_all(root)?
+        let body = "#!/bin/sh\nprintf 'start\\n' >> '$root/starts'\nprintf '%s\\n' \"$$$$\" > '$root/worker-child.pid'\nprintf '%s\\n' \"$$$$\" > \"$$BLOODDRIVE_WATCH_READY\"\ntrap 'exit 0' TERM INT\nwhile [ ! -f '$root/fail' ]; do sleep 0.02; done\nexit 7\n"
+        std.sys.write_text(script, body)?
+        make_task_test_executable(script)?
+        let run = "$root/.local/share/blooddrive/run"
+        std.sys.Fs.make_dir_all("$run/ipc")?
+        std.sys.write_text("$run/ipc/auth.token", "instance-a")?
+        std.sys.write_text("$run/daemon.json", std.json.encode(DaemonProcess { pid: std.os.current_pid().to_u64(), started_ns: 1, state: "running" }))?
+
+        let started = desktop_payload(handle_request(IpcRequest.WatchStart))
+        let worker_pid: u64 = if started is .Watch { active, pid: .Some(pid), generation, .. } {
+            assert active && generation == 1
+            pid
+        } else {
+            assert false
+            0
+        }
+        assert worker_pid > 0
+        let duplicate = desktop_payload(handle_request(IpcRequest.WatchStart))
+        if duplicate is .Watch { active, pid, .. } {
+            assert active && pid == .Some(worker_pid)
+        } else {
+            assert false
+        }
+        assert std.sys.Fs.read_text("$root/starts")?.lines().len() == 1
+        let status = desktop_payload(handle_request(IpcRequest.WatchStatus))
+        if status is .Watch { active, pid, .. } {
+            assert active && pid == .Some(worker_pid)
+        } else {
+            assert false
+        }
+        assert desktop_payload(handle_request(IpcRequest.WatchStop)) is .Watch { active: false, .. }
+        assert !desktop_watch_state_present()
+        assert desktop_payload(handle_request(IpcRequest.WatchStop)) is .Watch { active: false, .. }
+        let child_pid = std.num.parse_u64(std.sys.Fs.read_text("$root/worker-child.pid")?.trim())?
+        for _ in 0..200 {
+            if !pid_alive(child_pid) { break }
+            std.time.sleep(std.time.millis(10))
+        }
+        assert !pid_alive(child_pid)
+
+        assert desktop_payload(handle_request(IpcRequest.WatchStart)) is .Watch { active: true, .. }
+        assert handle_request(IpcRequest.Cancel) is .Ok
+        assert !desktop_watch_state_present()
+
+        assert desktop_payload(handle_request(IpcRequest.WatchStart)) is .Watch { active: true, .. }
+        assert handle_request(IpcRequest.EmergencyStop) is .Ok
+        assert !desktop_watch_state_present()
+
+        assert desktop_payload(handle_request(IpcRequest.WatchStart)) is .Watch { active: true, .. }
+        assert handle_request(IpcRequest.Shutdown) is .Ok
+        assert !desktop_watch_state_present()
+        assert std.sys.Fs.read_text("$run/control")? == "stop"
+
+        // A failed fifth worker is reaped once and is never automatically
+        // replaced; only an explicit WatchStart can create another generation.
+        assert desktop_payload(handle_request(IpcRequest.WatchStart)) is .Watch { active: true, .. }
+        std.sys.write_text("$root/fail", "go")?
+        let reaped = false
+        for _ in 0..500 {
+            supervise_desktop_watch("instance-a")
+            if !desktop_watch_state_present() { reaped = true; break }
+            std.time.sleep(std.time.millis(10))
+        }
+        assert reaped
+        supervise_desktop_watch("instance-a")
+        assert std.sys.Fs.read_text("$root/starts")?.lines().len() == 5
+        assert desktop_payload(handle_request(IpcRequest.WatchStatus)) is .Watch { active: false, .. }
+    }
 }
 
 test "task executor fails honestly when no native executable is available" {

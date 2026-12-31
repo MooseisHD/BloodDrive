@@ -35,6 +35,77 @@ priv fn test_limits(budget: u64, idle_ns: u64, max_age_ns: u64) -> WatchLimits {
     WatchLimits { call_budget: budget, idle_interval_ns: idle_ns, max_frame_age_ns: max_age_ns }
 }
 
+@derive(Copy)
+priv struct PassiveBackendState {
+    captures: u64 = 0,
+    inputs: u64 = 0,
+    other_calls: u64 = 0,
+}
+
+priv fn new_passive_backend_state() -> std.sync.Shared<std.sync.Mutex<PassiveBackendState>> {
+    std.sync.Shared.new_mutex<PassiveBackendState>(PassiveBackendState {})
+}
+
+/// A capture-capable desktop that counts every non-monitor/capture call. The
+/// resident adapter must leave all input and query methods untouched.
+pub layer PassiveCountingDesktop(state: std.sync.Shared<std.sync.Mutex<PassiveBackendState>>): blooddrive.desktop.Backend {
+    fn name() -> str { "passive-counting" }
+
+    fn capabilities() -> blooddrive.desktop.Capabilities {
+        blooddrive.desktop.Capabilities { capture: true, input_injection: true, physical_input_monitoring: false, keyboard_confirmation: true }
+    }
+
+    fn monitors() -> Vec<blooddrive.desktop.MonitorInfo> fails { blooddrive.desktop.DesktopError } {
+        test_monitors()
+    }
+
+    fn capture(bounds: blooddrive.desktop.Rect) -> blooddrive.desktop.Frame fails { blooddrive.desktop.DesktopError } {
+        std.sync.Shared.with_mutex<PassiveBackendState, ()>(state, |mut s: PassiveBackendState| {
+            s.captures = s.captures + 1
+        })
+        test_frame(bounds, 0x20)
+    }
+
+    fn move_to(x: i32, y: i32) fails { blooddrive.desktop.DesktopError } {
+        let _ = (x, y)
+        std.sync.Shared.with_mutex<PassiveBackendState, ()>(state, |mut s: PassiveBackendState| { s.inputs = s.inputs + 1 })
+    }
+
+    fn button(button: blooddrive.desktop.MouseButton, pressed: bool) fails { blooddrive.desktop.DesktopError } {
+        let _ = (button, pressed)
+        std.sync.Shared.with_mutex<PassiveBackendState, ()>(state, |mut s: PassiveBackendState| { s.inputs = s.inputs + 1 })
+    }
+
+    fn key(key: str, pressed: bool) fails { blooddrive.desktop.DesktopError } {
+        let _ = (key.clone(), pressed)
+        std.sync.Shared.with_mutex<PassiveBackendState, ()>(state, |mut s: PassiveBackendState| { s.inputs = s.inputs + 1 })
+    }
+
+    fn type_text(text: str) fails { blooddrive.desktop.DesktopError } {
+        let _ = text.clone()
+        std.sync.Shared.with_mutex<PassiveBackendState, ()>(state, |mut s: PassiveBackendState| { s.inputs = s.inputs + 1 })
+    }
+
+    fn wheel(delta: i32) fails { blooddrive.desktop.DesktopError } {
+        let _ = delta
+        std.sync.Shared.with_mutex<PassiveBackendState, ()>(state, |mut s: PassiveBackendState| { s.inputs = s.inputs + 1 })
+    }
+
+    fn release_all_inputs() fails { blooddrive.desktop.DesktopError } {
+        std.sync.Shared.with_mutex<PassiveBackendState, ()>(state, |mut s: PassiveBackendState| { s.inputs = s.inputs + 1 })
+    }
+
+    fn pointer() -> Option<blooddrive.desktop.PointerState> fails { blooddrive.desktop.DesktopError } {
+        std.sync.Shared.with_mutex<PassiveBackendState, ()>(state, |mut s: PassiveBackendState| { s.other_calls = s.other_calls + 1 })
+        .None
+    }
+
+    fn foreground_window() -> Option<blooddrive.desktop.WindowInfo> fails { blooddrive.desktop.DesktopError } {
+        std.sync.Shared.with_mutex<PassiveBackendState, ()>(state, |mut s: PassiveBackendState| { s.other_calls = s.other_calls + 1 })
+        .None
+    }
+}
+
 priv fn dp_region(bounds: blooddrive.desktop.Rect) -> WatchScope {
     WatchScope.Region { monitor_id: .Some("DP-1"), bounds }
 }
@@ -267,4 +338,101 @@ test "zero budget and malformed frames fail closed" {
     }
     assert sample(mut malformed_state, malformed, 100) is .InvalidFrame
     assert malformed_state.calls == 1 && malformed_state.baseline is .None
+}
+
+test "watch config defaults, partial tables, scope adapters and round-trip" {
+    let empty = blooddrive.config.decode_config(toml.parse("[watch]\nfuture_watch = 'keep'\n")?)?
+    assert empty.watch.limits == blooddrive.watch.default_watch_limits()
+    assert empty.watch.scope is .FullDesktop
+    assert blooddrive.config.unknown_keys(empty).len() == 0
+
+    let partial = blooddrive.config.decode_config(toml.parse("[watch]\ncall_budget = 7\n")?)?
+    assert partial.watch.limits.call_budget == 7
+    assert partial.watch.limits.idle_interval_ns == 250_000_000
+    assert partial.watch.scope is .FullDesktop
+
+    let doc = toml.parse("""
+[watch]
+scope = "region"
+monitor_id = "DP-1"
+x = -4
+y = 3
+width = 2
+height = 1
+call_budget = 0
+idle_interval_ns = 0
+max_frame_age_ns = 0
+""")?
+    let cfg = blooddrive.config.decode_config(doc)?
+    let selected_region = test_rect(-4, 3, 2, 1)
+    assert cfg.watch.scope == WatchScope.Region { monitor_id: .Some("DP-1"), bounds: selected_region }
+    assert cfg.watch.limits == test_limits(0, 0, 0)
+    let again = blooddrive.config.decode_config(toml.parse(blooddrive.config.encode_config(cfg))?)?
+    assert again.watch.limits == test_limits(0, 0, 0)
+    assert again.watch.scope == WatchScope.Region { monitor_id: .Some("DP-1"), bounds: selected_region }
+
+    let invalid = try {
+        let _ = blooddrive.config.decode_config(toml.parse("[watch]\nscope = 'region'\nwidth = 0\nheight = 1\n")?)?
+        false
+    } catch {
+        blooddrive.config.ConfigError.InvalidValue { key: "watch" } => true,
+        e => { let _ = dbg(e); false },
+    }
+    assert invalid
+}
+
+test "watch edits preserve unknown keys in and around the section" {
+    provide { std.sys.MemFs() } {
+        let path = "/watch-config/blooddrive.toml"
+        std.sys.Fs.make_dir_all("/watch-config")?
+        let source = """
+# retained header
+[watch]
+scope = "monitor"
+monitor_id = "DP-1"
+call_budget = 12
+future_watch = 'keep-watch'
+
+[ui]
+locale = "en"
+
+[future_section]
+value = 'keep-root'
+"""
+        std.sys.write_text(path, source)?
+        let cfg = blooddrive.config.load_config_file(path)?
+        assert blooddrive.config.unknown_keys(cfg) == ["future_section"]
+        cfg.watch.limits.call_budget = 13
+        cfg.ui.locale = .Some("fr")
+        blooddrive.config.save_config(path, cfg)?
+        let after = std.sys.Fs.read_text(path)?
+        assert after.contains("future_watch = 'keep-watch'")
+        assert after.contains("[future_section]")
+        assert after.contains("value = 'keep-root'")
+        assert after.contains("# retained header")
+        assert after.contains("call_budget = 13")
+        assert after.contains("locale = \"fr\"") || after.contains("locale = 'fr'")
+        let reloaded = blooddrive.config.load_config_file(path)?
+        assert reloaded.watch.limits.call_budget == 13
+        assert reloaded.watch.scope == WatchScope.Monitor { monitor_id: .Some("DP-1") }
+        assert reloaded.ui.locale == .Some("fr")
+    }
+}
+
+test "resident capture adapter injects no input and honors idle polling" {
+    let backend = new_passive_backend_state()
+    defer std.sync.Shared.release_mutex<PassiveBackendState>(move backend)
+    let bounds = test_rect(0, 0, 2, 1)
+    let state = new_watch_state(test_limits(5, 100, 1000))
+    start(mut state, dp_region(bounds), test_monitors())?
+    provide { PassiveCountingDesktop(backend) } {
+        assert poll_watch_once(mut state, dp_region(bounds), 100, 100)? is .Baseline
+        assert poll_watch_once(mut state, dp_region(bounds), 150, 150)? is .Idle
+        assert poll_watch_once(mut state, dp_region(bounds), 200, 200)? is .Unchanged
+    }
+    let snapshot: PassiveBackendState = std.sync.Shared.with_mutex<PassiveBackendState, PassiveBackendState>(backend, |mut s: PassiveBackendState| s)
+    assert snapshot.captures == 2
+    assert snapshot.inputs == 0
+    assert snapshot.other_calls == 0
+    assert state.calls == 2
 }

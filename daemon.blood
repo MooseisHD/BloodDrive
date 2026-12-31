@@ -98,6 +98,11 @@ pub enum IpcRequest {
     /// resident daemon. Calls without a resident generation remain Unsupported.
     ListeningStart,
     ListeningStop,
+    /// Passive desktop observation. Start is the only operation that creates
+    /// the single process-backed Watch worker; supervision never replays it.
+    WatchStart,
+    WatchStop,
+    WatchStatus,
     /// Remote confirmation relay. A genuine token must first be issued by the
     /// trusted local UI with `issue_local_approval_token`.
     Approve { confirmation_id: str, approval_token: Option<str> = .None },
@@ -157,6 +162,9 @@ pub enum DesktopResponse {
     Confirmation { confirmation_id: str, approved: bool, trusted_local: bool },
     /// The resident daemon's single voice watcher, or an honest stopped state.
     Listening { active: bool, pid: Option<u64>, detail: str },
+    /// The resident daemon's single passive desktop Watch worker. Generation
+    /// zero denotes no active worker; start/stop/status share this typed shape.
+    Watch { active: bool, pid: Option<u64>, generation: u64, detail: str },
     /// Returned only by the direct trusted-local issuance API, never by a
     /// remote request or a log message.
     ApprovalToken { token: str },
@@ -411,7 +419,8 @@ priv fn cleanup_orphans_locked() -> bool needs { std.sys.Fs, std.sys.Env } {
 /// replays listening automatically after a crash or daemon restart.
 priv fn cleanup_orphans_resident_locked() -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
     let voice_cleaned = stop_voice_watch_any()
-    cleanup_orphans_locked() && voice_cleaned
+    let desktop_cleaned = stop_desktop_watch_any()
+    cleanup_orphans_locked() && voice_cleaned && desktop_cleaned
 }
 
 /// Removes socket/auth/legacy-slot/marker orphans only when the runtime lock
@@ -1199,6 +1208,9 @@ priv fn apply_config_patch(mut cfg: blooddrive.config.AppConfig, key: str, value
         "control.tts_volume" => { cfg.control.tts_volume = config_optional_f64(value, key)?; },
         "control.push_to_talk" => { cfg.control.push_to_talk = config_bool(value, key)?; },
         "control.echo_suppression" => { cfg.control.echo_suppression = config_bool(value, key)?; },
+        "watch.call_budget" => { cfg.watch.limits.call_budget = config_u64(value, key)?; },
+        "watch.idle_interval_ns" => { cfg.watch.limits.idle_interval_ns = config_u64(value, key)?; },
+        "watch.max_frame_age_ns" => { cfg.watch.limits.max_frame_age_ns = config_u64(value, key)?; },
         "routing.prompt_target" => { cfg.routing.prompt_target = config_string(value, key)?; },
         "routing.brain.provider" => { cfg.routing.brain.provider = config_string(value, key)?; },
         "routing.brain.model" => { cfg.routing.brain.model = config_optional_string(value, key)?; },
@@ -2219,7 +2231,7 @@ priv fn voice_watch_command(binary: str, daemon_pid: u64, ready_path: str) -> st
 
 /// Signals the detached worker's process group, with a leader-only fallback for
 /// platforms without `/bin/kill`. A missing group is already a stopped worker.
-priv fn signal_voice_watch_group(pid: u64, sig: i32) -> bool needs { std.sys.Process } {
+priv fn signal_process_group(pid: u64, sig: i32) -> bool needs { std.sys.Process } {
     if pid == 0 { return true }
     let group = std.sys.command("/bin/kill")
     std.sys.arg(mut group, "-$sig")
@@ -2252,20 +2264,20 @@ priv fn stop_voice_watch_record(record: VoiceWatchRecord) -> bool needs { std.sy
         // recorded identity; a recycled live pid is never signalled.
         let ticks = process_start_ticks(record.pid)
         if !pid_alive(record.pid) && (ticks is .None || ticks == .Some(record.start_ticks)) {
-            let _ = signal_voice_watch_group(record.pid, 9)
+            let _ = signal_process_group(record.pid, 9)
         }
         clear_voice_watch_record(record)
         return true
     }
-    let _ = signal_voice_watch_group(record.pid, std.os.SIGTERM)
+    let _ = signal_process_group(record.pid, std.os.SIGTERM)
     if !wait_voice_watch_exit(record, 500_000_000u64) {
-        let _ = signal_voice_watch_group(record.pid, 9)
+        let _ = signal_process_group(record.pid, 9)
         if !wait_voice_watch_exit(record, 500_000_000u64) {
             return false
         }
     }
     if !pid_alive(record.pid) {
-        let _ = signal_voice_watch_group(record.pid, 9)
+        let _ = signal_process_group(record.pid, 9)
     }
     clear_voice_watch_record(record)
     true
@@ -2421,7 +2433,7 @@ priv fn listening_start_response_for_daemon(instance_id: str, daemon_pid: u64) -
     match std.sys.IoChild.detach(move child) {
         .Ok(detached_pid) => {
             if detached_pid == 0 {
-                let _ = signal_voice_watch_group(pid, 9)
+                let _ = signal_process_group(pid, 9)
                 let _ = remove_path(state_path)
                 let _ = remove_path(ready_path)
                 DesktopResponse.Error { detail: "voice watch worker exited before it could be detached" }
@@ -2474,6 +2486,410 @@ priv fn lifecycle_voice_error(instance_id: str) -> Option<str> needs { std.sys.F
     if response is .Error { detail } { .Some(detail) } else { .None }
 }
 
+// --- Resident passive desktop Watch supervision ---
+
+/// Durable identity for the one passive desktop worker. The daemon instance and
+/// Linux start tick prevent a stale or recycled pid from being signalled.
+@derive(std.Json)
+priv struct DesktopWatchRecord {
+    instance_id: str,
+    pid: u64,
+    start_ticks: u64,
+    generation: u64,
+}
+
+priv fn desktop_watch_state_path() -> Option<str> needs { std.sys.Env } {
+    match daemon_dir() { .Some(d) => .Some("$d/ipc/desktop-watch.json"), .None => .None }
+}
+
+priv fn desktop_watch_ready_path() -> Option<str> needs { std.sys.Env } {
+    match daemon_dir() { .Some(d) => .Some("$d/ipc/desktop-watch.ready"), .None => .None }
+}
+
+priv fn desktop_watch_lock_target() -> Option<str> needs { std.sys.Env } {
+    match daemon_dir() { .Some(d) => .Some("$d/ipc/desktop-watch"), .None => .None }
+}
+
+priv fn desktop_watch_lock_sentinel() -> Option<str> needs { std.sys.Env } {
+    match daemon_dir() { .Some(d) => .Some("$d/ipc/.desktop-watch.lock"), .None => .None }
+}
+
+priv fn desktop_watch_log_path() -> Option<str> needs { std.sys.Env } {
+    match blooddrive.telemetry.runtime_dir() { .Some(d) => .Some("$d/logs/desktop-watch.log"), .None => .None }
+}
+
+priv fn try_acquire_desktop_watch_lock() -> Option<std.sys.Fs.Lock> needs { std.sys.Fs, std.sys.Env } {
+    let .Some(target) = desktop_watch_lock_target() else { return .None }
+    let .Some(sentinel) = desktop_watch_lock_sentinel() else { return .None }
+    if daemon_dir() is .Some(d) {
+        std.sys.Fs.make_dir_all("$d/ipc") catch { std.sys.IoError { .. } => return .None }
+    }
+    if !prepare_private_file(sentinel) { return .None }
+    let attempt = try { std.sys.Fs.try_lock_path(target)? } catch { std.sys.IoError { .. } => return .None }
+    match move attempt {
+        .Some(guard) => {
+            if !prepare_private_file(sentinel) {
+                guard.release()
+                return .None
+            }
+            .Some(guard)
+        },
+        .None => .None,
+    }
+}
+
+priv fn acquire_desktop_watch_lock() -> Option<std.sys.Fs.Lock> needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    // Bound competing dispatcher waits just like voice supervision.
+    for _ in 0..200 {
+        let attempt = try_acquire_desktop_watch_lock()
+        match move attempt {
+            .Some(lock) => return .Some(lock),
+            .None => (),
+        }
+        std.time.sleep(std.time.millis(10))
+    }
+    .None
+}
+
+priv fn desktop_watch_state_present() -> bool needs { std.sys.Fs, std.sys.Env } {
+    let .Some(path) = desktop_watch_state_path() else { return false }
+    std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => false }
+}
+
+priv fn read_desktop_watch_record() -> Option<DesktopWatchRecord> needs { std.sys.Fs, std.sys.Env } {
+    let .Some(path) = desktop_watch_state_path() else { return .None }
+    let text = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => return .None,
+    }
+    if text.len() == 0 || text.len() > 4096 { return .None }
+    let record = std.json.decode<DesktopWatchRecord>(text) catch { std.json.Bad { .. } => return .None }
+    if record.instance_id.len() == 0 || record.pid == 0 || record.start_ticks == 0 || record.generation == 0 { return .None }
+    .Some(record)
+}
+
+priv fn desktop_watch_record_alive(record: DesktopWatchRecord) -> bool needs { std.sys.Fs } {
+    pid_alive(record.pid) && process_start_ticks(record.pid) == .Some(record.start_ticks)
+}
+
+/// The worker republishes its ready row after each due observation. Read only
+/// the generation field; a missing or malformed row falls back to the durable
+/// start generation rather than inventing a new lifecycle.
+priv fn desktop_watch_ready_generation() -> Option<u64> needs { std.sys.Fs, std.sys.Env } {
+    let .Some(path) = desktop_watch_ready_path() else { return .None }
+    let text = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => return .None,
+    }
+    let index = 0u64
+    for field in text.split(" ") {
+        if field.len() == 0 { continue }
+        if index == 1 {
+            let generation = std.num.parse_u64(field) catch {
+                std.Malformed { .. } | std.Overflow { .. } => return .None,
+            }
+            if generation > 0 { return .Some(generation) }
+            return .None
+        }
+        index = index + 1
+    }
+    .None
+}
+
+priv fn desktop_watch_current_generation(record: DesktopWatchRecord) -> u64 needs { std.sys.Fs, std.sys.Env } {
+    desktop_watch_ready_generation() ?? record.generation
+}
+
+priv fn clear_desktop_watch_record(record: DesktopWatchRecord) needs { std.sys.Fs, std.sys.Env } {
+    let current = read_desktop_watch_record()
+    if current is .Some(saved)
+        && saved.instance_id == record.instance_id
+        && saved.pid == record.pid
+        && saved.start_ticks == record.start_ticks
+        && saved.generation == record.generation
+    {
+        if desktop_watch_state_path() is .Some(path) { let _ = remove_path(path) }
+        if desktop_watch_ready_path() is .Some(path) { let _ = remove_path(path) }
+    }
+}
+
+/// The wrapper owns the process group and terminates it if the resident daemon
+/// dies. The real worker is the internal `watch-worker` CLI entry point.
+priv fn desktop_watch_command(binary: str, daemon_pid: u64, ready_path: str) -> std.sys.Command {
+    let cmd = std.sys.command("/bin/sh")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "BLOODDRIVE_DAEMON_PID=$$1\nexport BLOODDRIVE_DAEMON_PID\nBLOODDRIVE_WATCH_READY=$$2\nexport BLOODDRIVE_WATCH_READY\ndaemon_pid=$$1\nshift 2\n\"$$@\" &\nworker=$$!\n(\n while kill -0 \"$$daemon_pid\" 2>/dev/null; do sleep 0.05; done\n kill -TERM \"-$$$$\" 2>/dev/null\n) &\nwatchdog=$$!\nwait \"$$worker\"\ncode=$$?\nkill \"$$watchdog\" 2>/dev/null\nwait \"$$watchdog\" 2>/dev/null\nexit \"$$code\"\n")
+    std.sys.arg(mut cmd, "blooddrive-desktop-watch")
+    std.sys.arg(mut cmd, "${daemon_pid}")
+    std.sys.arg(mut cmd, ready_path)
+    std.sys.arg(mut cmd, binary)
+    std.sys.arg(mut cmd, "watch-worker")
+    cmd
+}
+
+fn wait_desktop_watch_exit(record: DesktopWatchRecord, timeout_ns: u64) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let began = std.perf.now_ns()
+    loop {
+        if !desktop_watch_record_alive(record) { return true }
+        if std.perf.now_ns().saturating_sub(began) >= timeout_ns { return false }
+        std.time.sleep(std.time.millis(10))
+    }
+}
+
+/// Stops only the recorded process identity, with two bounded waits.
+priv fn stop_desktop_watch_record(record: DesktopWatchRecord) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    if !desktop_watch_record_alive(record) {
+        let ticks = process_start_ticks(record.pid)
+        if !pid_alive(record.pid) && (ticks is .None || ticks == .Some(record.start_ticks)) {
+            let _ = signal_process_group(record.pid, 9)
+        }
+        clear_desktop_watch_record(record)
+        return true
+    }
+    let _ = signal_process_group(record.pid, std.os.SIGTERM)
+    if !wait_desktop_watch_exit(record, 500_000_000u64) {
+        let _ = signal_process_group(record.pid, 9)
+        if !wait_desktop_watch_exit(record, 500_000_000u64) {
+            return false
+        }
+    }
+    if !pid_alive(record.pid) {
+        let _ = signal_process_group(record.pid, 9)
+    }
+    clear_desktop_watch_record(record)
+    true
+}
+
+/// Recovery and shutdown reap stale generations without spawning a replacement.
+priv fn stop_desktop_watch_any() -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    let .Some(_lock) = acquire_desktop_watch_lock() else { return false }
+    defer _lock.release()
+    if !desktop_watch_state_present() {
+        if desktop_watch_ready_path() is .Some(path) { let _ = remove_path(path) }
+        return true
+    }
+    let record = match read_desktop_watch_record() {
+        .Some(record) => record,
+        .None => return false,
+    }
+    stop_desktop_watch_record(record)
+}
+
+priv fn stop_desktop_watch_for_shutdown() -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    if stop_desktop_watch_any() { return true }
+    if !desktop_watch_state_present() {
+        if desktop_watch_ready_path() is .Some(path) { let _ = remove_path(path) }
+        return true
+    }
+    let record = match read_desktop_watch_record() {
+        .Some(record) => record,
+        .None => return false,
+    }
+    stop_desktop_watch_record(record)
+}
+
+/// Reaps a failed/stale worker but deliberately never starts one here.
+priv fn supervise_desktop_watch(instance_id: str) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    let .Some(_lock) = try_acquire_desktop_watch_lock() else { return }
+    defer _lock.release()
+    if !desktop_watch_state_present() { return }
+    let record = match read_desktop_watch_record() {
+        .Some(record) => record,
+        .None => return,
+    }
+    if record.instance_id == instance_id && desktop_watch_record_alive(record) { return }
+    let _ = stop_desktop_watch_record(record)
+}
+
+priv fn abort_desktop_watch_start(move child: std.sys.IoChild, pid: u64, state_path: str, ready_path: str) needs { std.sys.Process, std.sys.Fs } {
+    let _ = signal_process_group(pid, 9)
+    std.sys.IoChild.abort(move child)
+    let _ = remove_path(state_path)
+    let _ = remove_path(ready_path)
+}
+
+priv fn desktop_watch_start_response_for_daemon(instance_id: str, daemon_pid: u64) -> DesktopResponse needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, blooddrive.desktop.Backend } {
+    if instance_id.len() == 0 {
+        return DesktopResponse.Unsupported { operation: "watch.start", detail: "no resident daemon passive Watch loop is available" }
+    }
+    let .Some(state_path) = desktop_watch_state_path() else {
+        return DesktopResponse.Error { detail: "passive Watch state path unavailable (HOME unset)" }
+    }
+    let .Some(ready_path) = desktop_watch_ready_path() else {
+        return DesktopResponse.Error { detail: "passive Watch readiness path unavailable (HOME unset)" }
+    }
+    let .Some(log_path) = desktop_watch_log_path() else {
+        return DesktopResponse.Error { detail: "passive Watch log path unavailable (HOME unset)" }
+    }
+    let .Some(_lock) = acquire_desktop_watch_lock() else {
+        return DesktopResponse.Error { detail: "passive Watch supervisor is busy with another dispatcher" }
+    }
+    defer _lock.release()
+    if desktop_watch_state_present() {
+        let record = match read_desktop_watch_record() {
+            .Some(record) => record,
+            .None => return DesktopResponse.Error { detail: "passive Watch state is malformed; refusing to start a duplicate worker" },
+        }
+        if desktop_watch_record_alive(record) {
+            if record.instance_id == instance_id {
+                return DesktopResponse.Watch { active: true, pid: .Some(record.pid), generation: desktop_watch_current_generation(record), detail: "passive Watch is already active" }
+            }
+            return DesktopResponse.Error { detail: "a previous daemon generation still owns the passive Watch worker" }
+        }
+        if !stop_desktop_watch_record(record) {
+            return DesktopResponse.Error { detail: "stale passive Watch process group could not be reaped" }
+        }
+    }
+    let cfg = blooddrive.config.load_config(.None) catch {
+        e => return DesktopResponse.Error { detail: "passive Watch configuration read failed: ${std.text.show(e)}" },
+    }
+    let monitors = blooddrive.desktop.Backend.monitors() catch {
+        e => return DesktopResponse.Error { detail: "passive Watch monitor query failed: ${std.text.show(e)}" },
+    }
+    let _ = blooddrive.watch.resolve_watch_scope(cfg.watch.scope, monitors) catch {
+        e => return DesktopResponse.Error { detail: "passive Watch scope is invalid: ${std.text.show(e)}" },
+    }
+    let binary = task_executable() ?? ""
+    if binary.len() == 0 {
+        return DesktopResponse.Error { detail: "blooddrive executable is unavailable for the passive Watch worker" }
+    }
+    if daemon_dir() is .Some(d) {
+        std.sys.Fs.make_dir_all("$d/ipc") catch { std.sys.IoError { .. } => return DesktopResponse.Error { detail: "cannot create the passive Watch IPC directory" } }
+        let parent = std.path.parent(log_path) catch { std.NotFound { .. } => "." }
+        if parent.len() > 0 {
+            std.sys.Fs.make_dir_all(parent) catch { std.sys.IoError { .. } => return DesktopResponse.Error { detail: "cannot create the passive Watch log directory" } }
+        }
+    }
+    let _ = remove_path(ready_path)
+    let cmd = desktop_watch_command(binary, daemon_pid, ready_path)
+    let options = std.sys.SpawnOptions {
+        stdin: std.sys.StdinMode.Null,
+        stdout: std.sys.Stream.File { path: log_path, append: true },
+        stderr: std.sys.Stream.MergeStdout,
+        own_group: true,
+        reset_sigpipe: true,
+        detached: false,
+    }
+    let child = std.sys.spawn_io(cmd, options) catch {
+        e => return DesktopResponse.Error { detail: "cannot start the resident passive Watch worker: ${std.text.show(e)}" },
+    }
+    let pid = std.sys.IoChild.pid(child).to_u64()
+    if pid == 0 {
+        abort_desktop_watch_start(move child, pid, state_path, ready_path)
+        return DesktopResponse.Error { detail: "passive Watch worker exited during spawn" }
+    }
+    let start_ticks = match process_start_ticks(pid) {
+        .Some(ticks) => ticks,
+        .None => {
+            abort_desktop_watch_start(move child, pid, state_path, ready_path)
+            return DesktopResponse.Error { detail: "cannot verify the passive Watch worker process identity" }
+        },
+    }
+    // The worker publishes readiness only after start() assigned generation 1.
+    let record = DesktopWatchRecord { instance_id: instance_id.clone(), pid, start_ticks, generation: 1 }
+    if !write_private_text_atomic(state_path, std.json.encode(record)) {
+        abort_desktop_watch_start(move child, pid, state_path, ready_path)
+        return DesktopResponse.Error { detail: "passive Watch state could not be persisted; worker aborted" }
+    }
+    let began = std.perf.now_ns()
+    loop {
+        let ready_text = std.sys.Fs.read_text(ready_path) ?? ""
+        if ready_text.trim().len() > 0 { break }
+        let exited = std.sys.IoChild.try_wait(mut child) catch {
+            e => {
+                abort_desktop_watch_start(move child, pid, state_path, ready_path)
+                return DesktopResponse.Error { detail: "passive Watch readiness wait failed: ${std.text.show(e)}" }
+            }
+        }
+        if exited is .Some(_) {
+            abort_desktop_watch_start(move child, pid, state_path, ready_path)
+            return DesktopResponse.Error { detail: "passive Watch worker exited before becoming ready" }
+        }
+        if std.perf.now_ns().saturating_sub(began) >= 2_000_000_000u64 {
+            abort_desktop_watch_start(move child, pid, state_path, ready_path)
+            return DesktopResponse.Error { detail: "passive Watch worker did not become ready within two seconds; process group aborted" }
+        }
+        std.time.sleep(std.time.millis(10))
+    }
+    match std.sys.IoChild.detach(move child) {
+        .Ok(detached_pid) => {
+            if detached_pid == 0 {
+                let _ = signal_process_group(pid, 9)
+                let _ = remove_path(state_path)
+                let _ = remove_path(ready_path)
+                DesktopResponse.Error { detail: "passive Watch worker exited before it could be detached" }
+            } else {
+                DesktopResponse.Watch { active: true, pid: .Some(pid), generation: 1, detail: "resident passive Watch started" }
+            }
+        },
+        .Err(std.sys.IoDetachError { child, .. }) => {
+            abort_desktop_watch_start(move child, pid, state_path, ready_path)
+            DesktopResponse.Error { detail: "cannot detach the resident passive Watch worker" }
+        },
+    }
+}
+
+priv fn desktop_watch_start_response(instance_id: str) -> DesktopResponse needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, blooddrive.desktop.Backend } {
+    desktop_watch_start_response_for_daemon(instance_id, std.os.current_pid().to_u64())
+}
+
+priv fn desktop_watch_stop_response(instance_id: str) -> DesktopResponse needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } {
+    if instance_id.len() == 0 {
+        return DesktopResponse.Unsupported { operation: "watch.stop", detail: "no resident daemon passive Watch loop is available" }
+    }
+    let .Some(_lock) = acquire_desktop_watch_lock() else {
+        return DesktopResponse.Error { detail: "passive Watch supervisor is busy with another dispatcher" }
+    }
+    defer _lock.release()
+    if !desktop_watch_state_present() {
+        if desktop_watch_ready_path() is .Some(path) { let _ = remove_path(path) }
+        return DesktopResponse.Watch { active: false, pid: .None, generation: 0, detail: "passive Watch is already stopped" }
+    }
+    let record = match read_desktop_watch_record() {
+        .Some(record) => record,
+        .None => return DesktopResponse.Error { detail: "passive Watch state is malformed; stop could not identify the worker" },
+    }
+    if record.instance_id != instance_id && desktop_watch_record_alive(record) {
+        return DesktopResponse.Error { detail: "passive Watch state belongs to a different daemon generation" }
+    }
+    if stop_desktop_watch_record(record) {
+        DesktopResponse.Watch { active: false, pid: .None, generation: 0, detail: "resident passive Watch stopped" }
+    } else {
+        DesktopResponse.Error { detail: "passive Watch worker did not exit within the bounded process-group stop" }
+    }
+}
+
+priv fn desktop_watch_status_response(instance_id: str) -> DesktopResponse needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } {
+    if instance_id.len() == 0 {
+        return DesktopResponse.Unsupported { operation: "watch.status", detail: "no resident daemon passive Watch loop is available" }
+    }
+    let .Some(_lock) = acquire_desktop_watch_lock() else {
+        return DesktopResponse.Error { detail: "passive Watch supervisor is busy with another dispatcher" }
+    }
+    defer _lock.release()
+    if !desktop_watch_state_present() {
+        return DesktopResponse.Watch { active: false, pid: .None, generation: 0, detail: "passive Watch is stopped" }
+    }
+    let record = match read_desktop_watch_record() {
+        .Some(record) => record,
+        .None => return DesktopResponse.Error { detail: "passive Watch state is malformed" },
+    }
+    if record.instance_id != instance_id && desktop_watch_record_alive(record) {
+        return DesktopResponse.Error { detail: "passive Watch state belongs to a different daemon generation" }
+    }
+    if !desktop_watch_record_alive(record) {
+        if stop_desktop_watch_record(record) {
+            return DesktopResponse.Watch { active: false, pid: .None, generation: 0, detail: "passive Watch worker exited; no automatic replay" }
+        }
+        return DesktopResponse.Error { detail: "stale passive Watch process group could not be reaped" }
+    }
+    DesktopResponse.Watch { active: true, pid: .Some(record.pid), generation: desktop_watch_current_generation(record), detail: "passive Watch worker is active" }
+}
+
+priv fn lifecycle_desktop_watch_error(instance_id: str) -> Option<str> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } {
+    if instance_id.len() == 0 { return .None }
+    let response = desktop_watch_stop_response(instance_id)
+    if response is .Error { detail } { .Some(detail) } else { .None }
+}
+
 // --- Request handling ---
 
 /// Handles one IPC request: the session lifecycle writes control commands,
@@ -2482,8 +2898,9 @@ priv fn lifecycle_voice_error(instance_id: str) -> Option<str> needs { std.sys.F
 pub fn handle_request(req: IpcRequest) -> IpcResponse needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, blooddrive.desktop.Backend } {
     let instance_id = read_ipc_auth() ?? ""
     let listening_request = req is .ListeningStart || req is .ListeningStop
+    let watch_request = req is .WatchStart || req is .WatchStop || req is .WatchStatus
     let lifecycle_request = req is .Cancel || req is .EmergencyStop || req is .Stop || req is .Shutdown
-    let resident = if listening_request || lifecycle_request {
+    let resident = if listening_request || watch_request || lifecycle_request {
         match read_daemon_process() {
             .Some(process) => pid_alive(process.pid),
             .None => false,
@@ -2494,7 +2911,7 @@ pub fn handle_request(req: IpcRequest) -> IpcResponse needs { std.sys.Fs, std.sy
     // A stale auth file is not proof of a resident loop. Other requests keep
     // their existing instance-scoped behavior; listening and voice cancellation
     // need this gate. Lifecycle requests use no other instance-scoped data.
-    let scoped_instance = if (listening_request || lifecycle_request) && !resident { "" } else { instance_id }
+    let scoped_instance = if (listening_request || watch_request || lifecycle_request) && !resident { "" } else { instance_id }
     handle_request_scoped(req, scoped_instance)
 }
 
@@ -2525,13 +2942,16 @@ fn handle_request_scoped(req: IpcRequest, instance_id: str) -> IpcResponse needs
         }
         .Cancel => {
             let voice_error = lifecycle_voice_error(instance_id)
+            let watch_error = lifecycle_desktop_watch_error(instance_id)
             if write_control(blooddrive.policy.ControlCommand.Stop) {
                 let (_, turns, summary) = read_session_state()
                 let _ = write_session_state("stopped", turns, summary)
                 if voice_error is .Some(detail) {
                     IpcResponse.Error { detail: "cancel requested, but the voice watch worker could not stop: $detail" }
+                } else if watch_error is .Some(detail) {
+                    IpcResponse.Error { detail: "cancel requested, but the passive Watch worker could not stop: $detail" }
                 } else {
-                    IpcResponse.Ok { detail: "cancel requested; active session and voice listening stopped" }
+                    IpcResponse.Ok { detail: "cancel requested; active session, voice listening and passive Watch stopped" }
                 }
             } else {
                 IpcResponse.Error { detail: "cannot write the cancel control command" }
@@ -2539,6 +2959,7 @@ fn handle_request_scoped(req: IpcRequest, instance_id: str) -> IpcResponse needs
         }
         .EmergencyStop => {
             let voice_error = lifecycle_voice_error(instance_id)
+            let watch_error = lifecycle_desktop_watch_error(instance_id)
             let controlled = write_control(blooddrive.policy.ControlCommand.Stop)
             let released = try { blooddrive.desktop.Backend.release_all_inputs()?; true } catch {
                 e => { let _ = dbg(e); false },
@@ -2547,8 +2968,10 @@ fn handle_request_scoped(req: IpcRequest, instance_id: str) -> IpcResponse needs
             let _ = write_session_state("stopped", turns, summary)
             if voice_error is .Some(detail) {
                 IpcResponse.Error { detail: "emergency stop requested, but the voice watch worker could not stop: $detail" }
+            } else if watch_error is .Some(detail) {
+                IpcResponse.Error { detail: "emergency stop requested, but the passive Watch worker could not stop: $detail" }
             } else if controlled && released {
-                IpcResponse.Ok { detail: "emergency stop requested; voice listening stopped and all held desktop inputs released" }
+                IpcResponse.Ok { detail: "emergency stop requested; voice listening and passive Watch stopped, and all held desktop inputs released" }
             } else if !controlled && !released {
                 IpcResponse.Error { detail: "emergency stop failed to write the control latch and release held inputs" }
             } else if !controlled {
@@ -2559,6 +2982,7 @@ fn handle_request_scoped(req: IpcRequest, instance_id: str) -> IpcResponse needs
         }
         .Stop | .Shutdown => {
             let voice_error = lifecycle_voice_error(instance_id)
+            let watch_error = lifecycle_desktop_watch_error(instance_id)
             if write_control(blooddrive.policy.ControlCommand.Stop) {
                 let (turns, summary) = match read_session_state() {
                     (_, turns, summary) => (turns, summary),
@@ -2566,8 +2990,10 @@ fn handle_request_scoped(req: IpcRequest, instance_id: str) -> IpcResponse needs
                 let _ = write_session_state("stopped", turns, summary)
                 if voice_error is .Some(detail) {
                     IpcResponse.Error { detail: "stop requested, but the voice watch worker could not stop: $detail" }
+                } else if watch_error is .Some(detail) {
+                    IpcResponse.Error { detail: "stop requested, but the passive Watch worker could not stop: $detail" }
                 } else {
-                    IpcResponse.Ok { detail: "stop requested; voice listening stopped and held inputs will be released by the active session" }
+                    IpcResponse.Ok { detail: "stop requested; voice listening and passive Watch stopped, and held inputs will be released by the active session" }
                 }
             } else {
                 IpcResponse.Error { detail: "cannot write the control file" }
@@ -2586,6 +3012,9 @@ fn handle_request_scoped(req: IpcRequest, instance_id: str) -> IpcResponse needs
         .SubmitPrompt { task_id, prompt } => desktop_ipc_response("task.submit_prompt", submit_prompt_response(task_id, prompt)),
         .ListeningStart => desktop_ipc_response("listening.start", listening_start_response(instance_id)),
         .ListeningStop => desktop_ipc_response("listening.stop", listening_stop_response(instance_id)),
+        .WatchStart => desktop_ipc_response("watch.start", desktop_watch_start_response(instance_id)),
+        .WatchStop => desktop_ipc_response("watch.stop", desktop_watch_stop_response(instance_id)),
+        .WatchStatus => desktop_ipc_response("watch.status", desktop_watch_status_response(instance_id)),
         .SetExecutionMode { mode } => desktop_ipc_response("settings.execution_mode", set_execution_mode_response(mode)),
         .SetModel { provider, model } => desktop_ipc_response("settings.model", set_model_response(provider, model)),
         .SetVoice { engine, voice, stt_engine, stt_model, stt_language } => desktop_ipc_response("settings.voice", set_voice_response(engine, voice, stt_engine, stt_model, stt_language)),
@@ -2672,14 +3101,14 @@ fn handle_request_scoped(req: IpcRequest, instance_id: str) -> IpcResponse needs
         }
         .RecordingStop => {
             let status = provide { blooddrive.session.FfmpegEncoder } {
-                blooddrive.session.recording_stop() catch { e => { let _ = dbg(e.clone()); return desktop_ipc_response("recording.stop", DesktopResponse.Error { detail: "recording stop failed: ${std.text.show(e)}" }) } }
+                blooddrive.session.recording_stop() catch { e => { let _ = dbg(e); return desktop_ipc_response("recording.stop", DesktopResponse.Error { detail: "recording stop failed" }) } }
             }
             desktop_ipc_response("recording.stop", DesktopResponse.RecordingStatus { status })
         }
         .RecordingStatus => desktop_ipc_response("recording.status", DesktopResponse.RecordingStatus { status: blooddrive.session.recording_status() }),
         .RecordingHistory { max_rows } => {
             let records = blooddrive.session.recording_history(max_rows) catch {
-                e => return desktop_ipc_response("recording.history", DesktopResponse.Error { detail: "recording history unavailable: ${std.text.show(e)}" }),
+                e => { let _ = dbg(e); return desktop_ipc_response("recording.history", DesktopResponse.Error { detail: "recording history unavailable" }) },
             }
             desktop_ipc_response("recording.history", DesktopResponse.RecordingHistory { records })
         }
@@ -2757,6 +3186,9 @@ priv fn shutdown_session() needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, blood
 priv fn shutdown_session_resident() needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock, blooddrive.desktop.Backend } {
     if !stop_voice_watch_for_shutdown() {
         std.sys.Stdio.eprintln("warning: voice watch worker could not be stopped during daemon shutdown")
+    }
+    if !stop_desktop_watch_for_shutdown() {
+        std.sys.Stdio.eprintln("warning: passive Watch worker could not be stopped during daemon shutdown")
     }
     shutdown_session()
 }
@@ -2976,9 +3408,10 @@ priv fn daemon_run_signalled() needs { std.sys.Fs, std.sys.Env, std.sys.Clock, s
             running = false
             continue
         }
-        // Reap a failed worker without replaying it. ListeningStart alone can
-        // explicitly create a new generation of the resident watch loop.
+        // Reap failed workers without replaying them. ListeningStart and
+        // WatchStart alone explicitly create new worker generations.
         supervise_voice_watch(token)
+        supervise_desktop_watch(token)
         std.time.sleep(std.time.millis(5))
     }
     shutdown_session_resident()

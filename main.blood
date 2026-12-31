@@ -130,7 +130,7 @@ pub fn main() -> u8 needs { std.sys.Host } {
     // Local-first HTTP: plain http (Basalt/llama.cpp/ollama on the loopback)
     // and private addresses are allowed; every other http default stays
     // fail-closed.
-    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, std.mem.Arena, tls.Unaudited, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }), blooddrive.confirm_ui.UiConfirm, overlay.NativeHud } {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, std.mem.Arena, tls.Unaudited, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }), blooddrive.confirm_ui.UiConfirm, overlay.NativeHud, desktop.AtspiButtonOps.Native } {
         // Backend selection (phase 4): a Wayland session gets the native
         // Wayland layer (wlr-screencopy capture with portal/KWin seams and
         // XTEST input through XWayland), an X11 session the X11 layer, and
@@ -149,7 +149,34 @@ pub fn main() -> u8 needs { std.sys.Host } {
     }
 }
 
-pub fn run_cli(c: cli.Cli, detected: session.Session) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Unix, std.sys.Net, http.Client, audio.Audio, voice.WatchSpeechToText, desktop.Backend, std.tasks.Tasks, blooddrive.engine.ConfirmGate, blooddrive.engine.Engine, overlay.Hud } fails { config.ConfigError, desktop.DesktopError, models.ModelError, control.ControlError, connect.ConnectError, mcp_server.McpError, telemetry.TelemetryError, std.sys.IoError, std.sys.Nonzero, std.json.Bad, std.Malformed } {
+/// Reads the supervisor identity exported by the daemon's process wrapper.
+/// Zero, malformed, overflowing and missing values are not process identities.
+priv fn daemon_pid_from_env() -> Option<u64> needs { std.sys.Env } {
+    let text = std.sys.Env.var("BLOODDRIVE_DAEMON_PID") ?? return .None
+    let parsed: Option<u64> = try { .Some(std.num.parse_u64(text.trim())?) } catch {
+        std.Malformed { .. } | std.Overflow { .. } => .None,
+    }
+    let pid = parsed ?? 0
+    if pid == 0 { .None } else { .Some(pid) }
+}
+
+/// Process entry for the daemon's single passive desktop Watch worker. A
+/// missing/invalid supervisor pid is a usage error; a clean supervisor death
+/// is success, while scope/backend/ready-publication failures are unavailable.
+pub fn watch_worker_command(cfg: config.AppConfig) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, desktop.Backend } {
+    let .Some(daemon_pid) = daemon_pid_from_env() else {
+        std.sys.Stdio.eprintln("error: watch-worker requires a positive BLOODDRIVE_DAEMON_PID")
+        return EXIT_USAGE
+    }
+    if watch.resident_watch_loop(cfg, daemon_pid) {
+        EXIT_OK
+    } else {
+        std.sys.Stdio.eprintln("error: passive Watch worker could not complete its resident observation loop")
+        EXIT_UNAVAILABLE
+    }
+}
+
+pub fn run_cli(c: cli.Cli, detected: session.Session) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Unix, std.sys.Net, http.Client, audio.Audio, voice.WatchSpeechToText, desktop.Backend, std.tasks.Tasks, blooddrive.engine.ConfirmGate, blooddrive.engine.Engine, overlay.Hud, desktop.AtspiButtonOps } fails { config.ConfigError, desktop.DesktopError, models.ModelError, control.ControlError, connect.ConnectError, mcp_server.McpError, telemetry.TelemetryError, std.sys.IoError, std.sys.Nonzero, std.json.Bad, std.Malformed } {
     // Logging: the --log spec and --log-format/--log-file flags override the
     // defaults (the config [logging] section lands with the config phase).
     let log_overrides = match c.log {
@@ -225,16 +252,7 @@ pub fn run_cli(c: cli.Cli, detected: session.Session) -> u8 needs { std.sys.Env,
         .Hud => hud_command(c.config, cfg, detected, dir, .Some(config_dir))?,
         .VoiceWatch => {
             let whisper = voice.WhisperOptions { engine: "faster-whisper", model: cfg.control.stt_model.clone() ?? "small.en", language: cfg.control.stt_language.clone(), gpu: false, compute_type: "int8" }
-            let resident_pid: Option<u64> = match std.sys.Env.var("BLOODDRIVE_DAEMON_PID") {
-                .Some(text) => {
-                    let parsed: Option<u64> = try { .Some(std.num.parse_u64(text.trim())?) } catch {
-                        std.Malformed { .. } | std.Overflow { .. } => .None,
-                    }
-                    let pid = parsed ?? 0
-                    if pid == 0 { .None } else { .Some(pid) }
-                },
-                .None => .None,
-            }
+            let resident_pid = daemon_pid_from_env()
             let watch_ok = provide { voice.ResidentSpeechToText(whisper, voice.default_stt_endpoint(), voice.default_stt_model()) } {
                 if resident_pid is .Some(pid) {
                     voice.resident_watch_loop(cfg, pid)
@@ -245,6 +263,7 @@ pub fn run_cli(c: cli.Cli, detected: session.Session) -> u8 needs { std.sys.Env,
             }
             if watch_ok { EXIT_OK } else { EXIT_UNAVAILABLE }
         },
+        .WatchWorker => watch_worker_command(cfg),
         .SelfCheck => selfcheck_command(detected, c.json)?,
         .Doctor { auth, all_routes, list_microphones, test_microphone } => doctor_command(c.json, cfg, detected, auth, all_routes, list_microphones, test_microphone)?,
         .Mcp { print_config, headless } => mcp_command(detected, print_config, headless, c.config)?,
@@ -269,7 +288,7 @@ pub fn run_cli(c: cli.Cli, detected: session.Session) -> u8 needs { std.sys.Env,
 
 /// Runs one CLI command and maps every failure to a friendly stderr message
 /// plus the Rust `ExitStatusCode` contract.
-priv fn run_cli_mapped(c: cli.Cli, detected: session.Session) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Unix, std.sys.Net, http.Client, audio.Audio, voice.WatchSpeechToText, desktop.Backend, std.tasks.Tasks, blooddrive.engine.ConfirmGate, blooddrive.engine.Engine, overlay.Hud } {
+priv fn run_cli_mapped(c: cli.Cli, detected: session.Session) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Unix, std.sys.Net, http.Client, audio.Audio, voice.WatchSpeechToText, desktop.Backend, std.tasks.Tasks, blooddrive.engine.ConfirmGate, blooddrive.engine.Engine, overlay.Hud, desktop.AtspiButtonOps } {
     try {
         run_cli(c, detected)?
     } catch {
@@ -949,7 +968,7 @@ priv fn doctor_command(json: bool, cfg: config.AppConfig, detected: session.Sess
 
 // --- MCP server ---
 
-priv fn mcp_command(detected: session.Session, print_config: bool, headless: bool, config_path: Option<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, desktop.Backend, overlay.Hud } fails { mcp_server.McpError, std.sys.IoError } {
+priv fn mcp_command(detected: session.Session, print_config: bool, headless: bool, config_path: Option<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Unix, std.sys.Net, desktop.Backend, overlay.Hud, desktop.AtspiButtonOps } fails { mcp_server.McpError, std.sys.IoError } {
     if print_config {
         let binary = std.sys.Process.self_path() catch { std.sys.IoError { .. } => "blooddrive" }
         print_line(mcp_server.print_server_config(binary))?
@@ -2816,12 +2835,17 @@ test "push_unique adds and replaces" {
     assert again.len() == 3
 }
 
+layer MainAtspiFake: desktop.AtspiButtonOps {
+    fn buttons() -> Option<desktop.SemanticTree> { .None }
+    fn press(target: desktop.DesktopButtonTarget) -> i64 { let _ = target; -1 }
+}
+
 /// Defects 1/3/15 regression: the `plan` and `guide` commands run in their
 /// own task kind (not the configured default), plan applies nothing, guide
 /// prints annotations, and headless runs say the backend is simulated.
 test "regression 1/3/15: plan and guide dispatch, headless is explicit" {
     let env: std.sys.EnvMap = std.sys.EnvMap.from([("HOME", "/home/plan"), ("STUB_KEY", "sk-test")])?
-    provide { desktop.Fake, audio.Silent, http.Client.Stub(.empty()), voice.LocalWatchSpeechToText, std.tasks.Tasks.Deterministic, std.sys.Stdio.Capture, std.sys.Env.Fixed(move env), std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Process.Test, std.sys.Random.Fixed, std.sys.Unix.Live, std.sys.Net.Live, blooddrive.engine.ConsoleConfirm, blooddrive.engine.Permissive, overlay.NullHud } {
+    provide { desktop.Fake, audio.Silent, http.Client.Stub(.empty()), voice.LocalWatchSpeechToText, std.tasks.Tasks.Deterministic, std.sys.Stdio.Capture, std.sys.Env.Fixed(move env), std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Process.Test, std.sys.Random.Fixed, std.sys.Unix.Live, std.sys.Net.Live, blooddrive.engine.ConsoleConfirm, blooddrive.engine.Permissive, overlay.NullHud, MainAtspiFake } {
         let cfg_text = """
 [providers.stub]
 kind = "openai-compatible"
@@ -2910,5 +2934,35 @@ test "regression 10: provider edits preserve settings and migrate keeps a backup
         let migrated = config_command(false, .Some("/cfg.toml"), re, cli.ConfigCommand.Migrate { preview: false, apply: true })?
         assert migrated == EXIT_OK
         assert std.sys.Fs.exists("/cfg.toml.bak")?
+    }
+}
+
+test "watch-worker validates its supervisor and reports honest exit codes" {
+    let missing: std.sys.EnvMap = std.sys.EnvMap.from([("HOME", "/home/watch-worker-missing")])?
+    provide { desktop.Fake, std.sys.Env.Fixed(move missing), std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Null } {
+        assert watch_worker_command(config.default_config()) == EXIT_USAGE
+    }
+    let malformed: std.sys.EnvMap = std.sys.EnvMap.from([("HOME", "/home/watch-worker-malformed"), ("BLOODDRIVE_DAEMON_PID", "not-a-pid")])?
+    provide { desktop.Fake, std.sys.Env.Fixed(move malformed), std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Null } {
+        assert watch_worker_command(config.default_config()) == EXIT_USAGE
+    }
+    let zero: std.sys.EnvMap = std.sys.EnvMap.from([("HOME", "/home/watch-worker-zero"), ("BLOODDRIVE_DAEMON_PID", "0")])?
+    provide { desktop.Fake, std.sys.Env.Fixed(move zero), std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Null } {
+        assert watch_worker_command(config.default_config()) == EXIT_USAGE
+    }
+    let dead: std.sys.EnvMap = std.sys.EnvMap.from([("HOME", "/home/watch-worker-dead"), ("BLOODDRIVE_DAEMON_PID", "999999999")])?
+    provide { desktop.Fake, std.sys.Env.Fixed(move dead), std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Null } {
+        // The worker resolves its scope and publishes readiness before noticing
+        // that its supervisor is gone; supervisor death is a clean exit.
+        assert watch_worker_command(config.default_config()) == EXIT_OK
+    }
+    let failed: std.sys.EnvMap = std.sys.EnvMap.from([("HOME", "/home/watch-worker-failed"), ("BLOODDRIVE_DAEMON_PID", "999999999")])?
+    provide { desktop.Fake, std.sys.Env.Fixed(move failed), std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Null } {
+        let cfg = config.default_config()
+        cfg.watch.scope = blooddrive.watch.WatchScope.Region {
+            monitor_id: .None,
+            bounds: blooddrive.desktop.Rect { x: 0, y: 0, width: 0, height: 10 },
+        }
+        assert watch_worker_command(cfg) == EXIT_UNAVAILABLE
     }
 }

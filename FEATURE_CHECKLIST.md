@@ -8,10 +8,10 @@ BloodDrive is an **in-progress** port of [lymvista/DeskDive](https://github.com/
 `hardware verified` require the named evidence; `production ready` requires all acceptance gates.
 No subsystem is currently production ready.
 
-The current Blood 0.0.28 integrated candidate `b82ac4a` passed `blood check --all-errors`, **580/580** uncached
+The current Blood 0.0.28 integrated candidate `b82ac4a` passed `blood check --all-errors`, **601/601** uncached
 project tests, completed a release build and user installation, and reported **0 lint findings**
 under the documented allowances in `blood-lint.json`. The source and installed binary SHA-256 match
-at `f0a304a3c0b526bf53f59611e4011e2ed4310b50cf1083fcd26480c802796b89`. Earlier unlocked self-check
+at `a0822437f45a0ff0191df1cb67fbdfd1fc0b2df63dd0250b08e4491cf841504b`. Earlier unlocked self-check
 captured **1920x1080**; the final locked run failed capture after three attempts and the lock was not
 toggled. Targeted acceptance/platform tests
 passed **52/52 harness cases**. Item 29 passes through a real isolated daemon lifecycle; item 30
@@ -158,6 +158,9 @@ These are release gates, not claims that the current workspace has passed them:
   passes **100/100** disposable-X11 stop/resume cycles with **500/500** post-Stop mutations refused.
   Direct-latch idle and four-core-loaded runs pass the **50 ms p95** and **250 ms maximum** goals;
   CLI Resume helper overhead is measured separately.
+- The MCP catalog exposes **17 tools**, including resident Watch lifecycle and semantic AT-SPI button
+  actions. Real daemon Watch IPC and native AT-SPI discovery/press smoke passed; locked portal capture
+  keeps the live MCP semantic observation smoke hardware-pending.
 - Guide annotation publishing/replacement/clearing, ACP cancellation, and the pure passive Watch core
   are implemented with focused tests (overlay **38/38**, MCP **36/36**, host **21/21**, Watch **10/10**).
   Resident Watch configuration/worker wiring and target-hardware acceptance remain open.

@@ -99,6 +99,31 @@ pub struct UrlArgs {
     url: str
 }
 
+/// Watch lifecycle tools have no arguments. The schema rejects unknown fields.
+@derive(Copy, std.Json)
+pub struct WatchArgs {}
+
+/// A stable native AT-SPI push-button binding. All six fields are required so
+/// repeated labels cannot be collapsed onto the wrong accessible object.
+@derive(std.Eq, std.Json)
+pub struct ButtonTargetJson {
+    application: str,
+    pid: u64,
+    label: str,
+    window: str,
+    element_token: str,
+    press_index: u64,
+}
+
+/// Honest semantic discovery status carried by observation metadata. A
+/// truncated or unavailable tree never presents a partial target list as ready.
+@derive(std.Json)
+pub struct SemanticButtonsJson {
+    status: str,
+    truncated: bool,
+    buttons: Vec<ButtonTargetJson>,
+}
+
 /// The focused-window JSON shape returned by `get_active_window`.
 @derive(Copy, std.Eq, std.Json)
 pub struct BoundsJson {
@@ -126,6 +151,28 @@ pub fn parse_mouse_button(name: str) -> Option<blooddrive.desktop.MouseButton> {
         "right" => .Some(blooddrive.desktop.MouseButton.Right),
         "middle" => .Some(blooddrive.desktop.MouseButton.Middle),
         _ => .None,
+    }
+}
+
+priv fn button_target_from_json(target: ButtonTargetJson) -> blooddrive.desktop.DesktopButtonTarget {
+    blooddrive.desktop.DesktopButtonTarget {
+        application: target.application.clone(),
+        pid: target.pid,
+        label: target.label.clone(),
+        window: target.window.clone(),
+        element_token: target.element_token.clone(),
+        press_index: target.press_index,
+    }
+}
+
+priv fn button_target_to_json(target: blooddrive.desktop.DesktopButtonTarget) -> ButtonTargetJson {
+    ButtonTargetJson {
+        application: target.application.clone(),
+        pid: target.pid,
+        label: target.label.clone(),
+        window: target.window.clone(),
+        element_token: target.element_token.clone(),
+        press_index: target.press_index,
     }
 }
 
@@ -191,18 +238,19 @@ fn parse_schema(raw: str) -> mcp.Schema fails { McpError } {
 // --- Tool catalog ---
 
 /// Builds the BloodDrive desktop tools with their input schemas: the six
-/// upstream-compatible tools first, then the eight wave-1 extension tools.
+/// upstream-compatible tools, nine wave-1 extensions and three resident Watch
+/// lifecycle tools (17 total).
 pub fn tool_catalog() -> Vec<mcp.Tool> fails { McpError } {
     [
         mcp.Tool.new(
             "desktop_observe",
-            "Observe the desktop: a policy-masked PNG capture plus honest metadata (observation_id, source bounds, viewport, request correlation, monitor, foreground app, pointer, semantic seam). Optional monitor_id, full_desktop, max_size, normalized ROI crop and include_image=false for metadata only; metadata-only observations enter the same freshness ledger.",
+            "Observe the desktop: a policy-masked PNG capture plus honest metadata (observation_id, source bounds, viewport, request correlation, monitor, foreground app, pointer, and stable AT-SPI button bindings with honest discovery status). Optional monitor_id, full_desktop, max_size, normalized ROI crop and include_image=false for metadata only; metadata-only observations enter the same freshness ledger.",
             parse_schema("{\"type\":\"object\",\"properties\":{\"monitor_id\":{\"type\":\"string\"},\"include_image\":{\"type\":\"boolean\"},\"full_desktop\":{\"type\":\"boolean\"},\"max_size\":{\"type\":\"integer\",\"minimum\":1},\"request_id\":{\"type\":\"string\"},\"roi\":{\"type\":\"object\",\"properties\":{\"x\":{\"type\":\"number\",\"minimum\":0,\"maximum\":1},\"y\":{\"type\":\"number\",\"minimum\":0,\"maximum\":1},\"width\":{\"type\":\"number\",\"minimum\":0,\"maximum\":1},\"height\":{\"type\":\"number\",\"minimum\":0,\"maximum\":1}},\"additionalProperties\":false}},\"additionalProperties\":false}")?
         ),
         mcp.Tool.new(
             "desktop_act",
-            "Perform one guarded desktop action against the delivered observation (observation_id/source_observation_id, or its request_id correlation). Point actions carry normalized x/y (0..1) in the observation source bounds, not the cropped viewport; key carries a keys array; drag carries from/to points; hold/release carry a button. The receipt echoes command_id/request_id and source observation identity (idempotency); return_observation adds a ledgered post-action capture.",
-            parse_schema("{\"type\":\"object\",\"required\":[\"type\"],\"properties\":{\"type\":{\"type\":\"string\",\"enum\":[\"text\",\"key\",\"click\",\"move\",\"drag\",\"scroll\",\"wait\",\"hold\",\"release\",\"release_all\",\"annotate\",\"begin_turn\",\"finish\"]},\"text\":{\"type\":\"string\"},\"keys\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"x\":{\"type\":\"number\",\"minimum\":0,\"maximum\":1},\"y\":{\"type\":\"number\",\"minimum\":0,\"maximum\":1},\"button\":{\"type\":\"string\",\"enum\":[\"left\",\"right\",\"middle\"]},\"count\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":3},\"delta\":{\"type\":\"integer\"},\"secs\":{\"type\":\"number\",\"minimum\":0,\"maximum\":60},\"from\":{\"type\":\"object\",\"properties\":{\"x\":{\"type\":\"number\",\"minimum\":0,\"maximum\":1},\"y\":{\"type\":\"number\",\"minimum\":0,\"maximum\":1}},\"additionalProperties\":false},\"to\":{\"type\":\"object\",\"properties\":{\"x\":{\"type\":\"number\",\"minimum\":0,\"maximum\":1},\"y\":{\"type\":\"number\",\"minimum\":0,\"maximum\":1}},\"additionalProperties\":false},\"shapes\":{\"type\":\"array\",\"items\":{\"type\":\"object\",\"required\":[\"kind\"],\"properties\":{\"kind\":{\"type\":\"string\",\"enum\":[\"circle\",\"box\",\"normalized_rect\",\"arrow\",\"label\"]},\"x\":{\"type\":\"number\"},\"y\":{\"type\":\"number\"},\"width\":{\"type\":\"number\"},\"height\":{\"type\":\"number\"},\"x2\":{\"type\":\"number\"},\"y2\":{\"type\":\"number\"},\"label\":{\"type\":\"string\"},\"color\":{\"type\":\"string\"},\"radius\":{\"type\":\"number\",\"exclusiveMinimum\":0},\"radius_px\":{\"type\":\"number\",\"exclusiveMinimum\":0}},\"additionalProperties\":false}},\"command_id\":{\"type\":\"string\"},\"request_id\":{\"type\":\"string\",\"pattern\":\"^[0-9]+$\"},\"observation_id\":{\"type\":\"integer\",\"minimum\":0},\"source_observation_id\":{\"type\":\"integer\",\"minimum\":0},\"topology_revision\":{\"type\":\"integer\",\"minimum\":0},\"return_observation\":{\"type\":\"boolean\"}},\"additionalProperties\":false}")?,
+            "Perform one guarded desktop action against the delivered observation (observation_id/source_observation_id, or its request_id correlation). Point actions carry normalized x/y (0..1) in the observation source bounds, not the cropped viewport; key carries a keys array; drag carries from/to points; hold/release carry a mouse button; `button`/`press_button` carries a stable six-field AT-SPI target. The receipt echoes command_id/request_id and source observation identity (idempotency); return_observation adds a ledgered post-action capture.",
+            parse_schema("{\"type\":\"object\",\"required\":[\"type\"],\"properties\":{\"type\":{\"type\":\"string\",\"enum\":[\"text\",\"key\",\"click\",\"move\",\"drag\",\"scroll\",\"wait\",\"hold\",\"release\",\"release_all\",\"annotate\",\"begin_turn\",\"finish\",\"button\",\"press_button\"]},\"target\":{\"type\":\"object\",\"required\":[\"application\",\"pid\",\"label\",\"window\",\"element_token\",\"press_index\"],\"properties\":{\"application\":{\"type\":\"string\",\"minLength\":1},\"pid\":{\"type\":\"integer\",\"minimum\":1},\"label\":{\"type\":\"string\"},\"window\":{\"type\":\"string\"},\"element_token\":{\"type\":\"string\",\"minLength\":1},\"press_index\":{\"type\":\"integer\",\"minimum\":0}},\"additionalProperties\":false},\"application\":{\"type\":\"string\"},\"pid\":{\"type\":\"integer\",\"minimum\":1},\"label\":{\"type\":\"string\"},\"window\":{\"type\":\"string\"},\"element_token\":{\"type\":\"string\"},\"press_index\":{\"type\":\"integer\",\"minimum\":0},\"text\":{\"type\":\"string\"},\"keys\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"x\":{\"type\":\"number\",\"minimum\":0,\"maximum\":1},\"y\":{\"type\":\"number\",\"minimum\":0,\"maximum\":1},\"button\":{\"type\":\"string\",\"enum\":[\"left\",\"right\",\"middle\"]},\"count\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":3},\"delta\":{\"type\":\"integer\"},\"secs\":{\"type\":\"number\",\"minimum\":0,\"maximum\":60},\"from\":{\"type\":\"object\",\"properties\":{\"x\":{\"type\":\"number\",\"minimum\":0,\"maximum\":1},\"y\":{\"type\":\"number\",\"minimum\":0,\"maximum\":1}},\"additionalProperties\":false},\"to\":{\"type\":\"object\",\"properties\":{\"x\":{\"type\":\"number\",\"minimum\":0,\"maximum\":1},\"y\":{\"type\":\"number\",\"minimum\":0,\"maximum\":1}},\"additionalProperties\":false},\"shapes\":{\"type\":\"array\",\"items\":{\"type\":\"object\",\"required\":[\"kind\"],\"properties\":{\"kind\":{\"type\":\"string\",\"enum\":[\"circle\",\"box\",\"normalized_rect\",\"arrow\",\"label\"]},\"x\":{\"type\":\"number\"},\"y\":{\"type\":\"number\"},\"width\":{\"type\":\"number\"},\"height\":{\"type\":\"number\"},\"x2\":{\"type\":\"number\"},\"y2\":{\"type\":\"number\"},\"label\":{\"type\":\"string\"},\"color\":{\"type\":\"string\"},\"radius\":{\"type\":\"number\",\"exclusiveMinimum\":0},\"radius_px\":{\"type\":\"number\",\"exclusiveMinimum\":0}},\"additionalProperties\":false}},\"command_id\":{\"type\":\"string\"},\"request_id\":{\"type\":\"string\",\"pattern\":\"^[0-9]+$\"},\"observation_id\":{\"type\":\"integer\",\"minimum\":0},\"source_observation_id\":{\"type\":\"integer\",\"minimum\":0},\"topology_revision\":{\"type\":\"integer\",\"minimum\":0},\"return_observation\":{\"type\":\"boolean\"}},\"additionalProperties\":false}")?,
         ),
         mcp.Tool.new(
             "overlay_annotate",
@@ -222,6 +270,21 @@ pub fn tool_catalog() -> Vec<mcp.Tool> fails { McpError } {
         mcp.Tool.new(
             "session_stop",
             "Stop automation immediately: write the stop control command, release every held input and report the receipt (audio flush is the voice-pipeline seam).",
+            parse_schema("{\"type\":\"object\",\"properties\":{},\"additionalProperties\":false}")?,
+        ),
+        mcp.Tool.new(
+            "watch_start",
+            "Start the resident daemon's single passive desktop Watch worker. Returns the typed Watch payload (active, pid, generation, detail); start is idempotent and never injects input.",
+            parse_schema("{\"type\":\"object\",\"properties\":{},\"additionalProperties\":false}")?,
+        ),
+        mcp.Tool.new(
+            "watch_stop",
+            "Stop the resident daemon's passive desktop Watch worker with bounded process-group termination. Returns the typed Watch payload; stopping an already stopped worker is successful.",
+            parse_schema("{\"type\":\"object\",\"properties\":{},\"additionalProperties\":false}")?,
+        ),
+        mcp.Tool.new(
+            "watch_status",
+            "Read the resident daemon's passive desktop Watch worker through daemon IPC. Returns active, pid, generation and detail without starting or replaying a worker.",
             parse_schema("{\"type\":\"object\",\"properties\":{},\"additionalProperties\":false}")?,
         ),
         mcp.Tool.new(
@@ -607,6 +670,15 @@ pub struct AnnotateArgs {
 @derive(std.Json)
 pub struct ActArgs {
     type: Option<str>,
+    /// Canonical stable AT-SPI target binding for a `button` action.
+    target: Option<ButtonTargetJson> = .None,
+    /// Flat aliases retained for simple MCP clients.
+    application: Option<str> = .None,
+    pid: Option<u64> = .None,
+    label: Option<str> = .None,
+    window: Option<str> = .None,
+    element_token: Option<str> = .None,
+    press_index: Option<u64> = .None,
     text: Option<str> = .None,
     keys: Option<Vec<str>> = .None,
     x: Option<f64> = .None,
@@ -892,6 +964,33 @@ priv fn correlated_delivered_observation(state: ServerState, request_id: str) ->
     found
 }
 
+/// Discovers complete native push-button bindings through the mockable AT-SPI
+/// service. App policy is evaluated per accessible node so blocked/private
+/// applications never leak semantic targets into an observation.
+priv fn semantic_button_metadata(cfg: blooddrive.config.AppConfig) -> str needs { blooddrive.desktop.AtspiButtonOps } {
+    let .Some(tree) = blooddrive.desktop.AtspiButtonOps.buttons() else {
+        return std.json.encode(SemanticButtonsJson { status: "unavailable", truncated: false, buttons: [] })
+    }
+    if tree.truncated {
+        return std.json.encode(SemanticButtonsJson { status: "incomplete", truncated: true, buttons: [] })
+    }
+    let buttons = Vec.new<ButtonTargetJson>()
+    for i in 0..tree.nodes.len() {
+        let .Some(node) = tree.nodes.get_view(i) else { continue }
+        let .Some(target) = blooddrive.desktop.atspi_target_from_node(blooddrive.desktop.SemanticNode.owned(node)) else { continue }
+        if target.pid == 0 { continue }
+        let window = blooddrive.desktop.WindowInfo {
+            id: node.id.clone(),
+            title: node.window.clone(),
+            app: .Some(node.app.clone()),
+            bounds: node.bounds,
+        }
+        if blooddrive.policy.check_app(cfg, .Some(window)) is .Refuse { continue }
+        buttons.push(button_target_to_json(target))
+    }
+    std.json.encode(SemanticButtonsJson { status: "ready", truncated: false, buttons })
+}
+
 /// Builds metadata from the exact ledger entry and delivered raster viewport.
 priv fn make_observation_meta(
     entry: blooddrive.engine.ObservationEntry,
@@ -904,7 +1003,7 @@ priv fn make_observation_meta(
     roi: Option<ObserveRoi>,
     max_size: Option<u32>,
     include_image: bool,
-) -> ObservationMeta needs { blooddrive.desktop.Backend } {
+) -> ObservationMeta needs { blooddrive.desktop.Backend, blooddrive.desktop.AtspiButtonOps } {
     let observed_bounds = observed.bounds
     let (viewport_width, viewport_height) = if include_image {
         match max_size {
@@ -936,14 +1035,14 @@ priv fn make_observation_meta(
         foreground_app: blooddrive.policy.capture_app_name(cfg, window),
         pointer_x: match ptr { .Some(p) => .Some(p.x), .None => .None },
         pointer_y: match ptr { .Some(p) => .Some(p.y), .None => .None },
-        semantic: .Some("unavailable: the AT-SPI tree walk is a documented seam this wave"),
+        semantic: .Some(semantic_button_metadata(cfg)),
     }
 }
 
 /// desktop_observe at an explicit monotonic instant. Metadata-only mode still
 /// captures and policy-masks a fresh source frame, then ledgers it; it merely
 /// skips ROI raster resizing, PNG encoding and base64 delivery.
-pub fn observe_desktop_at(args: ObserveArgs, cfg: blooddrive.config.AppConfig, mut state: ServerState, now_ns: u64) -> mcp.Tool.Result needs { blooddrive.desktop.Backend } fails { McpError } {
+pub fn observe_desktop_at(args: ObserveArgs, cfg: blooddrive.config.AppConfig, mut state: ServerState, now_ns: u64) -> mcp.Tool.Result needs { blooddrive.desktop.Backend, blooddrive.desktop.AtspiButtonOps } fails { McpError } {
     let monitors = blooddrive.desktop.Backend.monitors() catch { e => fail McpError.Backend { detail: desktop_detail(e) } }
     let monitor_id: Option<str> = match args.monitor_id { .Some(m) => .Some(m.clone()), .None => cfg.control.monitor_id.clone() }
     let max_size: Option<(u32, u32)> = match args.max_size { .Some(n) => .Some((n, n)), .None => .None }
@@ -983,7 +1082,7 @@ pub fn observe_desktop_at(args: ObserveArgs, cfg: blooddrive.config.AppConfig, m
 /// desktop_observe: one ledgered, policy-masked observation with source and
 /// viewport metadata. The production wrapper uses the monotonic clock; tests
 /// use `observe_desktop_at` for deterministic TTL boundaries.
-pub fn observe_desktop(args: ObserveArgs, cfg: blooddrive.config.AppConfig, mut state: ServerState) -> mcp.Tool.Result needs { blooddrive.desktop.Backend } fails { McpError } {
+pub fn observe_desktop(args: ObserveArgs, cfg: blooddrive.config.AppConfig, mut state: ServerState) -> mcp.Tool.Result needs { blooddrive.desktop.Backend, blooddrive.desktop.AtspiButtonOps } fails { McpError } {
     observe_desktop_at(args, cfg, mut state, std.perf.now_ns())?
 }
 
@@ -1075,7 +1174,7 @@ priv fn action_failure(args: ActArgs, action: str, source: Option<ActionObservat
 /// authoritative; otherwise request_id correlation wins over the latest view.
 /// Legacy calls with no delivered view capture one fresh source observation so
 /// their normalized coordinates and receipts remain grounded and correlated.
-priv fn resolve_action_observation(args: ActArgs, cfg: blooddrive.config.AppConfig, bounds: blooddrive.desktop.Rect, display: str, mut state: ServerState, now_ns: u64) -> Result<ActionObservation, ActReceipt> needs { blooddrive.desktop.Backend } fails { McpError } {
+priv fn resolve_action_observation(args: ActArgs, cfg: blooddrive.config.AppConfig, bounds: blooddrive.desktop.Rect, display: str, mut state: ServerState, now_ns: u64) -> Result<ActionObservation, ActReceipt> needs { blooddrive.desktop.Backend, blooddrive.desktop.AtspiButtonOps } fails { McpError } {
     let action = args.type.clone() ?? ""
     let knobs = blooddrive.engine.knobs_from_config(cfg.control)
     let correlated: Option<ObservationMeta> = match args.request_id.clone() {
@@ -1381,9 +1480,137 @@ fn publish_annotations(
     }
 }
 
+priv struct SemanticPressFailure {
+    outcome: blooddrive.desktop.AtspiPressOutcome,
+    detail: str,
+}
+
+priv fn semantic_failure(outcome: blooddrive.desktop.AtspiPressOutcome, move detail: str) -> Result<blooddrive.desktop.AtspiPressOutcome, SemanticPressFailure> {
+    .Err { error: SemanticPressFailure { outcome, detail } }
+}
+
+priv fn button_target_from_args(args: ActArgs) -> Option<blooddrive.desktop.DesktopButtonTarget> {
+    let target: blooddrive.desktop.DesktopButtonTarget = if args.target is .Some(binding) {
+        button_target_from_json(binding)
+    } else {
+        let application = args.application.clone() ?? return .None
+        let label = args.label.clone() ?? return .None
+        let window = args.window.clone() ?? return .None
+        let element_token = args.element_token.clone() ?? return .None
+        let pid = args.pid ?? return .None
+        let press_index = args.press_index ?? return .None
+        blooddrive.desktop.DesktopButtonTarget {
+            application,
+            pid,
+            label,
+            window,
+            element_token,
+            press_index,
+        }
+    }
+    if target.application.trim().len() == 0 || target.element_token.trim().len() == 0 || target.pid == 0 {
+        return .None
+    }
+    .Some(target)
+}
+
+priv fn semantic_outcome_name(outcome: blooddrive.desktop.AtspiPressOutcome) -> str {
+    match outcome {
+        .Pressed => "pressed",
+        .Stale => "stale",
+        .Ambiguous => "ambiguous",
+        .Incomplete => "incomplete semantic tree or target bounds",
+        .Unavailable => "AT-SPI buttons unavailable",
+        .Failed => "native AT-SPI press failed",
+    }
+}
+
+priv fn semantic_preflight(outcome: blooddrive.desktop.AtspiPressOutcome) -> str {
+    match outcome {
+        .Stale => "stale",
+        .Ambiguous => "ambiguous",
+        .Incomplete => "incomplete",
+        .Unavailable => "unavailable",
+        .Pressed | .Failed => "fresh",
+    }
+}
+
+priv fn semantic_point_in_bounds(x: i64, y: i64, bounds: blooddrive.desktop.Rect) -> bool {
+    x >= bounds.x.to_i64() && y >= bounds.y.to_i64() &&
+        x < bounds.x.to_i64() + bounds.width.to_i64() &&
+        y < bounds.y.to_i64() + bounds.height.to_i64()
+}
+
+/// Rechecks the exact stable binding, checks its observed app/region policy,
+/// acquires the shared execution lock, and only then asks AT-SPI to press.
+priv fn press_semantic_button(args: ActArgs, cfg: blooddrive.config.AppConfig, bounds: blooddrive.desktop.Rect, display: str) -> Result<blooddrive.desktop.AtspiPressOutcome, SemanticPressFailure> needs { blooddrive.desktop.Backend, blooddrive.desktop.AtspiButtonOps, std.sys.Fs, std.sys.Env } fails { McpError } {
+    let .Some(target) = button_target_from_args(args) else {
+        return semantic_failure(.Incomplete, "button requires application, pid, label, window, element_token and press_index")
+    }
+    let .Some(tree) = blooddrive.desktop.AtspiButtonOps.buttons() else {
+        return semantic_failure(.Unavailable, "AT-SPI button discovery is unavailable")
+    }
+    match blooddrive.desktop.recheck_atspi_button(target, tree) {
+        .Ready => (),
+        .Stale => return semantic_failure(.Stale, "the stable AT-SPI button binding is stale"),
+        .Ambiguous => return semantic_failure(.Ambiguous, "the stable AT-SPI button binding is ambiguous"),
+        .Incomplete => return semantic_failure(.Incomplete, "the AT-SPI button tree is truncated"),
+    }
+    let matched: Option<blooddrive.desktop.SemanticNode> = .None
+    for i in 0..tree.nodes.len() {
+        let .Some(node) = tree.nodes.get_view(i) else { continue }
+        if blooddrive.desktop.atspi_target_matches(target, blooddrive.desktop.SemanticNode.owned(node)) {
+            matched = .Some(blooddrive.desktop.SemanticNode.owned(node))
+        }
+    }
+    let .Some(node) = matched else {
+        return semantic_failure(.Stale, "the stable AT-SPI button binding disappeared")
+    }
+    let .Some(target_bounds) = node.bounds else {
+        return semantic_failure(.Incomplete, "the AT-SPI button has no physical bounds for policy checks")
+    }
+    if target_bounds.width == 0 || target_bounds.height == 0 || bounds.width == 0 || bounds.height == 0 {
+        return semantic_failure(.Incomplete, "the AT-SPI button or observation has empty bounds")
+    }
+    let left = target_bounds.x.to_i64()
+    let top = target_bounds.y.to_i64()
+    let right = left + target_bounds.width.to_i64() - 1
+    let bottom = top + target_bounds.height.to_i64() - 1
+    let center_x = left + target_bounds.width.to_i64() / 2
+    let center_y = top + target_bounds.height.to_i64() / 2
+    for (x, y) in [(left, top), (right, top), (left, bottom), (right, bottom), (center_x, center_y)] {
+        if !semantic_point_in_bounds(x, y, bounds) {
+            return semantic_failure(.Incomplete, "the AT-SPI button extends outside the delivered observation")
+        }
+        let point = blooddrive.desktop.norm_from_pixel(x.to_i32(), y.to_i32(), bounds)
+        if blooddrive.policy.check_point(cfg, point, bounds, .Some(display.clone())) is .Refuse { reason } {
+            return semantic_failure(.Failed, reason)
+        }
+    }
+    let point = blooddrive.desktop.norm_from_pixel(center_x.to_i32(), center_y.to_i32(), bounds)
+    if !blooddrive.desktop.norm_point_valid(point) {
+        return semantic_failure(.Incomplete, "the AT-SPI button center is outside the observation")
+    }
+    let window = blooddrive.desktop.Backend.foreground_window() catch { e => fail McpError.Backend { detail: desktop_detail(e) } }
+    let primitive = blooddrive.desktop.Primitive.Click { point, button: blooddrive.desktop.MouseButton.Left, count: 1 }
+    let rules = blooddrive.policy.policy_rules_from_config(cfg)
+    if blooddrive.engine.check_task_action(blooddrive.control.TaskKind.Run, primitive, rules, window, bounds, .Some(display.clone())) is .Some(refusal) {
+        return semantic_failure(.Failed, blooddrive.engine.refusal_to_str(refusal))
+    }
+    let execution_fd = match blooddrive.engine.acquire_execution_lock() {
+        .Ok { value: fd } => fd,
+        .Err { error: refusal } => return semantic_failure(.Failed, blooddrive.engine.refusal_to_str(refusal)),
+    }
+    defer blooddrive.engine.release_execution_lock(execution_fd)
+    if mcp_control_refusal() is .Some(reason) {
+        return semantic_failure(.Failed, reason)
+    }
+    .Ok { value: blooddrive.desktop.press_atspi_button(target) }
+}
+
 /// Executes one desktop action without idempotency handling. The public
 /// `act_desktop` wrapper adds replay and structured-refusal behavior.
-fn act_desktop_once_at(args: ActArgs, cfg: blooddrive.config.AppConfig, mut state: ServerState, now_ns: u64) -> mcp.Tool.Result needs { blooddrive.desktop.Backend, blooddrive.overlay.Hud, std.sys.Clock, std.sys.Fs, std.sys.Env } fails { McpError } {
+fn act_desktop_once_at(args: ActArgs, cfg: blooddrive.config.AppConfig, mut state: ServerState, now_ns: u64) -> mcp.Tool.Result needs { blooddrive.desktop.Backend, blooddrive.desktop.AtspiButtonOps, blooddrive.overlay.Hud, std.sys.Clock, std.sys.Fs, std.sys.Env } fails { McpError } {
     let act = match args.type {
         .Some(s) => s.clone(),
         .None => return mcp.Tool.Result.error("desktop_act requires a 'type'"),
@@ -1396,7 +1623,7 @@ fn act_desktop_once_at(args: ActArgs, cfg: blooddrive.config.AppConfig, mut stat
     let bounds = blooddrive.desktop.capture_bounds(blooddrive.desktop.CaptureRequest { monitor_id: cfg.control.monitor_id.clone(), max_size: .None, full_desktop: false }, monitors)
     let display = display_for(cfg, monitors)
     let command_id = action_command_id(args)
-    let observation_action = act == "text" || act == "key" || act == "click" || act == "move" || act == "drag" || act == "scroll" || act == "hold" || act == "release"
+    let observation_action = act == "text" || act == "key" || act == "click" || act == "move" || act == "drag" || act == "scroll" || act == "hold" || act == "release" || act == "button" || act == "press_button"
     if (observation_action || act == "wait") && cfg.control.task_kind != "run" {
         return receipt_result(ActReceipt { ok: false, action: act.clone(), command_id: command_id.clone(), request_id: args.request_id.clone(), detail: .Some("refused: desktop mutations require Run mode"), refused: true }, true)
     }
@@ -1504,6 +1731,23 @@ fn act_desktop_once_at(args: ActArgs, cfg: blooddrive.config.AppConfig, mut stat
                 return receipt_result(action_failure(args, act, source, refused), true)
             }
         }
+        "button" | "press_button" => {
+            let semantic_result = press_semantic_button(args, cfg, action_bounds, display)?
+            let outcome = match semantic_result {
+                .Ok { value: pressed } => pressed,
+                .Err { error: failure } => {
+                    let refusal = action_failure(args, act, source, failure.detail)
+                    refusal.preflight = .Some(semantic_preflight(failure.outcome))
+                    return receipt_result(refusal, true)
+                },
+            }
+            if outcome != .Pressed {
+                let detail = semantic_outcome_name(outcome)
+                let refusal = action_failure(args, act, source, detail)
+                refusal.preflight = .Some(semantic_preflight(outcome))
+                return receipt_result(refusal, true)
+            }
+        }
         "release_all" => {
             blooddrive.desktop.Backend.release_all_inputs() catch { e => fail McpError.Backend { detail: desktop_detail(e) } }
         }
@@ -1541,7 +1785,7 @@ fn act_desktop_once_at(args: ActArgs, cfg: blooddrive.config.AppConfig, mut stat
                 std.sys.write_text(path, text) catch { std.sys.IoError { .. } => fail McpError.Config { detail: "cannot write the MCP finish state" } }
             }
         }
-        other => return mcp.Tool.Result.error("unknown act type '$other'; use text, key, click, move, drag, scroll, wait, hold, release, release_all, annotate, begin_turn or finish"),
+        other => return mcp.Tool.Result.error("unknown act type '$other'; use text, key, click, move, drag, scroll, wait, hold, release, release_all, annotate, begin_turn, finish, button or press_button"),
     }
     let receipt = ActReceipt { ok: true, action: act.clone(), command_id: command_id.clone(), request_id: args.request_id.clone(), detail: .None }
     if source is .Some(observed) {
@@ -1580,7 +1824,7 @@ fn act_desktop_once_at(args: ActArgs, cfg: blooddrive.config.AppConfig, mut stat
 /// idempotent. Successful tokens replay their original receipt; reusing a token
 /// for a different action is refused. Every validation/policy error is returned
 /// as a structured `ActReceipt` with `refused: true` and MCP `isError` set.
-pub fn act_desktop_at(args: ActArgs, cfg: blooddrive.config.AppConfig, mut state: ServerState, now_ns: u64) -> mcp.Tool.Result needs { blooddrive.desktop.Backend, blooddrive.overlay.Hud, std.sys.Clock, std.sys.Fs, std.sys.Env } fails { McpError } {
+pub fn act_desktop_at(args: ActArgs, cfg: blooddrive.config.AppConfig, mut state: ServerState, now_ns: u64) -> mcp.Tool.Result needs { blooddrive.desktop.Backend, blooddrive.desktop.AtspiButtonOps, blooddrive.overlay.Hud, std.sys.Clock, std.sys.Fs, std.sys.Env } fails { McpError } {
     let action = args.type.clone() ?? ""
     let command_id: Option<str> = match args.command_id.clone() {
         .Some(id) => .Some(id),
@@ -1655,7 +1899,7 @@ pub fn act_desktop_at(args: ActArgs, cfg: blooddrive.config.AppConfig, mut state
 
 /// Production `desktop_act` wrapper. The explicit-time form is public for
 /// deterministic freshness tests; existing callers retain this exact API.
-pub fn act_desktop(args: ActArgs, cfg: blooddrive.config.AppConfig, mut state: ServerState) -> mcp.Tool.Result needs { blooddrive.desktop.Backend, blooddrive.overlay.Hud, std.sys.Clock, std.sys.Fs, std.sys.Env } fails { McpError } {
+pub fn act_desktop(args: ActArgs, cfg: blooddrive.config.AppConfig, mut state: ServerState) -> mcp.Tool.Result needs { blooddrive.desktop.Backend, blooddrive.desktop.AtspiButtonOps, blooddrive.overlay.Hud, std.sys.Clock, std.sys.Fs, std.sys.Env } fails { McpError } {
     act_desktop_at(args, cfg, mut state, std.perf.now_ns())?
 }
 
@@ -1852,13 +2096,52 @@ pub fn session_stop_tool() -> mcp.Tool.Result needs { std.sys.Env, std.sys.Fs, b
     session_stop_tool_with_id(.None, mut state)?
 }
 
+// --- Resident passive Watch lifecycle ---
+
+/// Converts only the typed Watch payload into a successful MCP result. Capability
+/// gaps and transport/application failures remain honest tool errors.
+pub fn watch_desktop_result(move response: blooddrive.daemon.DesktopResponse) -> mcp.Tool.Result {
+    match move response {
+        .Watch { active, pid, generation, detail } => {
+            let payload = blooddrive.daemon.DesktopResponse.Watch { active, pid, generation, detail: detail.clone() }
+            mcp.Tool.Result.structured(payload) catch { e => { let _ = dbg(e); mcp.Tool.Result.error("cannot encode the daemon Watch payload") } }
+        },
+        .Unsupported { operation, detail } => mcp.Tool.Result.error("$operation is unsupported: $detail"),
+        .Error { detail } => mcp.Tool.Result.error(detail.clone()),
+        _ => mcp.Tool.Result.error("daemon returned a non-Watch payload for a Watch lifecycle request"),
+    }
+}
+
+priv fn watch_ipc_result(move response: blooddrive.daemon.IpcResponse) -> mcp.Tool.Result {
+    match move response {
+        .Result { payload, .. } => {
+            let decoded = blooddrive.daemon.decode_desktop_result_payload(blooddrive.daemon.IpcResponse.Result { request_id: "watch", payload })
+            if decoded is .Some(desktop) {
+                watch_desktop_result(move desktop)
+            } else {
+                mcp.Tool.Result.error("daemon returned a malformed Watch payload")
+            }
+        },
+        .Error { detail } => mcp.Tool.Result.error(detail.clone()),
+        _ => mcp.Tool.Result.error("daemon returned a non-result response for a Watch lifecycle request"),
+    }
+}
+
+/// One fresh authenticated daemon IPC exchange. `daemon.ipc_request` bounds a
+/// stalled socket read to two seconds; WatchStart/Stop additionally use bounded
+/// supervisor and process-group waits inside the daemon.
+pub fn watch_daemon(request: blooddrive.daemon.IpcRequest) -> mcp.Tool.Result needs { std.sys.Unix, std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    let response = blooddrive.daemon.ipc_request("mcp-watch", request)
+    watch_ipc_result(move response)
+}
+
 // --- Dispatch ---
 
 /// Decodes a `tools/call` and runs the matching tool. Tool-level failures
 /// become `isError` results; only schema/argument problems and backend
 /// refusals raise `McpError`. The server state (observation ledger and delivery
 /// correlation, annotation buffer) threads through the upstream-compatible tools.
-pub fn handle_tool_call(call: mcp.Tool.Call, cfg: blooddrive.config.AppConfig, mut state: ServerState) -> mcp.Tool.Result needs { blooddrive.desktop.Backend, blooddrive.overlay.Hud, std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock } fails { McpError } {
+pub fn handle_tool_call(call: mcp.Tool.Call, cfg: blooddrive.config.AppConfig, mut state: ServerState) -> mcp.Tool.Result needs { blooddrive.desktop.Backend, blooddrive.desktop.AtspiButtonOps, blooddrive.overlay.Hud, std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Unix, std.sys.Net } fails { McpError } {
     let name = call.name.clone()
     let flat_mutation = name == "click" || name == "move_cursor" || name == "type_text" || name == "press_key" || name == "scroll" || name == "open_url"
     if flat_mutation && mcp_control_refusal() is .Some(reason) {
@@ -1885,6 +2168,18 @@ pub fn handle_tool_call(call: mcp.Tool.Call, cfg: blooddrive.config.AppConfig, m
         "session_stop" => {
             let args: StopArgs = call.decode() catch { bad => fail McpError.BadArguments { detail: bad.format() } }
             session_stop_tool_with_id(args.command_id, mut state)?
+        }
+        "watch_start" | "WatchStart" => {
+            let _args: WatchArgs = call.decode() catch { bad => fail McpError.BadArguments { detail: bad.format() } }
+            watch_daemon(blooddrive.daemon.IpcRequest.WatchStart)
+        }
+        "watch_stop" | "WatchStop" => {
+            let _args: WatchArgs = call.decode() catch { bad => fail McpError.BadArguments { detail: bad.format() } }
+            watch_daemon(blooddrive.daemon.IpcRequest.WatchStop)
+        }
+        "watch_status" | "WatchStatus" => {
+            let _args: WatchArgs = call.decode() catch { bad => fail McpError.BadArguments { detail: bad.format() } }
+            watch_daemon(blooddrive.daemon.IpcRequest.WatchStatus)
         }
         "screen_capture" => {
             let args: CaptureArgs = call.decode() catch { bad => fail McpError.BadArguments { detail: bad.format() } }
@@ -1943,7 +2238,7 @@ pub fn print_server_config(binary: str) -> str {
 /// frames to stdout. Returns false when the transport broke (broken pipe), so
 /// the caller stops. Tool and handler failures are handled here (an `isError`
 /// result), so this helper is total.
-fn serve_line(mut session: mcp.Session, line: [u8], cfg: blooddrive.config.AppConfig, mut state: ServerState, mut wire: std.bytes.Bytes) -> bool needs { std.sys.Stdio, blooddrive.desktop.Backend, blooddrive.overlay.Hud, std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock } {
+fn serve_line(mut session: mcp.Session, line: [u8], cfg: blooddrive.config.AppConfig, mut state: ServerState, mut wire: std.bytes.Bytes) -> bool needs { std.sys.Stdio, blooddrive.desktop.Backend, blooddrive.desktop.AtspiButtonOps, blooddrive.overlay.Hud, std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Unix, std.sys.Net } {
     let event = session.feed(line)
     if event is .Some(ev) {
         match move ev {
@@ -1984,7 +2279,7 @@ priv fn server_session_config() -> mcp.Session.Config {
 /// the dependency note). The `headless` flag only matters for the phase-2
 /// HUD; the desktop tools are the same either way, and the backend is
 /// supplied by the caller.
-pub fn run_mcp_server(headless: bool, cfg_path: Option<str>) needs { std.sys.Stdio, blooddrive.desktop.Backend, blooddrive.overlay.Hud, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } fails { McpError } {
+pub fn run_mcp_server(headless: bool, cfg_path: Option<str>) needs { std.sys.Stdio, blooddrive.desktop.Backend, blooddrive.desktop.AtspiButtonOps, blooddrive.overlay.Hud, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Unix, std.sys.Net } fails { McpError } {
     let _ = headless
     let cfg = blooddrive.config.load_config(cfg_path) catch { e => fail McpError.Config { detail: std.text.show(e) } }
     let tools = tool_catalog()?

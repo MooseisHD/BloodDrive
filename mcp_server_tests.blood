@@ -3,6 +3,12 @@
 /// server round trip through `std.sys.Stdio.Capture`.
 namespace blooddrive.mcp_server
 
+/// Deterministic AT-SPI seam for MCP observation and button-action tests.
+layer McpAtspiFake: blooddrive.desktop.AtspiButtonOps {
+    fn buttons() -> Option<blooddrive.desktop.SemanticTree> { .None }
+    fn press(target: blooddrive.desktop.DesktopButtonTarget) -> i64 { let _ = target; -1 }
+}
+
 // --- Deterministic HUD and desktop-input test doubles ---
 
 priv struct McpHudState {
@@ -98,6 +104,81 @@ pub layer McpInputSpy(move state: std.sync.Shared<std.sync.Mutex<McpInputState>>
     }
 }
 
+priv fn mcp_atspi_button(label: str, token: str, press_index: u64, x: i32) -> blooddrive.desktop.SemanticNode {
+    blooddrive.desktop.SemanticNode {
+        id: "atspi-mcp-$token", app: "editor", role: "push button", name: label.clone(),
+        description: "MCP semantic test button", depth: 2, active: false, focused: false,
+        showing: true, visible: true,
+        bounds: .Some(blooddrive.desktop.Rect { x, y: 20, width: 100, height: 40 }),
+        pid: 4242, window: "Dialog", element_token: token.clone(), press_index,
+    }
+}
+
+priv fn mcp_atspi_tree(truncated: bool) -> blooddrive.desktop.SemanticTree {
+    let nodes = Vec.new<blooddrive.desktop.SemanticNode>()
+    nodes.push(mcp_atspi_button("Save", "/save-0", 0, 10))
+    nodes.push(mcp_atspi_button("Save", "/save-1", 1, 200))
+    nodes.push(mcp_atspi_button("Delete", "/delete-current", 0, 400))
+    nodes.push(mcp_atspi_button("Duplicate", "/duplicate", 0, 600))
+    nodes.push(mcp_atspi_button("Duplicate", "/duplicate", 0, 600))
+    nodes.push(mcp_atspi_button("native failure", "/failure", 0, 700))
+    nodes.push(mcp_atspi_button("native stale", "/native-stale", 0, 850))
+    nodes.push(mcp_atspi_button("native ambiguous", "/native-ambiguous", 0, 1000))
+    nodes.push(mcp_atspi_button("native incomplete", "/native-incomplete", 0, 1150))
+    blooddrive.desktop.SemanticTree { backend: "mock", mode: "buttons", truncated, nodes }
+}
+
+priv fn mcp_atspi_target(label: str, token: str, press_index: u64) -> blooddrive.desktop.DesktopButtonTarget {
+    blooddrive.desktop.DesktopButtonTarget {
+        application: "editor", pid: 4242, label: label.clone(), window: "Dialog",
+        element_token: token.clone(), press_index,
+    }
+}
+
+/// Stateless native-shaped fake used by the new semantic observation/action tests.
+pub layer McpAtspiRichFake: blooddrive.desktop.AtspiButtonOps {
+    fn buttons() -> Option<blooddrive.desktop.SemanticTree> { .Some(mcp_atspi_tree(false)) }
+    fn press(target: blooddrive.desktop.DesktopButtonTarget) -> i64 {
+        if target.label == "native failure" { -1 }
+        else if target.label == "native stale" { -2 }
+        else if target.label == "native ambiguous" { -3 }
+        else if target.label == "native incomplete" { -4 }
+        else { 0 }
+    }
+}
+
+pub layer McpAtspiUnavailable: blooddrive.desktop.AtspiButtonOps {
+    fn buttons() -> Option<blooddrive.desktop.SemanticTree> { .None }
+    fn press(target: blooddrive.desktop.DesktopButtonTarget) -> i64 { let _ = target; -1 }
+}
+
+pub layer McpAtspiTruncated: blooddrive.desktop.AtspiButtonOps {
+    fn buttons() -> Option<blooddrive.desktop.SemanticTree> { .Some(mcp_atspi_tree(true)) }
+    fn press(target: blooddrive.desktop.DesktopButtonTarget) -> i64 { let _ = target; 0 }
+}
+
+@derive(Copy)
+priv struct McpAtspiSpyState { presses: u64 }
+
+priv fn mcp_atspi_spy_state() -> std.sync.Shared<std.sync.Mutex<McpAtspiSpyState>> {
+    std.sync.Shared.new_mutex(McpAtspiSpyState { presses: 0 })
+}
+
+pub layer McpAtspiSpy(move state: std.sync.Shared<std.sync.Mutex<McpAtspiSpyState>>): blooddrive.desktop.AtspiButtonOps {
+    fn buttons() -> Option<blooddrive.desktop.SemanticTree> { .Some(mcp_atspi_tree(false)) }
+    fn press(target: blooddrive.desktop.DesktopButtonTarget) -> i64 {
+        let _ = target
+        let _ = std.sync.Shared.with_mutex<McpAtspiSpyState, ()>(state, |mut s: McpAtspiSpyState| {
+            s.presses = s.presses + 1
+        })
+        0
+    }
+}
+
+priv fn mcp_atspi_spy_count(state: view std.sync.Shared<std.sync.Mutex<McpAtspiSpyState>>) -> u64 {
+    std.sync.Shared.with_mutex<McpAtspiSpyState, u64>(state, |mut s: McpAtspiSpyState| s.presses)
+}
+
 test "print_server_config emits the mcpServers snippet" {
     let text = print_server_config("/usr/local/bin/blooddrive")
     let doc = std.json.Value.parse(text)?
@@ -149,7 +230,7 @@ test "observation display honors requested monitor and fallback" {
 
 test "tool catalog preserves all six upstream tools and extensions" {
     let tools = tool_catalog()?
-    assert tools.len() == 14
+    assert tools.len() == 17
     for tool in tools.view_of() {
         assert tool.meta is .None
         assert tool.output_schema is .None
@@ -165,6 +246,13 @@ test "tool catalog preserves all six upstream tools and extensions" {
         }
         assert found
     }
+    for wanted in ["watch_start", "watch_stop", "watch_status"] {
+        let found = false
+        for tool in tools.view_of() {
+            if tool.name == wanted { found = true }
+        }
+        assert found
+    }
 }
 
 test "server session retains the pre-0.0.27 message limit" {
@@ -172,7 +260,7 @@ test "server session retains the pre-0.0.27 message limit" {
 }
 
 test "screen_capture returns base64 png image content" {
-    provide { blooddrive.overlay.NullHud, blooddrive.desktop.Fake, std.sys.Env.Test, std.sys.MemFs } {
+    provide { McpAtspiFake, blooddrive.overlay.NullHud, blooddrive.desktop.Fake, std.sys.Env.Test, std.sys.MemFs } {
         let cfg = blooddrive.config.default_config()
         let result = capture_screen(true, cfg)?
         assert result.content.len() == 1
@@ -190,7 +278,7 @@ test "screen_capture returns base64 png image content" {
 }
 
 test "click validates button, count and normalized point" {
-    provide { blooddrive.overlay.NullHud, blooddrive.desktop.Fake, std.sys.Env.Test, std.sys.MemFs } {
+    provide { McpAtspiFake, blooddrive.overlay.NullHud, blooddrive.desktop.Fake, std.sys.Env.Test, std.sys.MemFs } {
         let cfg = blooddrive.config.default_config()
         let bad_button = click_point(ClickArgs { x: 0.5, y: 0.5, button: "up", count: 1 }, cfg)?
         assert mcp.Tool.Result.is_error(bad_button)
@@ -204,7 +292,7 @@ test "click validates button, count and normalized point" {
 }
 
 test "move_cursor dispatches and sensitive text requires local confirmation" {
-    provide { blooddrive.overlay.NullHud, blooddrive.desktop.Fake, std.sys.Env.Test, std.sys.MemFs } {
+    provide { McpAtspiFake, blooddrive.overlay.NullHud, blooddrive.desktop.Fake, std.sys.Env.Test, std.sys.MemFs } {
         let cfg = blooddrive.config.default_config()
         let moved = move_cursor(PointArgs { x: 0.0, y: 1.0 }, cfg)?
         assert !mcp.Tool.Result.is_error(moved)
@@ -216,7 +304,7 @@ test "move_cursor dispatches and sensitive text requires local confirmation" {
 }
 
 test "press_chord accepts keys or chord and rejects empty" {
-    provide { blooddrive.overlay.NullHud, blooddrive.desktop.Fake, std.sys.Env.Test, std.sys.MemFs } {
+    provide { McpAtspiFake, blooddrive.overlay.NullHud, blooddrive.desktop.Fake, std.sys.Env.Test, std.sys.MemFs } {
         let cfg = blooddrive.config.default_config()
         let with_keys = press_chord(PressKeyArgs { keys: .Some(["ctrl", "shift"]), chord: .None }, cfg)?
         assert !mcp.Tool.Result.is_error(with_keys)
@@ -233,7 +321,7 @@ test "press_chord accepts keys or chord and rejects empty" {
 // session loop — blocked apps, blocked regions, no bypass.
 
 test "mcp tools refuse actions inside blocked screen regions" {
-    provide { blooddrive.overlay.NullHud, blooddrive.desktop.Fake, std.sys.Env.Test, std.sys.MemFs } {
+    provide { McpAtspiFake, blooddrive.overlay.NullHud, blooddrive.desktop.Fake, std.sys.Env.Test, std.sys.MemFs } {
         let cfg = blooddrive.config.default_config()
         let regions = Vec.new<blooddrive.config.BlockedRegion>()
         regions.push(blooddrive.config.BlockedRegion { display: "*", x: 0, y: 0, width: 400, height: 300 })
@@ -253,7 +341,7 @@ test "mcp tools refuse actions inside blocked screen regions" {
 }
 
 test "mcp tools refuse input when the foreground app is blocked" {
-    provide { blooddrive.overlay.NullHud, blooddrive.desktop.Fake, std.sys.Env.Test, std.sys.MemFs } {
+    provide { McpAtspiFake, blooddrive.overlay.NullHud, blooddrive.desktop.Fake, std.sys.Env.Test, std.sys.MemFs } {
         // The Fake backend reports the foreground app as "fake".
         let cfg = blooddrive.config.default_config()
         let cfg2 = cfg.clone()
@@ -269,7 +357,7 @@ test "mcp tools refuse input when the foreground app is blocked" {
 }
 
 test "scroll rejects a zero delta" {
-    provide { blooddrive.overlay.NullHud, blooddrive.desktop.Fake, std.sys.Env.Test, std.sys.MemFs } {
+    provide { McpAtspiFake, blooddrive.overlay.NullHud, blooddrive.desktop.Fake, std.sys.Env.Test, std.sys.MemFs } {
         let cfg = blooddrive.config.default_config()
         let zero = scroll_point(ScrollArgs { x: 0.5, y: 0.5, delta: 0 }, cfg)?
         assert mcp.Tool.Result.is_error(zero)
@@ -279,7 +367,7 @@ test "scroll rejects a zero delta" {
 }
 
 test "active_window serializes the focused window as json" {
-    provide { blooddrive.overlay.NullHud, blooddrive.desktop.Fake, std.sys.Env.Test, std.sys.MemFs } {
+    provide { McpAtspiFake, blooddrive.overlay.NullHud, blooddrive.desktop.Fake, std.sys.Env.Test, std.sys.MemFs } {
         let result = active_window()?
         assert !mcp.Tool.Result.is_error(result)
         if result.content[0] is .Text { text: t } {
@@ -296,14 +384,14 @@ test "active_window serializes the focused window as json" {
 }
 
 test "open_url rejects an empty url" {
-    provide { blooddrive.overlay.NullHud, blooddrive.desktop.Fake, std.sys.Env.Test, std.sys.MemFs, std.sys.Process.Test } {
+    provide { McpAtspiFake, blooddrive.overlay.NullHud, blooddrive.desktop.Fake, std.sys.Env.Test, std.sys.MemFs, std.sys.Process.Test } {
         let bad = open_url("", blooddrive.config.default_config())
         assert mcp.Tool.Result.is_error(bad)
     }
 }
 
 test "open_url requires the exact xdg-open shell allowlist" {
-    provide { blooddrive.overlay.NullHud, blooddrive.desktop.Fake, std.sys.Env.Test, std.sys.MemFs, std.sys.Process.Test } {
+    provide { McpAtspiFake, blooddrive.overlay.NullHud, blooddrive.desktop.Fake, std.sys.Env.Test, std.sys.MemFs, std.sys.Process.Test } {
         let cfg = blooddrive.config.default_config()
         let denied = open_url("https://example.org", cfg)
         assert mcp.Tool.Result.is_error(denied)
@@ -314,7 +402,7 @@ test "open_url requires the exact xdg-open shell allowlist" {
 }
 
 test "MCP sensitive actions never approve their own confirmation" {
-    provide { blooddrive.overlay.NullHud, blooddrive.desktop.Fake, std.sys.Env.Test, std.sys.MemFs, std.sys.Clock.Fixed } {
+    provide { McpAtspiFake, blooddrive.overlay.NullHud, blooddrive.desktop.Fake, std.sys.Env.Test, std.sys.MemFs, std.sys.Clock.Fixed } {
         let cfg = blooddrive.config.default_config()
         assert mcp.Tool.Result.is_error(type_text("literal", cfg)?)
         assert mcp.Tool.Result.is_error(press_chord(PressKeyArgs { keys: .Some(["a"]), chord: .None }, cfg)?)
@@ -327,7 +415,7 @@ test "MCP sensitive actions never approve their own confirmation" {
 }
 
 test "MCP mutations refuse Plan mode" {
-    provide { blooddrive.overlay.NullHud, blooddrive.desktop.Fake, std.sys.Env.Test, std.sys.MemFs } {
+    provide { McpAtspiFake, blooddrive.overlay.NullHud, blooddrive.desktop.Fake, std.sys.Env.Test, std.sys.MemFs } {
         let cfg = blooddrive.config.default_config()
         cfg.control.task_kind = "plan"
         let result = move_cursor(PointArgs { x: 0.5, y: 0.5 }, cfg)?
@@ -337,7 +425,7 @@ test "MCP mutations refuse Plan mode" {
 
 test "run_mcp_server answers a tools/call over stdio" {
     let env: std.sys.EnvMap = std.sys.EnvMap.from([("HOME", "/home/mcp")])?
-    provide { blooddrive.overlay.NullHud, blooddrive.desktop.Fake, std.sys.Stdio.Capture, std.sys.Env.Fixed(move env), std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed } {
+    provide { McpAtspiFake, blooddrive.overlay.NullHud, blooddrive.desktop.Fake, std.sys.Stdio.Capture, std.sys.Env.Fixed(move env), std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Unix.Live, std.sys.Net.Live } {
         std.sys.Stdio.Capture.feed_text("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-11-25\",\"capabilities\":{},\"clientInfo\":{\"name\":\"test\",\"version\":\"0\"}}}\n{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\",\"params\":{}}\n{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"get_active_window\",\"arguments\":{}}}\n")
         run_mcp_server(false, .None)?
         let out = std.sys.Stdio.Capture.stdout_text()?
@@ -358,7 +446,7 @@ test "run_mcp_server answers a tools/call over stdio" {
                         assert tools is .Some(_)
                         assert json_member(r, "nextCursor") is .None
                         if tools is .Some(t) {
-                            assert t.len() == 14
+                            assert t.len() == 17
                         }
                     }
                 }
@@ -371,7 +459,7 @@ test "run_mcp_server answers a tools/call over stdio" {
 // --- Upstream-compatible six-tool regressions (phase 6) ---
 
 test "desktop_observe returns image plus honest metadata" {
-    provide { blooddrive.overlay.NullHud, blooddrive.desktop.Fake, std.sys.Clock.Fixed } {
+    provide { McpAtspiFake, blooddrive.overlay.NullHud, blooddrive.desktop.Fake, std.sys.Clock.Fixed } {
         let cfg = blooddrive.config.default_config()
         let state = ServerState {}
         let result = observe_desktop(ObserveArgs {}, cfg, mut state)?
@@ -399,7 +487,7 @@ test "desktop_observe returns image plus honest metadata" {
 }
 
 test "desktop_observe omits private app names in image and metadata-only responses" {
-    provide { blooddrive.overlay.NullHud, blooddrive.desktop.Fake, std.sys.Clock.Fixed } {
+    provide { McpAtspiFake, blooddrive.overlay.NullHud, blooddrive.desktop.Fake, std.sys.Clock.Fixed } {
         let cfg = blooddrive.config.default_config()
         let state = ServerState {}
         let visible = observe_desktop(ObserveArgs { include_image: .Some(false) }, cfg, mut state)?
@@ -417,7 +505,7 @@ test "desktop_observe omits private app names in image and metadata-only respons
 }
 
 test "desktop_act applies guarded actions and refuses blocked policy" {
-    provide { blooddrive.overlay.NullHud, blooddrive.desktop.Fake, std.sys.Clock.Fixed, std.sys.Env.Test, std.sys.MemFs() } {
+    provide { McpAtspiFake, blooddrive.overlay.NullHud, blooddrive.desktop.Fake, std.sys.Clock.Fixed, std.sys.Env.Test, std.sys.MemFs() } {
         let cfg = blooddrive.config.default_config()
         let st = ServerState {}
         let click = act_desktop(ActArgs { type: .Some("click"), x: .Some(0.5), y: .Some(0.5) }, cfg, mut st)?
@@ -462,7 +550,7 @@ test "desktop_act applies guarded actions and refuses blocked policy" {
 }
 
 test "desktop_act command ids replay and refusals are structured" {
-    provide { blooddrive.overlay.NullHud, blooddrive.desktop.Fake, std.sys.Clock.Fixed, std.sys.Env.Test, std.sys.MemFs() } {
+    provide { McpAtspiFake, blooddrive.overlay.NullHud, blooddrive.desktop.Fake, std.sys.Clock.Fixed, std.sys.Env.Test, std.sys.MemFs() } {
         let cfg = blooddrive.config.default_config()
         let state = ServerState {}
         let first = act_desktop(ActArgs { type: .Some("move"), x: .Some(0.25), y: .Some(0.75), command_id: .Some("cmd-replay") }, cfg, mut state)?
@@ -524,8 +612,8 @@ test "desktop_act command ids replay and refusals are structured" {
 
 test "MCP mutation respects another engine owner" {
     let env: std.sys.EnvMap = std.sys.EnvMap.from([("HOME", "/home/mcp-authority")])?
-    provide { blooddrive.overlay.NullHud, blooddrive.desktop.Fake, blooddrive.engine.AutoConfirm, std.sys.Env.Fixed(move env), std.sys.MemFs(), std.sys.Clock.Fixed } {
-        provide { blooddrive.overlay.NullHud, blooddrive.engine.Standard } {
+    provide { McpAtspiFake, blooddrive.overlay.NullHud, blooddrive.desktop.Fake, blooddrive.engine.AutoConfirm, std.sys.Env.Fixed(move env), std.sys.MemFs(), std.sys.Clock.Fixed } {
+        provide { McpAtspiFake, blooddrive.overlay.NullHud, blooddrive.engine.Standard } {
             let claim = match blooddrive.engine.Engine.claim("cli")? {
                 .Ok { value: c } => c,
                 .Err { .. } => blooddrive.engine.Claim { token: 0, holder: "none" },
@@ -542,7 +630,7 @@ test "MCP mutation respects another engine owner" {
 
 test "session_stop command ids are idempotent" {
     let env: std.sys.EnvMap = std.sys.EnvMap.from([("HOME", "/home/mcp-stop")])?
-    provide { blooddrive.overlay.NullHud, blooddrive.desktop.Fake, std.sys.Env.Fixed(move env), std.sys.MemFs } {
+    provide { McpAtspiFake, blooddrive.overlay.NullHud, blooddrive.desktop.Fake, std.sys.Env.Fixed(move env), std.sys.MemFs } {
         let state = ServerState {}
         let first = session_stop_tool_with_id(.Some("stop-1"), mut state)?
         assert !mcp.Tool.Result.is_error(first)
@@ -561,7 +649,7 @@ test "overlay_annotate publishes replaces and clears through Hud.update" {
     let hud = mcp_hud_state()
     defer std.sync.Shared.release_mutex<McpHudState>(move hud)
     let hud_layer = hud.share()
-    provide { McpRecordingHud(move hud_layer), blooddrive.desktop.Fake } {
+    provide { McpAtspiFake, McpRecordingHud(move hud_layer), blooddrive.desktop.Fake } {
         let state = ServerState {}
         let shapes = Vec.new<AnnotateShapeArgs>()
         shapes.push(AnnotateShapeArgs {
@@ -628,7 +716,7 @@ test "overlay_annotate retains observation topology and action receipt identity"
     defer std.sync.Shared.release_mutex<McpInputState>(move input)
     let hud_layer = hud.share()
     let input_layer = input.share()
-    provide {
+    provide { McpAtspiFake,
         McpRecordingHud(move hud_layer),
         McpInputSpy(move input_layer),
         std.sys.Env.Test,
@@ -690,7 +778,7 @@ test "Plan and Guide annotations and refused mutations inject no desktop input" 
     defer std.sync.Shared.release_mutex<McpInputState>(move input)
     let hud_layer = hud.share()
     let input_layer = input.share()
-    provide {
+    provide { McpAtspiFake,
         McpRecordingHud(move hud_layer),
         McpInputSpy(move input_layer),
         std.sys.Env.Test,
@@ -717,7 +805,7 @@ test "Plan and Guide annotations and refused mutations inject no desktop input" 
 
 test "session_stop writes the control command and releases inputs" {
     let env: std.sys.EnvMap = std.sys.EnvMap.from([("HOME", "/home/mcp")])?
-    provide { blooddrive.overlay.NullHud, blooddrive.desktop.Fake, std.sys.Env.Fixed(move env), std.sys.MemFs } {
+    provide { McpAtspiFake, blooddrive.overlay.NullHud, blooddrive.desktop.Fake, std.sys.Env.Fixed(move env), std.sys.MemFs } {
         let result = session_stop_tool()?
         assert !mcp.Tool.Result.is_error(result)
         let cmd = std.sys.Fs.read_text("/home/mcp/.local/share/blooddrive/run/control")?
@@ -730,7 +818,7 @@ test "session_stop writes the control command and releases inputs" {
 }
 
 test "session_stop refuses later desktop_act mutations until local resume" {
-    provide { blooddrive.overlay.NullHud, blooddrive.desktop.Fake, std.sys.Clock.Fixed, std.sys.Env.Test, std.sys.MemFs() } {
+    provide { McpAtspiFake, blooddrive.overlay.NullHud, blooddrive.desktop.Fake, std.sys.Clock.Fixed, std.sys.Env.Test, std.sys.MemFs() } {
         std.sys.Env.Test.set("HOME", "/home/mcp-stop-gate")
         let cfg = blooddrive.config.default_config()
         let state = ServerState {}
@@ -760,7 +848,7 @@ test "session_stop refuses later desktop_act mutations until local resume" {
 
 test "session_resume is read-only and refuses a physical pause" {
     let env: std.sys.EnvMap = std.sys.EnvMap.from([("HOME", "/home/mcp")])?
-    provide { blooddrive.overlay.NullHud, std.sys.Env.Fixed(move env), std.sys.MemFs } {
+    provide { McpAtspiFake, blooddrive.overlay.NullHud, std.sys.Env.Fixed(move env), std.sys.MemFs } {
         std.sys.Fs.make_dir_all("/home/mcp/.local/share/blooddrive/run")?
         std.sys.write_text("/home/mcp/.local/share/blooddrive/run/session.json", "{\"status\":\"paused\",\"started_ns\":1,\"turns\":2,\"summary\":\"paused\"}")?
         let result = session_resume_tool()?
@@ -775,7 +863,7 @@ test "session_resume is read-only and refuses a physical pause" {
 
 test "session_status reads the live state file" {
     let env: std.sys.EnvMap = std.sys.EnvMap.from([("HOME", "/home/mcp")])?
-    provide { blooddrive.overlay.NullHud, std.sys.Env.Fixed(move env), std.sys.MemFs, std.sys.Clock.Fixed } {
+    provide { McpAtspiFake, blooddrive.overlay.NullHud, std.sys.Env.Fixed(move env), std.sys.MemFs, std.sys.Clock.Fixed } {
         std.sys.Fs.make_dir_all("/home/mcp/.local/share/blooddrive/run")?
         std.sys.write_text("/home/mcp/.local/share/blooddrive/run/session.json", "{\"status\":\"running\",\"started_ns\":1,\"turns\":3,\"summary\":\"working\"}")?
         let state = ServerState {}
@@ -803,7 +891,7 @@ test "crop_frame crops to the normalized ROI" {
 }
 
 test "desktop observation correlation carries source viewport and request" {
-    provide { blooddrive.overlay.NullHud, blooddrive.desktop.Fake, std.sys.Clock.Fixed } {
+    provide { McpAtspiFake, blooddrive.overlay.NullHud, blooddrive.desktop.Fake, std.sys.Clock.Fixed } {
         let cfg = blooddrive.config.default_config()
         cfg.control.observation_ttl_ns = .Some(1_000_000_000)
         let state = ServerState {}
@@ -829,7 +917,7 @@ test "desktop observation correlation carries source viewport and request" {
 }
 
 test "metadata-only observations enter the ledger without a raster" {
-    provide { blooddrive.overlay.NullHud, blooddrive.desktop.Fake, std.sys.Clock.Fixed } {
+    provide { McpAtspiFake, blooddrive.overlay.NullHud, blooddrive.desktop.Fake, std.sys.Clock.Fixed } {
         let cfg = blooddrive.config.default_config()
         cfg.control.observation_ttl_ns = .Some(1_000_000_000)
         let state = ServerState {}
@@ -860,7 +948,7 @@ test "metadata-only observations enter the ledger without a raster" {
 }
 
 test "desktop act rejects a stale delivered observation" {
-    provide { blooddrive.overlay.NullHud, blooddrive.desktop.Fake, std.sys.Clock.Fixed, std.sys.Env.Test, std.sys.MemFs } {
+    provide { McpAtspiFake, blooddrive.overlay.NullHud, blooddrive.desktop.Fake, std.sys.Clock.Fixed, std.sys.Env.Test, std.sys.MemFs } {
         std.sys.Env.Test.set("HOME", "/home/mcp-freshness-stale")
         let cfg = blooddrive.config.default_config()
         cfg.control.observation_ttl_ns = .Some(1_000_000_000)
@@ -888,7 +976,7 @@ test "desktop act rejects a stale delivered observation" {
 }
 
 test "fresh action receipts retain correlation and replay" {
-    provide { blooddrive.overlay.NullHud, blooddrive.desktop.Fake, std.sys.Clock.Fixed, std.sys.Env.Test, std.sys.MemFs } {
+    provide { McpAtspiFake, blooddrive.overlay.NullHud, blooddrive.desktop.Fake, std.sys.Clock.Fixed, std.sys.Env.Test, std.sys.MemFs } {
         std.sys.Env.Test.set("HOME", "/home/mcp-freshness-fresh")
         let cfg = blooddrive.config.default_config()
         cfg.control.observation_ttl_ns = .Some(1_000_000_000)
@@ -929,6 +1017,139 @@ test "fresh action receipts retain correlation and replay" {
             } else {
                 assert false
             }
+        } else {
+            assert false
+        }
+    }
+}
+
+test "watch lifecycle results preserve typed daemon payloads" {
+    let watch = blooddrive.daemon.DesktopResponse.Watch { active: true, pid: .Some(42), generation: 7, detail: "active" }
+    let outer = blooddrive.daemon.IpcResponse.Result { request_id: "watch.status", payload: std.json.encode(watch.clone()) }
+    let result = watch_ipc_result(move outer)
+    assert !mcp.Tool.Result.is_error(result)
+    if result.content[0] is .Text { text: text } {
+        let decoded: blooddrive.daemon.DesktopResponse = std.json.decode(text.clone())?
+        assert decoded == watch
+    } else {
+        assert false
+    }
+    let stopped = watch_desktop_result(move blooddrive.daemon.DesktopResponse.Watch { active: false, pid: .None, generation: 0, detail: "stopped" })
+    assert !mcp.Tool.Result.is_error(stopped)
+    let unsupported = watch_desktop_result(move blooddrive.daemon.DesktopResponse.Unsupported { operation: "watch.start", detail: "no resident daemon" })
+    assert mcp.Tool.Result.is_error(unsupported)
+    let wrong = watch_desktop_result(move blooddrive.daemon.DesktopResponse.Configuration { text: "not a watch" })
+    assert mcp.Tool.Result.is_error(wrong)
+}
+
+test "semantic observation exposes complete stable button bindings" {
+    provide { blooddrive.overlay.NullHud, blooddrive.desktop.Fake, McpAtspiRichFake, std.sys.Clock.Fixed } {
+        let cfg = blooddrive.config.default_config()
+        let state = ServerState {}
+        let result = observe_desktop_at(ObserveArgs { include_image: .Some(false) }, cfg, mut state, 1)?
+        if result.content[0] is .Text { text: text } {
+            let meta = std.json.decode<ObservationMeta>(text.clone())?
+            let semantic = std.json.decode<SemanticButtonsJson>(meta.semantic ?? "")?
+            assert semantic.status == "ready" && !semantic.truncated
+            assert semantic.buttons.len() == 9
+            let found = false
+            for button in semantic.buttons {
+                if button.element_token == "/save-1" {
+                    found = true
+                    assert button.application == "editor" && button.pid == 4242
+                    assert button.label == "Save" && button.window == "Dialog" && button.press_index == 1
+                }
+            }
+            assert found
+        } else {
+            assert false
+        }
+    }
+    provide { blooddrive.overlay.NullHud, blooddrive.desktop.Fake, McpAtspiTruncated, std.sys.Clock.Fixed } {
+        let state = ServerState {}
+        let result = observe_desktop_at(ObserveArgs { include_image: .Some(false) }, blooddrive.config.default_config(), mut state, 1)?
+        if result.content[0] is .Text { text: text } {
+            let meta = std.json.decode<ObservationMeta>(text.clone())?
+            let semantic = std.json.decode<SemanticButtonsJson>(meta.semantic ?? "")?
+            assert semantic.status == "incomplete" && semantic.truncated && semantic.buttons.len() == 0
+        } else {
+            assert false
+        }
+    }
+}
+
+test "semantic button actions preserve stale ambiguous and native outcomes" {
+    provide { blooddrive.overlay.NullHud, blooddrive.desktop.Fake, McpAtspiRichFake, blooddrive.engine.AutoConfirm, std.sys.Env.Test, std.sys.MemFs, std.sys.Clock.Fixed } {
+        std.sys.Env.Test.set("HOME", "/home/mcp-semantic")
+        let cfg = blooddrive.config.default_config()
+        let state = ServerState {}
+        let target = button_target_to_json(mcp_atspi_target("Save", "/save-0", 0))
+        let pressed = act_desktop(ActArgs { type: .Some("button"), target: .Some(target) }, cfg, mut state)?
+        assert !mcp.Tool.Result.is_error(pressed)
+        if pressed.content[0] is .Text { text: text } {
+            let receipt = std.json.decode<ActReceipt>(text.clone())?
+            assert receipt.ok && receipt.action == "button" && receipt.observation_id > 0
+        } else {
+            assert false
+        }
+        let cases: [(str, str, u64, str)] = [
+            ("Save", "/save-old", 0, "stale"),
+            ("Duplicate", "/duplicate", 0, "ambiguous"),
+            ("native stale", "/native-stale", 0, "stale"),
+            ("native ambiguous", "/native-ambiguous", 0, "ambiguous"),
+            ("native incomplete", "/native-incomplete", 0, "incomplete"),
+            ("native failure", "/failure", 0, "fresh"),
+        ]
+        for (label, token, index, preflight) in cases {
+            let binding = button_target_to_json(mcp_atspi_target(label, token, index))
+            let result = act_desktop(ActArgs { type: .Some("press_button"), target: .Some(binding) }, cfg, mut state)?
+            assert mcp.Tool.Result.is_error(result)
+            if result.content[0] is .Text { text: text } {
+                let receipt = std.json.decode<ActReceipt>(text.clone())?
+                assert !receipt.ok && receipt.refused && receipt.preflight == .Some(preflight.clone())
+            } else {
+                assert false
+            }
+        }
+    }
+}
+
+test "semantic button press enforces observation policy and Run mode" {
+    let spy = mcp_atspi_spy_state()
+    defer std.sync.Shared.release_mutex<McpAtspiSpyState>(move spy)
+    let spy_layer = spy.share()
+    provide { blooddrive.overlay.NullHud, blooddrive.desktop.Fake, McpAtspiSpy(move spy_layer), blooddrive.engine.AutoConfirm, std.sys.Env.Test, std.sys.MemFs, std.sys.Clock.Fixed } {
+        std.sys.Env.Test.set("HOME", "/home/mcp-semantic-policy")
+        let binding = button_target_to_json(mcp_atspi_target("Save", "/save-0", 0))
+        let args = ActArgs { type: .Some("button"), target: .Some(binding) }
+        let blocked_app = blooddrive.config.default_config()
+        blocked_app.blocked_apps = ["fake"]
+        let refused_app = act_desktop(args, blocked_app, mut ServerState {})?
+        assert mcp.Tool.Result.is_error(refused_app)
+        assert mcp_atspi_spy_count(spy) == 0
+
+        let blocked_region = blooddrive.config.default_config()
+        blocked_region.blocked_regions = [blooddrive.config.BlockedRegion { display: "*", x: 0, y: 0, width: 2000, height: 1200 }]
+        let refused_region = act_desktop(args, blocked_region, mut ServerState {})?
+        assert mcp.Tool.Result.is_error(refused_region)
+        assert mcp_atspi_spy_count(spy) == 0
+
+        let plan = blooddrive.config.default_config()
+        plan.control.task_kind = "plan"
+        let refused_plan = act_desktop(args, plan, mut ServerState {})?
+        assert mcp.Tool.Result.is_error(refused_plan)
+        assert mcp_atspi_spy_count(spy) == 0
+
+        let fresh = blooddrive.config.default_config()
+        fresh.control.observation_ttl_ns = .Some(1_000_000_000)
+        let state = ServerState {}
+        let observed = observe_desktop_at(ObserveArgs { include_image: .Some(false) }, fresh, mut state, 1_000_000_000)?
+        if observed.content[0] is .Text { text: text } {
+            let meta = std.json.decode<ObservationMeta>(text.clone())?
+            let stale_args = ActArgs { type: .Some("button"), target: args.target.clone(), observation_id: .Some(meta.observation_id) }
+            let stale = act_desktop_at(stale_args, fresh, mut state, 2_000_000_000)?
+            assert mcp.Tool.Result.is_error(stale)
+            assert mcp_atspi_spy_count(spy) == 0
         } else {
             assert false
         }

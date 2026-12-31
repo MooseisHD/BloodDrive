@@ -91,6 +91,14 @@ pub struct ControlSettings {
     echo_suppression: bool = true,
 }
 
+/// Passive desktop Watch settings (`[watch]`). The core types stay in
+/// `blooddrive.watch`; this adapter is the only configuration-facing wrapper.
+@derive(std.Eq, std.Show)
+pub struct WatchSettings {
+    limits: blooddrive.watch.WatchLimits,
+    scope: blooddrive.watch.WatchScope,
+}
+
 /// HUD and presentation defaults (`[ui]`), phase-1 subset. The overlay
 /// itself lands in phase 2.
 @derive(std.Eq, std.Show, std.Json)
@@ -145,6 +153,11 @@ pub struct AppConfig {
     routing: RoleRoutes,
     control: ControlSettings,
     ui: UiSettings,
+    /// Passive Watch defaults are filled in for older configuration literals.
+    watch: WatchSettings = WatchSettings {
+        limits: blooddrive.watch.WatchLimits { call_budget: 1000, idle_interval_ns: 250_000_000, max_frame_age_ns: 2_000_000_000 },
+        scope: .FullDesktop,
+    },
     blocked_apps: Vec<str>,
     allowed_apps: Vec<str> = [],
     allowed_urls: Vec<str> = [],
@@ -206,6 +219,10 @@ pub fn default_config() -> AppConfig {
             hud_auto_hide: .None,
             hud_always_on_top: .None,
             onboarding_completed: .None,
+        },
+        watch: WatchSettings {
+            limits: blooddrive.watch.default_watch_limits(),
+            scope: .FullDesktop,
         },
         blocked_apps: [],
         allowed_apps: [],
@@ -302,6 +319,67 @@ priv fn opt_u32(v: toml.Value, key: str, prefix: str) -> Option<u32> fails { Con
         return .Some(value.to_u32())
     }
     .None
+}
+
+/// Decodes the `[watch]` sampling limits without changing the pure core's
+/// zero-value semantics: zero budget/idle/frame age remain meaningful.
+pub fn decode_watch_limits(v: toml.Value, prefix: str) -> blooddrive.watch.WatchLimits fails { ConfigError } {
+    blooddrive.watch.WatchLimits {
+        call_budget: opt_u64(v, "call_budget", prefix)? ?? 1000,
+        idle_interval_ns: opt_u64(v, "idle_interval_ns", prefix)? ?? 250_000_000,
+        max_frame_age_ns: opt_u64(v, "max_frame_age_ns", prefix)? ?? 2_000_000_000,
+    }
+}
+
+/// Adapts flat `[watch]` scope keys to the pure core's physical-pixel scope.
+/// `monitor` selects the primary monitor when `monitor_id` is omitted;
+/// `region` additionally requires positive width and height during validation.
+pub fn decode_watch_scope(v: toml.Value, prefix: str) -> blooddrive.watch.WatchScope fails { ConfigError } {
+    let kind = expect_str(v, "scope", prefix)?
+    let monitor_id = opt_str(v, "monitor_id", prefix)?
+    if kind == "full_desktop" || kind == "full" {
+        return blooddrive.watch.WatchScope.FullDesktop
+    }
+    if kind == "monitor" || kind == "primary" {
+        return blooddrive.watch.WatchScope.Monitor { monitor_id }
+    }
+    if kind != "region" {
+        fail ConfigError.InvalidValue { key: "${prefix}.scope", detail: "expected full_desktop, monitor or region" }
+    }
+    let x = match opt_i64(v, "x", prefix)? {
+        .Some(n) => {
+            if n < -2147483648i64 || n > 2147483647i64 {
+                fail ConfigError.InvalidValue { key: "${prefix}.x", detail: "coordinate is out of range" }
+            }
+            n.to_i32()
+        },
+        .None => 0,
+    }
+    let y = match opt_i64(v, "y", prefix)? {
+        .Some(n) => {
+            if n < -2147483648i64 || n > 2147483647i64 {
+                fail ConfigError.InvalidValue { key: "${prefix}.y", detail: "coordinate is out of range" }
+            }
+            n.to_i32()
+        },
+        .None => 0,
+    }
+    blooddrive.watch.WatchScope.Region {
+        monitor_id,
+        bounds: blooddrive.desktop.Rect {
+            x,
+            y,
+            width: opt_u32(v, "width", prefix)? ?? 0,
+            height: opt_u32(v, "height", prefix)? ?? 0,
+        },
+    }
+}
+
+pub fn default_watch_settings() -> WatchSettings {
+    WatchSettings {
+        limits: blooddrive.watch.default_watch_limits(),
+        scope: .FullDesktop,
+    }
 }
 
 priv fn opt_str_list(v: toml.Value, key: str, prefix: str) -> Option<Vec<str>> fails { ConfigError } {
@@ -532,6 +610,22 @@ priv fn validate_config(cfg: AppConfig) fails { ConfigError } {
     if cfg.ui.hud_scale is .Some(s) && (!s.is_finite() || s < 0.5 || s > 3.0) {
         fail ConfigError.InvalidValue { key: "ui.hud_scale", detail: "expected a scale from 0.5 to 3.0" }
     }
+    match cfg.watch.scope.clone() {
+        blooddrive.watch.WatchScope.Region { monitor_id, bounds } => {
+            if monitor_id is .Some(id) && id.trim().is_empty() {
+                fail ConfigError.InvalidValue { key: "watch.monitor_id", detail: "monitor id must not be empty" }
+            }
+            if bounds.width == 0 || bounds.height == 0 {
+                fail ConfigError.InvalidValue { key: "watch", detail: "Watch regions require positive dimensions" }
+            }
+        },
+        blooddrive.watch.WatchScope.Monitor { monitor_id } => {
+            if monitor_id is .Some(id) && id.trim().is_empty() {
+                fail ConfigError.InvalidValue { key: "watch.monitor_id", detail: "monitor id must not be empty" }
+            }
+        },
+        blooddrive.watch.WatchScope.FullDesktop => (),
+    }
     for blocked in cfg.blocked_regions {
         if blocked.display.trim().is_empty() || blocked.width == 0 || blocked.height == 0 {
             fail ConfigError.InvalidValue { key: "blocked_regions", detail: "region display and positive dimensions are required" }
@@ -541,7 +635,7 @@ priv fn validate_config(cfg: AppConfig) fails { ConfigError } {
 }
 
 priv fn known_root_key(key: str) -> bool {
-    for known in ["version", "providers", "routing", "control", "ui", "blocked_apps", "allowed_apps", "allowed_urls", "blocked_urls", "allowed_shells", "blocked_shells", "private_apps", "blocked_regions", "boundaries", "logging", "aliases", "privacy", "voice_output", "shell", "shells", "recording", "http_headers"] {
+    for known in ["version", "providers", "routing", "control", "ui", "watch", "blocked_apps", "allowed_apps", "allowed_urls", "blocked_urls", "allowed_shells", "blocked_shells", "private_apps", "blocked_regions", "boundaries", "logging", "aliases", "privacy", "voice_output", "shell", "shells", "recording", "http_headers"] {
         if key == known { return true }
     }
     false
@@ -718,6 +812,24 @@ pub fn decode_config(doc: toml.Value) -> AppConfig fails { ConfigError } {
         if cfg.ui.hud_opacity is .Some(a) && (a < 0.2 || a > 1.0) {
             fail ConfigError.InvalidValue { key: "ui.hud_opacity", detail: "expected opacity from 0.2 to 1.0" }
         }
+    }
+
+    // [watch] is additive: an absent or partially populated table inherits
+    // the conservative pure-core defaults.
+    let w = optional_table(doc, "watch", "root")?
+    if w is .Some(t) {
+        let d = cfg.watch
+        let limits = if t.get("call_budget") is .Some(_) || t.get("idle_interval_ns") is .Some(_) || t.get("max_frame_age_ns") is .Some(_) {
+            decode_watch_limits(t, "watch")?
+        } else {
+            d.limits
+        }
+        let scope = if t.get("scope") is .Some(_) {
+            decode_watch_scope(t, "watch")?
+        } else {
+            d.scope
+        }
+        cfg.watch = WatchSettings { limits, scope }
     }
 
     // Privacy subset (phase 1): top-level arrays.
@@ -1002,6 +1114,22 @@ pub fn encode_config(cfg: AppConfig) -> str {
     if cfg.control.tts_volume is .Some(v) { out.push_str("tts_volume = $v\n") }
     out.push_str("push_to_talk = ${cfg.control.push_to_talk}\n")
     out.push_str("echo_suppression = ${cfg.control.echo_suppression}\n")
+    out.push_str("\n[watch]\n")
+    match cfg.watch.scope.clone() {
+        blooddrive.watch.WatchScope.FullDesktop => out.push_str("scope = \"full_desktop\"\n"),
+        blooddrive.watch.WatchScope.Monitor { monitor_id } => {
+            out.push_str("scope = \"monitor\"\n")
+            if monitor_id is .Some(id) { out.push_str("monitor_id = ${toml.format_toml_string(id)}\n") }
+        },
+        blooddrive.watch.WatchScope.Region { monitor_id, bounds } => {
+            out.push_str("scope = \"region\"\n")
+            if monitor_id is .Some(id) { out.push_str("monitor_id = ${toml.format_toml_string(id)}\n") }
+            out.push_str("x = ${bounds.x}\ny = ${bounds.y}\nwidth = ${bounds.width}\nheight = ${bounds.height}\n")
+        },
+    }
+    out.push_str("call_budget = ${cfg.watch.limits.call_budget}\n")
+    out.push_str("idle_interval_ns = ${cfg.watch.limits.idle_interval_ns}\n")
+    out.push_str("max_frame_age_ns = ${cfg.watch.limits.max_frame_age_ns}\n")
     out.push_str("\n[ui]\n")
     if cfg.ui.locale is .Some(l) { out.push_str("locale = ${toml.format_toml_string(l)}\n") }
     if cfg.ui.hud_anchor is .Some(a) { out.push_str("hud_anchor = ${toml.format_toml_string(a)}\n") }
@@ -1370,6 +1498,15 @@ priv fn merge_document(
         doc_table(default_doc, "ui"),
         "ui",
         ["locale", "hud_anchor", "hud_style", "skin", "hud_scale", "share_annotations", "hud_monitor", "hud_top_offset", "hud_opacity", "hud_auto_hide", "hud_always_on_top", "onboarding_completed"],
+    )?
+    let out = sync_known_table(
+        out,
+        current_doc,
+        doc_table(base_doc, "watch"),
+        doc_table(desired_doc, "watch"),
+        doc_table(default_doc, "watch"),
+        "watch",
+        ["scope", "monitor_id", "x", "y", "width", "height", "call_budget", "idle_interval_ns", "max_frame_age_ns"],
     )?
     let out = sync_known_table(
         out,

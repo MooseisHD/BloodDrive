@@ -68,7 +68,7 @@ without pushing. The previous code milestones `56c46f1` and `617e1a7` were commi
 
 - Integrated milestone commit: `b82ac4a` (`Complete Guide ACP and passive Watch milestones`),
   committed locally without pushing.
-- Full workspace validation passed `blood check --all-errors`, **580/580** uncached tests, and
+- Full workspace validation passed `blood check --all-errors`, **601/601** uncached tests, and
   `blood lint` with **0 findings**. The release build succeeded. Native C syntax, HUD event,
   20,000-case composition, private tray, and deterministic Wayland overlay checks pass. ASan/UBSan
   and standard Valgrind checks report zero errors; libdbus still-reachable allocations are documented.
@@ -81,7 +81,7 @@ without pushing. The previous code milestones `56c46f1` and `617e1a7` were commi
   p95** and **48 ms maximum**, meeting the 50 ms p95 and 250 ms maximum release goals. The earlier
   **81 ms loaded p95** included the CLI Resume helper and is retained only as harness context.
 - The installed release and source binary both have SHA-256
-  `f0a304a3c0b526bf53f59611e4011e2ed4310b50cf1083fcd26480c802796b89`. Installer install/uninstall
+  `a0822437f45a0ff0191df1cb67fbdfd1fc0b2df63dd0250b08e4491cf841504b`. Installer install/uninstall
   smoke tests preserve configuration. The real profile installation also preserves the active config
   hash `7b8deaa04c2d34ff77969c55f4eaafce50947f87504e3eb7cabba0ff6fbf6831`.
 - Real resident `ListeningStart` returned `active=true` with a worker PID, and `ListeningStop` returned
@@ -98,9 +98,18 @@ without pushing. The previous code milestones `56c46f1` and `617e1a7` were commi
   waiting on descendants. The pure passive Watch core covers scopes, digests, freshness, budgets, and
   reset transitions without injecting input. Focused suites pass: overlay **38/38**, MCP **36/36**,
   Watch **10/10**, and host **21/21**.
+- Resident passive Watch configuration and daemon IPC now provide idempotent start/stop/status,
+  supervised capture, cancellation, and no replay. Semantic AT-SPI targeting discovered **239 buttons**
+  on the live GNOME bus, rejected a stale press, and completed a native Settings press. Recording now
+  has bounded segments, atomic part-file finalization, and audio-mux support. Focused Watch/config/daemon
+  suites pass **40/40**, semantic Wayland tests **45/45**, and recording publication tests **5/5**.
+- The MCP catalog now exposes **17 tools**, including resident Watch start/stop/status and semantic
+  AT-SPI button actions. Real daemon Watch start/duplicate/status/stop IPC passed without replay.
+  Native AT-SPI smoke discovered **239 buttons**, rejected a stale press, and completed a native
+  Settings press. The final locked GNOME portal denied capture, so the live MCP semantic observation
+  smoke remains hardware-pending; the lock was not toggled.
 - Native `wl_surface` presentation and the private SNI/DBusMenu tray have focused tests; target-monitor
-  visuals, capture exclusion, physical audio, portal lifecycle, resident Watch wiring, and sustained
-  soak remain open.
+  visuals, capture exclusion, physical audio, portal lifecycle, and sustained soak remain open.
 
 **BloodDrive is not production ready.** The last fully verified 0.0.26 workspace passed
 `blood check --all-errors`, **524/524** uncached tests, a release build, and `blood lint` with

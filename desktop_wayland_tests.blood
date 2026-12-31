@@ -23,6 +23,48 @@ priv fn test_tree() -> SemanticTree {
     SemanticTree { backend: "", mode: "", truncated: false, nodes: Vec.new<SemanticNode>() }
 }
 
+priv fn test_button(label: str, token: str, press_index: u64) -> SemanticNode {
+    SemanticNode {
+        id: "atspi-test", app: "editor", role: "push button", name: label.clone(),
+        description: "test button", depth: 2, active: false, focused: false,
+        showing: true, visible: true, bounds: .None, pid: 4242, window: "Dialog",
+        element_token: token.clone(), press_index: press_index,
+    }
+}
+
+priv fn test_target() -> DesktopButtonTarget {
+    DesktopButtonTarget { application: "", pid: 0, label: "", window: "", element_token: "", press_index: 0 }
+}
+
+priv fn test_target_for(label: str, token: str, press_index: u64) -> DesktopButtonTarget {
+    DesktopButtonTarget {
+        application: "editor", pid: 4242, label: label.clone(), window: "Dialog",
+        element_token: token.clone(), press_index: press_index,
+    }
+}
+
+/// A deterministic native-shaped snapshot: repeated labels have distinct
+/// tokens/indices, while the Duplicate records are genuinely ambiguous.
+priv fn test_button_tree() -> SemanticTree {
+    let nodes = Vec.new<SemanticNode>()
+    nodes.push(test_button("Save", "/save-0", 0))
+    nodes.push(test_button("Save", "/save-1", 1))
+    nodes.push(test_button("Delete", "/delete-current", 0))
+    nodes.push(test_button("Duplicate", "/duplicate", 0))
+    nodes.push(test_button("Duplicate", "/duplicate", 0))
+    nodes.push(test_button("native failure", "/failure", 0))
+    SemanticTree { backend: "mock", mode: "buttons", truncated: false, nodes: nodes }
+}
+
+/// Mock only the Blood service boundary. If stale/ambiguous rechecks are
+/// skipped correctly, the mock press method is never allowed to return Pressed.
+priv layer AtspiButtonOps.Mock: AtspiButtonOps {
+    fn buttons() -> Option<SemanticTree> { .Some(test_button_tree()) }
+    fn press(target: DesktopButtonTarget) -> i64 {
+        if target.label == "native failure" { -1 } else { 0 }
+    }
+}
+
 // --- scale + coordinate translation ---
 
 test "effective_scale handles fractional and integer scales" {
@@ -512,4 +554,84 @@ test "per-monitor crop coordinates at 1920x1080, 3072x1728 and 1440x2560" {
     assert b.0 == 176 && b.1 == 0
     let c = crop_sample(1440, 2560)
     assert c.0 == 128 && c.1 == 104
+}
+
+// --- semantic push-button targeting ---
+
+test "AT-SPI button records bind application PID label window token and press index" {
+    let text = "H\x1fatspi-v1\x1fbackend=libatspi\x1fmode=buttons\x1ftruncated=0\x1eN\x1f7\x1fatspi-000042\x1feditor\x1fpush button\x1fSave\x1fdesc\x1f0\x1f1\x1f1\x1f1\x1f10\x1f20\x1f300\x1f40\x1f4242\x1fDialog\x1f/org/a11y/atspi/accessible/save\x1f3\x1e"
+    let tree = parse_atspi_tree(text) ?? test_tree()
+    assert tree.mode == "buttons" && !tree.truncated
+    let node = tree.nodes.get_cloned(0) ?? test_node()
+    assert node.pid == 4242 && node.window == "Dialog"
+    assert node.element_token == "/org/a11y/atspi/accessible/save" && node.press_index == 3
+    let target = atspi_target_from_node(node) ?? test_target()
+    assert target == test_target_for("Save", "/org/a11y/atspi/accessible/save", 3)
+    let generic = test_button("Generic", "/generic", 0)
+    generic.role = "button"
+    assert atspi_push_button(generic)
+    let toggle = test_button("Toggle", "/toggle", 0)
+    toggle.role = "toggle button"
+    assert !atspi_push_button(toggle)
+    assert atspi_target_from_node(test_node()) is .None
+}
+
+test "AT-SPI target discovery preserves repeated-label bindings" {
+    let tree = test_button_tree()
+    let targets = bind_atspi_button_targets(tree)
+    assert targets.len() == 6
+    let first = test_target_for("Save", "/save-0", 0)
+    let second = test_target_for("Save", "/save-1", 1)
+    assert recheck_atspi_button(first, tree) == .Ready
+    assert recheck_atspi_button(second, tree) == .Ready
+}
+
+test "AT-SPI stale rejection checks every binding field and truncation" {
+    let tree = test_button_tree()
+    let original = test_target_for("Delete", "/delete-current", 0)
+    assert recheck_atspi_button(original, tree) == .Ready
+
+    let wrong_app = test_target_for("Delete", "/delete-current", 0)
+    wrong_app.application = "other"
+    assert recheck_atspi_button(wrong_app, tree) == .Stale
+    let wrong_pid = test_target_for("Delete", "/delete-current", 0)
+    wrong_pid.pid = 99
+    assert recheck_atspi_button(wrong_pid, tree) == .Stale
+    let wrong_label = test_target_for("Delete", "/delete-current", 0)
+    wrong_label.label = "Remove"
+    assert recheck_atspi_button(wrong_label, tree) == .Stale
+    let wrong_window = test_target_for("Delete", "/delete-current", 0)
+    wrong_window.window = "Other window"
+    assert recheck_atspi_button(wrong_window, tree) == .Stale
+    let wrong_token = test_target_for("Delete", "/delete-old", 0)
+    assert recheck_atspi_button(wrong_token, tree) == .Stale
+    let wrong_index = test_target_for("Delete", "/delete-current", 1)
+    assert recheck_atspi_button(wrong_index, tree) == .Stale
+
+    let partial = SemanticTree { backend: "mock", mode: "buttons", truncated: true, nodes: Vec.new<SemanticNode>() }
+    assert recheck_atspi_button(original, partial) == .Incomplete
+}
+
+test "AT-SPI duplicate targets are ambiguous" {
+    let tree = test_button_tree()
+    let duplicate = test_target_for("Duplicate", "/duplicate", 0)
+    assert recheck_atspi_button(duplicate, tree) == .Ambiguous
+    // Equal labels alone are not ambiguous when token and press index differ.
+    assert recheck_atspi_button(test_target_for("Save", "/save-0", 0), tree) == .Ready
+}
+
+test "AT-SPI press recheck gates the native mock press" {
+    provide { AtspiButtonOps.Mock } {
+        assert press_atspi_button(test_target_for("Save", "/save-0", 0)) == .Pressed
+        assert press_atspi_button(test_target_for("Delete", "/delete-old", 0)) == .Stale
+        assert press_atspi_button(test_target_for("Duplicate", "/duplicate", 0)) == .Ambiguous
+        assert press_atspi_button(test_target_for("native failure", "/failure", 0)) == .Failed
+    }
+}
+
+test "AT-SPI discovery service binds the complete mock snapshot" {
+    provide { AtspiButtonOps.Mock } {
+        let targets = discover_atspi_button_targets() ?? Vec.new<DesktopButtonTarget>()
+        assert targets.len() == 6
+    }
 }

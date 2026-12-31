@@ -14,10 +14,10 @@ with small C shims for the native desktop APIs.
 
 ## Current verification snapshot
 
-The current Blood 0.0.28 integrated candidate passed `blood check --all-errors`, **580/580** uncached
+The current Blood 0.0.28 integrated candidate passed `blood check --all-errors`, **601/601** uncached
 project tests, completed a release build, and reported **0 lint findings**. The release binary was
 installed at `/home/gumbyj/.local/bin/blooddrive` with matching source/installed SHA-256
-`f0a304a3c0b526bf53f59611e4011e2ed4310b50cf1083fcd26480c802796b89`. The earlier audit self-check
+`a0822437f45a0ff0191df1cb67fbdfd1fc0b2df63dd0250b08e4491cf841504b`. The earlier audit self-check
 captured **1920x1080**; the final run occurred while GNOME was locked and capture failed after three
 attempts. The lock was not toggled. The earlier 0.0.26 run for commit `617e1a7` passed **524/524**
 tests and remains historical evidence.

@@ -1,10 +1,10 @@
 /// blooddrive.watch: the pure, passive desktop Watch-mode state machine.
 ///
-/// Watch is screen observation, not voice listening. This module deliberately
-/// has no `blooddrive.desktop.Backend` dependency: a resident worker supplies
-/// monitor lists and captured frames, while this core resolves scopes, checks
-/// freshness and generations, digests frame metadata/pixels, and enforces idle
-/// sampling and call budgets. No input method is called or exposed here.
+/// Watch is screen observation, not voice listening. The pure state machine
+/// resolves scopes, checks freshness and generations, digests frame
+/// metadata/pixels, and enforces idle sampling and call budgets. The resident
+/// adapter below supplies monitor lists and captured frames through only
+/// `Backend.monitors`/`Backend.capture`; no input method is called or exposed.
 namespace blooddrive.watch
 
 // --- Scope selection ---
@@ -319,5 +319,96 @@ pub fn sample(mut state: WatchState, observation: WatchObservation, now_ns: u64)
                 ConditionVerdict.Changed
             }
         },
+    }
+}
+
+// --- Resident desktop worker adapter ---
+
+/// Resolves current monitors and performs at most one due capture. The caller
+/// supplies both monotonic timestamps so deterministic tests can exercise the
+/// complete adapter without a clock or thread. No Backend input method is called.
+pub fn poll_watch_once(
+    mut state: WatchState,
+    scope: WatchScope,
+    captured_ns: u64,
+    now_ns: u64,
+) -> ConditionVerdict needs { blooddrive.desktop.Backend } fails { blooddrive.desktop.DesktopError, WatchError } {
+    let monitors = blooddrive.desktop.Backend.monitors()?
+    let _ = change_scope(mut state, scope, monitors)?
+    if sampling_verdict(state, now_ns) != ConditionVerdict.Due {
+        return sampling_verdict(state, now_ns)
+    }
+    let .Some(bounds) = state.capture_bounds else { return ConditionVerdict.ScopeChanged }
+    let frame = blooddrive.desktop.Backend.capture(bounds)?
+    let observation = WatchObservation {
+        generation: state.generation,
+        captured_ns,
+        frame,
+    }
+    sample(mut state, observation, now_ns)
+}
+
+priv fn resident_pid_alive(pid: u64) -> bool needs { std.sys.Fs } {
+    if pid == 0 { return false }
+    let exists = std.sys.Fs.exists("/proc/$pid") catch { std.sys.IoError { .. } => true }
+    if !exists { return false }
+    let status = std.sys.Fs.read_text("/proc/$pid/status") catch {
+        std.sys.IoError { .. } => return true,
+        std.Malformed { .. } => return true,
+    }
+    for line in status.lines() {
+        if line.starts_with("State:") {
+            return !line.contains("Z (zombie)") && !line.contains("X (dead)")
+        }
+    }
+    true
+}
+
+priv fn publish_resident_ready(generation: u64, stamp: u64) -> bool needs { std.sys.Fs, std.sys.Env } {
+    match std.sys.Env.var("BLOODDRIVE_WATCH_READY") {
+        .Some(path) => {
+            let pid = std.os.current_pid().to_u64()
+            std.sys.write_text(path, "${pid} ${generation} $stamp") catch {
+                e => { let _ = dbg(e); return false }
+            }
+            true
+        },
+        .None => true,
+    }
+}
+
+/// Process entry for the daemon's passive Watch worker. The wrapper supplies
+/// the ready path and watchdog; this function publishes readiness only after
+/// the initial scope resolves. Backend or scope failures exit rather than
+/// replaying work, and call-budget exhaustion also terminates the worker.
+pub fn resident_watch_loop(cfg: blooddrive.config.AppConfig, daemon_pid: u64) -> bool needs { blooddrive.desktop.Backend, std.sys.Clock, std.sys.Fs, std.sys.Env } {
+    let monitors = blooddrive.desktop.Backend.monitors() catch {
+        e => { let _ = dbg(e); return false }
+    }
+    let state = new_watch_state(cfg.watch.limits)
+    start(mut state, cfg.watch.scope, monitors) catch {
+        e => { let _ = dbg(e); return false }
+    }
+    if !publish_resident_ready(state.generation, std.perf.now_ns()) { return false }
+    loop {
+        if !resident_pid_alive(daemon_pid) {
+            stop(mut state)
+            return true
+        }
+        let now = std.perf.now_ns()
+        let verdict = poll_watch_once(mut state, cfg.watch.scope, now, now) catch {
+            e => { let _ = dbg(e); return false }
+        }
+        if verdict is .Baseline || verdict is .Unchanged || verdict is .Changed || verdict is .StaleFrame || verdict is .InvalidFrame {
+            if !publish_resident_ready(state.generation, now) { return false }
+        }
+        if verdict is .BudgetExhausted {
+            stop(mut state)
+            return true
+        }
+        if verdict is .NotStarted || verdict is .StaleGeneration || verdict is .ScopeChanged {
+            return false
+        }
+        std.time.sleep(std.time.millis(10))
     }
 }
