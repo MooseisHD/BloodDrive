@@ -78,6 +78,7 @@
 #include <dbus/dbus.h>
 #include <fcntl.h>
 #include <poll.h>
+#include <spawn.h>
 #include <stdarg.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -844,6 +845,15 @@ static int portal_ensure_stream_remote(DBusConnection *conn, int index) {
     return 0;
 }
 
+static void portal_pw_wait_settle(void) {
+    // A newly opened remote can still be discovering its PipeWire nodes when
+    // OpenPipeWireRemote's D-Bus reply arrives. Warm remotes need no delay.
+    if (bd_pw_remote_settle) {
+        usleep(50000);
+        bd_pw_remote_settle = 0;
+    }
+}
+
 // The composed canvas over all shared streams (union of their rectangles).
 static void portal_canvas(uint32_t *out_w, uint32_t *out_h, int32_t *out_min_x, int32_t *out_min_y) {
     int32_t min_x = bd_stream_x[0], min_y = bd_stream_y[0];
@@ -893,30 +903,23 @@ int64_t blooddrive_portal_stream_info(char *dst, int64_t cap) {
     return (int64_t)strlen(dst);
 }
 
-// Consumes one frame of one stream through gst-launch-1.0 into `dst`
-// (width*height*4 RGBA). Returns bytes written or negative. The child uses
-// the authorized OpenPipeWireRemote descriptor and the stream's serial.
-static int64_t portal_consume_gst(uint32_t node, uint32_t width, uint32_t height, uint8_t *dst, int64_t cap) {
-    if (dst == NULL || width == 0 || height == 0 || cap < 0 ||
+// Start one one-shot GStreamer pipeline. The caller retains ownership of
+// pw_fd; only a temporary duplicate is closed here. posix_spawnp keeps all
+// argument formatting in the parent and avoids fork()'s child-side libc calls.
+static int portal_gst_spawn_child(uint32_t node, uint32_t width, uint32_t height,
+                                  int pw_fd, pid_t *out_pid, int *out_read_fd) {
+    if (out_pid == NULL || out_read_fd == NULL || width == 0 || height == 0 ||
         width > INT32_MAX || height > INT32_MAX) {
-        portal_set_error("invalid portal frame geometry or buffer");
+        portal_set_error("invalid gst spawn geometry or output");
         return -1;
     }
-    uint64_t need64 = (uint64_t)width * 4u * (uint64_t)height;
-    if (need64 > (uint64_t)SIZE_MAX || need64 > (uint64_t)cap) {
-        portal_set_error("capture buffer too small for %ux%u RGBA", width, height);
-        return -1;
-    }
-    size_t need = (size_t)need64;
-    // pipe() for gst's stdout (fdsink fd=1).
     int pipefd[2];
-    if (pipe(pipefd) != 0) {
+    if (pipe2(pipefd, O_CLOEXEC) != 0) {
         portal_set_error("pipe failed (%s)", strerror(errno));
         return -1;
     }
-    // Keep both pipe descriptors above stdin/stdout/stderr.  This makes the
-    // child's dup2/close sequence safe even when the caller had a closed
-    // standard descriptor before forking.
+    // posix_spawn's dup2 actions need distinct source and destination fds so
+    // they clear CLOEXEC on the new stdin/stdout descriptors.
     for (int i = 0; i < 2; i++) {
         if (pipefd[i] < 3) {
             int moved = fcntl(pipefd[i], F_DUPFD_CLOEXEC, 3);
@@ -931,66 +934,115 @@ static int64_t portal_consume_gst(uint32_t node, uint32_t width, uint32_t height
             pipefd[i] = moved;
         }
     }
-    pid_t pid = fork();
-    if (pid < 0) {
+
+    int input_fd = pw_fd;
+    int temporary_fd = -1;
+    if (input_fd < 0) {
+        // Preserve the single-stream fallback when no remote is available.
+        // Batch callers reject a missing authorized remote before spawning.
+        temporary_fd = open("/dev/null", O_RDONLY | O_CLOEXEC);
+        input_fd = temporary_fd;
+    }
+    if (input_fd >= 0 && input_fd < 3) {
+        int moved = fcntl(input_fd, F_DUPFD_CLOEXEC, 3);
+        if (moved >= 0) {
+            if (temporary_fd >= 0) close(temporary_fd);
+            temporary_fd = moved;
+            input_fd = moved;
+        } else {
+            int saved = errno;
+            if (temporary_fd >= 0) close(temporary_fd);
+            temporary_fd = -1;
+            input_fd = -1;
+            errno = saved;
+        }
+    }
+    if (input_fd < 0) {
+        int saved = errno;
         close(pipefd[0]);
         close(pipefd[1]);
-        portal_set_error("fork failed (%s)", strerror(errno));
+        portal_set_error("cannot open gst input (%s)", strerror(saved));
         return -1;
     }
-    if (pid == 0) {
-        // Child: stdin = the authorized PipeWire connection; stdout = pipe.
-        if (bd_pw_fd >= 0) {
-            if (dup2(bd_pw_fd, 0) < 0) _exit(127);
-            if (bd_pw_fd > 2) close(bd_pw_fd);
-        } else {
-            int devnull = open("/dev/null", O_RDONLY);
-            if (devnull >= 0) {
-                dup2(devnull, 0);
-                if (devnull > 2) close(devnull);
-            }
-        }
-        dup2(pipefd[1], 1);
-        if (pipefd[0] != 0) close(pipefd[0]);
-        if (pipefd[1] != 1) close(pipefd[1]);
-        // dup2 clears CLOEXEC on the new descriptor, except when the source
-        // already happened to be fd 0 or 1.
-        fcntl(0, F_SETFD, 0);
-        fcntl(1, F_SETFD, 0);
-        uint64_t serial = 0;
-        for (int i = 0; i < bd_stream_count; i++) {
-            if (bd_stream_node[i] == node) serial = bd_stream_serial[i];
-        }
-        char src_arg[96];
-        if (serial != 0) {
-            snprintf(src_arg, sizeof(src_arg), "target-object=%llu", (unsigned long long)serial);
-        } else {
-            snprintf(src_arg, sizeof(src_arg), "path=%u", node);
-        }
-        char caps_arg[160];
-        snprintf(caps_arg, sizeof(caps_arg), "video/x-raw,format=RGBA,width=%u,height=%u", width, height);
-        char *args[] = {
-            "gst-launch-1.0", "-q",
-            "pipewiresrc", "fd=0", src_arg, "keepalive-time=250", "num-buffers=1",
-            "!", "videorate", "drop-only=true", "max-rate=8",
-            "!", "videoconvert",
-            "!", "videoscale",
-            "!", caps_arg,
-            "!", "fdsink", "fd=1", "sync=false",
-            NULL,
-        };
-        execvp("gst-launch-1.0", args);
-        _exit(127);
+
+    uint64_t serial = 0;
+    for (int i = 0; i < bd_stream_count; i++) {
+        if (bd_stream_node[i] == node) serial = bd_stream_serial[i];
+    }
+    char src_arg[96];
+    if (serial != 0) {
+        snprintf(src_arg, sizeof(src_arg), "target-object=%llu", (unsigned long long)serial);
+    } else {
+        snprintf(src_arg, sizeof(src_arg), "path=%u", node);
+    }
+    char caps_arg[160];
+    snprintf(caps_arg, sizeof(caps_arg), "video/x-raw,format=RGBA,width=%u,height=%u", width, height);
+    char *args[] = {
+        "gst-launch-1.0", "-q",
+        "pipewiresrc", "fd=0", src_arg, "keepalive-time=250", "num-buffers=1",
+        "!", "videorate", "drop-only=true", "max-rate=8",
+        "!", "videoconvert",
+        "!", "videoscale",
+        "!", caps_arg,
+        "!", "fdsink", "fd=1", "sync=false",
+        NULL,
+    };
+
+    posix_spawn_file_actions_t actions;
+    int actions_ready = 0;
+    int rc = posix_spawn_file_actions_init(&actions);
+    if (rc == 0) {
+        actions_ready = 1;
+        rc = posix_spawn_file_actions_adddup2(&actions, input_fd, 0);
+    }
+    if (rc == 0) rc = posix_spawn_file_actions_adddup2(&actions, pipefd[1], 1);
+    if (rc == 0) rc = posix_spawn_file_actions_addclose(&actions, pipefd[0]);
+    if (rc == 0) rc = posix_spawn_file_actions_addclose(&actions, pipefd[1]);
+    if (rc == 0) rc = posix_spawn_file_actions_addclose(&actions, input_fd);
+    pid_t pid = -1;
+    if (rc == 0) rc = posix_spawnp(&pid, "gst-launch-1.0", &actions, NULL, args, environ);
+    if (actions_ready) posix_spawn_file_actions_destroy(&actions);
+    if (temporary_fd >= 0) close(temporary_fd);
+    if (rc != 0) {
+        close(pipefd[0]);
+        close(pipefd[1]);
+        portal_set_error("cannot start gst-launch-1.0 (%s)", strerror(rc));
+        return -1;
     }
     close(pipefd[1]);
+    *out_pid = pid;
+    *out_read_fd = pipefd[0];
+    return 0;
+}
 
-    // Read one frame (width*height*4 RGBA bytes) with a deadline.
+// Consumes one frame of one stream through gst-launch-1.0 into `dst`
+// (width*height*4 RGBA). Returns bytes written or negative. The child uses
+// this stream's authorized OpenPipeWireRemote descriptor and serial.
+static int64_t portal_consume_gst(uint32_t node, uint32_t width, uint32_t height,
+                                  int pw_fd, uint8_t *dst, int64_t cap) {
+    if (dst == NULL || width == 0 || height == 0 || cap < 0 ||
+        width > INT32_MAX || height > INT32_MAX) {
+        portal_set_error("invalid portal frame geometry or buffer");
+        return -1;
+    }
+    uint64_t need64 = (uint64_t)width * 4u * (uint64_t)height;
+    if (need64 > (uint64_t)SIZE_MAX || need64 > (uint64_t)cap) {
+        portal_set_error("capture buffer too small for %ux%u RGBA", width, height);
+        return -1;
+    }
+    size_t need = (size_t)need64;
+    portal_pw_wait_settle();
+    pid_t pid = -1;
+    int read_fd = -1;
+    if (portal_gst_spawn_child(node, width, height, pw_fd, &pid, &read_fd) != 0) return -1;
+
+    // Read one complete frame (width*height*4 RGBA bytes) with a deadline.
     size_t got = 0;
     time_t deadline = time(NULL) + (BD_PORTAL_FRAME_MS / 1000);
     int64_t result = -1;
     while (got < need) {
         struct pollfd pfd;
-        pfd.fd = pipefd[0];
+        pfd.fd = read_fd;
         pfd.events = POLLIN;
         pfd.revents = 0;
         int pr = poll(&pfd, 1, 500);
@@ -1006,14 +1058,13 @@ static int64_t portal_consume_gst(uint32_t node, uint32_t width, uint32_t height
             portal_set_error("poll failed (%s)", strerror(errno));
             break;
         }
-        ssize_t r = read(pipefd[0], dst + got, need - got);
+        ssize_t r = read(read_fd, dst + got, need - got);
         if (r < 0) {
             if (errno == EINTR) continue;
             portal_set_error("frame read failed (%s)", strerror(errno));
             break;
         }
         if (r == 0) {
-            if (got > 0 && (int64_t)got >= (int64_t)need) break;
             portal_set_error("gst-launch exited before delivering a frame (is GStreamer + pipewiresrc installed?)");
             break;
         }
@@ -1021,12 +1072,11 @@ static int64_t portal_consume_gst(uint32_t node, uint32_t width, uint32_t height
     }
     kill(pid, 9);
     int status = 0;
-    (void)status;
-    waitpid(pid, &status, 0);
-    close(pipefd[0]);
+    (void)waitpid(pid, &status, 0);
+    close(read_fd);
     if (got >= need) {
         result = (int64_t)got;
-    } else if (result < 0 && bd_portal_error[0] == '\0') {
+    } else if (bd_portal_error[0] == '\0') {
         portal_set_error("portal frame delivery failed");
     }
     return result;
@@ -1039,88 +1089,6 @@ typedef struct {
     int done;
 } PortalGstBatchChild;
 
-// Spawn one independent one-shot pipeline for the multi-monitor path.  This
-// deliberately mirrors portal_consume_gst()'s pipeline and fd setup; the
-// original single-stream function remains unchanged.
-static int portal_gst_spawn_batch_child(uint32_t node, uint32_t width, uint32_t height,
-                                        int pw_fd, pid_t *out_pid, int *out_read_fd) {
-    if (pw_fd < 0) {
-        portal_set_error("no authorized PipeWire fd for portal stream");
-        return -1;
-    }
-    int pipefd[2];
-    if (pipe(pipefd) != 0) {
-        portal_set_error("pipe failed (%s)", strerror(errno));
-        return -1;
-    }
-    for (int i = 0; i < 2; i++) {
-        if (pipefd[i] < 3) {
-            int moved = fcntl(pipefd[i], F_DUPFD_CLOEXEC, 3);
-            if (moved < 0) {
-                int saved = errno;
-                close(pipefd[0]);
-                close(pipefd[1]);
-                portal_set_error("cannot relocate capture pipe (%s)", strerror(saved));
-                return -1;
-            }
-            close(pipefd[i]);
-            pipefd[i] = moved;
-        }
-        int flags = fcntl(pipefd[i], F_GETFD);
-        if (flags < 0 || fcntl(pipefd[i], F_SETFD, flags | FD_CLOEXEC) < 0) {
-            int saved = errno;
-            close(pipefd[0]);
-            close(pipefd[1]);
-            portal_set_error("cannot close-on-exec capture pipe (%s)", strerror(saved));
-            return -1;
-        }
-    }
-    pid_t pid = fork();
-    if (pid < 0) {
-        close(pipefd[0]);
-        close(pipefd[1]);
-        portal_set_error("fork failed (%s)", strerror(errno));
-        return -1;
-    }
-    if (pid == 0) {
-        if (dup2(pw_fd, 0) < 0) _exit(127);
-        if (pw_fd > 2) close(pw_fd);
-        dup2(pipefd[1], 1);
-        if (pipefd[0] != 0) close(pipefd[0]);
-        if (pipefd[1] != 1) close(pipefd[1]);
-        fcntl(0, F_SETFD, 0);
-        fcntl(1, F_SETFD, 0);
-        uint64_t serial = 0;
-        for (int i = 0; i < bd_stream_count; i++) {
-            if (bd_stream_node[i] == node) serial = bd_stream_serial[i];
-        }
-        char src_arg[96];
-        if (serial != 0) {
-            snprintf(src_arg, sizeof(src_arg), "target-object=%llu", (unsigned long long)serial);
-        } else {
-            snprintf(src_arg, sizeof(src_arg), "path=%u", node);
-        }
-        char caps_arg[160];
-        snprintf(caps_arg, sizeof(caps_arg), "video/x-raw,format=RGBA,width=%u,height=%u", width, height);
-        char *args[] = {
-            "gst-launch-1.0", "-q",
-            "pipewiresrc", "fd=0", src_arg, "keepalive-time=250", "num-buffers=1",
-            "!", "videorate", "drop-only=true", "max-rate=8",
-            "!", "videoconvert",
-            "!", "videoscale",
-            "!", caps_arg,
-            "!", "fdsink", "fd=1", "sync=false",
-            NULL,
-        };
-        execvp("gst-launch-1.0", args);
-        _exit(127);
-    }
-    close(pipefd[1]);
-    *out_pid = pid;
-    *out_read_fd = pipefd[0];
-    return 0;
-}
-
 // Start all requested one-shot pipelines before reading any of them.  Each
 // child has a distinct PipeWire remote fd, so their PipeWire protocol streams
 // cannot interleave on a shared socket.  Poll the output pipes concurrently to
@@ -1132,13 +1100,9 @@ static int portal_consume_gst_batch(const int *indices, int count, uint8_t **fra
         portal_set_error("invalid portal capture batch");
         return -1;
     }
-    // OpenPipeWireRemote returns after the D-Bus reply, while PipeWire node
-    // discovery is still arriving on a newly opened socket.  Give only those
-    // new remotes a brief settle window; warm connections need no delay.
-    if (bd_pw_remote_settle) {
-        usleep(50000);
-        bd_pw_remote_settle = 0;
-    }
+    // Let newly opened remotes discover nodes before any child starts. All
+    // children then overlap their independent GStreamer startups.
+    portal_pw_wait_settle();
     PortalGstBatchChild children[BD_MAX_STREAMS];
     for (int i = 0; i < BD_MAX_STREAMS; i++) {
         children[i].pid = -1;
@@ -1157,8 +1121,14 @@ static int portal_consume_gst_batch(const int *indices, int count, uint8_t **fra
         }
         pid_t pid = -1;
         int read_fd = -1;
-        if (portal_gst_spawn_batch_child(bd_stream_node[index], bd_stream_w[index], bd_stream_h[index],
-                                         portal_pw_fd_for_stream(index), &pid, &read_fd) != 0) {
+        int pw_fd = portal_pw_fd_for_stream(index);
+        if (pw_fd < 0) {
+            portal_set_error("no authorized PipeWire fd for portal stream");
+            failed = 1;
+            break;
+        }
+        if (portal_gst_spawn_child(bd_stream_node[index], bd_stream_w[index], bd_stream_h[index],
+                                   pw_fd, &pid, &read_fd) != 0) {
             failed = 1;
             break;
         }
@@ -1357,7 +1327,9 @@ static void portal_compose_frame(uint8_t *dst, size_t canvas_width, int64_t widt
     }
 }
 
-static int64_t portal_capture_region(uint8_t *dst, int64_t cap, int64_t width, int64_t height, int64_t origin_x, int64_t origin_y) {
+static int64_t portal_capture_region_connected(DBusConnection *conn, uint8_t *dst, int64_t cap,
+                                                int64_t width, int64_t height,
+                                                int64_t origin_x, int64_t origin_y) {
     if (dst == NULL || width <= 0 || height <= 0 || cap < 0 ||
         width > INT32_MAX || height > INT32_MAX ||
         origin_x < INT32_MIN || origin_x > INT32_MAX ||
@@ -1377,9 +1349,6 @@ static int64_t portal_capture_region(uint8_t *dst, int64_t cap, int64_t width, i
         return -1;
     }
     size_t canvas_need = (size_t)canvas_need64;
-    DBusConnection *conn = portal_open();
-    if (conn == NULL) return -1;
-    if (portal_ensure_session(conn) != 0) return -1;
     // Portal positions and sizes are logical pixels.  Use 64-bit offsets so
     // negative desktop origins and large monitor layouts cannot wrap int32_t.
     memset(dst, 0, canvas_need);
@@ -1432,6 +1401,18 @@ static int64_t portal_capture_region(uint8_t *dst, int64_t cap, int64_t width, i
     }
     if (bd_region_cache_mask != 0) portal_region_cache_clear();
 
+    // An exactly aligned single-monitor capture can write directly to the
+    // caller's canvas. This avoids a full-frame temporary allocation and copy;
+    // every other geometry retains the clipping/composition path.
+    int direct_single = 0;
+    if (active_count == 1) {
+        int i = active[0];
+        direct_single =
+            (int64_t)bd_stream_x[i] - origin_x == 0 &&
+            (int64_t)bd_stream_y[i] - origin_y == 0 &&
+            (int64_t)bd_stream_w[i] == width && (int64_t)bd_stream_h[i] == height;
+    }
+
     // A single selected monitor, including a secondary monitor, needs
     // only its own stream. Multi-output observations share a bounded batch.
     if (active_count == 1 && bd_region_batch_enabled && bd_stream_count > 1) {
@@ -1447,6 +1428,7 @@ static int64_t portal_capture_region(uint8_t *dst, int64_t cap, int64_t width, i
 
     for (int n = 0; n < active_count; n++) {
         int i = active[n];
+        if (direct_single) continue;
         frames[i] = (uint8_t *)malloc(frame_needs[i]);
         if (frames[i] == NULL) {
             portal_set_error("out of memory for the stream frame");
@@ -1454,10 +1436,19 @@ static int64_t portal_capture_region(uint8_t *dst, int64_t cap, int64_t width, i
         }
     }
     if (active_count == 1) {
-        // Keep the proven one-shot PipeWire path for primary/region captures.
+        // Keep the proven one-shot PipeWire path for primary/region captures,
+        // but use the selected stream's own authorized remote (including when
+        // the selected stream is not the primary).
         int i = active[0];
+        if (portal_ensure_stream_remote(conn, i) != 0) goto fail;
+        if (direct_single) {
+            int64_t got = portal_consume_gst(bd_stream_node[i], bd_stream_w[i], bd_stream_h[i],
+                                             portal_pw_fd_for_stream(i), dst, canvas_need);
+            if (got < 0) goto fail;
+            return (int64_t)canvas_need;
+        }
         int64_t got = portal_consume_gst(bd_stream_node[i], bd_stream_w[i], bd_stream_h[i],
-                                         frames[i], (int64_t)frame_needs[i]);
+                                         portal_pw_fd_for_stream(i), frames[i], (int64_t)frame_needs[i]);
         if (got < 0) goto fail;
         frame_got[i] = got;
     } else {
@@ -1491,6 +1482,13 @@ fail:
     return -1;
 }
 
+static int64_t portal_capture_region(uint8_t *dst, int64_t cap, int64_t width, int64_t height,
+                                     int64_t origin_x, int64_t origin_y) {
+    DBusConnection *conn = portal_open();
+    if (conn == NULL) return -1;
+    if (portal_ensure_session(conn) != 0) return -1;
+    return portal_capture_region_connected(conn, dst, cap, width, height, origin_x, origin_y);
+}
 
 int64_t blooddrive_portal_capture(uint8_t *dst, int64_t cap, int64_t width, int64_t height) {
     DBusConnection *conn = portal_open();
@@ -1499,7 +1497,7 @@ int64_t blooddrive_portal_capture(uint8_t *dst, int64_t cap, int64_t width, int6
     uint32_t cw = 0, ch = 0;
     int32_t min_x = 0, min_y = 0;
     portal_canvas(&cw, &ch, &min_x, &min_y);
-    return portal_capture_region(dst, cap, width, height, min_x, min_y);
+    return portal_capture_region_connected(conn, dst, cap, width, height, min_x, min_y);
 }
 
 // Capture exactly the requested desktop rectangle, including negative origins.
