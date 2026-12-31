@@ -35,6 +35,7 @@ while [ "$i" -le "$cycles" ]; do
     "$bin" daemon status | grep -q "daemon: running (pid $new_pid)"
     "$bin" daemon stop >/dev/null
     "$bin" daemon status | grep -q 'daemon: not running'
+    printf 'resume' > "$XDG_DATA_HOME/blooddrive/run/control"
     test ! -e "$marker"
     wait=0
     while kill -0 "$new_pid" 2>/dev/null; do

@@ -1939,7 +1939,7 @@ static void bd_dispatch_drain_fd(int fd) {
     int flags = fcntl(fd, F_GETFL, 0);
     if (flags >= 0) (void)fcntl(fd, F_SETFL, flags | O_NONBLOCK);
     char chunk[4096];
-    for (;;) {
+    for (int iteration = 0; iteration < 64; iteration++) {
         ssize_t count = read(fd, chunk, sizeof(chunk));
         if (count > 0) {
             if (fd == bd_dispatch_err) bd_dispatch_append_error(chunk, (size_t)count);
@@ -2016,6 +2016,8 @@ int64_t blooddrive_dispatch_start(const char *binary, const char *config,
     bd_dispatch_in = input_pipe[1];
     bd_dispatch_out = output_pipe[0];
     bd_dispatch_err = error_pipe[0];
+    int input_flags = fcntl(bd_dispatch_in, F_GETFL, 0);
+    if (input_flags >= 0) (void)fcntl(bd_dispatch_in, F_SETFL, input_flags | O_NONBLOCK);
     return 1;
 }
 
@@ -2028,15 +2030,24 @@ int64_t blooddrive_dispatch_write(const uint8_t *data, int64_t len, int64_t time
         if (now >= deadline) return -2;
         int remaining = (int)((deadline - now) * 1000);
         if (remaining <= 0) remaining = 1;
-        struct pollfd pfd = {.fd = bd_dispatch_in, .events = POLLOUT, .revents = 0};
-        int ready = poll(&pfd, 1, remaining);
+        struct pollfd fds[2] = {
+            {.fd = bd_dispatch_in, .events = POLLOUT, .revents = 0},
+            {.fd = bd_dispatch_err, .events = POLLIN, .revents = 0},
+        };
+        int ready = poll(fds, 2, remaining);
         if (ready < 0) {
             if (errno == EINTR) continue;
             return -1;
         }
         if (ready == 0) return -2;
+        if (fds[1].revents != 0) {
+            char error_chunk[4096];
+            ssize_t error_count = read(bd_dispatch_err, error_chunk, sizeof(error_chunk));
+            if (error_count > 0) bd_dispatch_append_error(error_chunk, (size_t)error_count);
+        }
+        if (fds[0].revents == 0) continue;
         ssize_t n = write(bd_dispatch_in, data + written, (size_t)(len - written));
-        if (n < 0 && errno == EINTR) continue;
+        if (n < 0 && (errno == EINTR || errno == EAGAIN)) continue;
         if (n <= 0) return -1;
         written += n;
     }
@@ -2110,13 +2121,18 @@ int64_t blooddrive_dispatch_close(void) {
         bd_dispatch_in = -1;
     }
     if (bd_dispatch_pid > 0) {
-        /* Drain both pipes while the child persists state at stdin EOF. */
-        for (int attempt = 0; attempt < 200; attempt++) {
+        /* Allow the full call budget for stdin EOF and state persistence. */
+        int exited = 0;
+        for (int attempt = 0; attempt < 12000; attempt++) {
             bd_dispatch_drain_fd(bd_dispatch_out);
             bd_dispatch_drain_fd(bd_dispatch_err);
             int status = 0;
-            pid_t result = waitpid(bd_dispatch_pid, &status, WNOHANG);
-            if (result == bd_dispatch_pid || (result < 0 && errno == ECHILD)) break;
+            pid_t result;
+            do { result = waitpid(bd_dispatch_pid, &status, WNOHANG); } while (result < 0 && errno == EINTR);
+            if (result == bd_dispatch_pid || (result < 0 && errno == ECHILD)) {
+                exited = 1;
+                break;
+            }
             if (result < 0 && errno != EINTR) break;
             struct pollfd fds[2] = {
                 {.fd = bd_dispatch_out, .events = POLLIN, .revents = 0},
@@ -2124,12 +2140,7 @@ int64_t blooddrive_dispatch_close(void) {
             };
             (void)poll(fds, 2, 10);
         }
-        int status = 0;
-        pid_t result = waitpid(bd_dispatch_pid, &status, WNOHANG);
-        if (result == 0) bd_dispatch_kill_and_reap();
-        else if (result < 0 && errno == EINTR) {
-            do { result = waitpid(bd_dispatch_pid, &status, 0); } while (result < 0 && errno == EINTR);
-        }
+        if (!exited) bd_dispatch_kill_and_reap();
     }
     bd_dispatch_close_fds();
     bd_dispatch_pid = -1;
