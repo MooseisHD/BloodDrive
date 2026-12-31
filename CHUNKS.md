@@ -11,27 +11,27 @@ Updated 2026-12-31 by the integration lead. Status levels: 0 missing, 1 designed
 | 05 | GNOME Wayland screen capture | 5 | Denial/cancellation, negative-origin gaps, and remaining region/reconnect cases remain | Three consecutive 1920x1080 self-check/doctor cycles passed; real 7680x2920 full-desktop MCP frames changed between calls; DP-4/DP-5/rotated HDMI-3 captured with correct labels |
 | 06 | Multi-monitor and input control | 5 | XWarpPointer and native AT-SPI insertion/replacement work; repeated Firefox Save As focus changes remain | DP-4/DP-5/rotated HDMI-3 pointer centers `(6912,1728)`/`(1920,2376)`/`(11424,3136)` and left/right click/scroll passed; editor saved exactly `BloodDrive final acceptance 2026-12-30.` and preserved it after reopen |
 | 07 | Window intelligence and semantic control | 4 | Native AT-SPI tree/focus implemented; OCR, aliases and semantic discovery integration remain | AT-SPI parser/tests pass; live semantic acceptance pending |
-| 08 | Action execution and verification | 4 | Bounded workflows, lineage, receipts and post-action verification implemented; full editor-task acceptance remains | 474 project tests pass; Basalt plan smoke test passes |
+| 08 | Action execution and verification | 5 | Action/update/workflow unions, checkpoint/review receipts and post-action capture implemented; full editor-task and owner-driven asynchronous review acceptance remains | 678 project tests pass; workflow and post-action receipt regressions pass |
 | 09 | Screenshot and vision optimization | 4 | vision_max_edge is applied in outgoing model requests; production latency/coordinate acceptance remains | Model resize tests pass |
-| 10 | Basalt and local model integration | 4 | Role routing, failover, streaming and metered usage implemented; live multi-role task remains | Basalt plan smoke test and model tests pass |
+| 10 | Basalt and local model integration | 5 | Basalt routes and Ollama `/api/chat` plus incremental NDJSON streaming/retry/failover implemented; live multi-role/provider acceptance remains | Basalt plan smoke test and 678 project tests pass |
 | 11 | Advanced model providers | 4 | Responses, Anthropic, Gemini and realtime codecs implemented; realtime WebSocket transport remains | Adapter tests pass |
 | 12 | Real local speech recognition | 6 | Microphone reconnect and mid-task interruption acceptance remain | Physical microphone recording transcribed “Hello blood drive”; live voice loop completed Basalt summary and spoken response; voice/audio 71/71 tests pass |
 | 13 | Real local text-to-speech | 5 | Resident Piper/Kokoro/Flite fallback, selected-output routing and 20 ms cancellation implemented; subjective speaker quality and mid-task interruption remain | Live voice loop completed the spoken-response path; voice/audio 71/71 tests pass |
 | 14 | Natural conversational voice | 5 | Microphone reconnect, spoken barge-in, and sustained conversation acceptance remain | Live user speech transcribed and Basalt summary/spoken response completed; voice/audio 71/71 tests pass |
 | 15 | Production daemon and IPC | 5 | Sustained multi-client soak, sleep/wake reconnect, and runtime-lock acceptance remain | Stalled-client isolation, instance-scoped replay, request watermarks, invalid scopes, and SIGKILL recovery passed |
-| 16 | Complete MCP feature parity | 4 | Shared engine mutations and JSON-RPC-only stdout implemented; full field audit remains | 21 tools discovered, including Watch and recording lifecycle/history; MCP tests and stop/refusal regression pass |
+| 16 | Complete MCP feature parity | 5 | 21-tool catalog, action/update/workflow unions, modern discovery/state handles and observation receipts implemented; semantic-query/view-normalized/scoped hold-release/JPEG/budget/owner-review subsets remain | 21 tools discovered; 678 project tests and stop/refusal regressions pass |
 | 17 | OpenCode and coding-agent integration | 5 | Installed path configured; remaining host presets and app-level MCP Apps permission need review | opencode mcp list shows blooddrive and rea connected; installed-binary screen_capture returned 1920x1080 |
-| 18 | Foreground agents and automation | 4 | ACP/Codex/custom presets, supervision and handoff implemented; CLI selection integration remains | 12 host tests and live ACP test pass |
-| 19 | Native floating HUD and tray | 6 | Interactive pill/panel, drag persistence, focus restoration, persistent settings, and Automation recording controls are integrated; GNOME KDE tray host behavior and native wl_surface remain; Wayland capture exclusion unknown | 610/610 project tests and native event tests pass; tray fork regression fixed; XTest recording Start/Stop/Status passed; final 500x90 pill and 780x960 panel captured; ChatGPT focus preserved through Expand/Close |
+| 18 | Foreground agents and automation | 5 | Configured shell profiles, production agent_shell supervision, bounded ACP cancellation and control-latch polling implemented; managed desktop-required attachment, relay routes and persistent multi-prompt sidecars remain | Host/production-agent regressions and 678 project tests pass |
+| 19 | Native floating HUD and tray | 6 | Interactive pill/panel, drag persistence, focus restoration, persistent settings, and Automation recording controls are integrated; GNOME KDE tray host behavior and native wl_surface remain; Wayland capture exclusion unknown | 678 project tests and native event tests pass; tray fork regression fixed; XTest recording Start/Stop/Status passed; final 500x90 pill and 780x960 panel captured; ChatGPT focus preserved through Expand/Close |
 | 20 | Guide mode and visual annotations | 4 | Annotation rasterization and Guide rendering implemented; native annotation acceptance remains | Overlay tests pass; draw mocks only |
 | 21 | Interactive terminal UI and settings | 6 | Persistent setup, model discovery, and reload verification are hardware-verified; full daemon-backed terminal acceptance remains | Real first-run setup saved onboarding_completed and mistral, then reopened the normal console; 524/524 tests pass |
 | 22 | Session events, memory and telemetry | 4 | Structural JSONL events, cursors, metrics and redacted memory implemented; production emission audit remains | Event/telemetry tests pass |
-| 23 | Recording, screenshots and surfaces | 5 | Resident CLI/HUD/MCP recording and audio-mux retry are integrated; other surfaces, GNOME capture, and sustained recording acceptance remain | 610/610 project tests pass; Xvfb produced a valid 0.5 s MP4 and recovered from missing-WAV mux failure with audio/video streams |
-| 24 | Performance and resource optimization | 5 | Full-desktop capture latency targets and sustained workload acceptance remain; optimizer is deterministic-test verified only | Portal spawn/fd/region tests, 20,000 composition comparisons, ASan/UBSan and Valgrind pass; prior Wayland primary median 100.41 ms/p95 146.01 ms and full-desktop median 1665.88 ms/p95 1990.70 ms remain baseline, not new hardware evidence |
+| 23 | Recording, screenshots and surfaces | 5 | Resident CLI/HUD/MCP recording, bounded stop/finalization retry, protected frames and microphone PCM sidecar implemented; shared playback taps, per-segment offsets, AAC streaming, start-time x11grab, export geometry and sustained GNOME/physical audio remain | 678 project tests pass; repeated Xvfb start/stop soak and audio/video retry pass |
+| 24 | Performance and resource optimization | 5 | Portal composition and bounded AT-SPI discovery implemented; full-desktop capture latency targets and sustained workload acceptance remain | 20,000 composition comparisons, ASan/UBSan, Valgrind and 100 repeated native runs pass; unavailable AT-SPI observations are bounded to about 1 s, not a new live latency claim |
 | 25 | Reliability and error recovery | 4 | Portal cleanup/retry, fail-closed capture and agent recovery implemented; sustained failure testing remains | Portal and ACP recovery tests pass; SIGKILL recovery passed |
 | 26 | Installation, packaging and documentation | 5 | MIT/Apache notices, voice setup and parity docs added; final notice/release review remains | User install preserved config; checksum-matched binary/service installed; OpenCode connected; SIGKILL recovery and clean stop passed |
 | 27 | Cross-platform parity | 3 | Windows/macOS native backends are not integrated; only contracts and honest unavailable layers exist | 17 platform contract tests pass; no Windows/macOS hardware verification |
-| 28 | End-to-end acceptance testing | 4 | Scripted harness passes its expected baseline; workflow 29 passes through a real isolated daemon lifecycle, workflow 30 is intentionally deferred, and hardware workflows 31-35 remain pending | 52/52 targeted harness cases and 610/610 full project tests pass; 28 scripted Pass, 1 intentional Fail, 5 Pending-Hardware |
+| 28 | End-to-end acceptance testing | 4 | Scripted harness passes its expected baseline; workflow 29 passes through a real isolated daemon lifecycle, workflow 30 is intentionally deferred, and hardware workflows 31-35 remain pending | 52/52 targeted harness cases and 678/678 full project tests pass; 28 scripted Pass, 1 intentional Fail, 5 Pending-Hardware |
 
 ## Active workstreams
 
@@ -43,11 +43,20 @@ Updated 2026-12-31 by the integration lead. Status levels: 0 missing, 1 designed
 
 ## Verification log
 
-- Read-only DeskDive v0.5.2 parity audit: approximately **40% code-level Linux parity** (roughly
-  35–45%), not production readiness. Remaining priorities are MCP/workflow unions and receipts,
-  physical input takeover, condition-driven Watch, streaming voice/models, foreground-agent
-  supervision, recording audio/export geometry, configuration/credential migration, and semantic/host
-  protocol coverage. GNOME and physical-audio acceptance remain hardware-pending.
+- `acf3163`: integrated MCP/workflow unions and receipts, client-scoped SHA-256 observations, physical
+  evdev takeover, condition-driven Watch, offline voice/configuration hardening, foreground-agent
+  supervision, Ollama NDJSON streaming, atomic credentials, and recording stop/finalization retry.
+  Full compiler and uncached test gates passed **678/678**, lint passed with **0 findings**, and the
+  release/installer/native/ASan/UBSan/Valgrind and on-demand/stress gates passed. The final 120-second
+  mixed soak is being rerun with the recording and AT-SPI timeout fixes.
+- `3500f6f`: bounded native AT-SPI initialization and tree walking. Unavailable or slow accessibility
+  buses now return an honest unavailable observation instead of a roughly 25-second stall. Live
+  semantic targeting, GNOME portal capture, physical audio, and hardware latency remain pending.
+- Read-only DeskDive v0.5.2 audit remains a parity estimate, not production readiness. Remaining code
+  gaps include managed desktop-required shell attachment/relay routes, persistent multi-prompt
+  sidecars, XInput2/32-bit evdev layouts, remote visual decider inference, native HUD `include_hud`
+  propagation, true RandR/foreground geometry, and upstream semantic-query/view-normalized/scoped
+  hold-release/JPEG/budget/owner-review subsets.
 - `b162c2b`: fixed inherited D-Bus connection and `atexit` ownership across forked tray processes. The
   old implementation fails the new child-exit regression. The fixed private-bus suite passed **100**
   repeated initialization/interaction/shutdown runs (100 lifecycle cycles per run), ASan/UBSan, and

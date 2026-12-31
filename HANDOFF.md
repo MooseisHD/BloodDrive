@@ -8,45 +8,30 @@ locally before those pushes.
 
 ## Current integrated candidate — 2026-12-31
 
-- Local code through `7eb2e72` (`Optimize portal frame spawn and composition`) includes native
-  recording controls `74dbb97`, recording integration `5bc17bc`, and tray crash fix `b162c2b`.
-  `origin/main` remains `f6c8754ccf9adb4d846d144a503d90f5fee26a5e`. Nothing has been pushed.
-- The candidate passed `blood check --all-errors`, **610/610** uncached tests with **0 skipped**, and
-  `blood lint` with **0 findings**. Release build, native C/HUD/composition/Wayland checks, shell and
-  isolated installer checks, daemon lifecycle, and **50/50** SIGKILL recovery cycles passed.
-- The acceptance/platform harness passed its **52/52** baseline: item 29 passed through a real isolated
-  daemon lifecycle, item 30 remains intentionally deferred, and items 31–35 remain hardware-pending.
-- The active installation matches source SHA-256
-  `c9f218361a70d9dd7d3f495f4e52c205c7b20e03c6d863acd28aa80b3842fb60`. OpenCode reconnected to the
-  installed BloodDrive MCP process; its catalog has **21 tools**, including recording start/stop/status/
-  history. Basalt remains running with `mistral` and the **1,048,576-token** context.
-- Tray fix `b162c2b` makes inherited D-Bus connections fork-safe and prevents child `atexit` handlers
-  from releasing the parent’s SNI name or stopping fixture children. The old implementation fails the
-  new fork regression; the fixed implementation passed **100** repeated private-bus initialization,
-  interaction, and shutdown runs (100 lifecycle cycles per run), ASan/UBSan, and Valgrind child tracing.
-  The test process has zero leaks; libdbus-daemon’s own still-reachable globals are documented. No new
-  tray segmentation fault appears in `journalctl`, and no tray test processes remain orphaned.
-- Recording integration `5bc17bc` wires the internal `record-worker`, resident/offline CLI paths, HUD
-  prompt commands, and MCP recording tools. Xvfb smoke produced a valid **0.5 s** MP4; a missing-WAV
-  failure preserved the video, and an explicit second stop after supplying the WAV returned `Idle`
-  with both audio and video streams. Retry never replays capture. GNOME hardware recording remains
-  unverified because portal capture is denied while the screen is locked.
-- Native HUD `74dbb97` adds Automation-tab Record/Stop rec/Status controls with shared Blood/C
-  geometry, confirmation gating, keyboard navigation, and real PromptSubmit IPC payloads. XTest
-  smoke captured five frames through Start, returned to `Idle` through Stop, and passed Status.
-  Emergency Stop remains **100/100** cycles with **500/500** mutations refused.
-- Capture optimizer `7eb2e72` unifies one-shot and batch `posix_spawn` setup, preserves independent
-  authorized PipeWire remotes, and writes exactly aligned single-monitor frames directly. Deterministic
-  spawn/fd/region tests pass **20,000** composition comparisons plus ASan/UBSan and child-traced
-  Valgrind. No live latency improvement is claimed: GNOME remains locked, so fresh 100-sample portal
-  benchmarks and the **1181.849 ms primary / 2760.122 ms three-monitor / 2110.753 ms region p95**
-  targets are still pending.
-- **BloodDrive is not production ready.** Native `wl_surface` placement/capture exclusion, GNOME KDE
-  tray host behavior, portal independence, region/monitor input, physical speaker/microphone/barge-in,
-  sustained multi-client/sleep-wake/hot-plug testing, and capture latency targets remain open. GNOME’s
-  lock state was not toggled.
+- Local milestones `acf3163` (Linux parity and recording lifecycle) and `3500f6f` (bounded AT-SPI
+  discovery) are committed locally. `origin/main` is `d294db65ce93532b0aa1dca58bff0bc313242381`;
+  the branch is ahead seven commits and nothing has been pushed.
+- The candidate passed `blood check --all-errors`, **678/678** uncached tests with **0 skipped**, and
+  `blood lint` with **0 findings**. Release build and user installation succeeded; source and installed
+  SHA-256 match at `dba51d45d720960756a7b6f6278fe4873eb27ec0fbcbaa7df51739e06d584918`.
+- On-demand MCP smoke passed catalog-only startup, real calls, Watch idle cleanup, Stop non-respawn,
+  and concurrent dispatch. Emergency Stop passed **100/100** cycles with **500/500** post-Stop
+  refusals; capture cancellation passed **100/100** cycles. Daemon recovery passed **50/50** SIGKILL
+  cycles, and the isolated installer/default-service tests passed.
+- Native HUD, **20,000** portal composition comparisons, private tray, and Wayland overlay tests passed,
+  including ASan/UBSan and child-traced Valgrind with zero definite/indirect/possible leaks. Repeated
+  native tray and portal runs also passed **100/100** iterations.
+- The installed MCP catalog has **21 tools**. OpenCode uses the lightweight `mcp-dispatch` registration
+  with REA preserved; Basalt remains running with `mistral` and the **1,048,576-token** context.
+  `blooddrive.service` remains **disabled and inactive**.
+- The 120-second mixed soak is being rerun with the final recording and AT-SPI timeout fixes; its final
+  cycle count and resource evidence will be recorded here when it completes.
+- **BloodDrive is not production ready.** GNOME remains locked and portal `CreateSession` is denied
+  (`response 2`), so live capture latency, target-monitor placement/capture exclusion, physical audio,
+  multi-monitor input, native confirmations, and suspended/resumed hardware acceptance remain open.
+  GNOME’s lock state was not toggled.
 
-## On-demand startup and crash stabilization — 2026-12-31
+## Earlier on-demand startup and crash stabilization — 2026-12-31
 
 - `blooddrive.service` is **disabled and inactive**. Installation now disables and stops the unit by
   default; only explicit `install --enable-service` enables and starts it. The unit has `Restart=no`,
@@ -84,20 +69,21 @@ locally before those pushes.
   Wayland presentation, target-monitor visuals, physical audio, portal reconnect, and live latency
   acceptance remain hardware-pending.
 
-## Remaining Linux parity work — audited 2026-12-31
+## Linux parity integration and remaining gaps — 2026-12-31
 
-- Read-only comparison against DeskDive v0.5.2 estimates approximately **40% code-level Linux
-  parity** (roughly 35–45%). This is not a production-readiness score. Windows and macOS remain
-  deferred, and no hardware verification is implied by source coverage.
-- MCP/workflow: upstream action/update/workflow unions, modern discovery/metadata/state handles,
-  workflow checkpoints/post-action review receipts, client-scoped observation correlation, real frame
-  hashes, and post-capture timestamps remain priority work.
-- Input/Watch: physical XInput2/evdev takeover for buttons, scrolling and keyboard, 350 ms
-  double-Escape handling, configured Watch conditions/decider inference, spending guards, and
-  Matched/LocalOnly/Unavailable states remain open.
-- Voice/models/hosts: strict local-only wake enforcement, streaming STT/TTS and voice-output routing,
-  foreground-agent production supervision, model retry/failover and Ollama NDJSON, live recording audio
-  and export/window geometry, configuration migration and atomic credential handling remain open.
+- `acf3163` integrates the MCP action/update/workflow unions, modern discovery/metadata/state handles,
+  client-scoped observation correlation, SHA-256 frame receipts, workflow checkpoint/review receipts,
+  physical evdev takeover, condition-driven Watch, offline voice/configuration hardening, foreground
+  agent supervision, Ollama NDJSON streaming, and recording lifecycle/audio finalization. These are
+  source and deterministic-test results, not a claim of full DeskDive parity or hardware acceptance.
+- `3500f6f` bounds native AT-SPI initialization and tree walking. An unavailable or slow accessibility
+  bus now produces an honest unavailable observation instead of a roughly 25-second stall; live semantic
+  targeting still requires target-desktop verification.
+- Remaining code gaps include managed `desktop='required'` shell attachment and relay routes, persistent
+  multi-prompt conversation sidecars, XInput2/32-bit evdev layouts, remote visual decider inference,
+  native HUD service propagation for `include_hud`, true X11 RandR output names and foreground-window
+  bounds, and the upstream semantic-query/view-normalized/scoped hold-release/JPEG/budget/owner-review
+  subsets.
 - GNOME portal authorization/reconnect, target-monitor placement and capture exclusion, physical audio,
   multi-monitor input, native confirmation workflows, and live performance targets still require an
   unlocked desktop. No lock-state change or production-readiness claim is made.

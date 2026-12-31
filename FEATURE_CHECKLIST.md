@@ -8,31 +8,36 @@ BloodDrive is an **in-progress** port of [lymvista/DeskDive](https://github.com/
 `hardware verified` require the named evidence; `production ready` requires all acceptance gates.
 No subsystem is currently production ready.
 
-The current Blood 0.0.28 integrated candidate `7eb2e72` (HUD `74dbb97`, recording `5bc17bc`, tray
-fix `b162c2b`) passed
-`blood check --all-errors`, **610/610** uncached project tests with **0 skipped**, completed a release
-build and user installation, and reported **0 lint findings** under the documented allowances in
-`blood-lint.json`. Source and installed binary SHA-256 match at
-`c9f218361a70d9dd7d3f495f4e52c205c7b20e03c6d863acd28aa80b3842fb60`. The installed MCP catalog has
-**21 tools**. Earlier unlocked self-check captured **1920x1080**; the final locked run failed capture
-after three attempts and the lock was not toggled. Targeted acceptance/platform tests passed their
-**52/52** baseline. Item 29 passes through a real isolated daemon lifecycle; item 30 remains the
-intentional Windows/macOS failure and items 31–35 remain hardware-pending.
-The earlier 0.0.26 run for commit `617e1a7` passed **524/524** tests and the `7dd0be3` run (383/383)
-remain historical evidence only. Packaging shell and installer checks are recorded in
-[HANDOFF.md](HANDOFF.md).
+The current Blood 0.0.28 integrated candidate `3500f6f` (parity integration `acf3163`, AT-SPI
+timeout fix `3500f6f`) passed `blood check --all-errors`, **678/678** uncached project tests with
+**0 skipped**, completed a release build and user installation, and reported **0 lint findings** under
+the documented allowances in `blood-lint.json`. Source and installed binary SHA-256 match at
+`dba51d45d720960756a7b6f6278fe4873eb27ec0fbcbaa7df51739e06d584918`. The installed MCP catalog has
+**21 tools**. On-demand MCP smoke, **100/100** stop cycles with **500/500** refusals, **100/100**
+capture-cancellation cycles, **50/50** SIGKILL recovery cycles, and native/ASan/UBSan/Valgrind gates
+passed. The final 120-second mixed soak is being rerun with the recording and AT-SPI timeout fixes.
+Earlier unlocked self-check captured **1920x1080**; the final locked run failed capture after three
+attempts and the lock was not toggled. Targeted acceptance/platform tests passed their **52/52**
+baseline. Item 29 passes through a real isolated daemon lifecycle; item 30 remains the intentional
+Windows/macOS failure and items 31–35 remain hardware-pending. Earlier 0.0.26/0.0.28 runs remain
+historical evidence only. Packaging shell and installer checks are recorded in [HANDOFF.md](HANDOFF.md).
 
-## Remaining Linux parity work — audited 2026-12-31
+## Linux parity integration and remaining gaps — 2026-12-31
 
-- Read-only DeskDive v0.5.2 comparison estimates approximately **40% code-level Linux parity**
-  (roughly 35–45%), not production readiness. Windows/macOS remain deferred.
-- Prioritized gaps: MCP action/update/workflow unions and modern discovery/metadata/state handles;
-  workflow checkpoints/post-action review receipts; client-scoped observation freshness; physical
-  XInput2/evdev takeover; condition-driven Watch and HUD suppression; streaming STT/TTS and voice
-  output; foreground-agent supervision; model retry/failover and Ollama NDJSON; live recording audio
-  and export geometry; configuration/credential migration; semantic and host protocol coverage.
+- `acf3163` integrates MCP action/update/workflow unions and modern discovery/metadata/state handles;
+  workflow checkpoint/review receipts; client-scoped observation freshness and SHA-256 hashes;
+  physical evdev takeover and 350 ms double-Escape; condition-driven Watch and spending guards;
+  offline wake enforcement, streaming STT/TTS and voice-output settings; foreground-agent supervision;
+  Ollama NDJSON streaming; atomic credentials; and recording stop/finalization/audio retry.
+- `3500f6f` bounds native AT-SPI initialization and tree walking, returning an honest unavailable
+  result instead of a roughly 25-second stall. Live semantic targeting remains hardware-pending.
+- Remaining code gaps: managed `desktop='required'` shell attachment and relay routes, persistent
+  multi-prompt conversation sidecars, XInput2/32-bit evdev layouts, remote visual decider inference,
+  native HUD `include_hud` propagation, true RandR output names/foreground-window bounds, and upstream
+  semantic-query/view-normalized/scoped hold-release/JPEG/budget/owner-review subsets.
 - GNOME portal authorization/reconnect, target-monitor placement/capture exclusion, physical audio,
   multi-monitor input, native confirmations, and live performance targets remain hardware-pending.
+  Windows/macOS remain deferred and no subsystem is production ready.
 
 ## Native controller milestone — `519785c` / `507077c` / `56c46f1` / `617e1a7`
 
@@ -79,8 +84,8 @@ remain historical evidence only. Packaging shell and installer checks are record
 |---|---|---|---|
 | `overlay/` | `overlay.blood`, `blooddrive_hud.c`, `tui.blood` | Interactive pill/panel, persistent dragging, Xft text, live settings, focus restoration, native Guide canvas, and Automation recording controls implemented; native tray/Wayland slices have focused tests | MCP annotation publishing/shape fidelity and target-hardware capture exclusion remain unverified |
 | `tui/` | `tui.blood` | Persistent Basalt discovery, first-run setup, atomic save, and reload verified on the real profile | Full daemon-backed terminal loop and remaining settings acceptance remain |
-| `audio/` | `audio.blood`, `voice.blood` | Implemented/partial | Real offline Piper synthesis and faster-whisper transcription were verified; physical microphone/speaker and mid-task interruption acceptance remain |
-| `mcp/`, `mcp.rs` | `mcp_server.blood` | Implemented/partial; 14-tool catalog, IPC/idempotency, stop refusal, and **38/38** observation/tools tests pass | Workflow/schema compatibility and remaining host protocol parity remain |
+| `audio/` | `audio.blood`, `voice.blood` | Implemented offline wake enforcement, streaming STT/TTS, voice-output routing, and cancellation seams | Real offline Piper/faster-whisper history is verified; physical microphone/speaker, sentence-level engine synthesis, and mid-task interruption remain |
+| `mcp/`, `mcp.rs` | `mcp_server.blood` | Implemented 21-tool catalog, action/update/workflow unions, modern discovery/state handles, IPC/idempotency, and observation receipts | Semantic-query/view-normalized/scoped hold-release/JPEG/budget/owner-review and remaining host protocol parity remain |
 | `connect/` | `connect.blood` | Implemented/partial | OpenCode 2.7.0 showed live registration/discovery; backup/rollback and remaining host presets need verification |
 | Linux session detection | `session.blood` | Implemented | Current X11/Wayland/headless integration check pending |
 
@@ -95,9 +100,9 @@ remain historical evidence only. Packaging shell and installer checks are record
 | `desktop/semantic/` | `desktop_wayland.blood` / native desktop support | Parser and tests reported; live semantic discovery pending | AT-SPI tree and focused-entry acceptance |
 | `desktop/preflight/` | `desktop.blood` types only | Missing workflow | Target stability checks before dispatch |
 | `surface/` | — | Missing | Surface bindings and gestures |
-| `recording/` | `session.blood`, recording helpers | Implemented/partial; atomic staged PNG publication, resident CLI/HUD/MCP wiring, and Xvfb MP4/audio-retry smoke pass | Sustained GNOME recording and physical audio acceptance remain |
+| `recording/` | `session.blood`, recording helpers | Implemented atomic staged PNG publication, resident CLI/HUD/MCP wiring, bounded stop/finalization retry, protected frames, and microphone PCM sidecar | Shared playback taps, per-segment offsets, AAC streaming, start-time x11grab, export geometry, and sustained GNOME/physical audio remain |
 | `telemetry/`, `session_events/` | `telemetry.blood` | Partial | Event projection, retention, pricing, and live stream |
-| `shell/`, `subprocess/` | Process support in `main.blood` | Implemented/partial | Foreground agents and historical ACP test reported; CLI selection and sustained supervision remain |
+| `shell/`, `subprocess/` | `host.blood`, `main.blood` | Implemented configured shell profiles, production agent_shell supervision, bounded ACP cancellation, and control-latch polling | Managed `desktop='required'` attachment, relay routes, persistent multi-prompt sidecars, and sustained multi-agent acceptance remain |
 | `i18n/` | `i18n.blood` | Catalog implemented | Complete translations and localized CLI output |
 | `context/` | `control.blood`, `engine.blood` | Partial | Context budgeting and receipts |
 | `private_fs/` | `credentials.blood` store | Partial | Private filesystem sandbox |
@@ -165,6 +170,11 @@ These are release gates, not claims that the current workspace has passed them:
 
 ## Current integration handoff
 
+- Current local candidate `3500f6f` includes parity integration `acf3163` and the AT-SPI timeout fix.
+  It passes **678/678** uncached tests, compiler/lint, release installation, on-demand MCP smoke,
+  **100/100** stop and capture-cancellation cycles, **50/50** SIGKILL recovery, and native
+  ASan/UBSan/Valgrind gates. The final 120-second mixed soak is being rerun with the recording and
+  AT-SPI timeout fixes. Nothing has been pushed.
 - Acceptance item 29 is implemented by `tests/daemon_lifecycle.sh`: a real isolated daemon
   start/status/logs/stop and SIGKILL recovery cycle passes. Item 30 remains intentionally deferred;
   items 31–35 remain hardware-pending.
@@ -194,9 +204,9 @@ These are release gates, not claims that the current workspace has passed them:
   native Wayland overlay has pixel/stride/geometry tests and an earlier unlocked GNOME protocol smoke.
   GNOME host/watcher behavior, visual placement, target-monitor capture exclusion, and hardware
   acceptance remain open.
-- The current integrated candidate is committed locally; nothing has been pushed. It includes
+- The current integrated candidate `3500f6f` is committed locally; nothing has been pushed. It includes
   process-backed HUD discovery, resident task/voice IPC, observation-bound MCP receipts, streaming
-  recovery, atomic screenshot publication, and portable voice paths.
+  recovery, atomic screenshot publication, portable voice paths, and bounded AT-SPI discovery.
 - Control, cancellation, permissions, configuration, voice, daemon, MCP, and OpenCode workstreams
   have integrated changes; the hardware gates below remain open. Lint passes with the documented allowances.
 - Commit `6a174fc` fixes ALSA sample-count bounds and raw-pipe capture diagnostics. A fresh physical

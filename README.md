@@ -14,30 +14,25 @@ with small C shims for the native desktop APIs.
 
 ## Current verification snapshot
 
-The current Blood 0.0.28 integrated candidate `7eb2e72` (with HUD `74dbb97`, recording `5bc17bc`,
-and tray fix `b162c2b`) passed
-`blood check --all-errors`, **610/610** uncached project tests, completed a release build, and
-reported **0 lint findings**. The release binary was installed at
+The current Blood 0.0.28 integrated candidate `3500f6f` (parity integration `acf3163`, AT-SPI
+timeout fix `3500f6f`) passed `blood check --all-errors`, **678/678** uncached project tests, and
+`blood lint` with **0 findings**. The release binary was installed at
 `/home/gumbyj/.local/bin/blooddrive` with matching source/installed SHA-256
-`c9f218361a70d9dd7d3f495f4e52c205c7b20e03c6d863acd28aa80b3842fb60`. The installed MCP catalog
-contains **21 tools**, including recording lifecycle/history. Earlier audit self-check captured
-**1920x1080**; the final run occurred while GNOME was locked and capture failed after three attempts.
-The lock was not toggled. The earlier 0.0.26 run for commit `617e1a7` passed **524/524** tests and
-remains historical evidence.
-The eight-hour supervised daemon soak also completed **480/480** samples with RSS fixed at
-**9,612 KiB** and FD count fixed at **6**, with no daemon exit or orphan worker. The acceptance/platform
-harness remains **52/52**: item 29 passes through a real isolated daemon lifecycle, item 30 is the
-intentional Windows/macOS failure, and items 31–35 are hardware-pending.
-Native pill/panel controls, persistent dragging, focus restoration,
-Basalt discovery/setup, and a real panel Plan task were also verified on GNOME. Emergency Stop now
-exits the HUD and service cleanly, and persistent ALSA playback plus retained conversation history
-support multi-turn voice interaction. The tray’s forked D-Bus cleanup regression is fixed and passed
-100 repeated private-bus lifecycle runs under ASan/UBSan and child-traced Valgrind. The resident
-recording worker produced a valid Xvfb MP4 and successfully retried audio muxing after a missing-WAV
-failure. Native Automation recording controls passed real XTest Start/Stop/Status smoke. Portal spawn
-and composition optimizations passed deterministic fd/region tests, ASan/UBSan, and child-traced
-Valgrind; live latency remains unverified while GNOME is locked. These results do not make the
-remaining hardware or reliability workflows production ready.
+`dba51d45d720960756a7b6f6278fe4873eb27ec0fbcbaa7df51739e06d584918`. The installed MCP catalog
+contains **21 tools**, including recording lifecycle/history. On-demand MCP smoke, **100/100** stop
+cycles with **500/500** refusals, **100/100** capture-cancellation cycles, **50/50** SIGKILL recovery
+cycles, and native/ASan/UBSan/Valgrind gates passed. The final 120-second mixed soak is being rerun
+with the recording and AT-SPI timeout fixes.
+The acceptance/platform harness remains **52/52**: item 29 passes through a real isolated daemon
+lifecycle, item 30 is the intentional Windows/macOS failure, and items 31–35 are hardware-pending.
+The earlier eight-hour **480/480** daemon soak and 0.0.26 **524/524** run remain historical evidence.
+Native pill/panel controls, persistent dragging, focus restoration, Basalt discovery/setup, and a real
+panel Plan task were also verified on GNOME. Emergency Stop exits the HUD and service cleanly without
+stopping Basalt inference. The tray’s forked D-Bus cleanup regression is fixed and passed 100 repeated
+private-bus lifecycle runs under ASan/UBSan and child-traced Valgrind. Recording now retries bounded
+finalization without replaying capture, and native AT-SPI discovery returns an honest unavailable
+result instead of stalling for roughly 25 seconds. These results do not make the remaining hardware
+or reliability workflows production ready.
 See [HANDOFF.md](HANDOFF.md) for the current evidence and blockers.
 
 The following native/integration results were also recorded in the verification log:
@@ -64,10 +59,10 @@ separately in the progress documents; no area is currently marked production-rea
 | Desktop backends | `desktop.blood`, `desktop_x11.blood`, `desktop_wayland.blood`, `desktop_fake.blood`; `blooddrive_x11.c`, `blooddrive_wayland.c`, `blooddrive_portal.c`, `blooddrive_hud.c` | Finish Wayland input, multi-monitor acceptance, and portal recovery |
 | Configuration and privacy | `config.blood`, `credentials.blood`, `policy.blood` | Complete migration, unknown-key, and fail-closed policy review |
 | CLI and dispatch | `cli.blood`, `main.blood`, `doctor.blood` | Re-run integration checks against the current workspace |
-| Control engine | `control.blood`, `engine.blood`, `host.blood`, `watch.blood` | ACP cancellation and pure Watch core are implemented; complete resident Watch wiring and end-to-end acceptance |
-| Models | `models.blood` | Streaming retry/failover is implemented; complete live provider and incremental-stream acceptance |
-| MCP, daemon, and hosts | `mcp_server.blood`, `daemon.blood`, `host.blood`, `connect.blood` | Observation-bound receipts and resident voice are implemented; finish workflow parity and sustained multi-client recovery |
-| Audio and voice | `audio.blood`, `voice.blood` | Profile-aware offline paths and resident ListeningStart/Stop are implemented; verify physical microphone/speaker reconnect and barge-in |
+| Control engine | `control.blood`, `engine.blood`, `host.blood`, `watch.blood` | Physical evdev takeover, condition-driven Watch, ACP cancellation, and production agent supervision are implemented; complete native HUD propagation and end-to-end acceptance |
+| Models | `models.blood` | Basalt routes and Ollama NDJSON streaming/retry/failover are implemented; complete live provider and incremental-stream acceptance |
+| MCP, daemon, and hosts | `mcp_server.blood`, `daemon.blood`, `host.blood`, `connect.blood` | Action/update/workflow unions, modern state handles, observation receipts, and production agent supervision are implemented; finish remaining semantic/host protocol and sustained multi-client recovery |
+| Audio and voice | `audio.blood`, `voice.blood` | Offline wake enforcement, streaming STT/TTS, voice-output settings, and resident cancellation are implemented; verify physical microphone/speaker reconnect and barge-in |
 | HUD, TUI, and i18n | `overlay.blood`, `tui.blood`, `i18n.blood` | X11 HUD, private SNI/DBusMenu tray, and native Wayland overlay are integrated; target-monitor visuals, capture exclusion, and full interactive acceptance remain |
 | Installation and packaging | `install.sh`, `blooddrive.service`, release commands below | Review packaged dependencies, notices, and end-to-end acceptance |
 

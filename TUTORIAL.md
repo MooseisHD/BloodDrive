@@ -4,6 +4,13 @@ BloodDrive is a Linux desktop-control agent with a floating HUD, offline voice t
 daemon, and an MCP server for OpenCode/Basalt/Claude Code. It is still a work in progress; use the
 verification notes in [HANDOFF.md](HANDOFF.md) before treating it as production ready.
 
+The current local candidate `3500f6f` passes **678/678** Blood tests, compiler checks, lint, release
+installation, on-demand MCP smoke, emergency-stop/capture-cancellation stress, daemon recovery, and
+native sanitizer/Valgrind gates. The final 120-second mixed soak is being rerun with the recording
+and AT-SPI timeout fixes. GNOME remains locked, so portal capture, target-monitor placement, physical
+audio, and live latency remain hardware-pending. Basalt stays running with `mistral` and the
+**1,048,576-token** context; OpenCode’s lightweight dispatcher and REA configuration are preserved.
+
 ## 1. Install build requirements
 
 Use a C11 compiler, `pkg-config`, and the native development packages for X11, Xtst, Xext,
@@ -95,8 +102,10 @@ It discovers the same 21-tool catalog without starting the full application. Eac
 afterward. Direct stdio clients that want a persistent full server can still run `blooddrive mcp`.
 The server exposes desktop capture, pointer, keyboard, window, URL, session, annotation, resident
 Watch lifecycle (`watch_start`, `watch_stop`, `watch_status`), and semantic AT-SPI button actions.
-Existing normalized MCP actions remain available. Sensitive mutations still pass through the same
-policy and confirmation engine as CLI and HUD actions.
+Existing normalized MCP actions remain available, including action/update/workflow unions and
+checkpoint/review receipts. AT-SPI discovery is time-bounded; an unavailable accessibility bus is
+reported honestly rather than delaying observation for the full D-Bus timeout. Sensitive mutations
+still pass through the same policy and confirmation engine as CLI and HUD actions.
 
 ## 6. Use offline voice
 
@@ -110,8 +119,10 @@ blooddrive run --voice --transcript
 Speak a task, or say `stop`, `quit`, or `exit` to end the session. Conversation history is retained
 across turns, and playback uses a persistent ALSA process where supported. Set `BLOODDRIVE_DATA` to
 override the profile data directory; otherwise XDG data home and HOME are used for models and the
-offline virtual environment. Physical microphone, speaker quality, reconnects, and spoken barge-in
-still require hardware acceptance.
+offline virtual environment. `[voice_output]` settings select the loopback TTS endpoint, model, voice,
+24 kHz PCM rate, sentence streaming, and optional environment/credential key references. Wake-word
+and emergency transcription paths enforce local-only inference. Physical microphone, speaker quality,
+reconnects, and spoken barge-in still require hardware acceptance.
 
 ## 7. Configure providers without losing Basalt
 
