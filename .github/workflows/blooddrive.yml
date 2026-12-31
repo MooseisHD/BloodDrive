@@ -12,7 +12,7 @@ jobs:
       - name: Install native build and packaging dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y build-essential pkg-config libx11-dev libxtst-dev libxext-dev libwayland-dev libdbus-1-dev libdrm-dev shellcheck desktop-file-utils xvfb python3
+          sudo apt-get install -y build-essential pkg-config libx11-dev libxtst-dev libxext-dev libwayland-dev libdbus-1-dev libdrm-dev shellcheck desktop-file-utils xvfb python3 ffmpeg alsa-utils
       - name: Install Blood v0.0.28
         run: curl -fsSL https://blood-lang.org/install.sh | sh -s -- --version 0.0.28
       - name: Check for Blood updates
@@ -31,6 +31,7 @@ jobs:
         run: |
           export PATH="$HOME/.blood/bin:$PATH"
           export BLOODDRIVE_TEST_BINARY="$GITHUB_WORKSPACE/blooddrive"
+          export BLOOD_JOBS=2
           BLOOD_NO_VERDICT_CACHE=1 blood test
       - name: Lint BloodDrive
         run: |
@@ -70,6 +71,8 @@ jobs:
         run: |
           export BLOODDRIVE_TEST_BINARY="$GITHUB_WORKSPACE/blooddrive"
           xvfb-run -a -s '-screen 0 640x480x24 -noreset' python3 tests/on_demand_smoke.py
+      - name: Test direct MCP concurrency
+        run: python3 tests/direct_mcp_concurrency.py
       - name: Run mixed-workload soak
         run: |
           export BLOODDRIVE_TEST_BINARY="$GITHUB_WORKSPACE/blooddrive"
@@ -83,7 +86,7 @@ jobs:
         run: |
           bash -n install.sh
           shellcheck -x install.sh tests/daemon_lifecycle.sh tests/daemon_recovery_stress.sh tests/install_on_demand.sh
-          python3 -m py_compile tests/stop_stress.py
+          python3 -m py_compile tests/stop_stress.py tests/direct_mcp_concurrency.py tests/mixed_soak.py
           desktop-file-validate blooddrive.desktop
           export HOME="$RUNNER_TEMP/blooddrive-smoke"
           export XDG_CONFIG_HOME="$HOME/.config" XDG_DATA_HOME="$HOME/.local/share" PREFIX="$HOME/.local"
