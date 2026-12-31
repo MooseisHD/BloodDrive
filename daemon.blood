@@ -4597,24 +4597,37 @@ pub fn daemon_start_persistent(binary: str) -> IpcResponse needs { std.sys.Proce
     daemon_start_mode(binary, false)
 }
 
+priv fn daemon_stop_latched(on_demand: bool, d: str) -> bool needs { std.sys.Fs, std.sys.Env } {
+    if !on_demand { return false }
+    let control = std.sys.Fs.read_text("$d/control") catch { e => { let _ = dbg(e); "" } }
+    control.trim() == "stop"
+}
+
 /// Starts the resident daemon directly with `spawn_io`, null stdin and
 /// append-only merged log output. Startup is serialized by a separate lock;
 /// the runtime lock excludes foreground peers. The child is detached only
 /// after it is ready, so early failure cannot leave an orphan process.
 priv fn daemon_start_mode(binary: str, on_demand: bool) -> IpcResponse needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Unix, std.sys.Net, std.sys.Clock } {
     let .Some(d) = daemon_dir() else { return IpcResponse.Error { detail: "no runtime directory (HOME unset)" } }
-    if on_demand {
-        let control = std.sys.Fs.read_text("$d/control") catch { e => { let _ = dbg(e); "" } }
-        if control.trim() == "stop" {
-            return IpcResponse.Error { detail: "session is stopped; local resume required before starting the on-demand daemon" }
-        }
+    if daemon_stop_latched(on_demand, d) {
+        return IpcResponse.Error { detail: "session is stopped; local resume required before starting the on-demand daemon" }
     }
     std.sys.Fs.make_dir_all("$d/ipc/requests") catch { std.sys.IoError { .. } => return IpcResponse.Error { detail: "cannot create the daemon IPC request directory" } }
     std.sys.Fs.make_dir_all("$d/ipc/responses") catch { std.sys.IoError { .. } => return IpcResponse.Error { detail: "cannot create the daemon IPC response directory" } }
     std.sys.Fs.make_dir_all("$d/logs") catch { std.sys.IoError { .. } => return IpcResponse.Error { detail: "cannot create the daemon log directory" } }
     let .Some(startup) = acquire_start_lock() else { return IpcResponse.Error { detail: "cannot lock daemon startup" } }
     defer startup.release()
-    match acquire_runtime_lock() {
+    let runtime: Option<std.sys.Fs.Lock> = for _ in 0..100 {
+        let attempt = acquire_runtime_lock()
+        match move attempt {
+            .Some(guard) => break Option.Some(guard),
+            .None => (),
+        }
+        let probe = ipc_request_with_timeout("start-locked-${std.os.current_pid().to_u64()}", IpcRequest.StatusCurrent, 100_000_000u64)
+        if probe is .Status { return IpcResponse.Ok { detail: "daemon already responding on its IPC socket" } }
+        std.time.sleep(std.time.millis(50))
+    } else { Option.None }
+    match runtime {
         .None => {
             let probe = ipc_request("start-locked-${std.os.current_pid().to_u64()}", IpcRequest.StatusCurrent)
             if probe is .Status { return IpcResponse.Ok { detail: "daemon already responding on its IPC socket" } }
@@ -4652,6 +4665,9 @@ priv fn daemon_start_mode(binary: str, on_demand: bool) -> IpcResponse needs { s
         own_group: false,
         reset_sigpipe: true,
         detached: true,
+    }
+    if daemon_stop_latched(on_demand, d) {
+        return IpcResponse.Error { detail: "session is stopped; local resume required before starting the on-demand daemon" }
     }
     let child = std.sys.spawn_io(cmd, options) catch {
         std.sys.IoError { path, .. } => return IpcResponse.Error { detail: "cannot start the daemon directly: $path" },
