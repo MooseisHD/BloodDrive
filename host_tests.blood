@@ -336,6 +336,47 @@ test "context handoff is JSON framed and reusable" {
     let _ = render_agent_prompt("again", .Some(large_handoff))?
 }
 
+test "persistent agent context appends bounded exchanges and round-trips" {
+    let context = empty_agent_context()
+    for i in 0..40 {
+        context = append_agent_context(context, "prompt-$i", AgentReply {
+            text: "reply-$i".clone(),
+            conversation_id: .Some("thread-1".clone()),
+            handoff: .None,
+        })?
+    }
+    let handoff = context.handoff.clone()
+    assert handoff is .Some
+    if handoff is .Some(value) {
+        assert value.turns.len() == 64
+        assert value.turns[0].text == "prompt-8"
+        assert value.turns[62].text == "prompt-39"
+        assert value.summary == "reply-39"
+    } else {
+        assert false
+    }
+    assert context.conversation_id == .Some("thread-1".clone())
+    provide { std.sys.MemFs } {
+        let missing = load_agent_context("/agent-config")?
+        assert missing == empty_agent_context()
+        save_agent_context("/agent-config", context.clone())?
+        let loaded = load_agent_context("/agent-config")?
+        assert loaded == context
+        let rendered = render_agent_prompt("next", loaded.handoff)?
+        assert rendered.contains("prompt-8")
+        assert rendered.contains("reply-39")
+        std.sys.write_text("/agent-config/agent-shell-context.json", "{not-json")?
+        let rejected = try {
+            let _ = load_agent_context("/agent-config")?
+            false
+        } catch {
+            AgentError.Io { .. } => true,
+            e => { let _ = dbg(e); false },
+        }
+        assert rejected
+    }
+}
+
 test "OpenCode ACP transcript resumes and produces a persistent handoff" {
     let state = fake_state([fake_capture(0, OPENCODE_NEW_TRANSCRIPT, "")])
     defer std.sync.Shared.release_mutex<FakeAgentState>(move state)

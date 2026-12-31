@@ -668,10 +668,18 @@ pub fn configured_shell_request(cfg: blooddrive.config.AppConfig, prompt: str, c
 }
 
 /// Runs one configured native shell profile with the live bounded supervisor.
-pub fn run_configured_shell(cfg: blooddrive.config.AppConfig, prompt: str, cwd: str, cancel: std.tasks.CancelSource, control_path: Option<str>) -> AgentReply needs { AgentProcessRunner, std.sys.Env } fails { AgentError } {
+/// The durable sidecar is updated only after a complete, validated reply; a
+/// failed or cancelled invocation leaves the last committed conversation intact.
+pub fn run_configured_shell(cfg: blooddrive.config.AppConfig, prompt: str, cwd: str, cancel: std.tasks.CancelSource, control_path: Option<str>, config_dir: str) -> AgentReply needs { AgentProcessRunner, std.sys.Env, std.sys.Fs } fails { AgentError } {
+    let prior = load_agent_context(config_dir)?
     let request = configured_shell_request(cfg, prompt, cwd)?
     request.control_path = control_path.clone()
-    run_foreground_agent(request, cancel)?
+    request.context = prior.clone()
+    let original_prompt = request.prompt.clone()
+    let reply = run_foreground_agent(request, cancel)?
+    let next = append_agent_context(prior, original_prompt, reply.clone())?
+    save_agent_context(config_dir, next)?
+    reply
 }
 
 fn validate_resume_handle(id: str) fails { AgentError } {
@@ -732,6 +740,83 @@ pub fn make_agent_handoff(prompt: str, reply: str) -> AgentHandoff fails { Agent
             AgentTurn { role: "user", text: agent_truncate_text(prompt, 65536) },
             AgentTurn { role: "assistant", text: agent_truncate_text(reply, 65536) },
         ],
+    }
+}
+
+fn validate_agent_context(context: AgentContext) fails { AgentError } {
+    if context.conversation_id is .Some(id) {
+        validate_resume_handle(id)?
+    }
+    if context.handoff is .Some(handoff) {
+        validate_handoff(handoff)?
+    }
+}
+
+/// Appends one completed exchange without nesting the rendered handoff into
+/// the stored prompt. Oldest turns are discarded first, keeping the sidecar
+/// bounded at 64 entries (32 complete user/assistant exchanges).
+pub fn append_agent_context(prior: AgentContext, prompt: str, reply: AgentReply) -> AgentContext fails { AgentError } {
+    validate_agent_context(prior.clone())?
+    let current = make_agent_handoff(prompt, reply.text.clone())?
+    let summary = current.summary.clone()
+    let turns: Vec<AgentTurn> = []
+    if prior.handoff is .Some(value) {
+        for turn in value.turns {
+            turns.push(turn.clone())
+        }
+    }
+    for turn in current.turns {
+        turns.push(turn.clone())
+    }
+    while turns.len() > 64 {
+        turns.drop_front(1)
+    }
+    AgentContext {
+        conversation_id: reply.conversation_id.clone(),
+        handoff: .Some(AgentHandoff { summary, turns }),
+    }
+}
+
+priv fn agent_context_path(config_dir: str) -> str {
+    "$config_dir/agent-shell-context.json"
+}
+
+fn validate_agent_config_dir(config_dir: str) fails { AgentError } {
+    if config_dir.len() == 0 || !std.path.is_abs(config_dir) {
+        fail AgentError.InvalidProfile { detail: "persistent agent context requires an absolute configuration directory" }
+    }
+}
+
+/// Loads the last committed context. A missing sidecar starts a new
+/// conversation; malformed or unreadable state fails closed rather than being
+/// silently replaced and losing the native agent's resume handle.
+pub fn load_agent_context(config_dir: str) -> AgentContext needs { std.sys.Fs } fails { AgentError } {
+    validate_agent_config_dir(config_dir)?
+    let path = agent_context_path(config_dir)
+    let text = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { kind: std.sys.IoKind.NotFound, .. } => return empty_agent_context(),
+        std.sys.IoError { .. } => fail AgentError.Io { detail: "cannot read persistent agent context '$path'" },
+        std.Malformed { .. } => fail AgentError.Io { detail: "persistent agent context '$path' is not valid UTF-8" },
+    }
+    let context = std.json.decode<AgentContext>(text) catch {
+        e => fail AgentError.Io { detail: "cannot decode persistent agent context '$path': ${std.text.show(e)}" },
+    }
+    validate_agent_context(context.clone())?
+    context
+}
+
+/// Atomically commits a private context sidecar. The caller holds the
+/// cross-process engine claim, so concurrent agent-shell tasks cannot overwrite
+/// each other's latest exchange.
+pub fn save_agent_context(config_dir: str, context: AgentContext) needs { std.sys.Fs } fails { AgentError } {
+    validate_agent_config_dir(config_dir)?
+    validate_agent_context(context.clone())?
+    std.sys.Fs.make_dir_all(config_dir) catch {
+        e => fail AgentError.Io { detail: "cannot create agent context directory '$config_dir': ${std.text.show(e)}" },
+    }
+    let path = agent_context_path(config_dir)
+    blooddrive.config.atomic_write_private(path, std.json.encode(context)) catch {
+        e => fail AgentError.Io { detail: "cannot commit persistent agent context '$path': ${std.text.show(e)}" },
     }
 }
 

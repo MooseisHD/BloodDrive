@@ -862,7 +862,7 @@ priv fn agent_shell_task_command(json: bool, cfg: config.AppConfig, detected: se
     defer std.tasks.CancelSource.close(move cancel)
     let outcome: Result<host.AgentReply, host.AgentError> = try {
         Result.Ok(provide { host.Live } {
-            host.run_configured_shell(cfg.clone(), opts.prompt.clone() ?? "", cwd, cancel, control_path)?
+            host.run_configured_shell(cfg.clone(), opts.prompt.clone() ?? "", cwd, cancel, control_path, config_dir)?
         })
     } catch {
         e => Result.Err(e),
@@ -4494,12 +4494,27 @@ input = 'argument'
     let opts = cli.TaskOptions { prompt: .Some("production-agent".clone()), text_only: true, transcript: false, headless: true, voice: false }
     provide { desktop.Fake, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live, std.tasks.PoolTasks, std.sys.Env.Fixed(move env), std.sys.Stdio.Capture, blooddrive.engine.ConsoleConfirm, blooddrive.engine.Permissive, overlay.NullHud } {
         defer { let _ = std.sys.Fs.remove_tree(root.clone()) catch { e => { let _ = dbg(e); () } } }
-        let code = agent_shell_task_command(true, cfg, session.Session.Headless, .Some(root.clone()), "/tmp", opts)?
+        let code = agent_shell_task_command(true, cfg, session.Session.Headless, .Some(root.clone()), root.clone(), opts)?
         assert code == EXIT_OK
         let output = std.sys.Stdio.CaptureControl.stdout_text()?
         assert output.contains("production-agent")
         let state_text = std.sys.Fs.read_text("$root/run/session.json")?
         let state = std.json.decode<RunState>(state_text)?
         assert state.status == "completed" && state.turns == 1
+        let followup = cli.TaskOptions { prompt: .Some("follow-up".clone()), text_only: true, transcript: false, headless: true, voice: false }
+        let second_code = agent_shell_task_command(true, cfg, session.Session.Headless, .Some(root.clone()), root.clone(), followup)?
+        assert second_code == EXIT_OK
+        let second_output = std.sys.Stdio.CaptureControl.stdout_text()?
+        assert second_output.contains("follow-up") && second_output.contains("production-agent")
+        let context_text = std.sys.Fs.read_text("$root/agent-shell-context.json")?
+        let context = std.json.decode<host.AgentContext>(context_text)?
+        assert context.handoff is .Some
+        if context.handoff is .Some(value) {
+            assert value.turns.len() == 4
+            assert value.turns[0].text == "production-agent"
+            assert value.turns[2].text == "follow-up"
+        } else {
+            assert false
+        }
     }
 }
