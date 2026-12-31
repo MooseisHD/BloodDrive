@@ -363,6 +363,22 @@ priv fn portal_frame_dir() -> Option<str> needs { std.sys.Env } {
     match daemon_dir() { .Some(d) => .Some("$d/portal-frames"), .None => .None }
 }
 
+/// Reclaims handoff files left by a lost reply or a crashed client.  The age
+/// bound is longer than a portal operation and keeps resident daemons bounded.
+priv fn portal_frames_cleanup() needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    let .Some(dir) = portal_frame_dir() else { return }
+    let entries = std.sys.Fs.list(dir) catch { std.sys.IoError { .. } => return }
+    let now = std.time.wall_ns()
+    for entry in entries {
+        if !entry.name.ends_with(".rgba") { continue }
+        let path = "$dir/${entry.name}"
+        let stat = std.sys.Fs.stat(path) catch { std.sys.IoError { .. } => continue }
+        if stat.modified.ns >= 0 && now.saturating_sub(stat.modified.ns) > 300_000_000_000i64 {
+            let _ = remove_path(path)
+        }
+    }
+}
+
 // --- Logging (append + rotate at 2 MiB) ---
 
 /// Appends one line to the daemon log, rotating to `.1` when the file
@@ -820,7 +836,7 @@ priv fn cached_desktop_result(client_id: str, request_id: str, instance_id: str)
 
 /// Reads one bounded request/response frame through EOF. Non-blocking reads
 /// bound a stalled peer to two seconds instead of wedging all other clients.
-fn read_socket_message(fd: std.os.Fd) -> Option<str> needs { std.sys.Net, std.sys.Clock } {
+fn read_socket_message_timeout(fd: std.os.Fd, timeout_ns: u64) -> Option<str> needs { std.sys.Net, std.sys.Clock } {
     std.sys.Net.set_nonblocking(fd, true) catch { e => { let _ = dbg(e); return .None } }
     let buffer = std.bytes.Bytes.with_capacity(4096)
     let started = std.perf.now_ns()
@@ -840,7 +856,7 @@ fn read_socket_message(fd: std.os.Fd) -> Option<str> needs { std.sys.Net, std.sy
                 if buffer.len() > 1_048_576 { return .None }
             },
             .Err(std.sys.IoError { kind: .WouldBlock, .. }) => {
-                if std.perf.now_ns().saturating_sub(started) > 2_000_000_000u64 { return .None }
+                if std.perf.now_ns().saturating_sub(started) > timeout_ns { return .None }
                 std.time.sleep(std.time.millis(10))
             },
             .Err(_) => return .None,
@@ -848,6 +864,10 @@ fn read_socket_message(fd: std.os.Fd) -> Option<str> needs { std.sys.Net, std.sy
     }
     let text = buffer.to_str() catch { e => { let _ = dbg(e); return .None } }
     .Some(text)
+}
+
+fn read_socket_message(fd: std.os.Fd) -> Option<str> needs { std.sys.Net, std.sys.Clock } {
+    read_socket_message_timeout(fd, 2_000_000_000u64)
 }
 
 /// Sends one envelope and half-closes the client's write side.
@@ -871,12 +891,16 @@ fn send_ipc_reply(fd: std.os.Fd, reply: IpcReply) -> bool needs { std.sys.Net } 
 
 /// Reads and validates a reply's protocol version, independent client id, and
 /// (for v2) the exact request identity. Legacy v1 replies predate request IDs.
-fn read_ipc_reply_for_request(fd: std.os.Fd, expected_client: str, expected_request: Option<str>) -> Option<IpcReply> needs { std.sys.Net, std.sys.Clock } {
-    let .Some(text) = read_socket_message(fd) else { return .None }
+fn read_ipc_reply_for_request_timeout(fd: std.os.Fd, expected_client: str, expected_request: Option<str>, timeout_ns: u64) -> Option<IpcReply> needs { std.sys.Net, std.sys.Clock } {
+    let .Some(text) = read_socket_message_timeout(fd, timeout_ns) else { return .None }
     let reply = std.json.decode<IpcReply>(text) catch { e => { let _ = dbg(e); return .None } }
     if (reply.version != IPC_LEGACY_PROTOCOL_VERSION && reply.version != IPC_PROTOCOL_VERSION) || reply.client_id != expected_client { return .None }
     if reply.version == IPC_PROTOCOL_VERSION && reply.request_id != expected_request { return .None }
     .Some(reply)
+}
+
+fn read_ipc_reply_for_request(fd: std.os.Fd, expected_client: str, expected_request: Option<str>) -> Option<IpcReply> needs { std.sys.Net, std.sys.Clock } {
+    read_ipc_reply_for_request_timeout(fd, expected_client, expected_request, 2_000_000_000u64)
 }
 
 fn read_ipc_reply(fd: std.os.Fd, expected_client: str) -> Option<IpcReply> needs { std.sys.Net, std.sys.Clock } {
@@ -908,7 +932,7 @@ fn ipc_exchange_error(client_id: str, request_id: Option<str>, detail: str) -> I
 }
 
 /// One fresh authenticated exchange, returning the complete response envelope.
-fn ipc_exchange(client_id: str, req: IpcRequest, version: u64, request_id: Option<str>) -> IpcReply needs { std.sys.Unix, std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Clock } {
+fn ipc_exchange_timeout(client_id: str, req: IpcRequest, version: u64, request_id: Option<str>, timeout_ns: u64) -> IpcReply needs { std.sys.Unix, std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Clock } {
     if !valid_result_client(client_id) {
         return ipc_exchange_error(client_id, request_id, "invalid client_id: expected 1..256 safe path characters (letters, digits, '.', '_' or '-')")
     }
@@ -926,7 +950,7 @@ fn ipc_exchange(client_id: str, req: IpcRequest, version: u64, request_id: Optio
     if !send_ipc_envelope(fd, envelope) {
         return ipc_exchange_error(client_id, request_id, "cannot send the daemon IPC request to $socket")
     }
-    match read_ipc_reply_for_request(fd, client_id, request_id) {
+    match read_ipc_reply_for_request_timeout(fd, client_id, request_id, timeout_ns) {
         .Some(reply) => reply,
         .None => ipc_exchange_error(client_id, request_id, "daemon IPC reply from $socket was invalid, had the wrong request identity, or timed out"),
     }
@@ -934,16 +958,24 @@ fn ipc_exchange(client_id: str, req: IpcRequest, version: u64, request_id: Optio
 
 /// Sends one request on a fresh authenticated connection. Every call uses a
 /// distinct connection and caller-supplied identity; no response file is shared.
+fn ipc_exchange(client_id: str, req: IpcRequest, version: u64, request_id: Option<str>) -> IpcReply needs { std.sys.Unix, std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    ipc_exchange_timeout(client_id, req, version, request_id, 2_000_000_000u64)
+}
+
 /// A v1 daemon rejects the v2 offer once, after which the same request is retried
 /// once with the legacy version. Application errors are never retried.
-fn ipc_request_envelope_versioned(client_id: str, req: IpcRequest, request_id: Option<str>) -> IpcReply needs { std.sys.Unix, std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Clock } {
-    let reply = ipc_exchange(client_id, req, IPC_PROTOCOL_VERSION, request_id)
+fn ipc_request_envelope_versioned_timeout(client_id: str, req: IpcRequest, request_id: Option<str>, timeout_ns: u64) -> IpcReply needs { std.sys.Unix, std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    let reply = ipc_exchange_timeout(client_id, req, IPC_PROTOCOL_VERSION, request_id, timeout_ns)
     if reply.response is .Error { detail: text } {
         if text == "IPC authentication failed" {
-            return ipc_exchange(client_id, req, IPC_LEGACY_PROTOCOL_VERSION, request_id)
+            return ipc_exchange_timeout(client_id, req, IPC_LEGACY_PROTOCOL_VERSION, request_id, timeout_ns)
         }
     }
     reply
+}
+
+fn ipc_request_envelope_versioned(client_id: str, req: IpcRequest, request_id: Option<str>) -> IpcReply needs { std.sys.Unix, std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    ipc_request_envelope_versioned_timeout(client_id, req, request_id, 2_000_000_000u64)
 }
 
 pub fn ipc_request_envelope(client_id: str, req: IpcRequest) -> IpcReply needs { std.sys.Unix, std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Clock } {
@@ -962,6 +994,12 @@ pub fn ipc_request_envelope_with_id(client_id: str, request_id: str, req: IpcReq
 /// Compatibility wrapper for callers that only need the response payload.
 pub fn ipc_request(client_id: str, req: IpcRequest) -> IpcResponse needs { std.sys.Unix, std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Clock } {
     ipc_request_envelope(client_id, req).response
+}
+
+/// Portal operations may legitimately wait for one 60-second consent dialog.
+/// Other IPC callers retain the short default timeout through `ipc_request`.
+pub fn ipc_request_with_timeout(client_id: str, req: IpcRequest, timeout_ns: u64) -> IpcResponse needs { std.sys.Unix, std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    ipc_request_envelope_versioned_timeout(client_id, req, .None, timeout_ns).response
 }
 
 /// Reads a settled result without dispatching its original request again.
@@ -1627,6 +1665,7 @@ priv fn write_private_text_atomic(path: str, text: str) -> bool needs { std.sys.
 priv struct PortalLeaseRecord {
     instance_id: str,
     pid: u64,
+    acquired_ns: u64,
 }
 
 priv fn portal_lease_acquire(lease_id: str, instance_id: str, client_pid: u64) -> bool needs { std.sys.Fs, std.sys.Env } {
@@ -1634,8 +1673,10 @@ priv fn portal_lease_acquire(lease_id: str, instance_id: str, client_pid: u64) -
     let .Some(path) = portal_lease_path(lease_id) else { return false }
     let .Some(dir) = portal_lease_dir() else { return false }
     std.sys.Fs.make_dir_all(dir) catch { std.sys.IoError { .. } => return false }
-    let record = PortalLeaseRecord { instance_id: instance_id.clone(), pid: client_pid }
-    write_private_text_atomic(path, std.json.encode(record))
+    let record = PortalLeaseRecord { instance_id: instance_id.clone(), pid: client_pid, acquired_ns: std.perf.now_ns() }
+    let written = write_private_text_atomic(path, std.json.encode(record))
+    if !written { let _ = remove_path(path) }
+    written
 }
 
 priv fn portal_lease_release(lease_id: str, instance_id: str, client_pid: u64) -> bool needs { std.sys.Fs, std.sys.Env } {
@@ -1646,8 +1687,8 @@ priv fn portal_lease_release(lease_id: str, instance_id: str, client_pid: u64) -
     remove_path(path)
 }
 
-/// Malformed lease state fails live.  A stale process or an earlier daemon
-/// generation does not keep the new owner alive indefinitely.
+/// Live client leases pin idle cleanup.  Dead, malformed, superseded, and
+/// expired lease files are reclaimed instead of pinning the owner forever.
 priv fn portal_leases_active(instance_id: str) -> bool needs { std.sys.Fs, std.sys.Env } {
     if instance_id.len() == 0 { return false }
     let .Some(dir) = portal_lease_dir() else { return false }
@@ -1655,12 +1696,25 @@ priv fn portal_leases_active(instance_id: str) -> bool needs { std.sys.Fs, std.s
         if kind is .NotFound { return false }
         return true
     } }
+    let now = std.perf.now_ns()
     for entry in entries {
         if !entry.name.ends_with(".json") { continue }
         let path = "$dir/${entry.name}"
-        let text = std.sys.Fs.read_text(path) catch { std.sys.IoError { .. } | std.Malformed { .. } => return true }
-        let record = std.json.decode<PortalLeaseRecord>(text) catch { std.json.Bad { .. } => return true }
-        if record.instance_id == instance_id && pid_alive(record.pid) { return true }
+        let text = std.sys.Fs.read_text(path) catch {
+            std.sys.IoError { .. } => return true,
+            std.Malformed { .. } => { let _ = remove_path(path); continue },
+        }
+        let record = std.json.decode<PortalLeaseRecord>(text) catch { std.json.Bad { .. } => { let _ = remove_path(path); continue } }
+        // A lost release reply must not pin idle cleanup forever.  The TTL is
+        // longer than the bounded portal handshake, while the daemon loop is
+        // blocked during an active operation and cannot expire it prematurely.
+        if now.saturating_sub(record.acquired_ns) > 360_000_000_000u64 {
+            let _ = remove_path(path)
+            continue
+        }
+        let alive = pid_alive(record.pid)
+        if record.instance_id == instance_id && alive { return true }
+        if !alive { let _ = remove_path(path) }
     }
     false
 }
@@ -3572,7 +3626,7 @@ priv fn portal_capture_response(x: i32, y: i32, width: u32, height: u32) -> Desk
         return DesktopResponse.Error { detail: "cannot create a private portal frame file" }
     }
     std.sys.Fs.write_atomic(path, frame.pixels.view_of()) catch {
-        std.sys.IoError { .. } => return DesktopResponse.Error { detail: "cannot write the portal frame handoff" }
+        std.sys.IoError { .. } => { let _ = remove_path(path); return DesktopResponse.Error { detail: "cannot write the portal frame handoff" } }
     }
     // Atomic replacement preserves the staged file's private mode on native
     // filesystems; tighten once more for MemFs and pre-existing destinations.
@@ -4340,6 +4394,7 @@ priv fn daemon_run_signalled() needs { std.sys.Fs, std.sys.Env, std.sys.Clock, s
     let pid = std.os.current_pid().to_u64()
     let started_ns = std.perf.now_ns()
     let last_activity_ns = started_ns
+    let frame_cleanup_ns = started_ns
     let marker = std.json.encode(DaemonProcess { pid: pid, started_ns: started_ns, state: "running" })
     let marker_path = "$dir/daemon.json"
     if !prepare_private_file(marker_path) {
@@ -4404,6 +4459,11 @@ priv fn daemon_run_signalled() needs { std.sys.Fs, std.sys.Env, std.sys.Clock, s
         if serve_legacy_ipc() {
             running = false
             continue
+        }
+        let cleanup_now = std.perf.now_ns()
+        if cleanup_now.saturating_sub(frame_cleanup_ns) > 30_000_000_000u64 {
+            portal_frames_cleanup()
+            frame_cleanup_ns = cleanup_now
         }
         if daemon_on_demand() && daemon_deliberate_work_active() {
             last_activity_ns = std.perf.now_ns()
@@ -4511,6 +4571,12 @@ pub fn daemon_start_persistent(binary: str) -> IpcResponse needs { std.sys.Proce
 /// after it is ready, so early failure cannot leave an orphan process.
 priv fn daemon_start_mode(binary: str, on_demand: bool) -> IpcResponse needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Unix, std.sys.Net, std.sys.Clock } {
     let .Some(d) = daemon_dir() else { return IpcResponse.Error { detail: "no runtime directory (HOME unset)" } }
+    if on_demand {
+        let control = std.sys.Fs.read_text("$d/control") catch { e => { let _ = dbg(e); "" } }
+        if control.trim() == "stop" {
+            return IpcResponse.Error { detail: "session is stopped; local resume required before starting the on-demand daemon" }
+        }
+    }
     std.sys.Fs.make_dir_all("$d/ipc/requests") catch { std.sys.IoError { .. } => return IpcResponse.Error { detail: "cannot create the daemon IPC request directory" } }
     std.sys.Fs.make_dir_all("$d/ipc/responses") catch { std.sys.IoError { .. } => return IpcResponse.Error { detail: "cannot create the daemon IPC response directory" } }
     std.sys.Fs.make_dir_all("$d/logs") catch { std.sys.IoError { .. } => return IpcResponse.Error { detail: "cannot create the daemon log directory" } }
@@ -5381,7 +5447,7 @@ test "portal owner leases and RGBA handoff are scoped and cleaned" {
         let stale = handle_request_scoped(IpcRequest.PortalLeaseAcquire { lease_id: "stale-client".clone(), client_pid: 999999999 }, "portal-instance".clone())
         assert stale is .Ok
         assert !portal_leases_active("portal-instance")
-        assert handle_request_scoped(IpcRequest.PortalLeaseRelease { lease_id: "stale-client".clone(), client_pid: 999999999 }, "portal-instance".clone()) is .Ok
+        assert !std.sys.Fs.exists("$root/.local/share/blooddrive/run/portal-leases/stale-client.json")?
     }
 }
 

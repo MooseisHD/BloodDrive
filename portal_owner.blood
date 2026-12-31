@@ -21,6 +21,10 @@ priv fn lease_id() -> str {
     "lease-${std.os.current_pid().to_u64()}-${std.perf.now_ns()}"
 }
 
+priv fn portal_ipc(client: str, req: blooddrive.daemon.IpcRequest) -> blooddrive.daemon.IpcResponse needs { std.sys.Unix, std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    blooddrive.daemon.ipc_request_with_timeout(client, req, 300_000_000_000u64)
+}
+
 priv fn failure(response: blooddrive.daemon.IpcResponse, fallback: str) -> blooddrive.desktop.DesktopError {
     match response {
         .Error { detail } => blooddrive.desktop.DesktopError.Backend { detail: detail.clone() },
@@ -31,26 +35,57 @@ priv fn failure(response: blooddrive.daemon.IpcResponse, fallback: str) -> blood
 /// Starts or attaches to the on-demand daemon and holds one instance-scoped
 /// lease for the complete operation.  `start=false` is used by release/close:
 /// an absent daemon is reported as false and never causes a startup or consent.
+priv fn portal_stop_latched() -> bool needs { std.sys.Fs, std.sys.Env } {
+    let .Some(dir) = blooddrive.daemon.daemon_dir() else { return false }
+    let text = std.sys.Fs.read_text("$dir/control") catch { std.sys.IoError { .. } | std.Malformed { .. } => return false }
+    text.trim() == "stop"
+}
+
+priv fn start_owner(binary: str) -> blooddrive.daemon.IpcResponse needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Unix, std.sys.Net, std.sys.Clock } {
+    let began = std.perf.now_ns()
+    loop {
+        let response = blooddrive.daemon.daemon_start(binary)
+        if !(response is .Error) { return response }
+        let retry = match response {
+            .Error { detail } => detail.contains("another process holds the daemon runtime lock"),
+            _ => false,
+        }
+        if !retry || portal_stop_latched() || std.perf.now_ns().saturating_sub(began) >= 300_000_000_000u64 { return response }
+        std.time.sleep(std.time.millis(100))
+    }
+}
+
 priv fn request(req: blooddrive.daemon.IpcRequest, start: bool) -> Option<blooddrive.daemon.IpcResponse> needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Unix, std.sys.Net, std.sys.Clock } {
     let client = client_id()
     let client_pid = std.os.current_pid().to_u64()
     if start {
         let binary = std.sys.Process.self_path() catch { std.sys.IoError { .. } => "blooddrive" }
-        let started = blooddrive.daemon.daemon_start(binary)
+        let started = start_owner(binary)
         if started is .Error { return .Some(started) }
     } else {
         let probe = blooddrive.daemon.ipc_request(client.clone(), blooddrive.daemon.IpcRequest.StatusCurrent)
-        if !(probe is .Status) { return .None }
+        if probe is .Status {
+            // The owner is responsive; continue with the leased operation.
+        } else if probe is .Error { detail } && detail.contains("timed out") {
+            // A busy owner may be in a consent wait.  Wait for it rather than
+            // silently releasing through XTEST or closing a local no-op.
+            let waited = portal_ipc(client.clone(), blooddrive.daemon.IpcRequest.StatusCurrent)
+            if !(waited is .Status) { return .Some(waited) }
+        } else {
+            return .None
+        }
     }
     let lease = lease_id()
-    let acquired = blooddrive.daemon.ipc_request(client.clone(), blooddrive.daemon.IpcRequest.PortalLeaseAcquire { lease_id: lease.clone(), client_pid })
+    // Install cleanup before acquisition: a lost acquire reply may still have
+    // committed the lease on the daemon.
+    defer {
+        let _ = portal_ipc(client.clone(), blooddrive.daemon.IpcRequest.PortalLeaseRelease { lease_id: lease.clone(), client_pid })
+    }
+    let acquired = portal_ipc(client.clone(), blooddrive.daemon.IpcRequest.PortalLeaseAcquire { lease_id: lease.clone(), client_pid })
     if !(acquired is .Ok) {
         return .Some(blooddrive.daemon.IpcResponse.Error { detail: "cannot borrow the portal owner: ${std.text.show(acquired)}" })
     }
-    defer {
-        let _ = blooddrive.daemon.ipc_request(client.clone(), blooddrive.daemon.IpcRequest.PortalLeaseRelease { lease_id: lease.clone(), client_pid })
-    }
-    .Some(blooddrive.daemon.ipc_request(client, req))
+    .Some(portal_ipc(client, req))
 }
 
 priv fn typed_error(response: blooddrive.daemon.IpcResponse) -> Option<str> {

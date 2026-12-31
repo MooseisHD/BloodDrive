@@ -1330,6 +1330,9 @@ priv fn portal_session_persist() needs { PortalSys, std.sys.Env, std.sys.Fs } {
 /// caches it after the first consent. Seeds the restore token from the
 /// user-only file before the handshake and saves the new one after it.
 priv fn portal_proxy_enabled() -> bool needs { std.sys.Env } {
+    // Resident workers inherit the daemon's owner marker.  Their supervisor
+    // PID is the authoritative signal that they must proxy, not own a session.
+    if std.sys.Env.var("BLOODDRIVE_DAEMON_PID") is .Some(_) { return true }
     match std.sys.Env.var("BLOODDRIVE_PORTAL_OWNER") {
         .Some(value) => value != "1",
         .None => true,
@@ -1346,9 +1349,15 @@ priv fn portal_interfaces_available() -> bool needs { PortalSys } {
 priv fn portal_input_available() -> bool needs { PortalSys, std.sys.Env, std.sys.Fs } {
     if portal_proxy_enabled() { return portal_interfaces_available() }
     portal_session_seed()
-    let live = PortalSys.blooddrive_portal_remote_ensure() > 0
-    if live { portal_session_persist() }
-    live
+    if !portal_interfaces_available() { return false }
+    let _ = PortalSys.blooddrive_portal_remote_ensure()
+    // Persist even after a failed handshake: SelectDevices may have cleared a
+    // stale token before its no-token retry failed.
+    portal_session_persist()
+    // Interface presence is not proof of authorization.  Once the portal
+    // offers RemoteDesktop, a denied/cancelled ensure must reach the caller as
+    // an error rather than silently injecting through XTEST.
+    true
 }
 
 /// The last portal error string (for error propagation: a failed portal
@@ -1549,8 +1558,9 @@ priv fn capture_portal(bounds: Rect) -> Frame needs { PortalSys, WaylandSys, std
     portal_session_seed()
     let desc = Vec.filled<u8>(256, 0)
     let n = PortalSys.blooddrive_portal_screencast(mut desc)
+    // A failed retry can clear a stale token even when no frame is produced.
+    portal_session_persist()
     if n > 0 {
-        portal_session_persist()
         let text = std.text.from_utf8(desc.slice(0, n.to_u64())) ?? ""
         match parse_portal_stream_info(text) {
             .Some(info) => {

@@ -114,7 +114,7 @@ pub fn main() -> u8 needs { std.sys.Host } {
     // OpenCode discovery must not construct the desktop, audio or session
     // layers. The dispatcher owns only stdio and the one-shot process runner.
     if c.command is .McpDispatch { headless } {
-        return provide { mcp_server.McpDispatchLive } {
+        return provide { std.mem.Arena, mcp_server.McpDispatchLive } {
             mcp_dispatch_command(headless, c.config)
         }
     }
@@ -4118,7 +4118,7 @@ layer MainAtspiFake: desktop.AtspiButtonOps {
 /// prints annotations, and headless runs say the backend is simulated.
 test "regression 1/3/15: plan and guide dispatch, headless is explicit" {
     let env: std.sys.EnvMap = std.sys.EnvMap.from([("HOME", "/home/plan"), ("STUB_KEY", "sk-test")])?
-    provide { desktop.Fake, audio.Silent, http.Client.Stub(.empty()), voice.LocalWatchSpeechToText, std.tasks.Tasks.Deterministic, std.sys.Stdio.Capture, std.sys.Env.Fixed(move env), std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Process.Test, std.sys.Random.Fixed, std.sys.Unix.Live, std.sys.Net.Live, blooddrive.engine.ConsoleConfirm, blooddrive.engine.Permissive, overlay.NullHud, MainAtspiFake, session.FfmpegEncoder, session.FfmpegAudioMuxer, mcp_server.McpDispatchLive } {
+    provide { desktop.Fake, audio.Silent, http.Client.Stub(.empty()), voice.LocalWatchSpeechToText, std.tasks.Tasks.Deterministic, std.sys.Stdio.Capture, std.sys.Env.Fixed(move env), std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Process.Test, std.sys.Random.Fixed, std.sys.Unix.Live, std.sys.Net.Live, blooddrive.engine.ConsoleConfirm, blooddrive.engine.Permissive, overlay.NullHud, MainAtspiFake, session.FfmpegEncoder, session.FfmpegAudioMuxer, std.mem.Arena, mcp_server.McpDispatchLive } {
         let cfg_text = """
 [providers.stub]
 kind = "openai-compatible"

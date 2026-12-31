@@ -339,6 +339,15 @@ test "launch_program_for splits targets" {
     let r4 = launch_program_for("firefox")
     assert r4.0 == "gtk-launch" && r4.1 == "firefox"
 }
+test "resident workers proxy even when they inherit the owner marker" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("BLOODDRIVE_PORTAL_OWNER", "1")
+        assert !portal_proxy_enabled()
+        std.sys.Env.Test.set("BLOODDRIVE_DAEMON_PID", "12345")
+        assert portal_proxy_enabled()
+    }
+}
+
 test "portal restore token replacement is atomic and supports clearing" {
     provide { std.sys.MemFs } {
         let path = "/home/portal-token/portal_restore_token"

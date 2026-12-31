@@ -78,6 +78,7 @@
 #include <dbus/dbus.h>
 #include <fcntl.h>
 #include <poll.h>
+#include <signal.h>
 #include <spawn.h>
 #include <stdarg.h>
 #include <stdint.h>
@@ -348,6 +349,15 @@ static int portal_stop_requested(void) {
     return count >= 4 && memcmp(command, "stop", 4) == 0;
 }
 
+static void portal_abort_wait(DBusConnection *conn, PortalWait *w, DBusPendingCall *pending) {
+    if (pending != NULL) dbus_pending_call_unref(pending);
+    dbus_connection_remove_filter(conn, portal_filter, w);
+    if (w->reply != NULL) {
+        dbus_message_unref(w->reply);
+        w->reply = NULL;
+    }
+}
+
 // Sends one method call and waits for its matching portal Response signal.
 static int portal_request(DBusConnection *conn, DBusMessage *msg, const char *handle_token,
                           DBusMessage **out_msg) {
@@ -360,16 +370,45 @@ static int portal_request(DBusConnection *conn, DBusMessage *msg, const char *ha
         portal_set_error("dbus: cannot install the response filter");
         return -1;
     }
-    DBusError err;
-    dbus_error_init(&err);
-    DBusMessage *reply = dbus_connection_send_with_reply_and_block(conn, msg, BD_PORTAL_CALL_MS, &err);
-    if (reply == NULL) {
-        dbus_connection_remove_filter(conn, portal_filter, &w);
-        if (w.reply != NULL) dbus_message_unref(w.reply);
-        portal_set_error("portal method failed (%s)", err.message ? err.message : "unknown");
-        dbus_error_free(&err);
+    if (portal_stop_requested()) {
+        portal_abort_wait(conn, &w, NULL);
+        portal_set_error("portal authorization cancelled by session stop");
         return -1;
     }
+    DBusPendingCall *pending = NULL;
+    if (!dbus_connection_send_with_reply(conn, msg, &pending, BD_PORTAL_CALL_MS) || pending == NULL) {
+        portal_abort_wait(conn, &w, pending);
+        portal_set_error("portal method could not be sent");
+        return -1;
+    }
+    time_t method_deadline = time(NULL) + (BD_PORTAL_CALL_MS / 1000);
+    DBusMessage *reply = NULL;
+    while (reply == NULL) {
+        if (portal_stop_requested()) {
+            portal_abort_wait(conn, &w, pending);
+            portal_set_error("portal authorization cancelled by session stop");
+            return -1;
+        }
+        if (time(NULL) > method_deadline) {
+            portal_abort_wait(conn, &w, pending);
+            portal_set_error("portal method response timed out");
+            return -1;
+        }
+        if (!dbus_connection_read_write_dispatch(conn, 200)) {
+            portal_abort_wait(conn, &w, pending);
+            portal_set_error("portal disconnected while waiting for the method reply");
+            return -1;
+        }
+        if (dbus_pending_call_get_completed(pending)) {
+            reply = dbus_pending_call_steal_reply(pending);
+            if (reply == NULL) {
+                portal_abort_wait(conn, &w, pending);
+                portal_set_error("portal method returned no reply");
+                return -1;
+            }
+        }
+    }
+    dbus_pending_call_unref(pending);
     char request_path[256];
     DBusMessageIter iter;
     if (!dbus_message_iter_init(reply, &iter) || dbus_message_iter_get_arg_type(&iter) != DBUS_TYPE_OBJECT_PATH) {
@@ -1838,4 +1877,171 @@ int64_t blooddrive_portal_restore_token(char *dst, int64_t cap) {
     if (dst == NULL || cap <= 0) return 0;
     snprintf(dst, (size_t)cap, "%s", bd_restore_token);
     return (int64_t)strlen(dst);
+}
+
+// --- Resident MCP dispatcher pipes -----------------------------------------
+// One child per dispatcher process.  Keeping the PipeChild outside Blood avoids
+// exposing its linear ownership to the layer system while retaining ordered
+// newline framing and deterministic EOF cleanup.
+static pid_t bd_dispatch_pid = -1;
+static int bd_dispatch_in = -1;
+static int bd_dispatch_out = -1;
+static int bd_dispatch_err = -1;
+static char *bd_dispatch_pending = NULL;
+static size_t bd_dispatch_pending_len = 0;
+static size_t bd_dispatch_pending_cap = 0;
+
+static void bd_dispatch_close_fds(void) {
+    if (bd_dispatch_in >= 0) close(bd_dispatch_in);
+    if (bd_dispatch_out >= 0) close(bd_dispatch_out);
+    if (bd_dispatch_err >= 0) close(bd_dispatch_err);
+    bd_dispatch_in = bd_dispatch_out = bd_dispatch_err = -1;
+    free(bd_dispatch_pending);
+    bd_dispatch_pending = NULL;
+    bd_dispatch_pending_len = bd_dispatch_pending_cap = 0;
+}
+
+static int bd_dispatch_append(const char *data, size_t count) {
+    if (count == 0) return 0;
+    size_t needed = bd_dispatch_pending_len + count;
+    if (needed > bd_dispatch_pending_cap) {
+        size_t cap = bd_dispatch_pending_cap ? bd_dispatch_pending_cap : 4096;
+        while (cap < needed) cap *= 2;
+        char *next = realloc(bd_dispatch_pending, cap);
+        if (next == NULL) return -1;
+        bd_dispatch_pending = next;
+        bd_dispatch_pending_cap = cap;
+    }
+    memcpy(bd_dispatch_pending + bd_dispatch_pending_len, data, count);
+    bd_dispatch_pending_len = needed;
+    return 0;
+}
+
+int64_t blooddrive_dispatch_start(const char *binary, const char *config,
+                                  int headless, const char *state_path) {
+    if (binary == NULL || state_path == NULL) return -1;
+    if (bd_dispatch_pid > 0) {
+        int status = 0;
+        pid_t result = waitpid(bd_dispatch_pid, &status, WNOHANG);
+        if (result == 0) return 0; /* reuse the resident child */
+        bd_dispatch_close_fds();
+        bd_dispatch_pid = -1;
+    }
+    int input_pipe[2] = {-1, -1}, output_pipe[2] = {-1, -1}, error_pipe[2] = {-1, -1};
+    if (pipe2(input_pipe, O_CLOEXEC) != 0 || pipe2(output_pipe, O_CLOEXEC) != 0 ||
+        pipe2(error_pipe, O_CLOEXEC) != 0) {
+        if (input_pipe[0] >= 0) { close(input_pipe[0]); close(input_pipe[1]); }
+        if (output_pipe[0] >= 0) { close(output_pipe[0]); close(output_pipe[1]); }
+        if (error_pipe[0] >= 0) { close(error_pipe[0]); close(error_pipe[1]); }
+        return -1;
+    }
+    pid_t pid = fork();
+    if (pid == 0) {
+        (void)dup2(input_pipe[0], STDIN_FILENO);
+        (void)dup2(output_pipe[1], STDOUT_FILENO);
+        (void)dup2(error_pipe[1], STDERR_FILENO);
+        for (int i = 0; i < 2; i++) {
+            if (input_pipe[i] > 2) close(input_pipe[i]);
+            if (output_pipe[i] > 2) close(output_pipe[i]);
+            if (error_pipe[i] > 2) close(error_pipe[i]);
+        }
+        (void)setenv("BLOODDRIVE_MCP_STATE_PATH", state_path, 1);
+        char *argv[6];
+        int argc = 0;
+        argv[argc++] = (char *)binary;
+        if (config != NULL) { argv[argc++] = "--config"; argv[argc++] = (char *)config; }
+        argv[argc++] = "mcp";
+        if (headless) argv[argc++] = "--headless";
+        argv[argc] = NULL;
+        execvp(binary, argv);
+        _exit(127);
+    }
+    if (pid < 0) {
+        for (int i = 0; i < 2; i++) {
+            close(input_pipe[i]); close(output_pipe[i]); close(error_pipe[i]);
+        }
+        return -1;
+    }
+    close(input_pipe[0]);
+    close(output_pipe[1]);
+    close(error_pipe[1]);
+    bd_dispatch_pid = pid;
+    bd_dispatch_in = input_pipe[1];
+    bd_dispatch_out = output_pipe[0];
+    bd_dispatch_err = error_pipe[0];
+    return 1;
+}
+
+int64_t blooddrive_dispatch_write(const uint8_t *data, int64_t len) {
+    if (bd_dispatch_in < 0 || data == NULL || len < 0) return -1;
+    int64_t written = 0;
+    while (written < len) {
+        ssize_t n = write(bd_dispatch_in, data + written, (size_t)(len - written));
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) return -1;
+        written += n;
+    }
+    return written;
+}
+
+int64_t blooddrive_dispatch_read_line(char *dst, int64_t cap, int64_t timeout_ms) {
+    if (dst == NULL || cap <= 0 || bd_dispatch_out < 0) return -1;
+    time_t deadline = time(NULL) + (timeout_ms > 0 ? timeout_ms / 1000 : 0);
+    for (;;) {
+        for (size_t i = 0; i < bd_dispatch_pending_len; i++) {
+            if (bd_dispatch_pending[i] == '\n') {
+                size_t line_len = i + 1;
+                if (line_len > (size_t)cap) return -2;
+                memcpy(dst, bd_dispatch_pending, line_len);
+                size_t remaining = bd_dispatch_pending_len - line_len;
+                memmove(bd_dispatch_pending, bd_dispatch_pending + line_len, remaining);
+                bd_dispatch_pending_len = remaining;
+                return (int64_t)line_len;
+            }
+        }
+        time_t now = time(NULL);
+        if (now >= deadline) return 0;
+        int remaining_ms = (int)((deadline - now) * 1000);
+        if (remaining_ms <= 0) remaining_ms = 1;
+        struct pollfd pfd = {.fd = bd_dispatch_out, .events = POLLIN, .revents = 0};
+        int ready = poll(&pfd, 1, remaining_ms);
+        if (ready < 0) {
+            if (errno == EINTR) continue;
+            return -1;
+        }
+        if (ready == 0) return 0;
+        char chunk[4096];
+        ssize_t count = read(bd_dispatch_out, chunk, sizeof(chunk));
+        if (count < 0) {
+            if (errno == EINTR) continue;
+            return -1;
+        }
+        if (count == 0) return 0;
+        if (bd_dispatch_append(chunk, (size_t)count) != 0) return -1;
+    }
+}
+
+int64_t blooddrive_dispatch_close(void) {
+    if (bd_dispatch_in >= 0) {
+        close(bd_dispatch_in);
+        bd_dispatch_in = -1;
+    }
+    if (bd_dispatch_pid > 0) {
+        int status = 0;
+        while (waitpid(bd_dispatch_pid, &status, 0) < 0 && errno == EINTR) {}
+    }
+    bd_dispatch_close_fds();
+    bd_dispatch_pid = -1;
+    return 0;
+}
+
+int64_t blooddrive_dispatch_abort(void) {
+    if (bd_dispatch_pid > 0) {
+        (void)kill(bd_dispatch_pid, SIGKILL);
+        int status = 0;
+        while (waitpid(bd_dispatch_pid, &status, 0) < 0 && errno == EINTR) {}
+    }
+    bd_dispatch_close_fds();
+    bd_dispatch_pid = -1;
+    return 0;
 }
