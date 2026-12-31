@@ -14,7 +14,7 @@
 //             persist_mode: 2, restore_token: <cached>})
 //         ScreenCast.SelectSources(session, {handle_token, types: 1,
 //             multiple: true})
-//         RemoteDesktop.Start(session, "", {handle_token})
+//         RemoteDesktop.Start(session, "<x11:root-or-empty>", {handle_token})
 //         ScreenCast.OpenPipeWireRemote(session, {})  // materializes nodes
 //       Writes the stream descriptor "node=<primary> width=<w> height=<h>
 //       canvas_w=<cw> canvas_h=<ch>" (the primary stream's logical geometry
@@ -522,6 +522,38 @@ static void portal_dict_bool(DBusMessageIter *dict, const char *key, int value) 
     dbus_message_iter_close_container(dict, &entry);
 }
 
+// GNOME 50 warns when the empty parent-window string is passed to Start.
+// Prefer a real X11 root handle when XWayland is available; this is only a
+// window-handle lookup, not a capture or a permission request.  Keep X11
+// dynamic so the portal shim retains its existing link interface.
+typedef struct _XDisplay BdXDisplay;
+typedef unsigned long BdXWindow;
+static void portal_parent_window(char *dst, size_t cap) {
+    if (dst == NULL || cap == 0) return;
+    dst[0] = '\0';
+    const char *override = getenv("BLOODDRIVE_PORTAL_PARENT_WINDOW");
+    if (override != NULL && override[0] != '\0') {
+        snprintf(dst, cap, "%s", override);
+        return;
+    }
+    void *x11 = dlopen("libX11.so.6", RTLD_NOW | RTLD_LOCAL);
+    if (x11 == NULL) return;
+    BdXDisplay *(*open_display)(const char *) = NULL;
+    BdXWindow (*default_root)(BdXDisplay *) = NULL;
+    int (*close_display)(BdXDisplay *) = NULL;
+    *(void **)(&open_display) = dlsym(x11, "XOpenDisplay");
+    *(void **)(&default_root) = dlsym(x11, "XDefaultRootWindow");
+    *(void **)(&close_display) = dlsym(x11, "XCloseDisplay");
+    if (open_display != NULL && default_root != NULL && close_display != NULL) {
+        BdXDisplay *display = open_display(NULL);
+        if (display != NULL) {
+            snprintf(dst, cap, "x11:%lx", default_root(display));
+            (void)close_display(display);
+        }
+    }
+    dlclose(x11);
+}
+
 // Opens an empty a{sv} array container for a message iterator.
 static void portal_open_dict(DBusMessageIter *iter, DBusMessageIter *out) {
     dbus_message_iter_open_container(iter, DBUS_TYPE_ARRAY, "{sv}", out);
@@ -802,8 +834,10 @@ static int portal_ensure_session_inner(DBusConnection *conn) {
     }
     dbus_message_iter_init_append(msg, &iter);
     dbus_message_iter_append_basic(&iter, DBUS_TYPE_OBJECT_PATH, &spath);
-    const char *empty = "";
-    dbus_message_iter_append_basic(&iter, DBUS_TYPE_STRING, &empty);
+    char parent_window[64];
+    portal_parent_window(parent_window, sizeof(parent_window));
+    const char *parent = parent_window;
+    dbus_message_iter_append_basic(&iter, DBUS_TYPE_STRING, &parent);
     portal_open_dict(&iter, &dict);
     portal_dict_string(&dict, "handle_token", h_start);
     dbus_message_iter_close_container(&iter, &dict);
@@ -1575,7 +1609,6 @@ static void *bd_persistent_reader(void *arg) {
         memcpy(s->frame, next, s->frame_size);
         s->sequence++;
         s->frame_ns = bd_persistent_now_ns();
-        if (getenv("BLOODDRIVE_TIMING") != NULL) fprintf(stderr, "BD persistent frame index=%d sequence=%llu\n", (int)(s - bd_persistent), (unsigned long long)s->sequence);
         pthread_cond_broadcast(&s->cond);
         pthread_mutex_unlock(&s->mutex);
     }
@@ -1638,7 +1671,6 @@ static int bd_persistent_start_one(int index) {
         return -1;
     }
     s->thread_started = 1;
-    if (getenv("BLOODDRIVE_TIMING") != NULL) fprintf(stderr, "BD persistent start index=%d pid=%d\n", index, (int)pid);
     return 0;
 }
 
@@ -1677,7 +1709,6 @@ static int64_t bd_persistent_copy(int index, uint8_t *dst, int64_t cap) {
         }
         if (s->sequence > s->min_sequence && now >= s->frame_ns && now - s->frame_ns <= 100000000ull) {
             memcpy(dst, s->frame, s->frame_size);
-            if (getenv("BLOODDRIVE_TIMING") != NULL) fprintf(stderr, "BD persistent copy index=%d sequence=%llu age_ns=%llu\n", index, (unsigned long long)s->sequence, (unsigned long long)(now - s->frame_ns));
             pthread_mutex_unlock(&s->mutex);
             return (int64_t)s->frame_size;
         }
@@ -2269,6 +2300,7 @@ static int bd_dispatch_err = -1;
 static char *bd_dispatch_pending = NULL;
 static size_t bd_dispatch_pending_len = 0;
 static size_t bd_dispatch_pending_cap = 0;
+static size_t bd_dispatch_start = 0;
 static size_t bd_dispatch_scan = 0;
 static char bd_dispatch_error_log[65536];
 static size_t bd_dispatch_error_len = 0;
@@ -2286,7 +2318,7 @@ static void bd_dispatch_close_fds(void) {
     bd_dispatch_in = bd_dispatch_out = bd_dispatch_err = -1;
     free(bd_dispatch_pending);
     bd_dispatch_pending = NULL;
-    bd_dispatch_pending_len = bd_dispatch_pending_cap = bd_dispatch_scan = 0;
+    bd_dispatch_pending_len = bd_dispatch_pending_cap = bd_dispatch_start = bd_dispatch_scan = 0;
     bd_dispatch_error_len = 0;
     bd_dispatch_error_log[0] = '\0';
     bd_dispatch_overflow = 0;
@@ -2299,27 +2331,36 @@ static void bd_dispatch_close_error_fd(void) {
     }
 }
 
-static int bd_dispatch_append(char **buffer, size_t *len, size_t *cap,
-                              const char *data, size_t count, size_t limit) {
-    if (count == 0) return 0;
-    if (*len + count > limit) return -1;
-    size_t needed = *len + count;
-    if (needed > *cap) {
-        size_t next_cap = *cap ? *cap : 4096;
+/* Reserve space for a direct pipe read.  Consumed bytes stay in place until
+ * compaction is necessary; this avoids a memmove for every returned line. */
+static int bd_dispatch_reserve(size_t extra) {
+    if (extra == 0) return 0;
+    if (extra > BD_DISPATCH_MAX_LINE) return -1;
+    if (bd_dispatch_start > 0 &&
+        (bd_dispatch_pending_len > BD_DISPATCH_MAX_LINE - extra ||
+         extra > bd_dispatch_pending_cap - bd_dispatch_pending_len)) {
+        size_t remaining = bd_dispatch_pending_len - bd_dispatch_start;
+        memmove(bd_dispatch_pending, bd_dispatch_pending + bd_dispatch_start, remaining);
+        bd_dispatch_pending_len = remaining;
+        bd_dispatch_scan -= bd_dispatch_start;
+        bd_dispatch_start = 0;
+    }
+    if (bd_dispatch_pending_len > BD_DISPATCH_MAX_LINE - extra) return -1;
+    size_t needed = bd_dispatch_pending_len + extra;
+    if (needed > bd_dispatch_pending_cap) {
+        size_t next_cap = bd_dispatch_pending_cap ? bd_dispatch_pending_cap : 4096;
         while (next_cap < needed) {
-            if (next_cap >= limit || next_cap > limit / 2) {
-                next_cap = limit;
+            if (next_cap >= BD_DISPATCH_MAX_LINE || next_cap > BD_DISPATCH_MAX_LINE / 2) {
+                next_cap = BD_DISPATCH_MAX_LINE;
                 break;
             }
             next_cap *= 2;
         }
-        char *next = realloc(*buffer, next_cap);
+        char *next = realloc(bd_dispatch_pending, next_cap);
         if (next == NULL) return -1;
-        *buffer = next;
-        *cap = next_cap;
+        bd_dispatch_pending = next;
+        bd_dispatch_pending_cap = next_cap;
     }
-    memcpy(*buffer + *len, data, count);
-    *len = needed;
     return 0;
 }
 
@@ -2510,28 +2551,33 @@ int64_t blooddrive_dispatch_read_line(char *dst, int64_t cap, int64_t timeout_ms
         if (now >= deadline) return 0;
         for (size_t i = bd_dispatch_scan; i < bd_dispatch_pending_len; i++) {
             if (bd_dispatch_pending[i] == '\n') {
-                size_t line_len = i + 1;
+                size_t line_len = i - bd_dispatch_start + 1;
                 if (line_len > (size_t)cap) return -2;
-                memcpy(dst, bd_dispatch_pending, line_len);
-                size_t remaining = bd_dispatch_pending_len - line_len;
-                memmove(bd_dispatch_pending, bd_dispatch_pending + line_len, remaining);
-                bd_dispatch_pending_len = remaining;
-                bd_dispatch_scan = 0;
+                memcpy(dst, bd_dispatch_pending + bd_dispatch_start, line_len);
+                bd_dispatch_start = i + 1;
+                bd_dispatch_scan = bd_dispatch_start;
+                if (bd_dispatch_start == bd_dispatch_pending_len) {
+                    bd_dispatch_pending_len = bd_dispatch_start = bd_dispatch_scan = 0;
+                }
                 return (int64_t)line_len;
             }
         }
-        if (bd_dispatch_pending_len >= BD_DISPATCH_MAX_LINE) {
-            bd_dispatch_pending_len = 0;
-            bd_dispatch_scan = 0;
+        size_t unconsumed = bd_dispatch_pending_len - bd_dispatch_start;
+        if (unconsumed >= BD_DISPATCH_MAX_LINE) {
+            bd_dispatch_pending_len = bd_dispatch_start = bd_dispatch_scan = 0;
             const char message[] = "full MCP response line exceeds 64 MiB";
             bd_dispatch_append_error(message, sizeof(message) - 1);
             bd_dispatch_overflow = 1;
             return -3;
         }
-        bd_dispatch_scan = bd_dispatch_pending_len ? bd_dispatch_pending_len - 1 : 0;
+        bd_dispatch_scan = bd_dispatch_pending_len;
         now = bd_dispatch_monotonic_ns();
         if (now < 0) return -1;
         if (now >= deadline) return 0;
+        size_t read_cap = 4096;
+        size_t available = BD_DISPATCH_MAX_LINE - unconsumed;
+        if (read_cap > available) read_cap = available;
+        if (read_cap == 0 || bd_dispatch_reserve(read_cap) != 0) return -1;
         int remaining_ms = bd_dispatch_poll_ms(deadline, now);
         if (remaining_ms <= 0) return 0;
         struct pollfd fds[2] = {
@@ -2553,20 +2599,14 @@ int64_t blooddrive_dispatch_read_line(char *dst, int64_t cap, int64_t timeout_ms
             }
         }
         if (fds[0].revents != 0) {
-            char chunk[4096];
-            size_t read_cap = sizeof(chunk);
-            if (bd_dispatch_pending_len + read_cap > BD_DISPATCH_MAX_LINE) {
-                read_cap = BD_DISPATCH_MAX_LINE - bd_dispatch_pending_len;
-            }
-            ssize_t count = read(bd_dispatch_out, chunk, read_cap);
+            ssize_t count = read(bd_dispatch_out, bd_dispatch_pending + bd_dispatch_pending_len,
+                                 read_cap);
             if (count < 0) {
                 if (errno == EINTR) continue;
                 return -1;
             }
             if (count == 0) return 0;
-            if (bd_dispatch_append(&bd_dispatch_pending, &bd_dispatch_pending_len,
-                                   &bd_dispatch_pending_cap, chunk, (size_t)count,
-                                   BD_DISPATCH_MAX_LINE) != 0) return -1;
+            bd_dispatch_pending_len += (size_t)count;
         }
     }
 }
@@ -2691,12 +2731,6 @@ static int bd_png_zlib_load(void) {
     return 1;
 }
 
-static double bd_png_now_ms(void) {
-    struct timespec ts;
-    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return 0;
-    return (double)ts.tv_sec * 1000.0 + (double)ts.tv_nsec / 1000000.0;
-}
-
 static void bd_png_be32(uint8_t *dst, uint32_t value) {
     dst[0] = (uint8_t)(value >> 24);
     dst[1] = (uint8_t)(value >> 16);
@@ -2707,6 +2741,92 @@ static void bd_png_be32(uint8_t *dst, uint32_t value) {
 static uint32_t bd_png_crc(const uint8_t *data, size_t count) {
     BdPngZULong crc = bd_png_crc32(0, NULL, 0);
     return (uint32_t)bd_png_crc32(crc, data, (unsigned int)count);
+}
+
+#if defined(__SSE2__)
+static inline __m128i bd_png_pack_rgb4(const uint8_t *p) {
+    const uint32_t w0 = (uint32_t)p[0] | ((uint32_t)p[1] << 8) |
+                        ((uint32_t)p[2] << 16) | ((uint32_t)p[4] << 24);
+    const uint32_t w1 = (uint32_t)p[5] | ((uint32_t)p[6] << 8) |
+                        ((uint32_t)p[8] << 16) | ((uint32_t)p[9] << 24);
+    const uint32_t w2 = (uint32_t)p[10] | ((uint32_t)p[12] << 8) |
+                        ((uint32_t)p[13] << 16) | ((uint32_t)p[14] << 24);
+    return _mm_setr_epi32((int)w0, (int)w1, (int)w2, 0);
+}
+
+static inline __m128i bd_png_pack_sub_predictor(const uint8_t *p) {
+    uint8_t bytes[16] = {
+        p[-4], p[-3], p[-2],
+        p[0], p[1], p[2],
+        p[4], p[5], p[6],
+        p[8], p[9], p[10],
+        0, 0, 0, 0,
+    };
+    return _mm_loadu_si128((const __m128i *)bytes);
+}
+
+static inline __m128i bd_png_pack_first_sub_predictor(const uint8_t *p) {
+    uint8_t bytes[16] = {
+        0, 0, 0,
+        p[0], p[1], p[2],
+        p[4], p[5], p[6],
+        p[8], p[9], p[10],
+        0, 0, 0, 0,
+    };
+    return _mm_loadu_si128((const __m128i *)bytes);
+}
+
+static inline __m128i bd_png_first_rgba_sub_predictor(const uint8_t *p) {
+    const uint32_t w1 = (uint32_t)p[0] | ((uint32_t)p[1] << 8) |
+                        ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+    const uint32_t w2 = (uint32_t)p[4] | ((uint32_t)p[5] << 8) |
+                        ((uint32_t)p[6] << 16) | ((uint32_t)p[7] << 24);
+    const uint32_t w3 = (uint32_t)p[8] | ((uint32_t)p[9] << 8) |
+                        ((uint32_t)p[10] << 16) | ((uint32_t)p[11] << 24);
+    return _mm_setr_epi32(0, (int)w1, (int)w2, (int)w3);
+}
+#endif
+
+// Filter one opaque RGB scanline from packed RGBA pixels.  The first row uses
+// Sub (left) prediction and later rows use Up prediction.  SSE2 packs four
+// pixels into twelve RGB bytes and stores exactly those twelve bytes.
+static void bd_png_filter_opaque_row(uint8_t *row, const uint8_t *curr,
+                                     const uint8_t *prev, uint32_t width,
+                                     int first_row) {
+    const size_t row_bytes = (size_t)width * 3u;
+    row[0] = first_row ? 1 : 2;
+#if defined(__SSE2__)
+    size_t i = 0;
+    const uint8_t *src = curr;
+    const uint8_t *up = first_row ? curr : prev;
+    for (; i + 12 <= row_bytes; i += 12, src += 16, up += 16) {
+        const __m128i current = bd_png_pack_rgb4(src);
+        const __m128i predictor = first_row ?
+            (i == 0 ? bd_png_pack_first_sub_predictor(src) : bd_png_pack_sub_predictor(src)) :
+            bd_png_pack_rgb4(up);
+        const __m128i filtered = _mm_sub_epi8(current, predictor);
+        _mm_storel_epi64((__m128i *)(row + 1 + i), filtered);
+        _mm_storeu_si32(row + 1 + i + 8, _mm_srli_si128(filtered, 8));
+    }
+    for (; i < row_bytes; ++i) {
+        const size_t pixel = i / 3u;
+        const size_t channel = i % 3u;
+        const uint8_t *pixel_src = curr + pixel * 4u + channel;
+        const uint8_t predictor = first_row ?
+            (pixel > 0 ? pixel_src[-4] : 0) : prev[pixel * 4u + channel];
+        row[1 + i] = (uint8_t)(*pixel_src - predictor);
+    }
+#else
+    for (uint32_t x = 0; x < width; ++x) {
+        const uint8_t *src = curr + (size_t)x * 4u;
+        const uint8_t *left = x > 0 ? src - 4 : NULL;
+        const uint8_t *up = first_row ? NULL : prev + (size_t)x * 4u;
+        for (size_t c = 0; c < 3; ++c) {
+            const uint8_t predictor = first_row ? (left != NULL ? left[c] : 0) : up[c];
+            row[1 + (size_t)x * 3u + c] = (uint8_t)(src[c] - predictor);
+        }
+    }
+#endif
 }
 
 static int bd_png_compress_filtered(uint8_t *dst, BdPngZULong *compressed_len,
@@ -2733,23 +2853,18 @@ static int bd_png_compress_filtered(uint8_t *dst, BdPngZULong *compressed_len,
 }
 
 int64_t blooddrive_png_bound(uint64_t raw_size) {
-    if (getenv("BLOODDRIVE_TIMING") != NULL) fprintf(stderr, "BD png bound raw=%llu\n", (unsigned long long)raw_size);
     if (!bd_png_zlib_load() || raw_size > (uint64_t)ULONG_MAX) return -1;
     int64_t result = (int64_t)(bd_png_compress_bound((BdPngZULong)raw_size) + 57);
-    if (getenv("BLOODDRIVE_TIMING") != NULL) fprintf(stderr, "BD png bound result=%lld error=%s\n", (long long)result, bd_portal_error);
     return result;
 }
 
 int64_t blooddrive_png_encode_rgba(const uint8_t *pixels, size_t pixels_len,
                                    uint32_t width, uint32_t height,
                                    uint8_t *dst, size_t dst_len, int64_t cap) {
-    if (getenv("BLOODDRIVE_TIMING") != NULL) fprintf(stderr, "BD png encode enter cap=%lld\n", (long long)cap);
     uint64_t expected = (uint64_t)width * (uint64_t)height * 4;
     if (pixels == NULL || dst == NULL || width == 0 || height == 0 || cap < 0 ||
         pixels_len != expected || dst_len < (uint64_t)cap) return -1;
     if (!bd_png_zlib_load()) return -1;
-    int timing = getenv("BLOODDRIVE_TIMING") != NULL;
-    double png_started = timing ? bd_png_now_ms() : 0;
     uint64_t pixels_count = (uint64_t)width * (uint64_t)height;
     int opaque = 1;
     for (uint64_t i = 0; i < pixels_count; i++) {
@@ -2777,7 +2892,8 @@ int64_t blooddrive_png_encode_rgba(const uint8_t *pixels, size_t pixels_len,
                 __m128i current = _mm_loadu_si128((const __m128i *)(curr + i));
                 __m128i predictor;
                 if (y == 0) {
-                    predictor = i == 0 ? _mm_setzero_si128() : _mm_loadu_si128((const __m128i *)(curr + i - 4));
+                    predictor = i == 0 ? bd_png_first_rgba_sub_predictor(curr) :
+                                _mm_loadu_si128((const __m128i *)(curr + i - 4));
                 } else {
                     predictor = _mm_loadu_si128((const __m128i *)(prev + i));
                 }
@@ -2806,26 +2922,21 @@ int64_t blooddrive_png_encode_rgba(const uint8_t *pixels, size_t pixels_len,
     } else {
         for (uint32_t y = 0; y < height; y++) {
             uint8_t *row = raw + (size_t)y * stride;
-            row[0] = y == 0 ? 1 : 2;
-            for (uint32_t x = 0; x < width; x++) {
-                const uint8_t *src = pixels + ((size_t)y * width + x) * 4;
-                const uint8_t *left = x > 0 ? src - 4 : NULL;
-                const uint8_t *up = y > 0 ? src - (size_t)width * 4 : NULL;
-                for (size_t c = 0; c < channels; c++) {
-                    uint8_t predictor = y == 0 ? (left != NULL ? left[c] : 0) : up[c];
-                    row[1 + (size_t)x * channels + c] = (uint8_t)(src[c] - predictor);
-                }
-            }
+            const uint8_t *curr = pixels + (size_t)y * width * 4;
+            const uint8_t *prev = y > 0 ? curr - (size_t)width * 4 : NULL;
+            bd_png_filter_opaque_row(row, curr, prev, width, y == 0);
         }
     }
-    BdPngZULong compressed_len = (BdPngZULong)cap;
-    int rc = bd_png_compress_filtered(dst, &compressed_len, raw, (BdPngZULong)raw_size, (BdPngZULong)cap);
+    BdPngZULong compressed_len = (BdPngZULong)(cap - 57);
+    /* Deflate directly into the IDAT payload.  The final 16 bytes remain
+     * available for the IDAT CRC and the fixed IEND chunk. */
+    int rc = bd_png_compress_filtered(dst + 41, &compressed_len, raw,
+                                      (BdPngZULong)raw_size, (BdPngZULong)(cap - 57));
     free(raw);
     if (rc != 0) return -1;
     if ((uint64_t)compressed_len > (uint64_t)cap - 57) return -2;
-    /* compress2 wrote the zlib stream at dst[0]. Move it behind the IDAT
-     * header, then emit signature, IHDR, IDAT CRC and IEND in place. */
-    memmove(dst + 41, dst, (size_t)compressed_len);
+    /* Emit signature, IHDR, IDAT length/type, CRC and IEND around the
+     * already-positioned zlib stream. */
     static const uint8_t signature[8] = {0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a};
     memcpy(dst, signature, 8);
     bd_png_be32(dst + 8, 13);
@@ -2843,10 +2954,5 @@ int64_t blooddrive_png_encode_rgba(const uint8_t *pixels, size_t pixels_len,
     memset(iend, 0, 4);
     memcpy(iend + 4, "IEND", 4);
     bd_png_be32(iend + 8, 0xae426082);
-    if (timing) {
-        fprintf(stderr, "BD png encode ms=%.3f width=%u height=%u opaque=%d bytes=%lld\n",
-                bd_png_now_ms() - png_started, width, height, opaque,
-                (long long)(57 + compressed_len));
-    }
     return (int64_t)(57 + compressed_len);
 }

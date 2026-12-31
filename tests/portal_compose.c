@@ -70,6 +70,152 @@ static void reference_portal_region(uint8_t *dst, size_t dst_len,
     }
 }
 
+static void reference_opaque_row(uint8_t *row, const uint8_t *curr,
+                                 const uint8_t *prev, uint32_t width,
+                                 int first_row) {
+    row[0] = first_row ? 1 : 2;
+    for (uint32_t x = 0; x < width; ++x) {
+        const uint8_t *src = curr + (size_t)x * 4u;
+        const uint8_t *left = x > 0 ? src - 4 : NULL;
+        const uint8_t *up = first_row ? NULL : prev + (size_t)x * 4u;
+        for (size_t c = 0; c < 3; ++c) {
+            const uint8_t predictor = first_row ? (left != NULL ? left[c] : 0) : up[c];
+            row[1 + (size_t)x * 3u + c] = (uint8_t)(src[c] - predictor);
+        }
+    }
+}
+
+static void reference_png_row(uint8_t *row, const uint8_t *curr,
+                              const uint8_t *prev, uint32_t width,
+                              size_t channels, int first_row) {
+    row[0] = first_row ? 1 : 2;
+    for (uint32_t x = 0; x < width; ++x) {
+        const uint8_t *src = curr + (size_t)x * 4u;
+        const uint8_t *left = x > 0 ? src - 4 : NULL;
+        const uint8_t *up = first_row ? NULL : prev + (size_t)x * 4u;
+        for (size_t c = 0; c < channels; ++c) {
+            const uint8_t predictor = first_row ? (left != NULL ? left[c] : 0) : up[c];
+            row[1 + (size_t)x * channels + c] = (uint8_t)(src[c] - predictor);
+        }
+    }
+}
+
+static size_t reference_png_encode(const uint8_t *pixels, uint32_t width,
+                                   uint32_t height, uint8_t *dst, size_t cap) {
+    assert(bd_png_zlib_load());
+    int opaque = 1;
+    size_t pixels_count = (size_t)width * height;
+    for (size_t i = 0; i < pixels_count; ++i) {
+        if (pixels[i * 4 + 3] != 255) { opaque = 0; break; }
+    }
+    size_t channels = opaque ? 3 : 4;
+    size_t stride = 1 + (size_t)width * channels;
+    size_t raw_size = stride * height;
+    uint8_t *raw = malloc(raw_size);
+    assert(raw != NULL);
+    for (uint32_t y = 0; y < height; ++y) {
+        const uint8_t *curr = pixels + (size_t)y * width * 4;
+        reference_png_row(raw + (size_t)y * stride, curr,
+                          y > 0 ? curr - (size_t)width * 4 : NULL,
+                          width, channels, y == 0);
+    }
+    BdPngZULong zcap = bd_png_compress_bound((BdPngZULong)raw_size);
+    uint8_t *zlib_bytes = malloc(zcap);
+    assert(zlib_bytes != NULL);
+    BdPngZULong zlen = zcap;
+    assert(bd_png_compress2(zlib_bytes, &zlen, raw, (BdPngZULong)raw_size, 1) == 0);
+    assert(zlen <= cap - 57);
+    static const uint8_t signature[8] = {0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a};
+    memcpy(dst, signature, 8);
+    bd_png_be32(dst + 8, 13);
+    memcpy(dst + 12, "IHDR", 4);
+    bd_png_be32(dst + 16, width);
+    bd_png_be32(dst + 20, height);
+    dst[24] = 8;
+    dst[25] = opaque ? 2 : 6;
+    dst[26] = dst[27] = dst[28] = 0;
+    bd_png_be32(dst + 29, bd_png_crc(dst + 12, 17));
+    bd_png_be32(dst + 33, (uint32_t)zlen);
+    memcpy(dst + 37, "IDAT", 4);
+    memcpy(dst + 41, zlib_bytes, zlen);
+    bd_png_be32(dst + 41 + zlen, bd_png_crc(dst + 37, (size_t)zlen + 4));
+    uint8_t *iend = dst + 45 + zlen;
+    memset(iend, 0, 4);
+    memcpy(iend + 4, "IEND", 4);
+    bd_png_be32(iend + 8, 0xae426082);
+    free(zlib_bytes);
+    free(raw);
+    return (size_t)zlen + 57;
+}
+
+static void test_png_equivalence(void) {
+    const uint32_t widths[] = {1, 4, 5, 8, 9, 19};
+    const uint32_t height = 3;
+    for (size_t w = 0; w < sizeof(widths) / sizeof(widths[0]); ++w) {
+        for (int translucent = 0; translucent <= 1; ++translucent) {
+            uint32_t width = widths[w];
+            size_t pixels_len = (size_t)width * height * 4;
+            uint8_t *pixels = malloc(pixels_len);
+            assert(pixels != NULL);
+            for (size_t i = 0; i < pixels_len; ++i) pixels[i] = (uint8_t)(sample() >> 16);
+            for (size_t i = 0; i < pixels_len; i += 4) {
+                pixels[i + 3] = translucent ? (uint8_t)((i / 4) * 29 + 17) : 255;
+            }
+            int64_t cap = blooddrive_png_bound(pixels_len + height);
+            assert(cap > 57);
+            uint8_t *actual = malloc((size_t)cap);
+            uint8_t *expected = malloc((size_t)cap);
+            assert(actual != NULL && expected != NULL);
+            memset(actual, 0xa5, (size_t)cap);
+            memset(expected, 0xa5, (size_t)cap);
+            size_t expected_len = reference_png_encode(pixels, width, height, expected, (size_t)cap);
+            int64_t written = blooddrive_png_encode_rgba(pixels, pixels_len, width, height,
+                                                          actual, (size_t)cap, cap);
+            assert(written > 0 && (size_t)written == expected_len);
+            if (memcmp(actual, expected, (size_t)cap) != 0) {
+                size_t at = 0;
+                while (at < (size_t)cap && actual[at] == expected[at]) ++at;
+                fprintf(stderr, "PNG mismatch width=%u translucent=%d at=%zu actual=%02x expected=%02x written=%lld\n",
+                        width, translucent, at, actual[at], expected[at], (long long)written);
+                assert(0);
+            }
+            free(expected);
+            free(actual);
+            free(pixels);
+        }
+    }
+    puts("opaque and translucent PNGs match scalar/zlib golden encodings");
+}
+
+static void test_opaque_filter(void) {
+    enum { WIDTH = 19, HEIGHT = 5, SRC = WIDTH * HEIGHT * 4, ROW = WIDTH * 3 + 1 };
+    uint8_t pixels[SRC], actual[ROW + 16], expected[ROW + 16];
+    for (size_t i = 0; i < SRC; ++i) pixels[i] = (uint8_t)(sample() >> 16);
+    for (size_t i = 0; i < SRC; i += 4) pixels[i + 3] = 255;
+    for (uint32_t y = 0; y < HEIGHT; ++y) {
+        memset(actual, 0xa5, sizeof(actual));
+        memset(expected, 0xa5, sizeof(expected));
+        bd_png_filter_opaque_row(actual, pixels + (size_t)y * WIDTH * 4,
+                                 y > 0 ? pixels + (size_t)(y - 1) * WIDTH * 4 : NULL,
+                                 WIDTH, y == 0);
+        reference_opaque_row(expected, pixels + (size_t)y * WIDTH * 4,
+                             y > 0 ? pixels + (size_t)(y - 1) * WIDTH * 4 : NULL,
+                             WIDTH, y == 0);
+        assert(memcmp(actual, expected, sizeof(actual)) == 0);
+    }
+    for (uint32_t width = 1; width <= 17; ++width) {
+        uint8_t row_source[WIDTH * 4], row_actual[64], row_expected[64];
+        for (size_t i = 0; i < sizeof(row_source); ++i) row_source[i] = (uint8_t)(sample() >> 20);
+        for (size_t i = 3; i < sizeof(row_source); i += 4) row_source[i] = 255;
+        memset(row_actual, 0x5a, sizeof(row_actual));
+        memset(row_expected, 0x5a, sizeof(row_expected));
+        bd_png_filter_opaque_row(row_actual, row_source, NULL, width, 1);
+        reference_opaque_row(row_expected, row_source, NULL, width, 1);
+        assert(memcmp(row_actual, row_expected, sizeof(row_actual)) == 0);
+    }
+    puts("opaque PNG filter matches scalar reference with guard bytes");
+}
+
 static void compare_portal_region(void) {
     enum { SRC_CAP = 4 * 3 * 4, DST_CAP = 8 * 7 * 4 };
     uint8_t src[SRC_CAP], dst[DST_CAP], ref[DST_CAP];
@@ -215,6 +361,51 @@ static int read_all(int fd, uint8_t *bytes, size_t count) {
         done += (size_t)n;
     }
     return 0;
+}
+
+static void test_parent_window_override(void) {
+    char parent[64];
+    assert(setenv("BLOODDRIVE_PORTAL_PARENT_WINDOW", "x11:1234", 1) == 0);
+    portal_parent_window(parent, sizeof(parent));
+    assert(strcmp(parent, "x11:1234") == 0);
+    assert(unsetenv("BLOODDRIVE_PORTAL_PARENT_WINDOW") == 0);
+    puts("portal parent-window override passed");
+}
+
+static void test_dispatch_buffer(void) {
+    enum { LARGE_LINE = 5000 };
+    int fds[2];
+    assert(pipe(fds) == 0);
+    bd_dispatch_pid = -1;
+    bd_dispatch_in = -1;
+    bd_dispatch_err = -1;
+    bd_dispatch_out = fds[0];
+    size_t payload_len = 4 + LARGE_LINE + 1 + 6;
+    uint8_t *payload = malloc(payload_len);
+    assert(payload != NULL);
+    memcpy(payload, "one\n", 4);
+    memset(payload + 4, 'x', LARGE_LINE);
+    payload[4 + LARGE_LINE] = '\n';
+    memcpy(payload + 5 + LARGE_LINE, "three\n", 6);
+    assert(write_all(fds[1], payload, payload_len) == 0);
+    assert(close(fds[1]) == 0);
+
+    uint8_t small[8], large[LARGE_LINE + 1], third[6];
+    memset(small, 0x5a, sizeof(small));
+    assert(blooddrive_dispatch_read_line((char *)small, sizeof(small), 1000) == 4);
+    assert(memcmp(small, "one\n", 4) == 0);
+    memset(small, 0x5a, sizeof(small));
+    assert(blooddrive_dispatch_read_line((char *)small, sizeof(small), 1000) == -2);
+    for (size_t i = 0; i < sizeof(small); ++i) assert(small[i] == 0x5a);
+    assert(blooddrive_dispatch_read_line((char *)large, sizeof(large), 1000) == LARGE_LINE + 1);
+    for (size_t i = 0; i < LARGE_LINE; ++i) assert(large[i] == 'x');
+    assert(large[LARGE_LINE] == '\n');
+    assert(blooddrive_dispatch_read_line((char *)third, sizeof(third), 1000) == 6);
+    assert(memcmp(third, "three\n", 6) == 0);
+
+    bd_dispatch_close_fds();
+    free(payload);
+    puts("dispatcher fragmented reads, queued lines, and retry buffers passed");
 }
 
 // The test executable is symlinked as gst-launch-1.0. posix_spawnp therefore
@@ -575,8 +766,12 @@ int main(int argc,char **argv) {
     if (!strcmp(program, "gst-launch-1.0")) return fake_gst_main(argc, argv);
     assert(save_test_executable(argv[0]) == 0);
     compare();
+    test_opaque_filter();
+    test_png_equivalence();
     compare_portal_region();
     test_batch_scope();
+    test_parent_window_override();
+    test_dispatch_buffer();
     test_gst_spawn();
     test_persistent_reader();
     if (argc>1 && !strcmp(argv[1],"--bench")) benchmark();
