@@ -1311,6 +1311,37 @@ fn agent_capture(exit: std.sys.Exit, stdout_bytes: Vec<u8>, stderr_bytes: Vec<u8
     }
 }
 
+/// ACP cancellation is a notification, not a request: it deliberately has no
+/// JSON-RPC id. Without a session identity there is nothing meaningful to send.
+fn agent_acp_cancel_notification(parser: AgentAcpParser) -> Option<str> {
+    let session = match parser.session_id {
+        .Some(id) => id,
+        .None => return .None,
+    }
+    .Some("{\"jsonrpc\":\"2.0\",\"method\":\"session/cancel\",\"params\":{\"sessionId\":${std.json.encode(session)}}}\n")
+}
+
+/// Sends the best-effort ACP cancellation before the mandatory group abort.
+/// A peer that has already closed its input cannot prevent process cleanup.
+fn abort_agent_on_error(
+    move child: std.sys.IoChild,
+    transport: AgentTransport,
+    parser: AgentAcpParser,
+) needs { std.sys.Process } {
+    if transport is .Acp {
+        if agent_acp_cancel_notification(parser) is .Some(notification) {
+            let data = std.bytes.of_str(notification)
+            let _ = try {
+                child.write_all(data.view_of())?
+                true
+            } catch {
+                std.sys.IoError { .. } => false,
+            }
+        }
+    }
+    std.sys.IoChild.abort(move child)
+}
+
 /// Live foreground-process runner. `SpawnOptions.piped()` starts a new process
 /// group; `abort` therefore terminates the leader and all descendants, including
 /// after cancellation, timeout, malformed protocol output, or spawn/write failure.
@@ -1337,9 +1368,9 @@ pub layer Live: AgentProcessRunner needs { std.sys.Process, std.sys.Clock } {
         let launch = cmd.clone()
         launch.timeout_ns = timeout_ns
         let child = spawn_agent_process(launch, program, timeout_ms)?
-        errdefer std.sys.IoChild.abort(move child)
         let started = std.perf.now_ns()
         let parser = new_agent_acp_parser(prompt, cwd, resume, mcp_servers_json)
+        errdefer abort_agent_on_error(move child, transport, parser)
         if transport is .Acp {
             let initial = agent_acp_start(mut parser)
             let data = std.bytes.of_str(initial)
@@ -1378,20 +1409,28 @@ pub layer Live: AgentProcessRunner needs { std.sys.Process, std.sys.Clock } {
             }
             if exited is .Some(exit) {
                 // Drain bytes already buffered by the leader before reaping the
-                // group. A descendant cannot keep the supervisor blocked here.
-                let draining = true
-                while draining {
-                    let final_out = read_agent_stdout(mut child, program, timeout_ms, mut out_chunk)?
-                    if final_out.count > 0 {
-                        consume_agent_stdout(mut child, transport, mut parser, mut pending, mut stdout_bytes, out_chunk.view_of())?
+                // group. Each stream stops independently when no more data is
+                // immediately available; a descendant-held pipe therefore cannot
+                // keep the supervisor blocked or hide buffered stderr output.
+                let draining_out = true
+                let draining_err = true
+                while draining_out || draining_err {
+                    if draining_out {
+                        let final_out = read_agent_stdout(mut child, program, timeout_ms, mut out_chunk)?
+                        if final_out.count > 0 {
+                            consume_agent_stdout(mut child, transport, mut parser, mut pending, mut stdout_bytes, out_chunk.view_of())?
+                        } else {
+                            draining_out = false
+                        }
+                        agent_acp_prompt_if_drained(mut child, transport, mut parser, final_out.eof, program)?
                     }
-                    agent_acp_prompt_if_drained(mut child, transport, mut parser, final_out.eof, program)?
-                    if final_out.count == 0 {
-                        draining = false
-                    }
-                    let final_err = read_agent_stderr(mut child, program, timeout_ms, mut err_chunk)?
-                    if final_err.count > 0 {
-                        consume_agent_stderr(mut stderr_bytes, err_chunk.view_of())
+                    if draining_err {
+                        let final_err = read_agent_stderr(mut child, program, timeout_ms, mut err_chunk)?
+                        if final_err.count > 0 {
+                            consume_agent_stderr(mut stderr_bytes, err_chunk.view_of())
+                        } else {
+                            draining_err = false
+                        }
                     }
                 }
                 if transport is .Acp && pending.len() > 0 {

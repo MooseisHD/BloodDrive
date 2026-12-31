@@ -132,6 +132,38 @@ priv fn legacy_file_daemon(request_path: str, response_path: str) needs { std.sy
     }
 }
 
+priv fn cancel_when_file_exists(path: str, cancel: std.tasks.CancelSource) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    for _ in 0..2000 {
+        let exists = std.sys.Fs.exists(path) catch {
+            e => { let _ = dbg(e); return false }
+        }
+        if exists {
+            std.tasks.CancelSource.cancel(cancel)
+            return true
+        }
+        std.time.sleep(std.time.millis(1))
+    }
+    false
+}
+
+priv fn wait_for_process_gone(pid_path: str) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let text = std.sys.Fs.read_text(pid_path) catch { e => { let _ = dbg(e); return false } }
+    let pid = std.num.parse_u64(text.trim()) catch { e => { let _ = dbg(e); return false } }
+    for _ in 0..200 {
+        let missing = try {
+            std.sys.Process.kill(pid, 0)?
+            false
+        } catch {
+            std.os.Errno { code } => code == std.os.ESRCH,
+        }
+        if missing {
+            return true
+        }
+        std.time.sleep(std.time.millis(10))
+    }
+    false
+}
+
 priv fn require_preset(name: str) -> AgentProfile fails { AgentError } {
     match agent_preset(name) {
         .Some(profile) => profile,
@@ -168,6 +200,21 @@ priv const OPENCODE_MINIMAL_TRANSCRIPT: str = """
 {"jsonrpc":"2.0","id":2,"result":{"sessionId":"minimal-session"}}
 {"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"minimal-session","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"minimal"}}}}
 {"jsonrpc":"2.0","id":3,"result":{"stopReason":"end_turn"}}
+"""
+
+priv const ACP_CANCEL_SCRIPT: str = """
+#!/bin/sh
+printf '%s\\n' '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}'
+IFS= read -r request
+IFS= read -r request
+printf '%s\\n' '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"cancel-session"}}'
+IFS= read -r request
+printf '%s' $$request > $$1
+# This logger escapes the agent process group. Once abort closes the pipe, it
+# deterministically records either the buffered cancellation or an empty EOF.
+exec 3<&0
+setsid /bin/sh -c 'printf ready > "$$2"; IFS= read -r request; if [ -n "$$request" ]; then printf "%s" "$$request" > "$$1"; fi' sh "$$2" "$$3" <&3 &
+wait
 """
 
 priv const CODEX_TRANSCRIPT: str = """
@@ -494,6 +541,186 @@ test "reply limit and invalid resume handles fail closed" {
     assert bad_resume
 }
 
+test "live ACP cancellation before start never spawns a process" {
+    if std.os.target() is .Windows | .Wasm {
+        return
+    }
+    let root = "/tmp/opencode/dd-agent-pre-cancel-${std.os.current_pid()}"
+    let marker = "$root/started"
+    let cancel = std.tasks.CancelSource.new()
+    std.tasks.CancelSource.cancel(cancel)
+    defer std.tasks.CancelSource.close(move cancel)
+    provide { std.sys.Host, Live } {
+        defer { let _ = std.sys.Fs.remove_tree(root) catch { e => { let _ = dbg(e); () } } }
+        std.sys.Fs.make_dir_all(root)?
+        let cmd = std.sys.command("/bin/sh")
+        std.sys.arg(mut cmd, "-c")
+        std.sys.arg(mut cmd, "printf started > $$1")
+        std.sys.arg(mut cmd, "sh")
+        std.sys.arg(mut cmd, marker)
+        let cancelled = try {
+            let _ = AgentProcessRunner.run(cmd, .Acp, .Stdin, "hello", "/tmp", .None, "[]", 1000000000, cancel)?
+            false
+        } catch {
+            AgentError.Cancelled => true,
+            e => { let _ = dbg(e); false },
+        }
+        assert cancelled
+        assert !std.sys.Fs.exists(marker)?
+    }
+}
+
+test "live ACP cancellation during prompt sends session cancel" {
+    if std.os.target() is .Windows | .Wasm {
+        return
+    }
+    let root = "/tmp/opencode/dd-agent-acp-cancel-${std.os.current_pid()}"
+    let script = "$root/agent.sh"
+    let prompt_path = "$root/prompt"
+    let cancel_path = "$root/cancel"
+    let ready_path = "$root/logger-ready"
+    let cancel = std.tasks.CancelSource.new()
+    defer std.tasks.CancelSource.close(move cancel)
+    provide { std.sys.Host, Live } {
+        defer { let _ = std.sys.Fs.remove_tree(root) catch { e => { let _ = dbg(e); () } } }
+        std.sys.Fs.make_dir_all(root)?
+        std.sys.write_text(script, ACP_CANCEL_SCRIPT)?
+        let cmd = std.sys.command("/bin/sh")
+        std.sys.arg(mut cmd, script)
+        std.sys.arg(mut cmd, prompt_path)
+        std.sys.arg(mut cmd, cancel_path)
+        std.sys.arg(mut cmd, ready_path)
+        let worker = provide { std.sys.Threads.Live, std.sys.Clock.Live } {
+            match std.sys.Thread.spawn((ready_path, cancel.share()), { move args =>
+                let (path, watcher_cancel) = move args
+                let watched = cancel_when_file_exists(path, watcher_cancel)
+                std.tasks.CancelSource.close(move watcher_cancel)
+                watched
+            }) {
+                .Ok(handle) => handle,
+                .Err(err) => {
+                    let (path, watcher_cancel) = move err.arg
+                    let _ = (path, err.error)
+                    std.tasks.CancelSource.close(move watcher_cancel)
+                    return
+                }
+            }
+        }
+        errdefer std.sys.Thread.join(move worker)
+        let cancelled = try {
+            let _ = AgentProcessRunner.run(cmd, .Acp, .Stdin, "cancel this prompt", "/tmp", .None, "[]", 5000000000, cancel)?
+            false
+        } catch {
+            AgentError.Cancelled => true,
+            e => { let _ = dbg(e); false },
+        }
+        assert cancelled
+        let prompt = std.sys.Fs.read_text(prompt_path)?
+        assert prompt.contains("session/prompt")
+        let notification = ""
+        for _ in 0..200 {
+            if std.sys.Fs.exists(cancel_path)? {
+                notification = std.sys.Fs.read_text(cancel_path)?
+                if notification.len() > 0 {
+                    break
+                }
+            }
+            std.time.sleep(std.time.millis(10))
+        }
+        assert notification == "{\"jsonrpc\":\"2.0\",\"method\":\"session/cancel\",\"params\":{\"sessionId\":\"cancel-session\"}}"
+        let watched = std.sys.Thread.join(move worker)
+        assert watched
+    }
+}
+
+test "live runner drains leader output without waiting for descendants" {
+    if std.os.target() is .Windows | .Wasm {
+        return
+    }
+    let root = "/tmp/opencode/dd-agent-post-exit-${std.os.current_pid()}"
+    let script = "$root/agent.sh"
+    let pid_path = "$root/child.pid"
+    let cancel = std.tasks.CancelSource.new()
+    defer std.tasks.CancelSource.close(move cancel)
+    provide { std.sys.Host, Live } {
+        defer { let _ = std.sys.Fs.remove_tree(root) catch { e => { let _ = dbg(e); () } } }
+        std.sys.Fs.make_dir_all(root)?
+        std.sys.write_text(script, """
+#!/bin/sh
+sleep 30 &
+child=$$!
+echo $$child > $$1
+printf leader-out
+printf leader-err >&2
+exit 0
+""")?
+        let cmd = std.sys.command("/bin/sh")
+        std.sys.arg(mut cmd, script)
+        std.sys.arg(mut cmd, pid_path)
+        let capture = AgentProcessRunner.run(cmd, .Text, .Argument, "", "/tmp", .None, "[]", 1000000000, cancel)?
+        assert capture.exit == .Code { code: 0 }
+        assert capture.stdout == "leader-out"
+        assert capture.stderr == "leader-err"
+        assert wait_for_process_gone(pid_path)
+    }
+}
+
+test "live cancellation kills the agent process group" {
+    if std.os.target() is .Windows | .Wasm {
+        return
+    }
+    let root = "/tmp/opencode/dd-agent-cancel-group-${std.os.current_pid()}"
+    let script = "$root/agent.sh"
+    let pid_path = "$root/child.pid"
+    let ready_path = "$root/ready"
+    let cancel = std.tasks.CancelSource.new()
+    defer std.tasks.CancelSource.close(move cancel)
+    provide { std.sys.Host, Live } {
+        defer { let _ = std.sys.Fs.remove_tree(root) catch { e => { let _ = dbg(e); () } } }
+        std.sys.Fs.make_dir_all(root)?
+        std.sys.write_text(script, """
+#!/bin/sh
+sleep 30 &
+child=$$!
+echo $$child > $$1
+printf ready > $$2
+wait
+""")?
+        let cmd = std.sys.command("/bin/sh")
+        std.sys.arg(mut cmd, script)
+        std.sys.arg(mut cmd, pid_path)
+        std.sys.arg(mut cmd, ready_path)
+        let worker = provide { std.sys.Threads.Live, std.sys.Clock.Live } {
+            match std.sys.Thread.spawn((ready_path, cancel.share()), { move args =>
+                let (path, watcher_cancel) = move args
+                let watched = cancel_when_file_exists(path, watcher_cancel)
+                std.tasks.CancelSource.close(move watcher_cancel)
+                watched
+            }) {
+                .Ok(handle) => handle,
+                .Err(err) => {
+                    let (path, watcher_cancel) = move err.arg
+                    let _ = (path, err.error)
+                    std.tasks.CancelSource.close(move watcher_cancel)
+                    return
+                }
+            }
+        }
+        errdefer std.sys.Thread.join(move worker)
+        let cancelled = try {
+            let _ = AgentProcessRunner.run(cmd, .Text, .Argument, "", "/tmp", .None, "[]", 5000000000, cancel)?
+            false
+        } catch {
+            AgentError.Cancelled => true,
+            e => { let _ = dbg(e); false },
+        }
+        let watched = std.sys.Thread.join(move worker)
+        assert watched
+        assert cancelled
+        assert wait_for_process_gone(pid_path)
+    }
+}
+
 test "live runner captures output and kills a timed-out process group" {
     if std.os.target() is .Windows | .Wasm {
         return
@@ -563,7 +790,11 @@ test "FileHost does not erase a fast legacy response" {
                 legacy_file_daemon(request_path, response_path)
             }) {
                 .Ok(handle) => handle,
-                .Err(err) => { let _ = dbg(err.error); return }
+                .Err(err) => {
+                    let (request_path, response_path) = move err.arg
+                    let _ = (request_path, response_path, err.error)
+                    return
+                }
             }
         }
         errdefer std.sys.Thread.join(move worker)

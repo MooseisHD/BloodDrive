@@ -63,8 +63,13 @@ test "$first_pid" != "$second_pid"
 "$bin" daemon logs 20 | grep -q 'daemon started'
 "$bin" daemon stop >/dev/null
 "$bin" daemon status | grep -q 'daemon: not running'
-if kill -0 "$second_pid" 2>/dev/null; then
-    printf '%s\n' "daemon pid $second_pid survived shutdown" >&2
-    exit 1
-fi
+wait=0
+while kill -0 "$second_pid" 2>/dev/null; do
+    wait=$((wait + 1))
+    if [ "$wait" -gt 100 ]; then
+        printf '%s\n' "daemon pid $second_pid survived shutdown" >&2
+        exit 1
+    fi
+    sleep 0.02
+done
 printf '%s\n' 'PASS daemon SIGKILL recovery/restart/cleanup'

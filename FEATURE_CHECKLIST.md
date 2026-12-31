@@ -8,10 +8,10 @@ BloodDrive is an **in-progress** port of [lymvista/DeskDive](https://github.com/
 `hardware verified` require the named evidence; `production ready` requires all acceptance gates.
 No subsystem is currently production ready.
 
-The current Blood 0.0.28 integrated candidate `14cef94` passed `blood check --all-errors`, **562/562** uncached
+The current Blood 0.0.28 integrated candidate `14cef94` passed `blood check --all-errors`, **580/580** uncached
 project tests, completed a release build and user installation, and reported **0 lint findings**
 under the documented allowances in `blood-lint.json`. The source and installed binary SHA-256 match
-at `3f0c1730ffdf18606ac256ee2f5cbbc15f8704f14843275ddab45f428214b6c9`. Earlier unlocked self-check
+at `f0a304a3c0b526bf53f59611e4011e2ed4310b50cf1083fcd26480c802796b89`. Earlier unlocked self-check
 captured **1920x1080**; the final locked run failed capture after three attempts and the lock was not
 toggled. Targeted acceptance/platform tests
 passed **52/52 harness cases**. Item 29 passes through a real isolated daemon lifecycle; item 30
@@ -158,6 +158,9 @@ These are release gates, not claims that the current workspace has passed them:
   passes **100/100** disposable-X11 stop/resume cycles with **500/500** post-Stop mutations refused.
   Direct-latch idle and four-core-loaded runs pass the **50 ms p95** and **250 ms maximum** goals;
   CLI Resume helper overhead is measured separately.
+- Guide annotation publishing/replacement/clearing, ACP cancellation, and the pure passive Watch core
+  are implemented with focused tests (overlay **38/38**, MCP **36/36**, host **21/21**, Watch **10/10**).
+  Resident Watch configuration/worker wiring and target-hardware acceptance remain open.
 - The private SNI/DBusMenu tray and native Wayland overlay slices have focused native tests and an
   earlier unlocked GNOME protocol smoke. Visual placement, target-monitor capture exclusion, and
   hardware acceptance remain open.

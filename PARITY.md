@@ -24,9 +24,9 @@ The current Blood 0.0.28 integrated candidate `14cef94` reports (compiler, test,
 installation gates passed):
 
 - `blood check --all-errors` passed;
-- uncached `blood test` passed **562/562** project tests;
+- uncached `blood test` passed **580/580** project tests;
 - the release build and user installation succeeded; source and installed SHA-256
-  `3f0c1730ffdf18606ac256ee2f5cbbc15f8704f14843275ddab45f428214b6c9` match;
+  `f0a304a3c0b526bf53f59611e4011e2ed4310b50cf1083fcd26480c802796b89` match;
 - targeted acceptance/platform tests passed **52/52 harness cases**. Item 29 passes through a real
   isolated daemon lifecycle; item 30 remains the intentional Windows/macOS failure and items 31–35
   remain hardware-pending;
@@ -42,7 +42,7 @@ installer, and unit-file checks in `HANDOFF.md`.
 
 Additional named integration/hardware evidence from the verification log:
 
-- the integrated candidate passed **562/562** uncached tests and **0 lint findings**, installed the
+- the integrated candidate passed **580/580** uncached tests and **0 lint findings**, installed the
   checksum-identical release, and verified real resident ListeningStart/Stop plus OpenCode/REA
   connections. Final stress passed **50/50** recovery and **100/100** stop cycles with **500/500**
   post-Stop refusals. Direct-latch stop measurements passed **0.21–0.24 ms p95** and **48 ms maximum**
@@ -105,6 +105,10 @@ Additional named integration/hardware evidence from the verification log:
 - MCP observation/tools tests passed **38/38**, including observation correlation, stale rejection,
   fresh action receipts, and metadata-only behavior. Atomic screenshot publication passed **5/5**;
   portable voice tests passed **62/62**, and model streaming tests passed **46/46**.
+- Guide annotations publish/replace/clear through `Hud.update` with circle/label fidelity and source
+  topology (overlay **38/38**, MCP **36/36**). Foreground ACP cancellation sends `session/cancel` and
+  drains leader output without descendant pipe waits (host **21/21**). The pure passive Watch core
+  passes **10/10** tests for scopes, digests, freshness, budgets, and reset transitions.
 - the private KDE SNI/DBusMenu tray passed real private-bus watcher, menu, cleanup, and unavailable-path
   tests; the native Wayland overlay passed pixel/stride/geometry/lifecycle tests and an earlier unlocked
   GNOME create/configure/show/update/coalesce/resize/hide/destroy smoke on DP-2. A later smoke was

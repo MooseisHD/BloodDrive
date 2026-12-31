@@ -53,14 +53,17 @@ Updated 2026-12-30 by the integration lead. Status levels: 0 missing, 1 designed
 - Focused integration suites pass: model streaming **46/46**, MCP observation/tools **38/38**, portable
   voice **62/62**, and atomic screenshot publication **5/5**. The full workspace gate is rerun after
   the HUD discovery ownership fix.
-- Integrated candidate `14cef94`: `blood check --all-errors` **PASS**, uncached tests **562/562 PASS**, lint
+- Integrated candidate `14cef94`: `blood check --all-errors` **PASS**, uncached tests **580/580 PASS**, lint
   **0 findings**, release build **PASS**, and installer/native checks **PASS**. Source and installed
-  SHA-256 match at `3f0c1730ffdf18606ac256ee2f5cbbc15f8704f14843275ddab45f428214b6c9`; active config
+  SHA-256 match at `f0a304a3c0b526bf53f59611e4011e2ed4310b50cf1083fcd26480c802796b89`; active config
   hash `7b8deaa04c2d34ff77969c55f4eaafce50947f87504e3eb7cabba0ff6fbf6831` is unchanged. Final stress:
   **50/50** recovery cycles and **100/100** stop cycles with **500/500** refusals; direct-latch idle
   and four-core-loaded runs pass **50 ms p95** and **250 ms maximum** goals. Real
   ListeningStart/Stop and OpenCode/REA connections pass. The final locked GNOME self-check/doctor
   failed capture after three attempts; the lock was not toggled.
+- Guide annotation publishing, ACP cancellation, and the pure passive Watch core are integrated:
+  overlay **38/38**, MCP **36/36**, host **21/21**, and Watch **10/10** focused tests pass. Recovery
+  harnesses now wait for zombie PID cleanup after stop; the full suite is **580/580 PASS**.
 - Blood 0.0.28 final verification: `blood check --all-errors` **PASS**, uncached tests
   **535/535 PASS**, lint **0 findings**, release build **PASS**, and native event, Xvfb, and
   installer checks **PASS**. The source and installed binary SHA-256 match at

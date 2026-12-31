@@ -320,6 +320,7 @@ pub fn pill_layout_at(
 pub enum AnnotationKind {
     Line,
     Rect,
+    Circle,
     Text,
     Arrow,
 }
@@ -343,6 +344,12 @@ pub struct AnnotationLayer {
     next_id: u64,
     /// Absolute physical-pixel reference frame for all annotation points.
     bounds: blooddrive.desktop.Rect = blooddrive.desktop.Rect { x: 0, y: 0, width: 1280, height: 720 },
+    /// Observation whose source bounds anchored this layer. Zero/absent means
+    /// that the layer was created without an observation context.
+    source_observation: Option<u64> = .None,
+    /// Optional desktop topology revision retained alongside the source bounds.
+    /// MCP callers can supply this when their observation topology provides it.
+    topology_revision: Option<u64> = .None,
 }
 
 /// An empty layer (ids start at 1, like the Rust observation ids).
@@ -352,7 +359,30 @@ pub fn annotation_layer_new() -> AnnotationLayer {
 
 /// An empty annotation layer rooted at an absolute desktop rectangle.
 pub fn annotation_layer_at(bounds: blooddrive.desktop.Rect) -> AnnotationLayer {
-    AnnotationLayer { annotations: [], next_id: 1, bounds }
+    annotation_layer_at_source(bounds, .None, .None)
+}
+
+/// An empty annotation layer bound to its source observation and, when known,
+/// its desktop topology revision. Normalized MCP shapes resolve against these
+/// exact bounds rather than a later HUD monitor or capture viewport.
+pub fn annotation_layer_at_source(
+    bounds: blooddrive.desktop.Rect,
+    source_observation: Option<u64>,
+    topology_revision: Option<u64>,
+) -> AnnotationLayer {
+    AnnotationLayer { annotations: [], next_id: 1, bounds, source_observation, topology_revision }
+}
+
+/// Rebinds a layer without changing its shapes or id sequence. This is used by
+/// replacement and clear operations that must retain observation/topology
+/// identity across HUD repaints and monitor switches.
+pub fn annotation_layer_bind(
+    move layer: AnnotationLayer,
+    bounds: blooddrive.desktop.Rect,
+    source_observation: Option<u64>,
+    topology_revision: Option<u64>,
+) -> AnnotationLayer {
+    AnnotationLayer { annotations: layer.annotations, next_id: layer.next_id, bounds, source_observation, topology_revision }
 }
 
 /// Appends one annotation, assigning the next id; returns the new layer.
@@ -365,12 +395,24 @@ pub fn annotation_add(
 ) -> AnnotationLayer {
     let items = layer.annotations.clone()
     items.push(Annotation { id: layer.next_id, kind, points, color, label })
-    AnnotationLayer { annotations: items, next_id: layer.next_id + 1, bounds: layer.bounds }
+    AnnotationLayer {
+        annotations: items,
+        next_id: layer.next_id + 1,
+        bounds: layer.bounds,
+        source_observation: layer.source_observation,
+        topology_revision: layer.topology_revision,
+    }
 }
 
 /// Drops every annotation but keeps the id sequence moving forward.
 pub fn annotation_clear(layer: AnnotationLayer) -> AnnotationLayer {
-    AnnotationLayer { annotations: [], next_id: layer.next_id, bounds: layer.bounds }
+    AnnotationLayer {
+        annotations: [],
+        next_id: layer.next_id,
+        bounds: layer.bounds,
+        source_observation: layer.source_observation,
+        topology_revision: layer.topology_revision,
+    }
 }
 
 /// Shifts every point of the annotation with `id` by (dx, dy).
@@ -387,7 +429,13 @@ pub fn annotation_move(layer: AnnotationLayer, id: u64, dx: i32, dy: i32) -> Ann
         }
         items.push(next)
     }
-    AnnotationLayer { annotations: items, next_id: layer.next_id, bounds: layer.bounds }
+    AnnotationLayer {
+        annotations: items,
+        next_id: layer.next_id,
+        bounds: layer.bounds,
+        source_observation: layer.source_observation,
+        topology_revision: layer.topology_revision,
+    }
 }
 
 /// Guide-mode presets (id 0 is a placeholder; `annotation_add` reassigns).
@@ -398,13 +446,14 @@ priv fn preset_arrow(from: (i32, i32), to: (i32, i32)) -> Annotation {
     Annotation { id: 0, kind: .Arrow, points: pts, color: 0xFFFF6B35, label: .None }
 }
 
-/// A circle preset: a Rect-kind annotation over the circle's bounding box.
+/// A true circle preset. The two points are opposite corners of its bounding
+/// box; the renderer draws an ellipse/circle outline rather than a rectangle.
 priv fn preset_circle(center: (i32, i32), radius: u32) -> Annotation {
     let r = radius.to_i32()
     let pts: Vec<(i32, i32)> = Vec.new<(i32, i32)>()
     pts.push((center.0 - r, center.1 - r))
     pts.push((center.0 + r, center.1 + r))
-    Annotation { id: 0, kind: .Rect, points: pts, color: 0xFF3DD6D2, label: .None }
+    Annotation { id: 0, kind: .Circle, points: pts, color: 0xFF3DD6D2, label: .None }
 }
 
 /// A box preset from a corner and a size.
@@ -1371,11 +1420,18 @@ pub layer NativeHud: Hud needs { HudSys, WaylandOverlaySys, std.mem.Arena } {
         // unless the native probe above verified that fact.
         if render_annotations(annotations, .Some(preview.clone())) is .Some(frame) {
             let b = frame.bounds
-            if HudSys.blooddrive_hud_show_canvas(b.x, b.y, b.width, b.height, frame.pixels) <= 0 {
-                fail OverlayError.Unavailable { detail: "cannot present Guide annotations" }
+            if HudSys.blooddrive_hud_show_canvas(b.x, b.y, b.width, b.height, frame.pixels.clone()) <= 0 {
+                if !wayland_present(1, b.x, b.y, b.width, b.height, frame.pixels, 1) {
+                    fail OverlayError.Unavailable { detail: "cannot present Guide annotations" }
+                }
+            } else {
+                let _ = WaylandOverlaySys.blooddrive_wl_overlay_slot_hide(1)
             }
         } else {
+            // Withdrawing the second canvas is part of every clear/replace;
+            // hiding only the X11 window would leave a stale Wayland slot.
             let _ = HudSys.blooddrive_hud_hide_canvas()
+            let _ = WaylandOverlaySys.blooddrive_wl_overlay_slot_hide(1)
         }
     }
     fn set_status(status: str) fails { OverlayError } {
@@ -1745,6 +1801,55 @@ fn draw_local_rect(mut pixels: Vec<u8>, width: u32, height: u32, a: (i32, i32), 
     draw_local_line(mut pixels, width, height, (right, top), (right, bottom), color)
     draw_local_line(mut pixels, width, height, (right, bottom), (left, bottom), color)
     draw_local_line(mut pixels, width, height, (left, bottom), (left, top), color)
+}
+
+/// Draws a deterministic ellipse outline from opposite bounding-box corners.
+/// Equal radii take the integer midpoint-circle path exactly; unequal radii
+/// scale the same samples into an ellipse without flattening the shape to a
+/// rectangle. All sampling is clipped by `set_pixel`.
+fn draw_local_ellipse(
+    mut pixels: Vec<u8>,
+    width: u32,
+    height: u32,
+    a: (i32, i32),
+    b: (i32, i32),
+    color: u32,
+) {
+    let left = if a.0 < b.0 { a.0 } else { b.0 }
+    let right = if a.0 < b.0 { b.0 } else { a.0 }
+    let top = if a.1 < b.1 { a.1 } else { b.1 }
+    let bottom = if a.1 < b.1 { b.1 } else { a.1 }
+    let cx = left + (right - left) / 2
+    let cy = top + (bottom - top) / 2
+    let rx0 = (right - left) / 2
+    let ry0 = (bottom - top) / 2
+    let rx = if rx0 < 1 { 1 } else { rx0 }
+    let ry = if ry0 < 1 { 1 } else { ry0 }
+    let radius = if rx > ry { rx } else { ry }
+    let x = radius
+    let y: i32 = 0
+    let decision = 1 - radius
+    while y <= x {
+        let px = x * rx / radius
+        let py = y * ry / radius
+        let qx = y * rx / radius
+        let qy = x * ry / radius
+        set_pixel(mut pixels, width, height, cx + px, cy + py, color)
+        set_pixel(mut pixels, width, height, cx - px, cy + py, color)
+        set_pixel(mut pixels, width, height, cx + px, cy - py, color)
+        set_pixel(mut pixels, width, height, cx - px, cy - py, color)
+        set_pixel(mut pixels, width, height, cx + qx, cy + qy, color)
+        set_pixel(mut pixels, width, height, cx - qx, cy + qy, color)
+        set_pixel(mut pixels, width, height, cx + qx, cy - qy, color)
+        set_pixel(mut pixels, width, height, cx - qx, cy - qy, color)
+        y = y + 1
+        if decision <= 0 {
+            decision = decision + 2 * y + 1
+        } else {
+            x = x - 1
+            decision = decision + 2 * (y - x) + 1
+        }
+    }
 }
 
 /// Draws an arrow with a compact native-independent head.
@@ -2225,7 +2330,7 @@ fn annotation_canvas_bounds(layer: AnnotationLayer, preview: Option<PlanPreview>
     }
 }
 
-/// Rasterizes line/rect/text/arrow annotations and Guide highlight frames.
+/// Rasterizes line/rect/circle/text/arrow annotations and Guide highlight frames.
 fn render_annotations(
     layer: AnnotationLayer,
     preview: Option<PlanPreview>,
@@ -2259,13 +2364,22 @@ fn render_annotations(
                     draw_local_rect(mut pixels, width, height, (a.0 - bounds.x, a.1 - bounds.y), (b.0 - bounds.x, b.1 - bounds.y), color)
                 }
             }
-            .Text => {
-                if annotation.points.len() > 0 {
-                    let at = annotation.points[0]
-                    if annotation.label is .Some(label) {
-                        draw_local_text(mut pixels, width, height, at.0 - bounds.x, at.1 - bounds.y, label, color)
-                    }
+            .Circle => {
+                if annotation.points.len() >= 2 {
+                    let a = annotation.points[0]
+                    let b = annotation.points[1]
+                    draw_local_ellipse(mut pixels, width, height, (a.0 - bounds.x, a.1 - bounds.y), (b.0 - bounds.x, b.1 - bounds.y), color)
                 }
+            }
+            .Text => (),
+        }
+        // Labels are attached to every shape kind, not only standalone Text
+        // annotations. Keeping the anchor on the first point also preserves
+        // the source-observation coordinate through later HUD repaints.
+        if annotation.points.len() > 0 {
+            let at = annotation.points[0]
+            if annotation.label is .Some(label) {
+                draw_local_text(mut pixels, width, height, at.0 - bounds.x, at.1 - bounds.y, label, color)
             }
         }
     }

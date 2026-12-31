@@ -14,10 +14,10 @@ with small C shims for the native desktop APIs.
 
 ## Current verification snapshot
 
-The current Blood 0.0.28 integrated candidate passed `blood check --all-errors`, **562/562** uncached
+The current Blood 0.0.28 integrated candidate passed `blood check --all-errors`, **580/580** uncached
 project tests, completed a release build, and reported **0 lint findings**. The release binary was
 installed at `/home/gumbyj/.local/bin/blooddrive` with matching source/installed SHA-256
-`3f0c1730ffdf18606ac256ee2f5cbbc15f8704f14843275ddab45f428214b6c9`. The earlier audit self-check
+`f0a304a3c0b526bf53f59611e4011e2ed4310b50cf1083fcd26480c802796b89`. The earlier audit self-check
 captured **1920x1080**; the final run occurred while GNOME was locked and capture failed after three
 attempts. The lock was not toggled. The earlier 0.0.26 run for commit `617e1a7` passed **524/524**
 tests and remains historical evidence.
@@ -54,7 +54,7 @@ separately in the progress documents; no area is currently marked production-rea
 | Desktop backends | `desktop.blood`, `desktop_x11.blood`, `desktop_wayland.blood`, `desktop_fake.blood`; `blooddrive_x11.c`, `blooddrive_wayland.c`, `blooddrive_portal.c`, `blooddrive_hud.c` | Finish Wayland input, multi-monitor acceptance, and portal recovery |
 | Configuration and privacy | `config.blood`, `credentials.blood`, `policy.blood` | Complete migration, unknown-key, and fail-closed policy review |
 | CLI and dispatch | `cli.blood`, `main.blood`, `doctor.blood` | Re-run integration checks against the current workspace |
-| Control engine | `control.blood`, `engine.blood` | Connect all execution paths and complete end-to-end acceptance |
+| Control engine | `control.blood`, `engine.blood`, `host.blood`, `watch.blood` | ACP cancellation and pure Watch core are implemented; complete resident Watch wiring and end-to-end acceptance |
 | Models | `models.blood` | Streaming retry/failover is implemented; complete live provider and incremental-stream acceptance |
 | MCP, daemon, and hosts | `mcp_server.blood`, `daemon.blood`, `host.blood`, `connect.blood` | Observation-bound receipts and resident voice are implemented; finish workflow parity and sustained multi-client recovery |
 | Audio and voice | `audio.blood`, `voice.blood` | Profile-aware offline paths and resident ListeningStart/Stop are implemented; verify physical microphone/speaker reconnect and barge-in |

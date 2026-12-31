@@ -285,7 +285,7 @@ test "guide presets build the arrow, circle, box and label shapes" {
     assert arrow.kind == .Arrow
     assert arrow.points.len() == 2
     let circle = preset_circle((100, 100), 30)
-    assert circle.kind == .Rect
+    assert circle.kind == .Circle
     assert circle.points[0] == (70, 70) && circle.points[1] == (130, 130)
     let box = preset_box(10, 20, 200, 80)
     assert box.kind == .Rect
@@ -293,6 +293,91 @@ test "guide presets build the arrow, circle, box and label shapes" {
     let label = preset_label((5, 5), "click here")
     assert label.kind == .Text
     assert label.label == .Some("click here")
+}
+
+test "annotation source and topology identity survive immutable operations" {
+    let source = blooddrive.desktop.Rect { x: -1920, y: -10, width: 1920, height: 1080 }
+    let layer = annotation_layer_at_source(source, .Some(41), .Some(5))
+    assert layer.bounds == source
+    assert layer.source_observation == .Some(41)
+    assert layer.topology_revision == .Some(5)
+    let added = annotation_add(layer, .Circle, [(50, 60), (70, 80)], 0xFFFF0000, .Some("C"))
+    assert added.source_observation == .Some(41)
+    assert added.topology_revision == .Some(5)
+    let moved = annotation_move(added, 1, -20, 10)
+    assert moved.source_observation == .Some(41)
+    assert moved.topology_revision == .Some(5)
+    let cleared = annotation_clear(moved)
+    assert cleared.annotations.len() == 0
+    assert cleared.next_id == 2
+    assert cleared.source_observation == .Some(41)
+    assert cleared.topology_revision == .Some(5)
+    let rebound = annotation_layer_bind(cleared, source, .Some(42), .Some(6))
+    assert rebound.next_id == 2
+    assert rebound.source_observation == .Some(42)
+    assert rebound.topology_revision == .Some(6)
+}
+
+priv fn annotation_test_pixel(frame: view blooddrive.desktop.Frame, x: i32, y: i32) -> u32 {
+    let local_x = x - frame.bounds.x
+    let local_y = y - frame.bounds.y
+    if local_x < 0 || local_y < 0 || local_x >= frame.bounds.width.to_i32() || local_y >= frame.bounds.height.to_i32() {
+        return 0
+    }
+    let index = (local_y.to_u64() * frame.bounds.width.to_u64() + local_x.to_u64()) * 4
+    (frame.pixels[index + 3].to_u32() << 24) |
+        (frame.pixels[index].to_u32() << 16) |
+        (frame.pixels[index + 1].to_u32() << 8) |
+        frame.pixels[index + 2].to_u32()
+}
+
+priv fn annotation_test_region_has_color(
+    frame: view blooddrive.desktop.Frame,
+    x: i32,
+    y: i32,
+    width: i32,
+    height: i32,
+    color: u32,
+) -> bool {
+    let py: i32 = 0
+    while py < height {
+        let px: i32 = 0
+        while px < width {
+            if annotation_test_pixel(frame, x + px, y + py) == color { return true }
+            px = px + 1
+        }
+        py = py + 1
+    }
+    false
+}
+
+test "circle and attached or standalone labels rasterize with fidelity" {
+    let monitor = blooddrive.desktop.Rect { x: 0, y: 0, width: 200, height: 200 }
+    let preset = preset_circle((120, 120), 40)
+    let circle = Annotation {
+        id: 0,
+        kind: .Circle,
+        points: preset.points.clone(),
+        color: 0xFFFF0000,
+        label: .Some("C"),
+    }
+    let layer = annotation_layer_at(monitor)
+    let layer = annotation_add_preset(layer, circle)
+    let layer = annotation_add_preset(layer, preset_label((20, 20), "SAVE"))
+    if render_annotations(layer, .None) is .Some(frame) {
+        // Cardinal points lie on the circle; its bounding-box corner does not.
+        assert annotation_test_pixel(frame, 120, 80) == 0xFFFF0000
+        assert annotation_test_pixel(frame, 160, 120) == 0xFFFF0000
+        assert annotation_test_pixel(frame, 80, 80) == 0
+        // The attached C starts at the first point; its second pixel proves
+        // labels are rendered for non-Text shapes as well.
+        assert annotation_test_pixel(frame, 81, 80) == 0xFFFF0000
+        assert annotation_test_region_has_color(frame, 20, 20, 24, 6, 0xFFF2E8CF)
+        assert frame.bounds.x <= 80 && frame.bounds.y <= 80
+        assert frame.bounds.x + frame.bounds.width.to_i32() >= 161
+        assert frame.bounds.y + frame.bounds.height.to_i32() >= 161
+    } else { assert false }
+    assert render_annotations(annotation_clear(layer), .None) is .None
 }
 
 test "skins parse and transparent dims the surface" {

@@ -1,0 +1,323 @@
+/// blooddrive.watch: the pure, passive desktop Watch-mode state machine.
+///
+/// Watch is screen observation, not voice listening. This module deliberately
+/// has no `blooddrive.desktop.Backend` dependency: a resident worker supplies
+/// monitor lists and captured frames, while this core resolves scopes, checks
+/// freshness and generations, digests frame metadata/pixels, and enforces idle
+/// sampling and call budgets. No input method is called or exposed here.
+namespace blooddrive.watch
+
+// --- Scope selection ---
+
+/// The region a passive Watch worker should capture.
+///
+/// `Monitor` with no id selects the primary monitor, then the first monitor.
+/// `Region` is physical-pixel geometry and must be non-empty and contained by
+/// its selected monitor. `FullDesktop` unions every connected monitor.
+@derive(std.Eq, std.Show)
+pub enum WatchScope {
+    FullDesktop,
+    Monitor { monitor_id: Option<str> },
+    Region { monitor_id: Option<str>, bounds: blooddrive.desktop.Rect },
+}
+
+/// A Watch-specific scope error. Resolution is side-effect free and never
+/// falls back to a different monitor when an explicit id is unknown.
+@derive(std.Eq, std.Show)
+pub enum WatchError {
+    AlreadyActive,
+    NoMonitors,
+    MonitorNotFound { monitor_id: str },
+    EmptyRegion,
+    RegionOutsideMonitor,
+}
+
+/// Selects a monitor's bounds, preferring the primary monitor for an unspecified id.
+priv fn selected_monitor_bounds(monitor_id: Option<str>, monitors: Vec<blooddrive.desktop.MonitorInfo>) -> Option<blooddrive.desktop.Rect> {
+    if monitor_id is .Some(want) {
+        for monitor in monitors {
+            if monitor.id == want { return .Some(monitor.bounds) }
+        }
+        return .None
+    }
+    for monitor in monitors {
+        if monitor.primary { return .Some(monitor.bounds) }
+    }
+    if monitors.len() > 0 { .Some(monitors[0].bounds) } else { .None }
+}
+
+/// Whether `inner` is wholly contained by `outer`, including negative origins.
+priv fn rect_inside(inner: blooddrive.desktop.Rect, outer: blooddrive.desktop.Rect) -> bool {
+    let x = inner.x.to_i64()
+    let y = inner.y.to_i64()
+    let right = x + inner.width.to_i64()
+    let bottom = y + inner.height.to_i64()
+    let outer_x = outer.x.to_i64()
+    let outer_y = outer.y.to_i64()
+    x >= outer_x && y >= outer_y && right <= outer_x + outer.width.to_i64() && bottom <= outer_y + outer.height.to_i64()
+}
+
+/// Resolves a Watch scope against a snapshot of connected monitors.
+///
+/// Empty monitor lists and empty resolved rectangles are errors rather than
+/// silently becoming a headless desktop. Failed resolution does not mutate Watch state.
+pub fn resolve_watch_scope(scope: WatchScope, monitors: Vec<blooddrive.desktop.MonitorInfo>) -> blooddrive.desktop.Rect fails { WatchError } {
+    match scope {
+        .FullDesktop => {
+            if monitors.len() == 0 { fail WatchError.NoMonitors }
+            let bounds = monitors[0].bounds
+            for i in 1..monitors.len() {
+                bounds = blooddrive.desktop.rect_union(bounds, monitors[i].bounds)
+            }
+            if bounds.width == 0 || bounds.height == 0 { fail WatchError.EmptyRegion }
+            bounds
+        },
+        .Monitor { monitor_id } => {
+            let .Some(bounds) = selected_monitor_bounds(monitor_id, monitors) else {
+                if monitor_id is .Some(id) { fail WatchError.MonitorNotFound { monitor_id: id.clone() } }
+                fail WatchError.NoMonitors
+            }
+            if bounds.width == 0 || bounds.height == 0 { fail WatchError.EmptyRegion }
+            bounds
+        },
+        .Region { monitor_id, bounds: selected } => {
+            let .Some(monitor_bounds) = selected_monitor_bounds(monitor_id, monitors) else {
+                if monitor_id is .Some(id) { fail WatchError.MonitorNotFound { monitor_id: id.clone() } }
+                fail WatchError.NoMonitors
+            }
+            if selected.width == 0 || selected.height == 0 { fail WatchError.EmptyRegion }
+            if !rect_inside(selected, monitor_bounds) { fail WatchError.RegionOutsideMonitor }
+            selected
+        },
+    }
+}
+
+// --- Frame digests ---
+
+/// A compact baseline for one tightly packed RGBA8 frame.
+///
+/// `metadata` covers format version, bounds, and pixel-buffer length;
+/// `pixels` is BLAKE3 over the RGBA bytes. No pixel buffer is retained.
+@derive(Copy, std.Eq, std.Show)
+pub struct FrameDigest {
+    metadata: [u8; 32],
+    pixels: [u8; 32],
+}
+
+/// Digests captured frame metadata and pixels without retaining the frame.
+pub fn digest_frame(frame: blooddrive.desktop.Frame) -> FrameDigest {
+    let metadata = std.bytes.Bytes.new()
+    metadata.push_u32_le(1)
+    metadata.push_i64(frame.bounds.x.to_i64())
+    metadata.push_i64(frame.bounds.y.to_i64())
+    metadata.push_u32_le(frame.bounds.width)
+    metadata.push_u32_le(frame.bounds.height)
+    metadata.push_u64_le(frame.pixels.len())
+    FrameDigest {
+        metadata: std.hash.blake3(metadata.view_of()),
+        pixels: std.hash.blake3(frame.pixels.view_of()),
+    }
+}
+
+// --- Limits, observations, and lifecycle ---
+
+/// Bounded Watch sampling policy, expressed entirely in monotonic nanoseconds.
+///
+/// A zero call budget permits no captures. A zero idle interval samples on
+/// every poll. A zero frame-age limit accepts only a frame captured at `now_ns`.
+@derive(Copy, std.Eq, std.Show)
+pub struct WatchLimits {
+    call_budget: u64,
+    idle_interval_ns: u64,
+    max_frame_age_ns: u64,
+}
+
+/// Conservative defaults for a resident Watch worker.
+pub fn default_watch_limits() -> WatchLimits {
+    WatchLimits {
+        call_budget: 1000,
+        idle_interval_ns: 250_000_000,
+        max_frame_age_ns: 2_000_000_000,
+    }
+}
+
+/// A captured frame plus the metadata needed to reject stale or mismatched work.
+pub struct WatchObservation {
+    generation: u64,
+    captured_ns: u64,
+    frame: blooddrive.desktop.Frame,
+}
+
+/// Explicit desktop Watch lifecycle. This is independent of voice listening.
+@derive(Copy, std.Eq, std.Show)
+pub enum WatchLifecycle {
+    Stopped,
+    Active,
+}
+
+/// The result of one sampling or scope transition.
+@derive(Copy, std.Eq, std.Show)
+pub enum ConditionVerdict {
+    NotStarted,
+    Idle,
+    Due,
+    BudgetExhausted,
+    StaleGeneration,
+    StaleFrame,
+    ScopeChanged,
+    InvalidFrame,
+    Baseline,
+    Unchanged,
+    Changed,
+}
+
+/// Mutable pure-core state owned by the resident Watch worker.
+///
+/// Every start, active stop, reset, and real scope change advances `generation`.
+/// A scope change also clears the digest baseline and per-generation counters.
+pub struct WatchState {
+    lifecycle: WatchLifecycle,
+    generation: u64,
+    scope: Option<WatchScope>,
+    capture_bounds: Option<blooddrive.desktop.Rect>,
+    limits: WatchLimits,
+    baseline: Option<FrameDigest>,
+    calls: u64,
+    last_sample_ns: Option<u64>,
+}
+
+/// Creates a stopped, generation-zero Watch core with no baseline or scope.
+pub fn new_watch_state(limits: WatchLimits) -> WatchState {
+    WatchState {
+        lifecycle: WatchLifecycle.Stopped,
+        generation: 0,
+        scope: .None,
+        capture_bounds: .None,
+        limits,
+        baseline: .None,
+        calls: 0,
+        last_sample_ns: .None,
+    }
+}
+
+priv fn advance_generation(mut state: WatchState) {
+    state.generation = state.generation.wrapping_add(1u64)
+    if state.generation == 0 { state.generation = 1 }
+}
+
+/// Starts Watch with a newly resolved scope and a fresh generation/baseline.
+/// Starting an already-active core is refused without changing its state.
+pub fn start(mut state: WatchState, scope: WatchScope, monitors: Vec<blooddrive.desktop.MonitorInfo>) fails { WatchError } {
+    if state.lifecycle is .Active { fail WatchError.AlreadyActive }
+    let bounds = resolve_watch_scope(scope, monitors)?
+    advance_generation(mut state)
+    state.lifecycle = WatchLifecycle.Active
+    state.scope = .Some(scope.clone())
+    state.capture_bounds = .Some(bounds)
+    state.baseline = .None
+    state.calls = 0
+    state.last_sample_ns = .None
+}
+
+/// Stops an active Watch core and retires its generation. Stop is idempotent.
+pub fn stop(mut state: WatchState) {
+    if state.lifecycle is .Stopped { return }
+    advance_generation(mut state)
+    state.lifecycle = WatchLifecycle.Stopped
+    state.baseline = .None
+    state.last_sample_ns = .None
+}
+
+/// Resets all transient Watch state and retires the current generation.
+/// The core remains stopped until an explicit `start`.
+pub fn reset(mut state: WatchState) {
+    advance_generation(mut state)
+    state.lifecycle = WatchLifecycle.Stopped
+    state.scope = .None
+    state.capture_bounds = .None
+    state.baseline = .None
+    state.calls = 0
+    state.last_sample_ns = .None
+}
+
+/// Changes the active scope, or notices that monitor geometry changed.
+///
+/// A real change advances the generation, clears the baseline, and restarts
+/// the call budget. Reapplying the same resolved scope is a no-op. Invalid
+/// resolutions fail without mutating the incumbent scope.
+pub fn change_scope(mut state: WatchState, scope: WatchScope, monitors: Vec<blooddrive.desktop.MonitorInfo>) -> ConditionVerdict fails { WatchError } {
+    if state.lifecycle is .Stopped { return ConditionVerdict.NotStarted }
+    let bounds = resolve_watch_scope(scope, monitors)?
+    let changed = if state.scope is .Some(current) {
+        current != scope || state.capture_bounds != .Some(bounds)
+    } else {
+        true
+    }
+    if !changed { return ConditionVerdict.Unchanged }
+    advance_generation(mut state)
+    state.scope = .Some(scope.clone())
+    state.capture_bounds = .Some(bounds)
+    state.baseline = .None
+    state.calls = 0
+    state.last_sample_ns = .None
+    ConditionVerdict.ScopeChanged
+}
+
+// --- Idle sampling, freshness, and condition verdicts ---
+
+/// Reports whether a worker may capture now, without performing a capture.
+///
+/// `Due` means the worker should call `blooddrive.desktop.Backend.capture` with
+/// `state.capture_bounds`, then pass that frame to `sample`. Idle polls and an
+/// exhausted budget do not consume capture calls.
+pub fn sampling_verdict(state: WatchState, now_ns: u64) -> ConditionVerdict {
+    if state.lifecycle is .Stopped { return ConditionVerdict.NotStarted }
+    if state.calls >= state.limits.call_budget { return ConditionVerdict.BudgetExhausted }
+    if state.last_sample_ns is .Some(last) {
+        if now_ns < last || now_ns - last < state.limits.idle_interval_ns { return ConditionVerdict.Idle }
+    }
+    ConditionVerdict.Due
+}
+
+priv fn valid_rgba_frame(frame: blooddrive.desktop.Frame) -> bool {
+    if frame.bounds.width == 0 || frame.bounds.height == 0 { return false }
+    let pixels = frame.bounds.width.to_u64().saturating_mul(frame.bounds.height.to_u64())
+    let expected = pixels.saturating_mul(4u64)
+    frame.pixels.len() == expected
+}
+
+/// Evaluates one due capture against the active generation and digest baseline.
+///
+/// The first valid frame establishes `Baseline`; identical metadata and pixels
+/// yield `Unchanged`; a pixel/metadata change yields `Changed` and advances the
+/// baseline. Every due attempt consumes one call, including stale attempts.
+/// Idle polls never reach this function's state mutation because `sample`
+/// performs the same due check before incrementing the budget.
+pub fn sample(mut state: WatchState, observation: WatchObservation, now_ns: u64) -> ConditionVerdict {
+    let due = sampling_verdict(state, now_ns)
+    if due != ConditionVerdict.Due { return due }
+    state.calls = state.calls + 1
+    state.last_sample_ns = .Some(now_ns)
+
+    if observation.generation != state.generation { return ConditionVerdict.StaleGeneration }
+    if state.capture_bounds != .Some(observation.frame.bounds) { return ConditionVerdict.ScopeChanged }
+    if observation.captured_ns > now_ns { return ConditionVerdict.StaleFrame }
+    if now_ns - observation.captured_ns > state.limits.max_frame_age_ns { return ConditionVerdict.StaleFrame }
+    if !valid_rgba_frame(observation.frame) { return ConditionVerdict.InvalidFrame }
+
+    let digest = digest_frame(observation.frame)
+    match state.baseline.clone() {
+        .None => {
+            state.baseline = .Some(digest)
+            ConditionVerdict.Baseline
+        },
+        .Some(previous) => {
+            if previous.metadata == digest.metadata && previous.pixels == digest.pixels {
+                ConditionVerdict.Unchanged
+            } else {
+                state.baseline = .Some(digest)
+                ConditionVerdict.Changed
+            }
+        },
+    }
+}

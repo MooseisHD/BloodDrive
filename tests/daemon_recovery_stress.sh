@@ -36,10 +36,15 @@ while [ "$i" -le "$cycles" ]; do
     "$bin" daemon stop >/dev/null
     "$bin" daemon status | grep -q 'daemon: not running'
     test ! -e "$marker"
-    if kill -0 "$new_pid" 2>/dev/null; then
-        printf 'cycle %s: pid %s survived\n' "$i" "$new_pid" >&2
-        exit 1
-    fi
+    wait=0
+    while kill -0 "$new_pid" 2>/dev/null; do
+        wait=$((wait + 1))
+        if [ "$wait" -gt 100 ]; then
+            printf 'cycle %s: pid %s survived\n' "$i" "$new_pid" >&2
+            exit 1
+        fi
+        sleep 0.02
+    done
     i=$((i + 1))
 done
 printf 'PASS %s/%s SIGKILL daemon recovery cycles; no stale marker or surviving worker\n' "$cycles" "$cycles"

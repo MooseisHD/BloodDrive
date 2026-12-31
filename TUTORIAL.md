@@ -128,9 +128,9 @@ Model downloads are never implicit; select and test a provider before routing wo
 - `systemctl --user status blooddrive.service` shows the resident daemon.
 - `journalctl --user -u blooddrive.service -b` shows daemon logs.
 
-The integrated 0.0.28 candidate passed `blood check --all-errors`, **562/562** uncached tests, and
+The integrated 0.0.28 candidate passed `blood check --all-errors`, **580/580** uncached tests, and
 **0 lint findings**. The release binary was installed with matching source/installed SHA-256
-`3f0c1730ffdf18606ac256ee2f5cbbc15f8704f14843275ddab45f428214b6c9`. Earlier unlocked self-check
+`f0a304a3c0b526bf53f59611e4011e2ed4310b50cf1083fcd26480c802796b89`. Earlier unlocked self-check
 captured **1920x1080**; the final locked run failed capture after three attempts, and the lock was not
 toggled. Native C/event, Xvfb, and installer checks pass. Real resident ListeningStart/Stop and
 OpenCode/REA connections also passed. Hardware-specific acceptance and production-readiness claims

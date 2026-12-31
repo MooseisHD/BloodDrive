@@ -202,12 +202,12 @@ pub fn tool_catalog() -> Vec<mcp.Tool> fails { McpError } {
         mcp.Tool.new(
             "desktop_act",
             "Perform one guarded desktop action against the delivered observation (observation_id/source_observation_id, or its request_id correlation). Point actions carry normalized x/y (0..1) in the observation source bounds, not the cropped viewport; key carries a keys array; drag carries from/to points; hold/release carry a button. The receipt echoes command_id/request_id and source observation identity (idempotency); return_observation adds a ledgered post-action capture.",
-            parse_schema("{\"type\":\"object\",\"required\":[\"type\"],\"properties\":{\"type\":{\"type\":\"string\",\"enum\":[\"text\",\"key\",\"click\",\"move\",\"drag\",\"scroll\",\"wait\",\"hold\",\"release\",\"release_all\",\"annotate\",\"begin_turn\",\"finish\"]},\"text\":{\"type\":\"string\"},\"keys\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"x\":{\"type\":\"number\",\"minimum\":0,\"maximum\":1},\"y\":{\"type\":\"number\",\"minimum\":0,\"maximum\":1},\"button\":{\"type\":\"string\",\"enum\":[\"left\",\"right\",\"middle\"]},\"count\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":3},\"delta\":{\"type\":\"integer\"},\"secs\":{\"type\":\"number\",\"minimum\":0,\"maximum\":60},\"from\":{\"type\":\"object\",\"properties\":{\"x\":{\"type\":\"number\",\"minimum\":0,\"maximum\":1},\"y\":{\"type\":\"number\",\"minimum\":0,\"maximum\":1}},\"additionalProperties\":false},\"to\":{\"type\":\"object\",\"properties\":{\"x\":{\"type\":\"number\",\"minimum\":0,\"maximum\":1},\"y\":{\"type\":\"number\",\"minimum\":0,\"maximum\":1}},\"additionalProperties\":false},\"shapes\":{\"type\":\"array\",\"items\":{\"type\":\"object\",\"required\":[\"kind\"],\"properties\":{\"kind\":{\"type\":\"string\",\"enum\":[\"circle\",\"box\",\"normalized_rect\",\"arrow\",\"label\"]},\"x\":{\"type\":\"number\"},\"y\":{\"type\":\"number\"},\"width\":{\"type\":\"number\"},\"height\":{\"type\":\"number\"},\"x2\":{\"type\":\"number\"},\"y2\":{\"type\":\"number\"},\"label\":{\"type\":\"string\"},\"color\":{\"type\":\"string\"}},\"additionalProperties\":false}},\"command_id\":{\"type\":\"string\"},\"request_id\":{\"type\":\"string\",\"pattern\":\"^[0-9]+$\"},\"observation_id\":{\"type\":\"integer\",\"minimum\":0},\"source_observation_id\":{\"type\":\"integer\",\"minimum\":0},\"return_observation\":{\"type\":\"boolean\"}},\"additionalProperties\":false}")?,
+            parse_schema("{\"type\":\"object\",\"required\":[\"type\"],\"properties\":{\"type\":{\"type\":\"string\",\"enum\":[\"text\",\"key\",\"click\",\"move\",\"drag\",\"scroll\",\"wait\",\"hold\",\"release\",\"release_all\",\"annotate\",\"begin_turn\",\"finish\"]},\"text\":{\"type\":\"string\"},\"keys\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"x\":{\"type\":\"number\",\"minimum\":0,\"maximum\":1},\"y\":{\"type\":\"number\",\"minimum\":0,\"maximum\":1},\"button\":{\"type\":\"string\",\"enum\":[\"left\",\"right\",\"middle\"]},\"count\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":3},\"delta\":{\"type\":\"integer\"},\"secs\":{\"type\":\"number\",\"minimum\":0,\"maximum\":60},\"from\":{\"type\":\"object\",\"properties\":{\"x\":{\"type\":\"number\",\"minimum\":0,\"maximum\":1},\"y\":{\"type\":\"number\",\"minimum\":0,\"maximum\":1}},\"additionalProperties\":false},\"to\":{\"type\":\"object\",\"properties\":{\"x\":{\"type\":\"number\",\"minimum\":0,\"maximum\":1},\"y\":{\"type\":\"number\",\"minimum\":0,\"maximum\":1}},\"additionalProperties\":false},\"shapes\":{\"type\":\"array\",\"items\":{\"type\":\"object\",\"required\":[\"kind\"],\"properties\":{\"kind\":{\"type\":\"string\",\"enum\":[\"circle\",\"box\",\"normalized_rect\",\"arrow\",\"label\"]},\"x\":{\"type\":\"number\"},\"y\":{\"type\":\"number\"},\"width\":{\"type\":\"number\"},\"height\":{\"type\":\"number\"},\"x2\":{\"type\":\"number\"},\"y2\":{\"type\":\"number\"},\"label\":{\"type\":\"string\"},\"color\":{\"type\":\"string\"},\"radius\":{\"type\":\"number\",\"exclusiveMinimum\":0},\"radius_px\":{\"type\":\"number\",\"exclusiveMinimum\":0}},\"additionalProperties\":false}},\"command_id\":{\"type\":\"string\"},\"request_id\":{\"type\":\"string\",\"pattern\":\"^[0-9]+$\"},\"observation_id\":{\"type\":\"integer\",\"minimum\":0},\"source_observation_id\":{\"type\":\"integer\",\"minimum\":0},\"topology_revision\":{\"type\":\"integer\",\"minimum\":0},\"return_observation\":{\"type\":\"boolean\"}},\"additionalProperties\":false}")?,
         ),
         mcp.Tool.new(
             "overlay_annotate",
-            "Store annotation shapes for the floating HUD (circle, box, normalized_rect, arrow, label); an absent or empty shape list clears them. The native overlay layer is a documented seam (overlay.blood).",
-            parse_schema("{\"type\":\"object\",\"properties\":{\"shapes\":{\"type\":\"array\",\"items\":{\"type\":\"object\",\"required\":[\"kind\"],\"properties\":{\"kind\":{\"type\":\"string\",\"enum\":[\"circle\",\"box\",\"normalized_rect\",\"arrow\",\"label\"]},\"x\":{\"type\":\"number\"},\"y\":{\"type\":\"number\"},\"width\":{\"type\":\"number\"},\"height\":{\"type\":\"number\"},\"x2\":{\"type\":\"number\"},\"y2\":{\"type\":\"number\"},\"label\":{\"type\":\"string\"},\"color\":{\"type\":\"string\"}},\"additionalProperties\":false}}},\"additionalProperties\":false}")?,
+            "Publish annotation shapes through overlay.Hud.update on the native second canvas (circle, box, normalized_rect, arrow, label); an absent or empty shape list clears them. Optional observation_id/source_observation_id, request_id and topology_revision retain the normalized source frame. No desktop input is injected.",
+            parse_schema("{\"type\":\"object\",\"properties\":{\"shapes\":{\"type\":\"array\",\"items\":{\"type\":\"object\",\"required\":[\"kind\"],\"properties\":{\"kind\":{\"type\":\"string\",\"enum\":[\"circle\",\"box\",\"normalized_rect\",\"arrow\",\"label\"]},\"x\":{\"type\":\"number\"},\"y\":{\"type\":\"number\"},\"width\":{\"type\":\"number\"},\"height\":{\"type\":\"number\"},\"x2\":{\"type\":\"number\"},\"y2\":{\"type\":\"number\"},\"label\":{\"type\":\"string\"},\"color\":{\"type\":\"string\"},\"radius\":{\"type\":\"number\",\"exclusiveMinimum\":0},\"radius_px\":{\"type\":\"number\",\"exclusiveMinimum\":0}},\"additionalProperties\":false}},\"request_id\":{\"type\":\"string\",\"pattern\":\"^[0-9]+$\"},\"observation_id\":{\"type\":\"integer\",\"minimum\":0},\"source_observation_id\":{\"type\":\"integer\",\"minimum\":0},\"topology_revision\":{\"type\":\"integer\",\"minimum\":0}},\"additionalProperties\":false}")?
         ),
         mcp.Tool.new(
             "session_status",
@@ -504,6 +504,10 @@ pub struct ServerState {
     observations: blooddrive.engine.ObservationLedger = blooddrive.engine.ObservationLedger.new(),
     delivered_observations: Vec<ObservationMeta> = Vec.new<ObservationMeta>(),
     annotations: Vec<AnnotateShapeArgs> = Vec.new<AnnotateShapeArgs>(),
+    /// Source-bound immutable layer published to `overlay.Hud`. Keeping this
+    /// separate from the wire-shaped receipt buffer preserves identity when a
+    /// later call replaces or clears shapes without repeating observation IDs.
+    annotation_layer: blooddrive.overlay.AnnotationLayer = blooddrive.overlay.annotation_layer_new(),
     completed_commands: Vec<StoredCommand> = Vec.new<StoredCommand>(),
 }
 
@@ -580,12 +584,22 @@ pub struct AnnotateShapeArgs {
     y2: Option<f64> = .None,
     label: Option<str> = .None,
     color: Option<str> = .None,
+    /// Circle radius in source physical pixels. `radius_px` and the legacy
+    /// width/height fields are accepted as aliases for flat-call clients.
+    radius: Option<f64> = .None,
+    radius_px: Option<f64> = .None,
 }
 
 /// `overlay_annotate` arguments: the shape list (absent or empty clears).
+/// Observation and topology fields bind normalized shapes to the exact source
+/// capture instead of a later HUD monitor or cropped viewport.
 @derive(std.Json)
 pub struct AnnotateArgs {
     shapes: Option<Vec<AnnotateShapeArgs>> = .None,
+    request_id: Option<str> = .None,
+    observation_id: Option<u64> = .None,
+    source_observation_id: Option<u64> = .None,
+    topology_revision: Option<u64> = .None,
 }
 
 /// `desktop_act` arguments: a flattened action union (upstream's
@@ -608,6 +622,7 @@ pub struct ActArgs {
     request_id: Option<str> = .None,
     observation_id: Option<u64> = .None,
     source_observation_id: Option<u64> = .None,
+    topology_revision: Option<u64> = .None,
     return_observation: Option<bool> = .None,
 }
 
@@ -662,11 +677,16 @@ pub struct ActReceipt {
     replayed: bool = false,
 }
 
-/// `overlay_annotate` result: the stored annotation list + the HUD seam note.
+/// `overlay_annotate` result: the published shapes plus their source-observation
+/// and optional topology identity. Zero observation ID means no source context.
 @derive(std.Json)
 pub struct AnnotateReceipt {
     annotations: Vec<AnnotateShapeArgs>,
     note: str,
+    source_observation_id: u64 = 0,
+    topology_revision: Option<u64> = .None,
+    source_bounds: Option<BoundsJson> = .None,
+    viewport: Option<ViewportMeta> = .None,
 }
 
 /// `session_status` result.
@@ -1129,9 +1149,241 @@ priv fn resolve_action_observation(args: ActArgs, cfg: blooddrive.config.AppConf
     .Ok { value: ActionObservation { entry: entry, delivered: .Some(meta), warning: .None } }
 }
 
+// --- Overlay publication ---
+
+priv fn annotation_hex_digit(scalar: u32) -> Option<u32> {
+    if scalar >= 48u32 && scalar <= 57u32 { return .Some(scalar - 48u32) }
+    if scalar >= 65u32 && scalar <= 70u32 { return .Some(scalar - 55u32) }
+    if scalar >= 97u32 && scalar <= 102u32 { return .Some(scalar - 87u32) }
+    .None
+}
+
+/// Parses the flat wire color as #RRGGBB or #AARRGGBB. Omission selects the
+/// shape's established Guide palette; malformed explicit colors are rejected.
+fn annotation_color(color: Option<str>, default: u32) -> u32 fails { McpError } {
+    let .Some(raw) = color else { return default }
+    let text = raw.trim()
+    let digits = if text.starts_with("#") { text[1..text.len()].clone() } else { text.clone() }
+    if digits.len() != 6 && digits.len() != 8 {
+        fail McpError.BadArguments { detail: "annotation color must be #RRGGBB or #AARRGGBB" }
+    }
+    let value: u32 = 0
+    for scalar in std.text.chars(digits) {
+        let digit = match annotation_hex_digit(scalar) {
+            .Some(d) => d,
+            .None => fail McpError.BadArguments { detail: "annotation color contains a non-hex digit" },
+        }
+        value = value * 16 + digit
+    }
+    if digits.len() == 6 { value | 0xFF000000 } else { value }
+}
+
+/// Resolves one normalized source point, rejecting missing or non-finite
+/// coordinates rather than silently collapsing them onto (0, 0).
+fn annotation_point(
+    x: Option<f64>,
+    y: Option<f64>,
+    bounds: blooddrive.desktop.Rect,
+    kind: str,
+) -> (i32, i32) fails { McpError } {
+    let .Some(px) = x else {
+        fail McpError.BadArguments { detail: "$kind annotation requires x and y" }
+    }
+    let .Some(py) = y else {
+        fail McpError.BadArguments { detail: "$kind annotation requires x and y" }
+    }
+    let point = blooddrive.desktop.NormPoint { x: px, y: py }
+    if !px.is_finite() || !py.is_finite() || !blooddrive.desktop.norm_point_valid(point) {
+        fail McpError.BadArguments { detail: "$kind annotation coordinates must be finite and within 0..1" }
+    }
+    blooddrive.desktop.norm_to_pixel(point, bounds)
+}
+
+fn annotation_circle_radius(shape: AnnotateShapeArgs) -> i32 fails { McpError } {
+    let radius = shape.radius ?? shape.radius_px ?? shape.width ?? shape.height ?? 0.0
+    if !radius.is_finite() || radius < 1.0 || radius > 1_000_000.0 {
+        fail McpError.BadArguments { detail: "circle annotation requires a positive physical-pixel radius" }
+    }
+    radius.to_i32()
+}
+
+/// Converts one flat wire shape into an immutable source-bound Annotation.
+/// Circle/arrow/label points and normalized_rect corners use source-normalized
+ /// coordinates; box uses absolute physical pixels like the upstream contract.
+fn annotation_add_shape(
+    move layer: blooddrive.overlay.AnnotationLayer,
+    shape: AnnotateShapeArgs,
+) -> blooddrive.overlay.AnnotationLayer fails { McpError } {
+    let kind = shape.kind.clone()
+    let default_color = match kind.clone() {
+        "circle" => 0xFF3DD6D2,
+        "box" | "normalized_rect" => 0xFF4E9F3D,
+        "arrow" => 0xFFFF6B35,
+        "label" => 0xFFF2E8CF,
+        _ => 0xFFF2E8CF,
+    }
+    let color = annotation_color(shape.color, default_color)?
+    let bounds = layer.bounds
+    match kind.clone() {
+        "circle" => {
+            let center = annotation_point(shape.x, shape.y, bounds, kind)?
+            let radius = annotation_circle_radius(shape)?
+            let points: Vec<(i32, i32)> = Vec.new<(i32, i32)>()
+            points.push((center.0 - radius, center.1 - radius))
+            points.push((center.0 + radius, center.1 + radius))
+            blooddrive.overlay.annotation_add(layer, .Circle, points, color, shape.label.clone())
+        },
+        "box" => {
+            let .Some(x) = shape.x else { fail McpError.BadArguments { detail: "box annotation requires x, y, width and height" } }
+            let .Some(y) = shape.y else { fail McpError.BadArguments { detail: "box annotation requires x, y, width and height" } }
+            let .Some(w) = shape.width else { fail McpError.BadArguments { detail: "box annotation requires x, y, width and height" } }
+            let .Some(h) = shape.height else { fail McpError.BadArguments { detail: "box annotation requires x, y, width and height" } }
+            if !x.is_finite() || !y.is_finite() || !w.is_finite() || !h.is_finite() || w <= 0.0 || h <= 0.0 ||
+               x < -1_000_000.0 || x > 1_000_000.0 || y < -1_000_000.0 || y > 1_000_000.0 || w > 1_000_000.0 || h > 1_000_000.0 {
+                fail McpError.BadArguments { detail: "box annotation has invalid physical bounds" }
+            }
+            let points: Vec<(i32, i32)> = Vec.new<(i32, i32)>()
+            points.push((x.to_i32(), y.to_i32()))
+            points.push(((x + w).to_i32(), (y + h).to_i32()))
+            blooddrive.overlay.annotation_add(layer, .Rect, points, color, shape.label.clone())
+        },
+        "normalized_rect" => {
+            let .Some(x) = shape.x else { fail McpError.BadArguments { detail: "normalized_rect requires x, y, x2 and y2" } }
+            let .Some(y) = shape.y else { fail McpError.BadArguments { detail: "normalized_rect requires x, y, x2 and y2" } }
+            let .Some(x2) = shape.x2 else { fail McpError.BadArguments { detail: "normalized_rect requires x, y, x2 and y2" } }
+            let .Some(y2) = shape.y2 else { fail McpError.BadArguments { detail: "normalized_rect requires x, y, x2 and y2" } }
+            if x >= x2 || y >= y2 {
+                fail McpError.BadArguments { detail: "normalized_rect corners must be strictly increasing" }
+            }
+            let a = annotation_point(shape.x, shape.y, bounds, kind)?
+            let b = annotation_point(shape.x2, shape.y2, bounds, kind)?
+            let points: Vec<(i32, i32)> = Vec.new<(i32, i32)>()
+            points.push(a)
+            points.push(b)
+            blooddrive.overlay.annotation_add(layer, .Rect, points, color, shape.label.clone())
+        },
+        "arrow" => {
+            let a = annotation_point(shape.x, shape.y, bounds, kind)?
+            let b = annotation_point(shape.x2, shape.y2, bounds, kind)?
+            let points: Vec<(i32, i32)> = Vec.new<(i32, i32)>()
+            points.push(a)
+            points.push(b)
+            blooddrive.overlay.annotation_add(layer, .Arrow, points, color, shape.label.clone())
+        },
+        "label" => {
+            let at = annotation_point(shape.x, shape.y, bounds, kind)?
+            let .Some(text) = shape.label.clone() else {
+                fail McpError.BadArguments { detail: "label annotation requires label text" }
+            }
+            if text.len() == 0 { fail McpError.BadArguments { detail: "label annotation text must not be empty" } }
+            let points: Vec<(i32, i32)> = Vec.new<(i32, i32)>()
+            points.push(at)
+            blooddrive.overlay.annotation_add(layer, .Text, points, color, .Some(text))
+        },
+        _ => fail McpError.BadArguments { detail: "unknown annotation kind '$kind'" },
+    }
+}
+
+/// Publishes a complete replacement layer. Empty and absent shape lists both
+/// clear through the same `Hud.update` edge, retaining source/topology identity.
+/// No desktop input primitive is constructed or dispatched on this path.
+fn publish_annotations(
+    args: AnnotateArgs,
+    mut state: ServerState,
+    fallback_bounds: blooddrive.desktop.Rect,
+) -> AnnotateReceipt needs { blooddrive.overlay.Hud } fails { McpError } {
+    if args.observation_id is .Some(id) && args.source_observation_id is .Some(alias) && id != alias {
+        fail McpError.BadArguments { detail: "observation_id and source_observation_id identify different observations" }
+    }
+    let explicit: Option<u64> = if args.observation_id is .Some(_) { args.observation_id } else { args.source_observation_id }
+    let correlated: Option<ObservationMeta> = if args.request_id is .Some(_) {
+        correlated_delivered_observation(state, args.request_id.clone() ?? "")
+    } else { .None }
+
+    let old_source = state.annotation_layer.source_observation
+    let source_id: Option<u64> = old_source
+    let source_bounds = state.annotation_layer.bounds
+    let source_viewport: Option<ViewportMeta> = .None
+    let selected_source = false
+
+    if explicit is .Some(id) {
+        if correlated is .Some(meta) && meta.observation_id != id {
+            fail McpError.BadArguments { detail: "request_id is correlated with a different observation" }
+        }
+        let entry = blooddrive.engine.ObservationLedger.entry(state.observations, id) ??
+            fail McpError.BadArguments { detail: "stale annotation observation $id" }
+        source_id = .Some(id)
+        source_bounds = blooddrive.engine.ObservationEntry.bounds(entry)
+        source_viewport = delivered_observation(state, id).map({ move meta => meta.viewport })
+        selected_source = true
+    } else if correlated is .Some(meta) {
+        let id = meta.observation_id
+        let entry = blooddrive.engine.ObservationLedger.entry(state.observations, id) ??
+            fail McpError.BadArguments { detail: "stale annotation observation $id" }
+        source_id = .Some(id)
+        source_bounds = blooddrive.engine.ObservationEntry.bounds(entry)
+        source_viewport = .Some(meta.viewport)
+        selected_source = true
+    } else if old_source is .Some(id) {
+        // Replacement and clear calls need not repeat the original observation
+        // identity. Its original bounds remain authoritative across repaints.
+        source_viewport = delivered_observation(state, id).map({ move meta => meta.viewport })
+    } else if latest_delivered_observation(state) is .Some(meta) {
+        let id = meta.observation_id
+        let entry = blooddrive.engine.ObservationLedger.entry(state.observations, id) ??
+            fail McpError.BadArguments { detail: "stale annotation observation $id" }
+        source_id = .Some(id)
+        source_bounds = blooddrive.engine.ObservationEntry.bounds(entry)
+        source_viewport = .Some(meta.viewport)
+        selected_source = true
+    } else {
+        source_bounds = fallback_bounds
+    }
+
+    let same_source = source_id == old_source
+    let retained_topology: Option<u64> = if !selected_source || same_source { state.annotation_layer.topology_revision } else { .None }
+    let topology: Option<u64> = match args.topology_revision {
+        .Some(revision) => .Some(revision),
+        .None => retained_topology,
+    }
+    let shapes = args.shapes.clone() ?? Vec.new<AnnotateShapeArgs>()
+    let clearing = shapes.len() == 0
+    let layer = if clearing {
+        let cleared = blooddrive.overlay.annotation_clear(state.annotation_layer)
+        blooddrive.overlay.annotation_layer_bind(cleared, source_bounds, source_id, topology)
+    } else {
+        let next = blooddrive.overlay.annotation_layer_at_source(source_bounds, source_id, topology)
+        let result = next
+        for shape in shapes.clone() {
+            result = annotation_add_shape(result, shape)?
+        }
+        result
+    }
+    let preview = blooddrive.overlay.plan_preview_from_actions_at([], source_bounds)
+    blooddrive.overlay.Hud.update(preview, layer) catch {
+        e => fail McpError.Backend { detail: "cannot publish overlay annotations: ${std.text.show(e)}" }
+    }
+
+    // Commit the receipt buffer only after the HUD accepts the same layer.
+    state.annotations = shapes.clone()
+    state.annotation_layer = layer
+    AnnotateReceipt {
+        annotations: shapes,
+        note: if clearing {
+            "Annotation canvas cleared through overlay.Hud.update; no desktop input injected."
+        } else {
+            "Shapes published to the native HUD second canvas; no desktop input injected."
+        },
+        source_observation_id: source_id ?? 0,
+        topology_revision: topology,
+        source_bounds: .Some(bounds_json(source_bounds)),
+        viewport: source_viewport,
+    }
+}
+
 /// Executes one desktop action without idempotency handling. The public
 /// `act_desktop` wrapper adds replay and structured-refusal behavior.
-fn act_desktop_once_at(args: ActArgs, cfg: blooddrive.config.AppConfig, mut state: ServerState, now_ns: u64) -> mcp.Tool.Result needs { blooddrive.desktop.Backend, std.sys.Clock, std.sys.Fs, std.sys.Env } fails { McpError } {
+fn act_desktop_once_at(args: ActArgs, cfg: blooddrive.config.AppConfig, mut state: ServerState, now_ns: u64) -> mcp.Tool.Result needs { blooddrive.desktop.Backend, blooddrive.overlay.Hud, std.sys.Clock, std.sys.Fs, std.sys.Env } fails { McpError } {
     let act = match args.type {
         .Some(s) => s.clone(),
         .None => return mcp.Tool.Result.error("desktop_act requires a 'type'"),
@@ -1256,10 +1508,27 @@ fn act_desktop_once_at(args: ActArgs, cfg: blooddrive.config.AppConfig, mut stat
             blooddrive.desktop.Backend.release_all_inputs() catch { e => fail McpError.Backend { detail: desktop_detail(e) } }
         }
         "annotate" => {
-            let shapes = args.shapes ?? Vec.new<AnnotateShapeArgs>()
-            state.annotations = shapes.clone()
-            let detail = std.json.encode(AnnotateReceipt { annotations: state.annotations.clone(), note: "annotations stored for the overlay seam (overlay.blood Hud service)" })
-            return receipt_result(ActReceipt { ok: true, action: act.clone(), command_id: action_command_id(args), request_id: args.request_id.clone(), detail: .Some(detail) }, false)
+            let annotation_args = AnnotateArgs {
+                shapes: args.shapes.clone(),
+                request_id: args.request_id.clone(),
+                observation_id: args.observation_id,
+                source_observation_id: args.source_observation_id,
+                topology_revision: args.topology_revision,
+            }
+            let published = publish_annotations(annotation_args, mut state, bounds)?
+            let detail = std.json.encode(published.clone())
+            let receipt = ActReceipt {
+                ok: true,
+                action: act.clone(),
+                command_id: action_command_id(args),
+                request_id: args.request_id.clone(),
+                detail: .Some(detail),
+            }
+            receipt.observation_id = published.source_observation_id
+            receipt.source_observation_id = published.source_observation_id
+            receipt.source_bounds = published.source_bounds
+            receipt.viewport = published.viewport
+            return receipt_result(receipt, false)
         }
         "begin_turn" => {
             // Lifecycle seam: the resident daemon (phase 7) owns turn state;
@@ -1311,7 +1580,7 @@ fn act_desktop_once_at(args: ActArgs, cfg: blooddrive.config.AppConfig, mut stat
 /// idempotent. Successful tokens replay their original receipt; reusing a token
 /// for a different action is refused. Every validation/policy error is returned
 /// as a structured `ActReceipt` with `refused: true` and MCP `isError` set.
-pub fn act_desktop_at(args: ActArgs, cfg: blooddrive.config.AppConfig, mut state: ServerState, now_ns: u64) -> mcp.Tool.Result needs { blooddrive.desktop.Backend, std.sys.Clock, std.sys.Fs, std.sys.Env } fails { McpError } {
+pub fn act_desktop_at(args: ActArgs, cfg: blooddrive.config.AppConfig, mut state: ServerState, now_ns: u64) -> mcp.Tool.Result needs { blooddrive.desktop.Backend, blooddrive.overlay.Hud, std.sys.Clock, std.sys.Fs, std.sys.Env } fails { McpError } {
     let action = args.type.clone() ?? ""
     let command_id: Option<str> = match args.command_id.clone() {
         .Some(id) => .Some(id),
@@ -1386,19 +1655,37 @@ pub fn act_desktop_at(args: ActArgs, cfg: blooddrive.config.AppConfig, mut state
 
 /// Production `desktop_act` wrapper. The explicit-time form is public for
 /// deterministic freshness tests; existing callers retain this exact API.
-pub fn act_desktop(args: ActArgs, cfg: blooddrive.config.AppConfig, mut state: ServerState) -> mcp.Tool.Result needs { blooddrive.desktop.Backend, std.sys.Clock, std.sys.Fs, std.sys.Env } fails { McpError } {
+pub fn act_desktop(args: ActArgs, cfg: blooddrive.config.AppConfig, mut state: ServerState) -> mcp.Tool.Result needs { blooddrive.desktop.Backend, blooddrive.overlay.Hud, std.sys.Clock, std.sys.Fs, std.sys.Env } fails { McpError } {
     act_desktop_at(args, cfg, mut state, std.perf.now_ns())?
 }
 
-/// overlay_annotate: store (or clear, when the shape list is absent/empty)
-/// the annotation shapes for the HUD seam.
-pub fn annotate_overlay(args: AnnotateArgs, mut state: ServerState) -> mcp.Tool.Result needs { } fails { } {
-    match args.shapes {
-        .Some(shapes) => state.annotations = shapes.clone(),
-        .None => state.annotations = Vec.new<AnnotateShapeArgs>(),
+/// overlay_annotate: publish (or clear, when the shape list is absent/empty)
+/// through `overlay.Hud.update`. Configuration supplies only the fallback
+/// monitor bounds; an observation already in `ServerState` remains authoritative.
+pub fn annotate_overlay_with_config(
+    args: AnnotateArgs,
+    cfg: blooddrive.config.AppConfig,
+    mut state: ServerState,
+) -> mcp.Tool.Result needs { blooddrive.desktop.Backend, blooddrive.overlay.Hud } fails { } {
+    let monitors = blooddrive.desktop.Backend.monitors() catch {
+        e => return mcp.Tool.Result.error(desktop_detail(e))
     }
-    let out = std.json.encode(AnnotateReceipt { annotations: state.annotations.clone(), note: "Shapes stored. Rendering and capture exclusion have not been verified." })
-    mcp.Tool.Result.text(out)
+    let bounds = blooddrive.desktop.capture_bounds(
+        blooddrive.desktop.CaptureRequest { monitor_id: cfg.control.monitor_id.clone(), max_size: .None, full_desktop: false },
+        monitors,
+    )
+    let published = try {
+        publish_annotations(args, mut state, bounds)?
+    } catch {
+        e => return mcp.Tool.Result.error(mcp_detail(e))
+    }
+    mcp.Tool.Result.text(std.json.encode(published))
+}
+
+/// Compatibility wrapper for direct callers. Production dispatch uses the
+/// config-aware form above so the selected monitor remains the fallback source.
+pub fn annotate_overlay(args: AnnotateArgs, mut state: ServerState) -> mcp.Tool.Result needs { blooddrive.desktop.Backend, blooddrive.overlay.Hud } fails { } {
+    annotate_overlay_with_config(args, blooddrive.config.default_config(), mut state)
 }
 
 /// Looks up one persistent command result without dispatching it again. The
@@ -1571,7 +1858,7 @@ pub fn session_stop_tool() -> mcp.Tool.Result needs { std.sys.Env, std.sys.Fs, b
 /// become `isError` results; only schema/argument problems and backend
 /// refusals raise `McpError`. The server state (observation ledger and delivery
 /// correlation, annotation buffer) threads through the upstream-compatible tools.
-pub fn handle_tool_call(call: mcp.Tool.Call, cfg: blooddrive.config.AppConfig, mut state: ServerState) -> mcp.Tool.Result needs { blooddrive.desktop.Backend, std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock } fails { McpError } {
+pub fn handle_tool_call(call: mcp.Tool.Call, cfg: blooddrive.config.AppConfig, mut state: ServerState) -> mcp.Tool.Result needs { blooddrive.desktop.Backend, blooddrive.overlay.Hud, std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock } fails { McpError } {
     let name = call.name.clone()
     let flat_mutation = name == "click" || name == "move_cursor" || name == "type_text" || name == "press_key" || name == "scroll" || name == "open_url"
     if flat_mutation && mcp_control_refusal() is .Some(reason) {
@@ -1588,7 +1875,7 @@ pub fn handle_tool_call(call: mcp.Tool.Call, cfg: blooddrive.config.AppConfig, m
         }
         "overlay_annotate" => {
             let args: AnnotateArgs = call.decode() catch { bad => fail McpError.BadArguments { detail: bad.format() } }
-            annotate_overlay(args, mut state)
+            annotate_overlay_with_config(args, cfg, mut state)
         }
         "session_status" => {
             let args: StatusArgs = call.decode() catch { bad => fail McpError.BadArguments { detail: bad.format() } }
@@ -1656,7 +1943,7 @@ pub fn print_server_config(binary: str) -> str {
 /// frames to stdout. Returns false when the transport broke (broken pipe), so
 /// the caller stops. Tool and handler failures are handled here (an `isError`
 /// result), so this helper is total.
-fn serve_line(mut session: mcp.Session, line: [u8], cfg: blooddrive.config.AppConfig, mut state: ServerState, mut wire: std.bytes.Bytes) -> bool needs { std.sys.Stdio, blooddrive.desktop.Backend, std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock } {
+fn serve_line(mut session: mcp.Session, line: [u8], cfg: blooddrive.config.AppConfig, mut state: ServerState, mut wire: std.bytes.Bytes) -> bool needs { std.sys.Stdio, blooddrive.desktop.Backend, blooddrive.overlay.Hud, std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock } {
     let event = session.feed(line)
     if event is .Some(ev) {
         match move ev {
@@ -1697,7 +1984,7 @@ priv fn server_session_config() -> mcp.Session.Config {
 /// the dependency note). The `headless` flag only matters for the phase-2
 /// HUD; the desktop tools are the same either way, and the backend is
 /// supplied by the caller.
-pub fn run_mcp_server(headless: bool, cfg_path: Option<str>) needs { std.sys.Stdio, blooddrive.desktop.Backend, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } fails { McpError } {
+pub fn run_mcp_server(headless: bool, cfg_path: Option<str>) needs { std.sys.Stdio, blooddrive.desktop.Backend, blooddrive.overlay.Hud, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } fails { McpError } {
     let _ = headless
     let cfg = blooddrive.config.load_config(cfg_path) catch { e => fail McpError.Config { detail: std.text.show(e) } }
     let tools = tool_catalog()?
