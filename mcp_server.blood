@@ -2699,8 +2699,32 @@ pub service McpDispatchRunner {
 
 /// Live one-shot process runner. Closing the pipe child sends EOF, drains the
 /// complete JSON-RPC transcript and reaps the full server before returning.
-pub layer McpDispatchLive: McpDispatchRunner needs { std.sys.Process, std.sys.Env } {
+priv fn acquire_dispatch_lock() -> std.sys.Fs.Lock needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { McpError } {
+    let .Some(runtime) = blooddrive.telemetry.runtime_dir() else {
+        fail McpError.Transport { detail: "no runtime directory for the MCP dispatch lock" }
+    }
+    let directory = "$runtime/run"
+    std.sys.Fs.make_dir_all(directory) catch {
+        std.sys.IoError { .. } => fail McpError.Transport { detail: "cannot create the MCP dispatch lock directory" },
+    }
+    let path = "$directory/mcp-dispatch.lock"
+    for _ in 0..500 {
+        let attempt = std.sys.Fs.try_lock_path(path) catch {
+            std.sys.IoError { .. } => fail McpError.Transport { detail: "cannot inspect the MCP dispatch lock" },
+        }
+        match move attempt {
+            .Some(guard) => return guard,
+            .None => (),
+        }
+        std.time.sleep(std.time.millis(10))
+    }
+    fail McpError.Transport { detail: "timed out waiting for another MCP dispatch call" }
+}
+
+pub layer McpDispatchLive: McpDispatchRunner needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock } {
     fn run(cmd: std.sys.Command, input: [u8]) -> std.sys.Output fails { McpError } {
+        let _guard = acquire_dispatch_lock()?
+        defer _guard.release()
         let launch = cmd.clone()
         let entries = Vec.new<str>()
         for (key, value) in std.sys.Env.vars() {
@@ -2835,6 +2859,7 @@ priv fn dispatch_call(
     }
     std.sys.arg(mut cmd, "mcp")
     if headless { std.sys.arg(mut cmd, "--headless") }
+    cmd.timeout_ns = 120 * 1_000_000_000u64
     let input = std.bytes.Bytes.new()
     if initialize_line.len() > 0 {
         input.push_str(initialize_line)

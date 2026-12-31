@@ -3784,7 +3784,54 @@ priv fn shutdown_session() needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, blood
     }
 }
 
+priv fn signal_task_process(pid: u64, sig: i32) -> bool needs { std.sys.Process } {
+    if pid == 0 { return true }
+    try { std.sys.Process.kill(pid, sig)?; true } catch {
+        std.os.Errno { code } => code == std.os.ESRCH,
+    }
+}
+
+/// Stops only running task supervisors and their agent children. Completed
+/// records are left intact, and every wait is bounded before SIGKILL fallback.
+priv fn stop_task_workers_for_shutdown() -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    let ids = match read_task_queue() {
+        .Some(ids) => ids,
+        .None => return false,
+    }
+    for id in ids.view_of() {
+        if read_task_record(id) is .Some(record) && record.status == "running" {
+            if record.agent_pid is .Some(pid) { let _ = signal_task_process(pid, std.os.SIGTERM); }
+            if record.pid is .Some(pid) { let _ = signal_task_process(pid, std.os.SIGTERM); }
+        }
+    }
+    let began = std.perf.now_ns()
+    loop {
+        let any_alive = false
+        for id in ids.view_of() {
+            if read_task_record(id) is .Some(record) && record.status == "running" {
+                if record.agent_pid is .Some(pid) && pid_alive(pid) { any_alive = true }
+                if record.pid is .Some(pid) && pid_alive(pid) { any_alive = true }
+            }
+        }
+        if !any_alive { break }
+        if std.perf.now_ns().saturating_sub(began) >= 500_000_000u64 {
+            for id in ids.view_of() {
+                if read_task_record(id) is .Some(record) && record.status == "running" {
+                    if record.agent_pid is .Some(pid) { let _ = signal_task_process(pid, 9); }
+                    if record.pid is .Some(pid) { let _ = signal_task_process(pid, 9); }
+                }
+            }
+            break
+        }
+        std.time.sleep(std.time.millis(10))
+    }
+    true
+}
+
 priv fn shutdown_session_resident() needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock, blooddrive.desktop.Backend, blooddrive.audio.Audio, blooddrive.overlay.Hud } {
+    if !stop_task_workers_for_shutdown() {
+        std.sys.Stdio.eprintln("warning: task workers could not be stopped during daemon shutdown")
+    }
     if !stop_voice_watch_for_shutdown() {
         std.sys.Stdio.eprintln("warning: voice watch worker could not be stopped during daemon shutdown")
     }
