@@ -14,11 +14,12 @@ with small C shims for the native desktop APIs.
 
 ## Current verification snapshot
 
-The last fully verified 0.0.26 integrated run for commit `617e1a7` passed `blood check --all-errors`, passed
-**524/524** uncached project tests, completed a release build, and reported **0 lint findings**.
-The latest 0.0.28 review attempt has **529 passed, 0 failed, 6 refused** uncached tests; all six
-refusals are caused by the voice watcher compatibility errors. Compiler, lint, and final
-release build/installation gates remain pending before a new binary is installed.
+The current Blood 0.0.28 integrated run passed `blood check --all-errors`, **535/535** uncached
+project tests, completed a release build, and reported **0 lint findings**. The verified binary was
+installed at `/home/gumbyj/.local/bin/blooddrive` with matching source/installed SHA-256
+`845978663a7ab83caed450663ebdfaa016234ef0ad19debb8ac3af33da475243`; its self-check captured
+**1920x1080** and doctor confirmed Wayland capture. The earlier 0.0.26 run for commit `617e1a7`
+passed **524/524** tests and remains historical evidence.
 The acceptance/platform harness remains **52/52** with its documented two explicit failures and
 five hardware-pending entries. Native pill/panel controls, persistent dragging, focus restoration,
 Basalt discovery/setup, and a real panel Plan task were also verified on GNOME. Emergency Stop now

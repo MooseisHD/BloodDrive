@@ -8,14 +8,15 @@ BloodDrive is an **in-progress** port of [lymvista/DeskDive](https://github.com/
 `hardware verified` require the named evidence; `production ready` requires all acceptance gates.
 No subsystem is currently production ready.
 
-The last fully verified 0.0.26 integrated run for commit `617e1a7` passed `blood check --all-errors`, passed **524/524**
-uncached project tests, and completed a release build. Targeted acceptance/platform tests passed
-**52/52 harness cases**, including expected explicit failures and hardware-pending results. `blood
-lint` passes with **0 findings** under the documented allowances in `blood-lint.json` (`sleep_in_test`,
-`swappable_str_params`, and `unwired_export`). The rebuilt self-check/doctor captured **1920x1080**
-successfully in three consecutive cycles; real MCP full-desktop and per-monitor captures also passed.
-The earlier `7dd0be3` run (383/383) is historical evidence
-only. Packaging shell and installer checks are recorded in [HANDOFF.md](HANDOFF.md).
+The current Blood 0.0.28 integrated run passed `blood check --all-errors`, **535/535** uncached
+project tests, completed a release build and user installation, and reported **0 lint findings**
+under the documented allowances in `blood-lint.json`. The source and installed binary SHA-256 match
+at `845978663a7ab83caed450663ebdfaa016234ef0ad19debb8ac3af33da475243`; the installed self-check
+captured **1920x1080**, and doctor confirmed Wayland capture. Targeted acceptance/platform tests
+passed **52/52 harness cases**, including expected explicit failures and hardware-pending results.
+The earlier 0.0.26 run for commit `617e1a7` passed **524/524** tests and the `7dd0be3` run (383/383)
+remain historical evidence only. Packaging shell and installer checks are recorded in
+[HANDOFF.md](HANDOFF.md).
 
 ## Native controller milestone — `519785c` / `507077c` / `56c46f1` / `617e1a7`
 

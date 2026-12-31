@@ -125,8 +125,9 @@ Model downloads are never implicit; select and test a provider before routing wo
 - `systemctl --user status blooddrive.service` shows the resident daemon.
 - `journalctl --user -u blooddrive.service -b` shows daemon logs.
 
-The latest 0.0.28 review attempt has **529 passed, 0 failed, 6 refused** uncached tests. The current
-blocker is the `WatchSpeechToText.transcribe` contract: the service declares seven parameters while
-two production call sites still pass six. Native C/event, Xvfb, and installer checks pass. The final
-release build and installation are deferred until compiler, test, and lint gates pass. See
+The final 0.0.28 review passed `blood check --all-errors`, **535/535** uncached tests, and **0 lint
+findings**. The release binary was installed with matching source/installed SHA-256
+`845978663a7ab83caed450663ebdfaa016234ef0ad19debb8ac3af33da475243`; its self-check captured
+**1920x1080**, and doctor confirmed Wayland capture. Native C/event, Xvfb, and installer checks pass.
+Hardware-specific acceptance and production-readiness claims remain pending; see
 [HANDOFF.md](HANDOFF.md) for the complete evidence and remaining hardware blockers.

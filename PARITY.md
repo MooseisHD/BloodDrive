@@ -20,19 +20,20 @@ hardware verification, and hardware verification is not production readiness.
 
 ## Verification evidence ledger
 
-The last fully verified 0.0.26 integrated run for commit `617e1a7` reports (the 0.0.28 migration
-is in progress and has not yet passed its final gates):
+The current Blood 0.0.28 integrated run reports (final compiler, test, lint, release, and installation
+gates passed):
 
 - `blood check --all-errors` passed;
-- uncached `blood test` passed **524/524** project tests;
-- the release build succeeded (with the existing release `dbg` warning);
+- uncached `blood test` passed **535/535** project tests;
+- the release build and user installation succeeded; source and installed SHA-256
+  `845978663a7ab83caed450663ebdfaa016234ef0ad19debb8ac3af33da475243` match;
 - targeted acceptance/platform tests passed **52/52 harness cases**, including two expected explicit
   failures and five hardware-pending results;
 - `blood lint` **passed with 0 findings** under the documented allowances in `blood-lint.json`;
-- the rebuilt self-check/doctor captured **1920x1080** successfully; three consecutive cycles passed
-  on the first attempt. Real MCP full-desktop captures were **7680x2920** and changed between calls;
-  DP-4, DP-5, and rotated HDMI-3 observations were captured with correct labels. Other hardware
-  workflows remain pending.
+- the installed self-check captured **1920x1080** successfully, and doctor confirmed Wayland capture.
+  Earlier real MCP full-desktop captures were **7680x2920** and changed between calls; DP-4, DP-5,
+  and rotated HDMI-3 observations were captured with correct labels. Other hardware workflows remain
+  pending.
 
 The earlier `7dd0be3` run reported 383/383 tests and a successful build; it remains historical
 evidence, not proof for the current workspace. The packaging pass separately records shell syntax,

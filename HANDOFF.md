@@ -1,12 +1,11 @@
 # BloodDrive handoff: current state and next work
 
-Current integration handoff: 2026-12-30, Blood 0.0.28 migration and native controller progress; see
-[TUTORIAL.md](TUTORIAL.md) for the quickstart and [README.md](README.md) for build/release commands.
-GitHub milestone `b5a697c` (`Migrate BloodDrive to Blood 0.0.28 and add quickstart`) was pushed to
-`origin/main`; follow-up verification edits are being committed separately. The previous code
-milestones `56c46f1` and `617e1a7` were committed locally before that push.
+Current integration handoff: 2026-12-30, verified Blood 0.0.28 release; see [TUTORIAL.md](TUTORIAL.md)
+for the quickstart and [README.md](README.md) for build/release commands. GitHub milestones `b5a697c`
+and `da29177` were pushed to `origin/main`; this handoff records the final verified release evidence.
+The previous code milestones `56c46f1` and `617e1a7` were committed locally before those pushes.
 
-## Blood 0.0.28 migration — in progress
+## Blood 0.0.28 migration — verified
 
 - The optional Jarvis port was stopped for this review. Its untracked files were preserved in
   `/tmp/opencode/blooddrive-jarvis-pause` and are not part of the BloodDrive changes.
@@ -18,14 +17,13 @@ milestones `56c46f1` and `617e1a7` were committed locally before that push.
 - The 0.0.28 manifest migration adds the required grant sources and a direct TLS dependency.
   The root HTTP provider now provides `tls.Unaudited`; a live HTTPS handshake/request still
   needs verification before claiming HTTPS compatibility.
-- The 0.0.28 compiler had passed at an earlier checkpoint, but the latest review is blocked by
-  `voice.blood` watcher compatibility diagnostics: `WatchSpeechToText.transcribe` declares seven
-  parameters while `poll_watch_emergency_stop` and `LocalWatchSpeechToText` still call it with six.
-  The latest uncached attempt has **529 passed, 0 failed, 6 refused**; every refusal is caused by
-  those voice watcher errors. Native C/event, Xvfb, and installer checks pass. Release build and
-  installation remain deferred until the full compiler, test, and lint gates pass. The **524/524**
-  result below is the last fully verified 0.0.26 integrated run, not a claim that the 0.0.28
-  migration has passed.
+- Final 0.0.28 verification passed: `blood check --all-errors`, **535/535** uncached tests, and
+  `blood lint` with **0 findings**. The release build and user installation also passed. Native
+  C/event, Xvfb, and installer checks pass. The source and installed binary have matching SHA-256
+  `845978663a7ab83caed450663ebdfaa016234ef0ad19debb8ac3af33da475243`; the installed self-check
+  captured **1920x1080**, and doctor confirmed Wayland capture. Hardware-specific acceptance and
+  production-readiness claims remain pending. The **524/524** result below is retained as the last
+  fully verified 0.0.26 integrated run.
 
 **BloodDrive is not production ready.** The last fully verified 0.0.26 workspace passed
 `blood check --all-errors`, **524/524** uncached tests, a release build, and `blood lint` with
