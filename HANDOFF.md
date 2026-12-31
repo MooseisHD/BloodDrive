@@ -1,25 +1,31 @@
 # BloodDrive handoff: current state and next work
 
 Current integration handoff: 2026-12-31, integrated Blood 0.0.28 candidate; see [TUTORIAL.md](TUTORIAL.md)
-for the quickstart and [README.md](README.md) for build/release commands. The verified integrated milestone
-`158eb7fd61cbc422fc1cc7688197c1b909cf899c` is pushed to `origin/main`; local and remote `main` match.
+for the quickstart and [README.md](README.md) for build/release commands. The verified milestone
+`82f446ee46026657e83de35b9153b723c04042c8` is pushed to `origin/main`; local and remote `main` match.
 
-## Verified integrated milestone — `158eb7f`
+## Verified playback and context milestone — `82f446e`
 
-- `blood check --all-errors`, **710/710** uncached tests and **0** lint findings passed on the integrated
-  workspace. The release and installed binaries match at SHA-256
-  `bdc82e7fe2e928af96ae9aca159b5de50073274b03d77ed11afcfed3e5644fad` and are **10,577,912 bytes**.
-- The isolated mixed soak completed **120/120 cycles with zero failures** and returned to zero RSS, FDs and
+- `blood check --all-errors`, **715/715** uncached tests and **0** lint findings passed. The release and
+  installed binaries match at SHA-256 `f992574f9ab26dbfedac55fef4c648933655bd8be43d1379bd1266e1c4012773`.
+- The isolated mixed soak completed **119/119 cycles with zero failures** and returned to zero RSS, FDs and
   workers. Emergency stop passed **100/100 cycles with 500/500 mutations refused**, measuring
-  **0.248 ms p50 / 0.364 ms p95** (maximum 20.171 ms) in the disposable X11 environment.
-- Managed `desktop='required'` OpenCode attachment, invocation identity metadata, trusted single-use local
-  approval, bounded persistent agent context, semantic-only observations, JPEG input/output, RandR monitor
-  identities, topology invalidation, recording segment audio ranges, tray recording controls, and offline
-  voice/audio recovery are integrated. Playback-tap cross-process recording and token-aware history
-  compaction are the current in-progress work; their final combined validation is not yet claimed.
+  **0.270 ms p50 / 0.350 ms p95** (maximum 23.784 ms). Capture cancellation passed **100/100 cycles**.
+- Cross-process playback tap is bounded, generation-scoped and mixed into the pinned 48 kHz WAV. Real FFmpeg
+  rotation produced two MP4 segments with distinct audio hashes and durations `0.066667` and `0.033333` seconds.
+  The CLI recording-worker spawn now uses the resident daemon PID, not the exiting CLI PID.
+- Token-aware history compaction folds older exchanges only after the legacy history bound is exceeded;
+  capability discovery is lazy and does not add requests to single-turn or stopped-before-inference sessions.
+- Managed agent attachment/identity, semantic-only observations, JPEG support, RandR topology invalidation,
+  tray recording controls, and offline voice/audio recovery remain integrated from `158eb7f`.
 - `blooddrive.service` remains disabled/inactive and no autostart entry was added. OpenCode's lightweight
   `mcp-dispatch`/`pool=false`, REA, and Basalt `mistral` with the **1,048,576-token** context are preserved.
   Physical multi-monitor, microphone/speaker recovery and HUD-exclusion acceptance remain hardware gates.
+
+## Previous integrated milestone — `158eb7f` (historical)
+
+The `158eb7f` candidate passed **710/710** tests, the **120/120** soak and **0.364 ms** stop p95. Its release
+hash was `bdc82e7fe2e928af96ae9aca159b5de50073274b03d77ed11afcfed3e5644fad`.
 
 ## Capture and dispatch optimization milestone — `5634284`
 

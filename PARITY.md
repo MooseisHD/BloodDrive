@@ -20,6 +20,19 @@ hardware verification, and hardware verification is not production readiness.
 
 ## Verification evidence ledger
 
+### Current integrated candidate — `82f446e`
+
+- `blood check --all-errors`, **715/715** uncached tests and **0** lint findings passed. Native C syntax,
+  private-bus tray, Python, and diff-hygiene checks passed. Release and installed SHA-256 are both
+  `f992574f9ab26dbfedac55fef4c648933655bd8be43d1379bd1266e1c4012773`.
+- Isolated mixed soak: **119/119 cycles**, zero failures, baseline RSS/FD/worker counts restored.
+  Emergency stop: **100/100 cycles**, **500/500** refused mutations, **0.270 ms p50 / 0.350 ms p95**.
+  Capture cancellation: **100/100 cycles**.
+- Real FFmpeg rotated recording: two MP4 segments, durations **0.066667 s** and **0.033333 s**, with
+  **2 distinct audio hashes**. Cross-process playback tap and token-aware history compaction regressions pass.
+- GitHub Actions is monitored on this exact commit; no production-ready or physical-hardware claim is made
+  from these isolated tests.
+
 ### Capture and dispatch optimization candidate — `5634284`
 
 - Optimizations include a shared AT-SPI observation snapshot with a 100 ms discovery budget, reusable dynamic MCP response buffers, TTL-based delivered-observation compaction, coalesced portal leases, row-copy composition fast paths, and a native zlib PNG encoder with Sub/Up filtering.
@@ -179,7 +192,7 @@ production-ready claim is made from the tests or smoke tests above.
 
 | Feature | Blood home | Current status and evidence | Remaining gap |
 |---|---|---|---|
-| X11 capture, XTEST input, EWMH focus | `desktop_x11.blood`, `blooddrive_x11.c` | Implemented; historical unit, integration, and hardware smoke tests are reported | Re-run on the current workspace; native Wayland windows remain outside plain X11 root capture |
+| X11 capture, XTEST input, RandR/EWMH identity | `desktop_x11.blood`, `blooddrive_x11.c` | Implemented and unit tested: RandR output names/origins/scale, actual window ID/app/PID/lifetime/bounds, topology revision; native Xvfb and ASan/UBSan harness passed | Physical multi-monitor and native Wayland-window acceptance remain |
 | Fake desktop backend | `desktop_fake.blood` | Implemented; historical unit and Fake-backend integration coverage | Keep pointer-following and takeover regressions in the current suite |
 | GNOME ScreenCast portal capture | `desktop_wayland.blood`, `blooddrive_portal.c` | Implemented; three consecutive 1920x1080 self-check/doctor cycles and real 7680x2920 changing full-desktop MCP captures passed | Denial/cancellation, negative-origin gaps, and remaining region/reconnect cases need hardware verification |
 | Region-origin capture and cropping | `desktop_wayland.blood`, `blooddrive_portal.c` | Implemented; full-desktop and DP-4/DP-5/rotated HDMI-3 MCP captures passed with correct labels | Verify negative origins, gaps, and every remaining region/scale case |
@@ -202,7 +215,7 @@ production-ready claim is made from the tests or smoke tests above.
 | Ownership, claims, holds, permissions, confirmation gates | `engine.blood`, `control.blood`, `mcp_server.blood` | Implemented/partial; MCP stop latch and blocked-action dispatch regressions pass | Route every MCP/daemon mutation through the shared engine; genuine local approval and cross-process claims remain |
 | Blocked/private apps and regions | `policy.blood` | Implemented; structured boundaries/privacy and fail-closed policy tests pass | Live region enforcement and native identity acceptance remain |
 | Pointer/user takeover | `control.blood`, `engine.blood`, `mcp_server.blood`, `desktop_x11.blood` | Implemented evdev button/scroll/motion/key takeover, 350 ms double-Escape, pause/resume, and deterministic tests | XInput2/32-bit layouts and live GNOME takeover remain |
-| Semantic actions and receipts | `mcp_server.blood`, `control.blood` | Action/update/workflow unions, checkpoint/review receipts, client scopes, and SHA-256 observations implemented | Semantic-query, view-normalized coordinates, scoped hold/release, JPEG/budget, and owner-driven asynchronous review remain |
+| Semantic actions and receipts | `mcp_server.blood`, `control.blood` | Action/update/workflow unions, checkpoint/review receipts, client scopes, SHA-256 observations, semantic-only no-raster observations, JPEG input/output, and topology invalidation implemented and unit tested | Semantic query/node targets, view-normalized coordinates, scoped hold/release, observation budgets, and owner-driven asynchronous review remain |
 | Local `/remember` and `/reset_session` commands | `control.blood`, `credentials.blood` | Implemented; one-shot persistence and reset regressions pass | Trusted-origin gating when remote prompts are connected |
 | Full session lifecycle and reset taxonomy | `control.blood` | Partial state machine | Align lifecycle, pause causes, and full reset semantics with upstream |
 
@@ -214,7 +227,7 @@ production-ready claim is made from the tests or smoke tests above.
 | OpenAI-compatible, DeepSeek, Ollama, Gemini kinds | `models.blood` | Implemented; native Ollama `/api/chat` and incremental NDJSON tests pass | Live provider acceptance beyond Basalt and Ollama tool/thinking exposure remain |
 | Basalt loopback chat, SSE, vision, discovery | `models.blood` | Implemented; deterministic streaming retry/failover and historical hardware smoke tests reported | Live provider acceptance and incremental-stream retry remain |
 | Vision resizing | `models.blood` | Implemented image/PNG helpers and outgoing-request application | Production latency and coordinate acceptance |
-| Resident local STT/TTS and cancellation seams | `voice.blood`, `audio.blood`, `daemon.blood` | Implemented offline wake enforcement, streaming STT/TTS, voice-output routing, and resident cancellation seams | Physical microphone/speaker reconnect, sentence-level engine synthesis, and mid-task interruption acceptance remain |
+| Resident local STT/TTS, playback tap, and cancellation | `voice.blood`, `audio.blood`, `session.blood`, `daemon.blood` | Implemented offline wake enforcement, streaming STT/TTS, bounded engine cancellation, multi-worker cleanup, persistent playback reopen, and generation-scoped cross-process playback tap mixed into recording WAV | Physical microphone/speaker reconnect, AudioServer restart, sentence-level synthesis, and mid-task interruption acceptance remain |
 | Echo STT/TTS | `voice.blood` | Test stand-in only | Must not be presented as speech recognition or synthesis |
 | VAD, wake words, push-to-talk, emergency phrases | `voice.blood` | Implemented; historical synthetic/unit coverage | Real spoken barge-in and mid-task stop |
 | Realtime and additional provider adapters | — | Missing | Responses, Anthropic, decisions, Gemini Live, OpenAI Realtime, Qwen Omni |
@@ -228,18 +241,18 @@ production-ready claim is made from the tests or smoke tests above.
 | Host registration | `connect.blood` | Implemented; OpenCode now shows `blooddrive` and `rea` connected using `/home/gumbyj/.local/bin/blooddrive`; installed MCP capture passed | App-level MCP Apps permission remains disabled; remaining host presets/backup rollback need verification |
 | Resident daemon start/stop/status/logs | `daemon.blood`, `main.blood` | Implemented; real acceptance item 29 start/status/logs/stop, SIGKILL recovery, and **480/480** eight-hour soak samples pass | Multi-client sleep/wake and runtime-lock acceptance remain |
 | Unix-socket IPC and multi-client behavior | `daemon.blood`, `host.blood` | IPC v2, stalled-client isolation, instance-scoped replay, request watermarks, and invalid-scope regressions pass | Sustained multi-client soak, sleep/wake reconnect, and runtime-lock acceptance remain |
-| Foreground agent shell and subprocess supervision | `host.blood`, `main.blood` | Implemented configured shell profiles, production agent_shell supervision, bounded ACP cancellation drain, and control-latch polling | Managed `desktop='required'` attachment, relay routes, persistent multi-prompt sidecars, and sustained multi-agent acceptance remain |
+| Foreground agent shell and subprocess supervision | `host.blood`, `main.blood` | Implemented configured profiles, managed `desktop='required'` attach-only binding, invocation identity, trusted single-use local approval, persistent bounded multi-prompt sidecars, and bounded ACP cancellation | Relay routes, remaining named presets, and sustained multi-agent acceptance remain |
 | Session events and persistent memory | `telemetry.blood`, `credentials.blood` | Partial scaffolding | Event projection, retention, pricing, and live event streaming |
 
 ## UI, i18n, packaging, and remaining subsystems
 
 | Feature | Blood home | Current status | Remaining gap |
 |---|---|---|---|
-| HUD domain and layout | `overlay.blood`, `blooddrive_hud.c`, `tui.blood` | Interactive pill/panel, drag persistence, Xft text, real model/task/settings, focus restoration, private SNI/DBusMenu tray, and native Wayland overlay are integrated | Target-monitor visuals and Wayland capture exclusion remain unverified |
+| HUD domain and layout | `overlay.blood`, `blooddrive_hud.c`, `tui.blood` | Interactive pill/panel, drag persistence, Xft text, real model/task/settings, focus restoration, private SNI/DBusMenu tray with recording Start/Stop intents, and native Wayland overlay are integrated | Target-monitor visuals and Wayland capture exclusion remain unverified |
 | Guide annotations and visible HUD states | `overlay.blood` | Domain and native second-canvas rendering implemented; MCP publishing and shape fidelity are incomplete | Publish/clear through `Hud.update`, complete circle/label fidelity, and verify capture exclusion on target hardware |
 | Interactive TUI console | `tui.blood` | Persistent first-run discovery/setup and reload verified on the real profile; 524/524 tests pass | Full daemon-backed terminal loop and remaining settings acceptance |
 | i18n catalog | `i18n.blood` | Implemented catalog; historical unit tests | Complete translations and localized CLI output |
-| Recording, screenshot export, external surfaces | `session.blood`, recording helpers | Implemented atomic PNG publication, resident CLI/HUD/MCP recording, synchronous bounded stop/finalization retry, protected frames, and microphone PCM sidecar | Shared playback taps, per-segment audio offsets, AAC streaming, start-time x11grab, export/window geometry, and sustained GNOME/physical-audio acceptance remain |
+| Recording, screenshot export, external surfaces | `session.blood`, recording helpers | Implemented 30 fps raw-frame recording, per-segment audio seek/trim, cross-process playback tap, pinned mixed WAV retry, atomic PNG/MP4 publication, and protected frames; real FFmpeg rotation passed with distinct segment audio | AAC streaming, start-time x11grab, export/window geometry, and sustained GNOME/physical-audio acceptance remain |
 | Windows and macOS backends | `desktop_platform.blood` | Contracts and unavailable layers implemented; native backends missing | Native backend implementations and hardware tests |
 | Installation and release packaging | `install.sh`, `blooddrive.service`, `README.md` | User install/uninstall, config backup, dependency detection, release/check commands, and service unit added; shell/installer smoke checks passed | Packaged third-party notice review and end-to-end acceptance remain; not production ready |
 | Cross-platform acceptance | — | Linux-first; Windows/macOS missing | Target-hardware and release acceptance |
