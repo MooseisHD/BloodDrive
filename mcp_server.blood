@@ -477,32 +477,71 @@ pub fn capture_screen(full_desktop: bool, cfg: blooddrive.config.AppConfig) -> m
 /// Applies one MCP mutation through the authoritative engine. Plan and Guide
 /// are observation-only; every input primitive gets the same app, region,
 /// drag-path and cancellation checks as a session action.
-priv fn apply_mcp_primitive_at(p: blooddrive.desktop.Primitive, cfg: blooddrive.config.AppConfig, bounds: blooddrive.desktop.Rect, display: str) -> Result<(), str> needs { blooddrive.desktop.Backend, std.sys.Fs, std.sys.Env, blooddrive.engine.ConfirmGate } fails { McpError } {
+priv fn apply_mcp_primitive_at(p: blooddrive.desktop.Primitive, cfg: blooddrive.config.AppConfig, bounds: blooddrive.desktop.Rect, display: str, mut state: ServerState, source: Option<ActionObservation>, now_ns: Option<u64>) -> Result<(), str> needs { blooddrive.desktop.Backend, std.sys.Fs, std.sys.Env, blooddrive.engine.ConfirmGate } fails { McpError } {
     if mcp_control_refusal() is .Some(reason) { return .Err { error: reason } }
     if cfg.control.task_kind != "run" {
         return .Err { error: "refused: desktop mutations require Run mode" }
     }
-    // Programmatic MCP input gets the same complete preflight as workflow
-    // input before the first backend edge is sent.
     let valid = blooddrive.engine.validate_primitive_at(p, bounds)
     if valid is .Err { error: refusal } {
         return .Err { error: blooddrive.engine.refusal_to_str(refusal) }
-    }
-    if blooddrive.engine.prim_is_destructive(p) {
-        let prompt = "local operator confirmation required for this sensitive action"
-        if !blooddrive.engine.ConfirmGate.confirm(prompt) {
-            let refusal = blooddrive.engine.Refusal.NotConfirmed { prompt: prompt.clone() }
-            return .Err { error: blooddrive.engine.refusal_to_str(refusal) }
-        }
     }
     let execution_fd = match blooddrive.engine.acquire_execution_lock() {
         .Ok { value: fd } => fd,
         .Err { error: refusal } => return .Err { error: blooddrive.engine.refusal_to_str(refusal) },
     }
     defer blooddrive.engine.release_execution_lock(execution_fd)
-    let window = blooddrive.desktop.Backend.foreground_window() catch { e => fail McpError.Backend { detail: desktop_detail(e) } }
+
+    // Capture the complete proposed action and target before asking for approval.
+    let target_window = blooddrive.desktop.Backend.foreground_window() catch { e => fail McpError.Backend { detail: desktop_detail(e) } }
+    let target_identity = std.text.show(target_window)
+    let initial_rules = blooddrive.policy.policy_rules_from_config(cfg)
+    if blooddrive.engine.check_task_action(blooddrive.control.TaskKind.Run, p, initial_rules, target_window, bounds, .Some(display.clone())) is .Some(refusal) {
+        return .Err { error: "refused: ${blooddrive.engine.refusal_to_str(refusal)}" }
+    }
+    if blooddrive.engine.prim_is_destructive(p) {
+        let prompt = "Confirm desktop action ${std.text.show(p)}; target ${target_identity}; monitor ${display} bounds ${std.text.show(bounds)}"
+        if !blooddrive.engine.ConfirmGate.confirm(prompt) {
+            let refusal = blooddrive.engine.Refusal.NotConfirmed { prompt: prompt.clone() }
+            return .Err { error: blooddrive.engine.refusal_to_str(refusal) }
+        }
+    }
+
+    // Approval is a transaction boundary, not permission to execute stale input.
+    if mcp_control_refusal() is .Some(reason) { return .Err { error: reason } }
+    let valid_after = blooddrive.engine.validate_primitive_at(p, bounds)
+    if valid_after is .Err { error: refusal } {
+        return .Err { error: blooddrive.engine.refusal_to_str(refusal) }
+    }
+    let current_window = blooddrive.desktop.Backend.foreground_window() catch { e => fail McpError.Backend { detail: desktop_detail(e) } }
+    if std.text.show(current_window) != target_identity {
+        return .Err { error: "refused: target window changed during approval" }
+    }
+    if source is .Some(observed) {
+        let .Some(approval_now_ns) = now_ns else { return .Err { error: "refused: observation timestamp unavailable during approval" } }
+        let verdict = blooddrive.engine.ObservationLedger.check(state.observations, observed.entry.id, approval_now_ns)
+        if verdict is .Stale || verdict is .Unknown {
+            return .Err { error: "refused: observation changed or expired during approval" }
+        }
+        let current_entry = blooddrive.engine.ObservationLedger.entry(state.observations, observed.entry.id)
+        let entry_matches = match current_entry {
+            .Some(entry) => entry.bounds == observed.entry.bounds,
+            .None => false,
+        }
+        if !entry_matches {
+            return .Err { error: "refused: observation target changed during approval" }
+        }
+        if observed.delivered is .Some(meta) {
+            let current = delivered_observation(state, observed.entry.id)
+            if current is .None { return .Err { error: "refused: observation delivery changed during approval" } }
+            let .Some(current_meta) = current else { return .Err { error: "refused: observation delivery changed during approval" } }
+            if current_meta.source_bounds != meta.source_bounds || current_meta.request_id != meta.request_id {
+                return .Err { error: "refused: observation correlation changed during approval" }
+            }
+        }
+    }
     let rules = blooddrive.policy.policy_rules_from_config(cfg)
-    if blooddrive.engine.check_task_action(blooddrive.control.TaskKind.Run, p, rules, window, bounds, .Some(display.clone())) is .Some(refusal) {
+    if blooddrive.engine.check_task_action(blooddrive.control.TaskKind.Run, p, rules, current_window, bounds, .Some(display.clone())) is .Some(refusal) {
         return .Err { error: "refused: ${blooddrive.engine.refusal_to_str(refusal)}" }
     }
     let cancel = std.tasks.CancelSource.new()
@@ -521,11 +560,12 @@ priv fn apply_mcp_primitive_at(p: blooddrive.desktop.Primitive, cfg: blooddrive.
 priv fn apply_mcp_primitive(p: blooddrive.desktop.Primitive, cfg: blooddrive.config.AppConfig) -> Result<(), str> needs { blooddrive.desktop.Backend, std.sys.Fs, std.sys.Env, blooddrive.engine.ConfirmGate } fails { McpError } {
     let monitors = blooddrive.desktop.Backend.monitors() catch { e => fail McpError.Backend { detail: desktop_detail(e) } }
     let bounds = blooddrive.desktop.capture_bounds(blooddrive.desktop.CaptureRequest { monitor_id: cfg.control.monitor_id.clone(), max_size: .None, full_desktop: false }, monitors)
-    apply_mcp_primitive_at(p, cfg, bounds, display_for(cfg, monitors))?
+    let state = ServerState {}
+    apply_mcp_primitive_at(p, cfg, bounds, display_for(cfg, monitors), mut state, .None, .None)?
 }
 
-priv fn mcp_action_error_at(p: blooddrive.desktop.Primitive, cfg: blooddrive.config.AppConfig, bounds: blooddrive.desktop.Rect, display: str) -> Option<str> needs { blooddrive.desktop.Backend, std.sys.Fs, std.sys.Env, blooddrive.engine.ConfirmGate } fails { McpError } {
-    match apply_mcp_primitive_at(p, cfg, bounds, display)? {
+priv fn mcp_action_error_at(p: blooddrive.desktop.Primitive, cfg: blooddrive.config.AppConfig, bounds: blooddrive.desktop.Rect, display: str, mut state: ServerState, source: Option<ActionObservation>, now_ns: u64) -> Option<str> needs { blooddrive.desktop.Backend, std.sys.Fs, std.sys.Env, blooddrive.engine.ConfirmGate } fails { McpError } {
+    match apply_mcp_primitive_at(p, cfg, bounds, display, mut state, source, .Some(now_ns))? {
         .Ok { .. } => .None,
         .Err { error } => .Some(error),
     }
@@ -2234,14 +2274,14 @@ fn act_desktop_once_at(args: ActArgs, cfg: blooddrive.config.AppConfig, mut stat
         "text" => {
             let txt = args.text ?? ""
             if txt.len() == 0 { return mcp.Tool.Result.error("text action needs 'text'") }
-            if mcp_action_error_at(blooddrive.desktop.Primitive.Text { text: txt.clone() }, cfg, action_bounds, display)? is .Some(refused) {
+            if mcp_action_error_at(blooddrive.desktop.Primitive.Text { text: txt.clone() }, cfg, action_bounds, display, mut state, source.clone(), now_ns)? is .Some(refused) {
                 return receipt_result(action_failure(args, act, source, refused), true)
             }
         }
         "key" => {
             let keys = args.keys ?? Vec.new<str>()
             if keys.len() == 0 { return mcp.Tool.Result.error("key action needs a non-empty 'keys' array") }
-            if mcp_action_error_at(blooddrive.desktop.Primitive.Key { chord: keys.clone() }, cfg, action_bounds, display)? is .Some(refused) {
+            if mcp_action_error_at(blooddrive.desktop.Primitive.Key { chord: keys.clone() }, cfg, action_bounds, display, mut state, source.clone(), now_ns)? is .Some(refused) {
                 return receipt_result(action_failure(args, act, source, refused), true)
             }
         }
@@ -2256,13 +2296,13 @@ fn act_desktop_once_at(args: ActArgs, cfg: blooddrive.config.AppConfig, mut stat
             }
             let count = args.count ?? 1
             if count < 1 || count > 3 { return mcp.Tool.Result.error("count must be between 1 and 3") }
-            if mcp_action_error_at(blooddrive.desktop.Primitive.Click { point: p, button: button, count: count }, cfg, action_bounds, display)? is .Some(refused) {
+            if mcp_action_error_at(blooddrive.desktop.Primitive.Click { point: p, button: button, count: count }, cfg, action_bounds, display, mut state, source.clone(), now_ns)? is .Some(refused) {
                 return receipt_result(action_failure(args, act, source, refused), true)
             }
         }
         "move" => {
             let p = act_point(args.x, args.y)
-            if mcp_action_error_at(blooddrive.desktop.Primitive.Move { point: p }, cfg, action_bounds, display)? is .Some(refused) {
+            if mcp_action_error_at(blooddrive.desktop.Primitive.Move { point: p }, cfg, action_bounds, display, mut state, source.clone(), now_ns)? is .Some(refused) {
                 return receipt_result(action_failure(args, act, source, refused), true)
             }
         }
@@ -2276,13 +2316,13 @@ fn act_desktop_once_at(args: ActArgs, cfg: blooddrive.config.AppConfig, mut stat
                     .None => return mcp.Tool.Result.error("button must be left, right or middle"),
                 },
             }
-            if mcp_action_error_at(blooddrive.desktop.Primitive.Drag { from: from_pt, to: to_pt, button: button }, cfg, action_bounds, display)? is .Some(refused) {
+            if mcp_action_error_at(blooddrive.desktop.Primitive.Drag { from: from_pt, to: to_pt, button: button }, cfg, action_bounds, display, mut state, source.clone(), now_ns)? is .Some(refused) {
                 return receipt_result(action_failure(args, act, source, refused), true)
             }
         }
         "scroll" => {
             let p = act_point(args.x, args.y)
-            if mcp_action_error_at(blooddrive.desktop.Primitive.Scroll { target: p, delta: args.delta ?? 3 }, cfg, action_bounds, display)? is .Some(refused) {
+            if mcp_action_error_at(blooddrive.desktop.Primitive.Scroll { target: p, delta: args.delta ?? 3 }, cfg, action_bounds, display, mut state, source.clone(), now_ns)? is .Some(refused) {
                 return receipt_result(action_failure(args, act, source, refused), true)
             }
         }
@@ -2307,7 +2347,7 @@ fn act_desktop_once_at(args: ActArgs, cfg: blooddrive.config.AppConfig, mut stat
                     .None => return mcp.Tool.Result.error("button must be left, right or middle"),
                 },
             }
-            if mcp_action_error_at(blooddrive.desktop.Primitive.Press { button: button }, cfg, action_bounds, display)? is .Some(refused) {
+            if mcp_action_error_at(blooddrive.desktop.Primitive.Press { button: button }, cfg, action_bounds, display, mut state, source.clone(), now_ns)? is .Some(refused) {
                 return receipt_result(action_failure(args, act, source, refused), true)
             }
         }
@@ -2319,7 +2359,7 @@ fn act_desktop_once_at(args: ActArgs, cfg: blooddrive.config.AppConfig, mut stat
                     .None => return mcp.Tool.Result.error("button must be left, right or middle"),
                 },
             }
-            if mcp_action_error_at(blooddrive.desktop.Primitive.Release { button: button }, cfg, action_bounds, display)? is .Some(refused) {
+            if mcp_action_error_at(blooddrive.desktop.Primitive.Release { button: button }, cfg, action_bounds, display, mut state, source.clone(), now_ns)? is .Some(refused) {
                 return receipt_result(action_failure(args, act, source, refused), true)
             }
         }

@@ -48,10 +48,10 @@ priv fn mcp_hud_updates(state: view std.sync.Shared<std.sync.Mutex<McpHudState>>
 }
 
 @derive(Copy)
-priv struct McpInputState { inputs: u64 }
+priv struct McpInputState { inputs: u64, focus_mode: u64 }
 
 priv fn mcp_input_state() -> std.sync.Shared<std.sync.Mutex<McpInputState>> {
-    std.sync.Shared.new_mutex(McpInputState { inputs: 0 })
+    std.sync.Shared.new_mutex(McpInputState { inputs: 0, focus_mode: 0 })
 }
 
 priv fn mcp_input_spy_hit(state: view std.sync.Shared<std.sync.Mutex<McpInputState>>) {
@@ -100,7 +100,21 @@ pub layer McpInputSpy(move state: std.sync.Shared<std.sync.Mutex<McpInputState>>
     fn release_all_inputs() fails { blooddrive.desktop.DesktopError } { mcp_input_spy_hit(state) }
     fn pointer() -> Option<blooddrive.desktop.PointerState> fails { blooddrive.desktop.DesktopError } { .None }
     fn foreground_window() -> Option<blooddrive.desktop.WindowInfo> fails { blooddrive.desktop.DesktopError } {
+        let mode = std.sync.Shared.with_mutex<McpInputState, u64>(state, |mut s: McpInputState| s.focus_mode)
+        if mode == 2 { return .None }
+        if mode == 1 {
+            return .Some(blooddrive.desktop.WindowInfo { id: "other-window", title: "Other", app: .Some("other"), bounds: .Some(blooddrive.desktop.default_headless_rect()) })
+        }
         .Some(blooddrive.desktop.WindowInfo { id: "spy-1", title: "Input Spy", app: .Some("spy"), bounds: .Some(blooddrive.desktop.default_headless_rect()) })
+    }
+}
+
+/// Changes the foreground target while a destructive confirmation is open.
+pub layer McpFocusConfirm(move state: std.sync.Shared<std.sync.Mutex<McpInputState>>, move mode: u64): blooddrive.engine.ConfirmGate {
+    fn confirm(prompt: str) -> bool {
+        let _ = prompt
+        std.sync.Shared.with_mutex<McpInputState, ()>(state, |mut s: McpInputState| { s.focus_mode = mode })
+        true
     }
 }
 
@@ -423,6 +437,55 @@ test "move_cursor dispatches and sensitive text requires local confirmation" {
         assert mcp.Tool.Result.is_error(typed)
         let empty = type_text("", cfg)?
         assert mcp.Tool.Result.is_error(empty)
+    }
+}
+
+test "focus change during approval refuses text without input" {
+    let input = mcp_input_state()
+    defer std.sync.Shared.release_mutex<McpInputState>(move input)
+    let input_layer = input.share()
+    provide { McpInputSpy(move input_layer), McpFocusConfirm(move input.share(), 1), McpAtspiFake,
+        blooddrive.overlay.NullHud, std.sys.Env.Test, std.sys.MemFs, std.sys.Clock.Fixed } {
+        let result = type_text("hello", blooddrive.config.default_config())?
+        assert mcp.Tool.Result.is_error(result)
+        assert mcp_input_spy_count(input) == 0
+    }
+}
+
+test "unknown focus during approval refuses text without input" {
+    let input = mcp_input_state()
+    defer std.sync.Shared.release_mutex<McpInputState>(move input)
+    let input_layer = input.share()
+    provide { McpInputSpy(move input_layer), McpFocusConfirm(move input.share(), 2), McpAtspiFake,
+        blooddrive.overlay.NullHud, std.sys.Env.Test, std.sys.MemFs, std.sys.Clock.Fixed } {
+        let result = type_text("hello", blooddrive.config.default_config())?
+        assert mcp.Tool.Result.is_error(result)
+        assert mcp_input_spy_count(input) == 0
+    }
+}
+
+test "observation expires during approval refuses text without input" {
+    let input = mcp_input_state()
+    defer std.sync.Shared.release_mutex<McpInputState>(move input)
+    let input_layer = input.share()
+    provide { McpInputSpy(move input_layer), blooddrive.engine.AutoConfirm, McpAtspiFake,
+        blooddrive.overlay.NullHud, std.sys.Env.Test, std.sys.MemFs, std.sys.Clock.Fixed } {
+        let cfg = blooddrive.config.default_config()
+        cfg.control.observation_ttl_ns = .Some(1_000_000_000)
+        let state = ServerState {}
+        let bounds = blooddrive.desktop.default_headless_rect()
+        let _observed = observe_desktop_at(ObserveArgs { include_image: .Some(false), request_id: .Some("approval-expiry") }, cfg, mut state, 1_000_000_000)?
+        let source = ActionObservation {
+            entry: state.observations.entries[0].clone(),
+            delivered: delivered_observation(state, 1),
+            warning: .None,
+        }
+        let result = apply_mcp_primitive_at(
+            blooddrive.desktop.Primitive.Text { text: "hello" }, cfg, bounds, "primary",
+            mut state, .Some(source), .Some(2_000_000_001),
+        )?
+        assert result is .Err
+        assert mcp_input_spy_count(input) == 0
     }
 }
 
