@@ -48,6 +48,8 @@ printf '%s\n' "$stop_output" | grep -q 'daemon stopped'
 "$bin" daemon status | grep -q 'daemon: not running'
 printf '%s\n' 'PASS daemon start/status/logs/stop'
 
+# An explicit stop remains latched until the local operator resumes.
+printf 'resume' > "$XDG_DATA_HOME/blooddrive/run/control"
 "$bin" daemon start >/dev/null
 marker="$XDG_DATA_HOME/blooddrive/run/daemon.json"
 first_pid=$(sed -n 's/.*"pid":\([0-9][0-9]*\).*/\1/p' "$marker")

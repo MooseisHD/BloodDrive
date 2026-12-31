@@ -3833,7 +3833,7 @@ priv fn acquire_dispatch_lock() -> std.sys.Fs.Lock needs { std.sys.Fs, std.sys.E
         std.sys.IoError { .. } => fail McpError.Transport { detail: "cannot create the MCP dispatch lock directory" },
     }
     let path = "$directory/mcp-dispatch.lock"
-    for _ in 0..500 {
+    for _ in 0..30000 {
         let attempt = std.sys.Fs.try_lock_path(path) catch {
             std.sys.IoError { .. } => fail McpError.Transport { detail: "cannot inspect the MCP dispatch lock" },
         }
@@ -4088,7 +4088,7 @@ priv fn dispatch_serve_line(
     let method = dispatch_request_method(normalized.view_of())
     let wanted_id = dispatch_request_id(normalized.view_of())
     let event = session.feed(normalized.view_of())
-    if method == .Some("initialize") && mcp.Session.phase(session) is .Initializing { .. } {
+    if (method == .Some("initialize") || method == .Some("server/discover")) && mcp.Session.phase(session) is .Initializing { .. } {
         // Remember the exact successful handshake so a child negotiates the
         // same MCP revision and capabilities as the parent session.
         initialize_line = dispatch_line_text(normalized.view_of())

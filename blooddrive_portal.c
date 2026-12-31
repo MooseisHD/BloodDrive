@@ -97,6 +97,7 @@
 #define BD_PORTAL_REQUEST "org.freedesktop.portal.Request"
 #define BD_PORTAL_SESSION "org.freedesktop.portal.Session"
 #define BD_PORTAL_CALL_MS 60000 /* the consent dialog may take a while */
+#define BD_PORTAL_METHOD_MS 5000 /* method replies are immediate; consent is not */
 #define BD_PORTAL_FRAME_MS 8000 /* first PipeWire frame after Start */
 #define BD_MAX_STREAMS 8
 
@@ -381,7 +382,7 @@ static int portal_request(DBusConnection *conn, DBusMessage *msg, const char *ha
         portal_set_error("portal method could not be sent");
         return -1;
     }
-    time_t method_deadline = time(NULL) + (BD_PORTAL_CALL_MS / 1000);
+    time_t method_deadline = time(NULL) + (BD_PORTAL_METHOD_MS / 1000);
     DBusMessage *reply = NULL;
     while (reply == NULL) {
         if (portal_stop_requested()) {
