@@ -2930,8 +2930,117 @@ pub fn probe_caps(p: ResolvedProvider) -> ModelCaps needs { http.Client } {
 /// context window, never below 2048 tokens (the Rust `BudgetGuard` idea,
 /// phase-1 sized). Pure helper, consumed by the tests today; flip back to
 /// `pub` when the control loop wires history sizing with it.
-priv fn context_budget(caps: ModelCaps) -> u64 {
+pub fn context_budget(caps: ModelCaps) -> u64 {
     std.num.max<u64>(caps.context_tokens / 4, 2048)
+}
+
+/// Conservative token estimate used only for local history projection. Text is
+/// charged at one token per three bytes plus one per non-ASCII byte; compressed
+/// image payloads are charged separately by their encoded size.
+pub fn brain_content_tokens(content: BrainContent) -> u64 {
+    match content {
+        .Text { text } => {
+            let wide = 0u64
+            for i in 0..text.len() {
+                if text.byte(i) >= 128 { wide = wide + 1 }
+            }
+            (text.len() + wide + 2) / 3
+        },
+        .ImagePng { bytes } => (bytes.len() + 2) / 3,
+    }
+}
+
+pub fn brain_message_tokens(message: BrainMessage) -> u64 {
+    let total = 0u64
+    for content in message.content {
+        total = total + brain_content_tokens(content)
+    }
+    total
+}
+
+pub fn brain_history_tokens(history: Vec<BrainMessage>) -> u64 {
+    let total = 0u64
+    for message in history {
+        total = total + brain_message_tokens(message)
+    }
+    total
+}
+
+priv fn brain_truncate_text(text: str, max_bytes: u64) -> str {
+    let cut = std.num.min<u64>(text.len(), max_bytes)
+    let boundary = text.floor_char_boundary(cut)
+    let out = std.text.Builder.from_str(text)
+    out.truncate(boundary)
+    std.text.Builder.finish(move out)
+}
+
+/// Fits one message into a token allowance without exceeding UTF-8 boundaries.
+/// Images are retained only while they fit; text is shortened before images are
+/// discarded, preserving the most recent useful context.
+priv fn brain_message_with_budget(message: BrainMessage, budget: u64) -> BrainMessage {
+    if brain_message_tokens(message.clone()) <= budget { return message.clone() }
+    if budget == 0 { return BrainMessage { role: message.role.clone(), content: [] } }
+    let limit = budget * 3
+    loop {
+        let content = Vec.new<blooddrive.models.BrainContent>()
+        for part in message.content.view_of() {
+            match part {
+                .Text { text } => content.push(.Text { text: brain_truncate_text(text, limit) }),
+                .ImagePng { bytes } => {
+                    if limit > 0 && (bytes.len() + 2) / 3 <= budget {
+                        let copied = Vec.filled<u8>(bytes.len(), 0)
+                        for i in 0..bytes.len() {
+                            copied[i] = bytes[i]
+                        }
+                        content.push(.ImagePng { bytes: copied })
+                    }
+                },
+            }
+        }
+        let candidate = BrainMessage { role: message.role.clone(), content }
+        if brain_message_tokens(candidate) <= budget { return candidate }
+        if limit == 0 { return BrainMessage { role: message.role.clone(), content: [] } }
+        limit = limit / 2
+    }
+}
+
+/// Projects history into a bounded prompt. Oldest complete exchanges fold into
+/// one bounded system summary when that strictly reduces the projection;
+/// otherwise they are dropped. The latest two messages are always retained and
+/// shortened as needed, preventing unbounded growth and summary thrashing.
+pub fn compact_brain_history(history: Vec<BrainMessage>, budget: u64) -> Vec<BrainMessage> {
+    if budget == 0 { return [] }
+    if brain_history_tokens(history.clone()) <= budget { return history.clone() }
+    let start = 0u64
+    let folded = std.text.Builder.from_str("")
+    while start + 2 < history.len() && brain_history_tokens(history.slice(start, history.len())) > budget {
+        let message = history[start].clone()
+        for content in message.content {
+            if content is .Text { text } {
+                folded.push_str("${text}\n")
+            }
+        }
+        start = start + 1
+    }
+    let kept = history.slice(start, history.len())
+    if kept.len() == 0 { return kept }
+    let per_message = std.num.max<u64>(budget / kept.len(), 1)
+    for i in 0..kept.len() {
+        kept[i] = brain_message_with_budget(kept[i].clone(), per_message)
+    }
+    let dropped_tokens = brain_history_tokens(history.slice(0, start))
+    let summary_text = brain_truncate_text(folded.to_str(), (budget / 4) * 3)
+    let summary = BrainMessage { role: "system".clone(), content: [.Text { text: summary_text }] }
+    let summary_tokens = brain_message_tokens(summary.clone())
+    if summary_tokens > 0 && summary_tokens < dropped_tokens && summary_tokens + brain_history_tokens(kept.clone()) <= budget {
+        let projected = Vec.new<blooddrive.models.BrainMessage>()
+        projected.push(summary)
+        for message in kept {
+            projected.push(message.clone())
+        }
+        return projected
+    }
+    kept
 }
 
 // --- Frames (defect 13) ---

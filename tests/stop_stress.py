@@ -131,7 +131,7 @@ def main():
                 next_id += 1
                 proc.stdin.write(json.dumps({
                     "jsonrpc": "2.0", "id": next_id, "method": "tools/call",
-                    "params": {"name": "desktop_observe", "arguments": {"include_image": False}},
+                    "params": {"name": "desktop_observe", "arguments": {"include_image": True}},
                 }) + "\n")
                 proc.stdin.flush()
             began = time.perf_counter_ns()

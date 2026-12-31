@@ -1,10 +1,25 @@
 # BloodDrive handoff: current state and next work
 
 Current integration handoff: 2026-12-31, integrated Blood 0.0.28 candidate; see [TUTORIAL.md](TUTORIAL.md)
-for the quickstart and [README.md](README.md) for build/release commands. GitHub milestones `b5a697c`
-and `da29177` were pushed to `origin/main` through `f6c8754`; later audit and integration milestones are
-committed locally without pushing. The previous code milestones `56c46f1` and `617e1a7` were committed
-locally before those pushes.
+for the quickstart and [README.md](README.md) for build/release commands. The verified integrated milestone
+`158eb7fd61cbc422fc1cc7688197c1b909cf899c` is pushed to `origin/main`; local and remote `main` match.
+
+## Verified integrated milestone — `158eb7f`
+
+- `blood check --all-errors`, **710/710** uncached tests and **0** lint findings passed on the integrated
+  workspace. The release and installed binaries match at SHA-256
+  `bdc82e7fe2e928af96ae9aca159b5de50073274b03d77ed11afcfed3e5644fad` and are **10,577,912 bytes**.
+- The isolated mixed soak completed **120/120 cycles with zero failures** and returned to zero RSS, FDs and
+  workers. Emergency stop passed **100/100 cycles with 500/500 mutations refused**, measuring
+  **0.248 ms p50 / 0.364 ms p95** (maximum 20.171 ms) in the disposable X11 environment.
+- Managed `desktop='required'` OpenCode attachment, invocation identity metadata, trusted single-use local
+  approval, bounded persistent agent context, semantic-only observations, JPEG input/output, RandR monitor
+  identities, topology invalidation, recording segment audio ranges, tray recording controls, and offline
+  voice/audio recovery are integrated. Playback-tap cross-process recording and token-aware history
+  compaction are the current in-progress work; their final combined validation is not yet claimed.
+- `blooddrive.service` remains disabled/inactive and no autostart entry was added. OpenCode's lightweight
+  `mcp-dispatch`/`pool=false`, REA, and Basalt `mistral` with the **1,048,576-token** context are preserved.
+  Physical multi-monitor, microphone/speaker recovery and HUD-exclusion acceptance remain hardware gates.
 
 ## Capture and dispatch optimization milestone — `5634284`
 

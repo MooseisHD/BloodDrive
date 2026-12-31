@@ -705,6 +705,13 @@ pub struct RecordingStatus {
     /// Original live/configured audio source, retained across finalization
     /// retries so a later caller cannot silently substitute different audio.
     audio_path: Option<str> = .None,
+    /// Cross-process playback tap identity. Zero disables the tap for old
+    /// statuses and video-only embedders which never explicitly activate it.
+    playback_tap_generation: u64 = 0,
+    /// Monotonic start of the first real microphone quantum. The final WAV
+    /// prefixes this delay with silence so microphone and playback share the
+    /// video's recording origin.
+    live_audio_origin_ns: Option<u64> = .None,
     error_detail: Option<str>,
     last_capture_latency_ms: Option<f64> = .None,
     last_capture_memory: Option<blooddrive.telemetry.ResourceMetric> = .None,
@@ -845,6 +852,46 @@ priv fn recording_live_wav_path(output_dir: str) -> str {
     "$output_dir/.recording-live-audio.wav"
 }
 
+priv fn recording_playback_tap_dir() -> Option<str> needs { std.sys.Env } {
+    let .Some(runtime) = blooddrive.telemetry.runtime_dir() else { return .None }
+    .Some("$runtime/run/playback-tap")
+}
+
+priv fn recording_playback_tap_session(status: RecordingStatus) -> Option<blooddrive.audio.PlaybackTapFileSession> needs { std.sys.Env } {
+    if status.playback_tap_generation == 0 { return .None }
+    let origin = match status.started_ns {
+        .Some(value) => value,
+        .None => {
+            if status.segments.len() == 0 { return .None }
+            status.segments[0].started_ns ?? return .None
+        },
+    }
+    let .Some(base_dir) = recording_playback_tap_dir() else { return .None }
+    .Some(blooddrive.audio.PlaybackTapFileSession {
+        generation: status.playback_tap_generation,
+        origin_ns: origin,
+        path: blooddrive.audio.playback_tap_data_path(base_dir, status.playback_tap_generation),
+    })
+}
+
+priv fn recording_seal_playback_tap(status: RecordingStatus) needs { std.sys.Env, std.sys.Fs } fails { blooddrive.telemetry.TelemetryError } {
+    let .Some(base_dir) = recording_playback_tap_dir() else { return }
+    let .Some(session) = recording_playback_tap_session(status) else { return }
+    blooddrive.audio.seal_playback_tap_file(base_dir, session) catch {
+        e => fail blooddrive.telemetry.TelemetryError.Io { detail: "cannot seal the playback tap: ${std.text.show(e)}" },
+    }
+}
+
+priv fn recording_cleanup_playback_tap(status: RecordingStatus) needs { std.sys.Env, std.sys.Fs } {
+    let .Some(output) = status.output_dir.clone() else { return }
+    let _ = std.sys.Fs.remove(recording_live_pcm_path(output)) catch { e => { let _ = dbg(e); () } }
+    let .Some(base_dir) = recording_playback_tap_dir() else { return }
+    let .Some(session) = recording_playback_tap_session(status) else { return }
+    // Publication is already durable. A cleanup failure leaves only a
+    // generation-isolated orphan and never invalidates the published MP4.
+    blooddrive.audio.cleanup_playback_tap_file(base_dir, session) catch { e => { let _ = dbg(e); () } }
+}
+
 priv fn recording_live_audio_bytes(path: str) -> u64 needs { std.sys.Fs } {
     let exists = std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => return 0 }
     if !exists { return 0 }
@@ -891,30 +938,161 @@ pub fn recording_wav_header(data_bytes: u64) -> Vec<u8> {
     bytes.view_of().to_vec()
 }
 
-/// Wraps the streamed PCM spool in a complete WAV beside the recording. The
-/// source remains in place until audio mux succeeds, so retries never drain or
-/// replace the original live audio.
-priv fn recording_live_audio_finish(output_dir: str) -> str needs { std.sys.Fs } fails { blooddrive.telemetry.TelemetryError } {
-    let pcm = recording_live_pcm_path(output_dir)
-    let data_bytes = recording_live_audio_bytes(pcm)
-    if data_bytes == 0 || data_bytes > 3_500_000_000u64 {
-        fail blooddrive.telemetry.TelemetryError.Bad { detail: "live recording audio sidecar is empty or too large" }
+priv fn recording_pcm_i16(data: [u8], off: u64) -> i16 {
+    let raw = data[off].to_u32() | (data[off + 1].to_u32() << 8)
+    if raw >= 32768 { (raw.to_i32() - 65536).to_i16() } else { raw.to_i32().to_i16() }
+}
+
+priv fn recording_mix_i16(left: i16, right: i16) -> i16 {
+    let sum = left.to_i32() + right.to_i32()
+    if sum > 32767 { 32767 } else if sum < -32768 { -32768 } else { sum.to_i16() }
+}
+
+priv fn recording_ns_to_48k(ns: u64) -> u64 {
+    ns.saturating_mul(48000) / 1_000_000_000
+}
+
+/// Resamples one canonical 24 kHz packet to 48 kHz with deterministic linear
+/// interpolation and saturating addition for overlapping playback processes.
+priv fn recording_mix_playback_packet(mut playback: Vec<i16>, offset: u64, samples: Vec<i16>) fails { blooddrive.telemetry.TelemetryError } {
+    if samples.len() == 0 { return }
+    let output_samples = samples.len() * 2
+    if offset > playback.len() || output_samples > playback.len() - offset {
+        fail blooddrive.telemetry.TelemetryError.Bad { detail: "playback packet exceeds the mixed audio timeline" }
     }
+    for i in 0..output_samples {
+        let source = i / 2
+        let value = if i % 2 == 0 {
+            samples[source]
+        } else {
+            let next = if source + 1 < samples.len() { samples[source + 1] } else { samples[source] }
+            ((samples[source].to_i32() + next.to_i32()) / 2).to_i16()
+        }
+        playback[offset + i] = recording_mix_i16(playback[offset + i], value)
+    }
+}
+
+/// Builds only the bounded playback timeline. The potentially multi-gigabyte
+/// microphone spool remains on disk and is streamed by the WAV writer below.
+priv fn recording_playback_timeline(packets: Vec<blooddrive.audio.PlaybackTapSample>, mic_samples: u64, leading_delay: u64) -> (Vec<i16>, u64) fails { blooddrive.telemetry.TelemetryError } {
+    let playback_samples = 0u64
+    for packet in packets.clone() {
+        let end = recording_ns_to_48k(packet.timestamp_ns).saturating_add(packet.samples.len() * 2)
+        playback_samples = std.num.max(playback_samples, end)
+    }
+    let output_samples = std.num.max(leading_delay.saturating_add(mic_samples), playback_samples)
+    if output_samples > 1_750_000_000u64 {
+        fail blooddrive.telemetry.TelemetryError.Bad { detail: "mixed recording audio exceeds the RIFF sidecar ceiling" }
+    }
+    let playback = Vec.filled<i16>(playback_samples, 0)
+    for i in 0..packets.len() {
+        let packet = packets[i].clone()
+        recording_mix_playback_packet(mut playback, recording_ns_to_48k(packet.timestamp_ns), packet.samples)?
+    }
+    (playback, output_samples)
+}
+
+priv fn recording_write_playback_range(staged: std.sys.AtomicFile, playback: Vec<i16>, start: u64, end: u64) needs { std.sys.Fs } fails { blooddrive.telemetry.TelemetryError } {
+    let cursor = start
+    while cursor < end {
+        let count = std.num.min(32768, end - cursor)
+        let bytes = std.bytes.Bytes.new()
+        for i in 0..count {
+            let at = cursor + i
+            bytes.push_u16_le(std.i16.to_u16(if at < playback.len() { playback[at] } else { 0 }))
+        }
+        std.sys.AtomicFile.write_all(staged, bytes.view_of()) catch {
+            _ => fail blooddrive.telemetry.TelemetryError.Io { detail: "cannot write mixed playback audio" },
+        }
+        cursor = cursor + count
+    }
+}
+
+priv fn recording_write_microphone_range(staged: std.sys.AtomicFile, pcm: str, playback: Vec<i16>, start: u64, end: u64) needs { std.sys.Fs } fails { blooddrive.telemetry.TelemetryError } {
+    let fd = std.sys.Fs.open(pcm, .Read) catch {
+        e => fail blooddrive.telemetry.TelemetryError.Io { detail: "cannot open the microphone PCM: ${e.path}" },
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    let mic_offset = 0u64
+    let cursor = start
+    while cursor < end {
+        let count = std.num.min(32768, end - cursor)
+        let byte_count = count * 2
+        let chunk = std.sys.Fs.read_exact_at(fd, mic_offset, byte_count) catch {
+            _ => fail blooddrive.telemetry.TelemetryError.Io { detail: "cannot read the microphone PCM" },
+        }
+        let bytes = std.bytes.Bytes.new()
+        for i in 0..count {
+            let at = cursor + i
+            let played = if at < playback.len() { playback[at] } else { 0 }
+            bytes.push_u16_le(std.i16.to_u16(recording_mix_i16(recording_pcm_i16(chunk.view_of(), i * 2), played)))
+        }
+        std.sys.AtomicFile.write_all(staged, bytes.view_of()) catch {
+            _ => fail blooddrive.telemetry.TelemetryError.Io { detail: "cannot write mixed microphone audio" },
+        }
+        mic_offset = mic_offset + byte_count
+        cursor = cursor + count
+    }
+}
+
+/// Streams the 48 kHz microphone PCM and bounded playback timeline into one
+/// canonical WAV. The first microphone quantum is prefixed with silence so its
+/// samples begin at the video recording origin. Sources remain untouched for
+/// finalization retries.
+priv fn recording_live_audio_finish(output_dir: str, recording_origin_ns: u64, mic_origin_ns: u64, tap: Option<blooddrive.audio.PlaybackTapFileSession>) -> str needs { std.sys.Env, std.sys.Fs } fails { blooddrive.telemetry.TelemetryError } {
+    if mic_origin_ns < recording_origin_ns {
+        fail blooddrive.telemetry.TelemetryError.Bad { detail: "microphone origin predates the recording origin" }
+    }
+    let pcm = recording_live_pcm_path(output_dir)
+    let mic_bytes = recording_live_audio_bytes(pcm)
+    if mic_bytes > 3_500_000_000u64 || mic_bytes % 2 != 0 {
+        fail blooddrive.telemetry.TelemetryError.Bad { detail: "live recording audio sidecar is too large or not S16LE aligned" }
+    }
+    let mic_samples = mic_bytes / 2
+    let leading_delay = recording_ns_to_48k(mic_origin_ns - recording_origin_ns)
+    let packets = if tap is .Some(session) {
+        let .Some(base_dir) = recording_playback_tap_dir() else {
+            fail blooddrive.telemetry.TelemetryError.Io { detail: "no runtime directory for the sealed playback tap" }
+        }
+        if session.origin_ns != recording_origin_ns {
+            fail blooddrive.telemetry.TelemetryError.Bad { detail: "playback tap origin does not match the recording" }
+        }
+        blooddrive.audio.read_playback_tap_file(base_dir, session.generation, recording_origin_ns) catch {
+            e => fail blooddrive.telemetry.TelemetryError.Bad { detail: "cannot read the sealed playback tap: ${std.text.show(e)}" },
+        }
+    } else {
+        Vec.new<blooddrive.audio.PlaybackTapSample>()
+    }
+    let (playback, output_samples) = recording_playback_timeline(packets, mic_samples, leading_delay)?
+    if output_samples == 0 {
+        // No microphone and no accepted playback: let the caller retain its
+        // configured fallback instead of inventing a silent WAV.
+        return ""
+    }
+    let data_bytes = output_samples * 2
     let wav = recording_live_wav_path(output_dir)
     let staged: std.sys.AtomicFile = std.sys.AtomicFile.create(wav, 0o600) catch {
         e => fail blooddrive.telemetry.TelemetryError.Io { detail: "cannot stage the live audio WAV: ${e.path}" },
     }
-    std.sys.AtomicFile.write_all(staged, recording_wav_header(data_bytes).view_of()) catch {
-        e => {
-            std.sys.AtomicFile.abort(move staged)
-            fail blooddrive.telemetry.TelemetryError.Io { detail: "cannot write the live audio WAV header: ${e.path}" }
+    let write_result: Result<(), blooddrive.telemetry.TelemetryError> = try {
+        std.sys.AtomicFile.write_all(staged, recording_wav_header(data_bytes).view_of()) catch {
+            e => fail blooddrive.telemetry.TelemetryError.Io { detail: "cannot write the live recording WAV: ${std.text.show(e)}" },
         }
+        // Before the first microphone quantum the timeline is playback over
+        // silence. The microphone range then starts at leading_delay.
+        recording_write_playback_range(staged, playback, 0, leading_delay)?
+        let mic_end = leading_delay.saturating_add(mic_samples)
+        if mic_samples > 0 {
+            recording_write_microphone_range(staged, pcm, playback, leading_delay, mic_end)?
+        }
+        recording_write_playback_range(staged, playback, mic_end, output_samples)?
+        .Ok { value: () }
+    } catch {
+        e => .Err(e),
     }
-    copy_recording_staged(staged, pcm) catch {
-        e => {
-            std.sys.AtomicFile.abort(move staged)
-            fail blooddrive.telemetry.TelemetryError.Bad { detail: "cannot copy the live audio PCM: ${std.text.show(e)}" }
-        }
+    if write_result is .Err(error) {
+        std.sys.AtomicFile.abort(move staged)
+        fail error
     }
     std.sys.AtomicFile.commit_durable_staged(move staged, .Stable) catch {
         e => fail blooddrive.telemetry.TelemetryError.Io { detail: "cannot publish the live audio WAV: ${std.text.show(e)}" },
@@ -1157,9 +1335,10 @@ pub fn recording_start_with_options(output_dir: Option<str>, monitor_id: Option<
     }
     // A failed finalization may still own raw frames. Never truncate them by
     // starting a new recording; the caller must retry finalization first.
+    let finalization_pending = current.state == .Recording || current.state == .ProtectedPaused || current.state == .Stopping || current.state == .Failed
     for segment in current.segments.clone() {
-        let audio_pending = current.audio_path is .Some(_) && !segment.audio_published
-        if segment.frames > 0 && (!segment.published || audio_pending) {
+        let audio_pending = finalization_pending && (current.audio_path is .Some(_) || current.playback_tap_generation > 0) && !segment.audio_published
+        if finalization_pending && segment.frames > 0 && (!segment.published || audio_pending) {
             fail blooddrive.telemetry.TelemetryError.Bad { detail: "recording finalization retry is required before a new start" }
         }
     }
@@ -1189,10 +1368,22 @@ pub fn recording_start_with_options(output_dir: Option<str>, monitor_id: Option<
     if frame_bytes > normalized.max_bytes || frame_bytes > normalized.segment_bytes {
         fail blooddrive.telemetry.TelemetryError.Bad { detail: "recording byte limit is smaller than one RGBA frame" }
     }
+    // An idle status means the previous generation was published. Retry its
+    // best-effort cleanup before allocating the next generation, bounding
+    // orphaned tap files after an earlier cleanup failure.
+    if current.state == .Idle { recording_cleanup_playback_tap(current.clone()) }
     let started = std.perf.now_ns()
+    // Activation is explicit recording startup only. It publishes an origin
+    // and generation but does not capture a microphone quantum by itself.
+    let tap = blooddrive.audio.activate_playback_tap_file("$runtime/run/playback-tap", started) catch {
+        e => fail blooddrive.telemetry.TelemetryError.Io { detail: "cannot activate the playback tap: ${std.text.show(e)}" },
+    }
     let raw = recording_raw_path(output)
     std.sys.write_text(raw, "") catch {
-        std.sys.IoError { .. } => fail blooddrive.telemetry.TelemetryError.Io { detail: "cannot create the raw recording file" },
+        std.sys.IoError { .. } => {
+            blooddrive.audio.cleanup_playback_tap_file("$runtime/run/playback-tap", tap.clone()) catch { e => { let _ = dbg(e); () } }
+            fail blooddrive.telemetry.TelemetryError.Io { detail: "cannot create the raw recording file" }
+        }
     }
     let segment = new_recording_segment(output, started, 0)
     let status = RecordingStatus {
@@ -1208,12 +1399,19 @@ pub fn recording_start_with_options(output_dir: Option<str>, monitor_id: Option<
         origin_y: bounds.y,
         include_hud: include_hud,
         audio_path: .None,
+        playback_tap_generation: tap.generation,
+        live_audio_origin_ns: .None,
         error_detail: .None,
         bytes: 0,
         limits: normalized,
         segments: [segment],
     }
-    write_recording_status(status.clone())?
+    write_recording_status(status.clone()) catch {
+        e => {
+            blooddrive.audio.cleanup_playback_tap_file("$runtime/run/playback-tap", tap) catch { cleanup => { let _ = dbg(cleanup); () } }
+            fail e
+        }
+    }
     status
 }
 
@@ -1556,7 +1754,10 @@ priv fn finish_recording(status: RecordingStatus) -> RecordingStatus needs { std
 /// Stops the active recording and publishes every video part without audio.
 pub fn recording_stop() -> RecordingStatus needs { std.sys.Env, std.sys.Fs, std.sys.Clock, RecordingEncoder } fails { blooddrive.telemetry.TelemetryError } {
     let _stopping = mark_recording_stopping()?
-    finish_recording(finalize_recording_video()?)?
+    let finalized = finalize_recording_video()?
+    let finished = finish_recording(finalized.clone())?
+    recording_cleanup_playback_tap(finalized)
+    finished
 }
 
 /// Converts an encoded frame count to a microsecond audio boundary. Computing
@@ -1572,6 +1773,20 @@ priv fn recording_segment_audio_range(prior_frames: u64, frames: u64) -> (u64, u
     (start, end.saturating_sub(start))
 }
 
+/// Builds the live source once. An empty microphone spool and an empty tap
+/// return `.None`, preserving the configured-audio fallback. A non-empty WAV
+/// is pinned in status before the first mux attempt.
+priv fn recording_live_audio_source(status: RecordingStatus) -> Option<str> needs { std.sys.Env, std.sys.Fs } fails { blooddrive.telemetry.TelemetryError } {
+    let .Some(output) = status.output_dir.clone() else { return .None }
+    let .Some(recording_origin) = status.started_ns else { return .None }
+    let tap = recording_playback_tap_session(status.clone())
+    let mic_bytes = recording_live_audio_bytes(recording_live_pcm_path(output.clone()))
+    if mic_bytes == 0 && tap is .None { return .None }
+    let mic_origin = status.live_audio_origin_ns ?? recording_origin
+    let finished = recording_live_audio_finish(output, recording_origin, mic_origin, tap)?
+    if finished.len() == 0 { .None } else { .Some(finished) }
+}
+
 /// Finalizes all video segments first, then muxes the configured audio into
 /// each segment. A mux failure leaves the finalized videos and published
 /// segment metadata intact for an explicit retry.
@@ -1579,10 +1794,14 @@ pub fn recording_stop_with_audio(audio_path: Option<str>) -> RecordingStatus nee
     let _stopping = mark_recording_stopping()?
     let status = finalize_recording_video()?
     // The first finalization attempt pins the source. Explicit retries reuse
-    // that exact path even if the caller's configuration has changed.
+    // that exact path even if the caller's configuration has changed. Live
+    // microphone/playback mixing happens only when no source was pinned yet.
     let selected: Option<str> = match status.audio_path.clone() {
         .Some(original) => Option.Some(original),
-        .None => audio_path.clone(),
+        .None => {
+            let live = recording_live_audio_source(status.clone())?
+            if live is .Some(_) { live } else { audio_path.clone() }
+        },
     }
     if status.audio_path is .None && selected is .Some(_) {
         status.audio_path = selected.clone()
@@ -1610,7 +1829,9 @@ pub fn recording_stop_with_audio(audio_path: Option<str>) -> RecordingStatus nee
             write_recording_status(status.clone())?
         }
     }
-    finish_recording(status)?
+    let finished = finish_recording(status.clone())?
+    recording_cleanup_playback_tap(status)
+    finished
 }
 
 /// Records a terminal worker/finalization error without discarding segment
@@ -1618,6 +1839,7 @@ pub fn recording_stop_with_audio(audio_path: Option<str>) -> RecordingStatus nee
 pub fn recording_fail(detail: str) -> RecordingStatus needs { std.sys.Env, std.sys.Fs } fails { blooddrive.telemetry.TelemetryError } {
     let status = read_recording_status()
     if status.state != .Recording && status.state != .ProtectedPaused && status.state != .Stopping { return status }
+    recording_seal_playback_tap(status.clone()) catch { e => { let _ = dbg(e); () } }
     let failed = RecordingStatus { state: .Failed, error_detail: .Some(detail.clone()), ..status }
     write_recording_status(failed)?
     failed
@@ -1644,8 +1866,10 @@ priv fn mark_recording_stopping() -> RecordingStatus needs { std.sys.Env, std.sy
     if status.state == .Recording || status.state == .ProtectedPaused {
         let stopping = RecordingStatus { state: .Stopping, ..status }
         write_recording_status(stopping.clone())?
+        recording_seal_playback_tap(stopping.clone())?
         stopping
     } else {
+        recording_seal_playback_tap(status.clone())?
         status
     }
 }
@@ -1754,6 +1978,21 @@ priv fn recording_worker_poll_with_audio(daemon_alive: bool, stop_requested: boo
     if recording_status().state == .Stopping { RecordingWorkerPoll.Finalize } else { RecordingWorkerPoll.Capture }
 }
 
+priv fn recording_note_microphone_origin(status: RecordingStatus, capture_started_ns: u64) -> bool needs { std.sys.Env, std.sys.Fs } {
+    if status.live_audio_origin_ns is .Some(_) { return true }
+    let .Some(recording_origin) = status.started_ns else { return false }
+    let origin = std.num.max(capture_started_ns, recording_origin)
+    let next = RecordingStatus { live_audio_origin_ns: .Some(origin), ..status.clone() }
+    write_recording_status(next) catch {
+        e => {
+            let _ = dbg(e)
+            let _ = recording_worker_failed("cannot persist live audio origin")
+            return false
+        }
+    }
+    true
+}
+
 /// Captures one live audio quantum. Protected intervals emit silence only after
 /// real audio has started; delayed pre-pause packets cannot reappear afterward.
 priv fn recording_tap_capture_once(status: RecordingStatus) -> bool needs { std.sys.Env, std.sys.Fs, RecordingAudioCapture } {
@@ -1771,11 +2010,13 @@ priv fn recording_tap_capture_once(status: RecordingStatus) -> bool needs { std.
         }
         return true
     }
+    let capture_started_ns = std.perf.now_ns()
     let samples = RecordingAudioCapture.capture_20ms() catch {
         // A missing audio device must not discard otherwise valid video.
         blooddrive.telemetry.TelemetryError.Io { .. } |
         blooddrive.telemetry.TelemetryError.Bad { .. } => return true
     }
+    if !recording_note_microphone_origin(status.clone(), capture_started_ns) { return false }
     recording_live_audio_append(pcm, samples) catch {
         e => {
             let _ = dbg(e)
@@ -1787,23 +2028,9 @@ priv fn recording_tap_capture_once(status: RecordingStatus) -> bool needs { std.
 }
 
 priv fn finalize_tapped_recording_worker(fallback_audio: Option<str>) -> RecordingWorkerPoll needs { std.sys.Env, std.sys.Fs, std.sys.Clock, RecordingEncoder, RecordingAudioMuxer } {
-    let status = recording_status()
-    let .Some(output) = status.output_dir.clone() else {
-        return recording_worker_failed("live recording has no output directory")
-    }
-    let pcm = recording_live_pcm_path(output)
-    let selected: Option<str> = if recording_live_audio_bytes(pcm) > 0 {
-        Option.Some(recording_live_audio_finish(output) catch {
-            e => return recording_worker_failed("cannot finish live recording audio: ${std.text.show(e)}")
-        })
-    } else {
-        fallback_audio
-    }
-    let poll = finalize_recording_worker(selected)
-    if poll == RecordingWorkerPoll.Stopped {
-        let _ = std.sys.Fs.remove(pcm) catch { e => { let _ = dbg(e); () } }
-    }
-    poll
+    // The common stop path builds and pins the mixed WAV, then cleans the
+    // sources only after every requested output has been published.
+    finalize_recording_worker(fallback_audio)
 }
 
 /// Audio-aware resident loop with independent 20 ms audio and 30 fps video
@@ -1814,7 +2041,12 @@ pub fn resident_recording_loop_tapped(daemon_pid: u64, audio_path: Option<str>) 
     if initial.state != .Recording && initial.state != .ProtectedPaused && initial.state != .Stopping { return false }
     let .Some(output) = initial.output_dir.clone() else { return false }
     let pcm = recording_live_pcm_path(output)
-    std.sys.write_text(pcm, "") catch { e => { let _ = dbg(e); return false } }
+    let pcm_exists = std.sys.Fs.exists(pcm) catch { e => { let _ = dbg(e); return false } }
+    if !pcm_exists {
+        // A restarted worker retries finalization; it must not truncate the
+        // microphone source needed to rebuild an unpinned WAV.
+        std.sys.write_text(pcm, "") catch { e => { let _ = dbg(e); return false } }
+    }
     let ready = false
     let next_video_ns: u64 = 0
     loop {

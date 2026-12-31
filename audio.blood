@@ -21,7 +21,8 @@ pub enum AudioError {
     Device { detail: str },
     /// The requested format is not supported (rate, channels or bit depth).
     Format { detail: str },
-    /// The device is busy (reserved for stream contention; the one-shot Live layer never fails this).
+    /// The device is busy, or accepted playback could not publish its recording tap.
+    /// CancellableLive uses this non-retryable outcome to avoid playing a burst twice.
     Busy { detail: str },
 }
 
@@ -74,6 +75,13 @@ pub const PLAYBACK_TAP_RATE_HZ: u64 = 24000
 /// Maximum queued playback packets while a recorder is behind. Excess packets
 /// are counted as drops rather than growing without bound.
 pub const PLAYBACK_TAP_CAPACITY: u64 = 64
+/// Cross-process tap records are 20 ms each. The file retains at most 3.5 MB
+/// (about 72 seconds of 24 kHz S16LE mono); older records are compacted away.
+pub const PLAYBACK_TAP_PACKET_SAMPLES: u64 = 480
+pub const PLAYBACK_TAP_FILE_CAPACITY: u64 = 3_500_000
+priv const PLAYBACK_TAP_RECORD_HEADER: u64 = 16
+priv const PLAYBACK_TAP_RECORD_MAGIC: u32 = 0x3154_5042
+priv const PLAYBACK_TAP_DESCRIPTOR_LIMIT: u64 = 4096
 
 /// One accepted playback packet at [[PLAYBACK_TAP_RATE_HZ]]. Timestamps are
 /// monotonic session-relative nanoseconds; pipe acceptance is not a confirmed
@@ -89,6 +97,15 @@ pub struct PlaybackTapSample {
 pub struct PlaybackTapSession {
     generation: u64,
     origin_ns: u64,
+}
+
+/// A generation-tagged cross-process tap. `path` is always derived from the
+/// isolated Blood runtime directory and generation, never supplied by a client.
+@derive(std.Json, std.Eq, std.Show)
+pub struct PlaybackTapFileSession {
+    generation: u64,
+    origin_ns: u64,
+    path: str,
 }
 
 // --- Wake settings ---
@@ -815,6 +832,18 @@ pub fn playback_tap_dropped(
     })
 }
 
+/// Converts an accepted source frame to canonical 24 kHz S16LE mono samples.
+priv fn canonical_playback_samples(frame: AudioFrame) -> Vec<i16> {
+    let from = if frame.sample_rate == 0 { PLAYBACK_TAP_RATE_HZ } else { frame.sample_rate }
+    let mono = frame_mono_f32(frame.samples, from, PLAYBACK_TAP_RATE_HZ)
+    let samples = Vec.new<i16>()
+    for sample in mono {
+        let clamped = audio.clamp_f64(sample.to_f64(), -1.0, 1.0)
+        samples.push(std.f64.to_i16(clamped * 32767.0))
+    }
+    samples
+}
+
 /// Publishes one fully accepted source frame as canonical 24 kHz signed PCM.
 /// `started_ns` is captured before the device write; the fractional cursor
 /// keeps adjacent packets contiguous without rounding their timestamps.
@@ -829,13 +858,7 @@ priv fn record_playback_tap(
     if !active || frame.samples.len() == 0 {
         return
     }
-    let from = if frame.sample_rate == 0 { PLAYBACK_TAP_RATE_HZ } else { frame.sample_rate }
-    let mono = frame_mono_f32(frame.samples, from, PLAYBACK_TAP_RATE_HZ)
-    let samples = Vec.new<i16>()
-    for sample in mono {
-        let clamped = audio.clamp_f64(sample.to_f64(), -1.0, 1.0)
-        samples.push(std.f64.to_i16(clamped * 32767.0))
-    }
+    let samples = canonical_playback_samples(frame)
     if samples.len() == 0 {
         return
     }
@@ -854,6 +877,302 @@ priv fn record_playback_tap(
             c.playback_tap_dropped = c.playback_tap_dropped + 1
         }
     })
+}
+
+// --- Bounded cross-process playback tap ---
+
+pub fn playback_tap_descriptor_path(base_dir: str) -> str {
+    "$base_dir/active.json"
+}
+
+pub fn playback_tap_data_path(base_dir: str, generation: u64) -> str {
+    "$base_dir/playback-$generation.pcm"
+}
+
+priv fn playback_tap_lock(base_dir: str) -> std.os.Fd needs { std.sys.Fs } fails { AudioError } {
+    std.sys.Fs.make_dir_all(base_dir) catch {
+        _ => fail AudioError.Unavailable { detail: "cannot create the playback tap directory" },
+    }
+    let path = "$base_dir/.playback-tap.lock"
+    let fd: std.os.Fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .ReadWriteCreateNoFollow, 0o600) catch {
+        _ => fail AudioError.Unavailable { detail: "cannot open the playback tap lock" },
+    }
+    let stat = std.sys.Fs.stat_fd(fd) catch {
+        e => {
+            std.sys.Fs.close_quiet(move fd)
+            fail AudioError.Unavailable { detail: "cannot inspect the playback tap lock: ${std.text.show(e)}" }
+        }
+    }
+    if !(stat.kind is std.sys.FileKind.File) {
+        std.sys.Fs.close_quiet(move fd)
+        fail AudioError.Unavailable { detail: "the playback tap lock is not a regular file" }
+    }
+    if std.sys.Fs.native_fd(fd) is .Some(_) {
+        std.sys.set_file_mode(fd, 0o600) catch {
+            e => {
+                std.sys.Fs.close_quiet(move fd)
+                fail AudioError.Unavailable { detail: "cannot make the playback tap lock private: ${std.text.show(e)}" }
+            }
+        }
+    }
+    std.sys.Fs.lock(fd, .Exclusive) catch {
+        e => {
+            std.sys.Fs.close_quiet(move fd)
+            fail AudioError.Unavailable { detail: "cannot lock the playback tap: ${std.text.show(e)}" }
+        }
+    }
+    fd
+}
+
+priv fn playback_tap_write_atomic(path: str, bytes: [u8]) needs { std.sys.Fs } fails { AudioError } {
+    let staged: std.sys.AtomicFile = std.sys.AtomicFile.create(path, 0o600) catch {
+        e => fail AudioError.Unavailable { detail: "cannot stage the playback tap file: ${std.text.show(e)}" },
+    }
+    std.sys.AtomicFile.write_all(staged, bytes) catch {
+        e => {
+            std.sys.AtomicFile.abort(move staged)
+            fail AudioError.Unavailable { detail: "cannot write the playback tap file: ${std.text.show(e)}" }
+        }
+    }
+    std.sys.AtomicFile.commit_durable(move staged, .Stable) catch {
+        e => fail AudioError.Unavailable { detail: "cannot publish the playback tap file: ${std.text.show(e)}" },
+    }
+}
+
+priv fn playback_tap_remove(path: str) needs { std.sys.Fs } fails { AudioError } {
+    let exists = std.sys.Fs.exists(path) catch {
+        _ => fail AudioError.Unavailable { detail: "cannot inspect a playback tap file" },
+    }
+    if !exists { return }
+    std.sys.Fs.remove(path) catch {
+        e => fail AudioError.Unavailable { detail: "cannot remove a playback tap file: ${std.text.show(e)}" },
+    }
+}
+
+priv fn playback_tap_read_descriptor(base_dir: str) -> Option<PlaybackTapFileSession> needs { std.sys.Fs } fails { AudioError } {
+    let path = playback_tap_descriptor_path(base_dir)
+    let exists = std.sys.Fs.exists(path) catch {
+        _ => fail AudioError.Unavailable { detail: "cannot inspect the playback tap descriptor" },
+    }
+    if !exists { return .None }
+    let text = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } => fail AudioError.Unavailable { detail: "cannot read the playback tap descriptor" },
+        std.Malformed { .. } => fail AudioError.Format { detail: "the playback tap descriptor is not UTF-8" },
+    }
+    if text.len() == 0 || text.len() > PLAYBACK_TAP_DESCRIPTOR_LIMIT {
+        fail AudioError.Format { detail: "the playback tap descriptor has an invalid size" }
+    }
+    let decoded: PlaybackTapFileSession = std.json.decode(text) catch {
+        _ => fail AudioError.Format { detail: "the playback tap descriptor is not valid JSON" },
+    }
+    if decoded.generation == 0 || decoded.path != playback_tap_data_path(base_dir, decoded.generation) {
+        fail AudioError.Format { detail: "the playback tap descriptor has a mismatched generation or path" }
+    }
+    .Some(decoded)
+}
+
+/// Explicitly activates one recording tap without starting microphone capture.
+/// The persisted counter makes generations unique across processes and retries.
+pub fn activate_playback_tap_file(base_dir: str, origin_ns: u64) -> PlaybackTapFileSession needs { std.sys.Fs } fails { AudioError } {
+    let fd = playback_tap_lock(base_dir)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let counter_path = "$base_dir/generation"
+    let previous = 0u64
+    let exists = std.sys.Fs.exists(counter_path) catch {
+        _ => fail AudioError.Unavailable { detail: "cannot inspect the playback tap generation counter" },
+    }
+    let generation = if exists {
+        let text = std.sys.Fs.read_text(counter_path) catch {
+            std.sys.IoError { .. } => fail AudioError.Unavailable { detail: "cannot read the playback tap generation counter" },
+            std.Malformed { .. } => fail AudioError.Format { detail: "the playback tap generation counter is not UTF-8" },
+        }
+        let parsed = std.num.parse_u64(text.trim()) catch {
+            _ => fail AudioError.Format { detail: "the playback tap generation counter is malformed" },
+        }
+        if parsed == std.u64.MAX {
+            fail AudioError.Format { detail: "the playback tap generation counter is exhausted" }
+        }
+        parsed + 1
+    } else {
+        previous + 1
+    }
+    let session = PlaybackTapFileSession {
+        generation: generation,
+        origin_ns: origin_ns,
+        path: playback_tap_data_path(base_dir, generation),
+    }
+    // Publish the empty data file and counter before the descriptor. A crash
+    // can skip a generation, but can never make two recordings share one path.
+    playback_tap_write_atomic(session.path.clone(), std.bytes.of_str(""))?
+    playback_tap_write_atomic(counter_path, std.bytes.of_str(std.text.show(generation)))?
+    playback_tap_write_atomic(playback_tap_descriptor_path(base_dir), std.bytes.of_str(std.json.encode(session.clone())))?
+    session
+}
+
+priv fn playback_tap_u32(data: [u8], off: u64) -> u32 {
+    data[off].to_u32() | (data[off + 1].to_u32() << 8) | (data[off + 2].to_u32() << 16) | (data[off + 3].to_u32() << 24)
+}
+
+priv fn playback_tap_u64(data: [u8], off: u64) -> u64 {
+    let low = playback_tap_u32(data, off).to_u64()
+    let high = playback_tap_u32(data, off + 4).to_u64()
+    low | (high << 32)
+}
+
+priv fn playback_tap_i16(data: [u8], off: u64) -> i16 {
+    let raw = data[off].to_u32() | (data[off + 1].to_u32() << 8)
+    if raw >= 32768 { (raw.to_i32() - 65536).to_i16() } else { raw.to_i32().to_i16() }
+}
+
+priv fn playback_tap_record_bytes(sample: PlaybackTapSample) -> u64 {
+    PLAYBACK_TAP_RECORD_HEADER + sample.samples.len() * 2
+}
+
+/// Parses complete records and returns the valid prefix length. A partial
+/// header or PCM tail left by a failed append is ignored on the next retry.
+priv fn playback_tap_parse_records(data: [u8]) -> (Vec<PlaybackTapSample>, u64) fails { AudioError } {
+    let packets = Vec.new<PlaybackTapSample>()
+    let offset = 0u64
+    let valid = offset
+    while offset + PLAYBACK_TAP_RECORD_HEADER <= data.len() {
+        if playback_tap_u32(data, offset) != PLAYBACK_TAP_RECORD_MAGIC {
+            fail AudioError.Format { detail: "the playback tap contains a malformed record header" }
+        }
+        let timestamp_ns = playback_tap_u64(data, offset + 4)
+        let count = playback_tap_u32(data, offset + 12).to_u64()
+        if count == 0 || count > PLAYBACK_TAP_PACKET_SAMPLES {
+            fail AudioError.Format { detail: "the playback tap contains an invalid packet length" }
+        }
+        let record_bytes = PLAYBACK_TAP_RECORD_HEADER + count * 2
+        if record_bytes > data.len() - offset { break }
+        let samples = Vec.new<i16>()
+        for i in 0..count {
+            samples.push(playback_tap_i16(data, offset + PLAYBACK_TAP_RECORD_HEADER + i * 2))
+        }
+        packets.push(PlaybackTapSample { timestamp_ns: timestamp_ns, samples: samples })
+        offset = offset + record_bytes
+        valid = offset
+    }
+    (packets, valid)
+}
+
+priv fn playback_tap_encode_records(packets: Vec<PlaybackTapSample>) -> std.bytes.Bytes {
+    let bytes = std.bytes.Bytes.new()
+    for packet in packets {
+        bytes.push_u32_le(PLAYBACK_TAP_RECORD_MAGIC)
+        bytes.push_u64_le(packet.timestamp_ns)
+        bytes.push_u32_le(packet.samples.len().to_u32())
+        for sample in packet.samples {
+            bytes.push_u16_le(std.i16.to_u16(sample))
+        }
+    }
+    bytes
+}
+
+/// Appends one accepted playback burst to the active generation. The lock is
+/// held across descriptor validation and compaction, so an older process can
+/// never append into a newer recording. Records are 20 ms canonical PCM.
+pub fn publish_playback_tap_file(base_dir: str, frame: AudioFrame, started_ns: u64) needs { std.sys.Fs } fails { AudioError } {
+    if frame.samples.len() == 0 { return }
+    let canonical = canonical_playback_samples(frame)
+    if canonical.len() == 0 { return }
+    let fd = playback_tap_lock(base_dir)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let .Some(session) = playback_tap_read_descriptor(base_dir)? else { return }
+    // Playback which began before this recording is not allowed to leak into
+    // its first packet. The timestamp is pipe acceptance, not a render cursor.
+    if started_ns < session.origin_ns { return }
+    let relative_ns = started_ns - session.origin_ns
+    let incoming = Vec.new<PlaybackTapSample>()
+    let sample_offset = 0u64
+    while sample_offset < canonical.len() {
+        let end = std.num.min(sample_offset + PLAYBACK_TAP_PACKET_SAMPLES, canonical.len())
+        let samples = Vec.new<i16>()
+        for i in sample_offset..end {
+            samples.push(canonical[i])
+        }
+        let timestamp_ns = relative_ns.saturating_add(sample_offset.saturating_mul(1_000_000_000) / PLAYBACK_TAP_RATE_HZ)
+        incoming.push(PlaybackTapSample { timestamp_ns: timestamp_ns, samples: samples })
+        sample_offset = end
+    }
+    let incoming_bytes = playback_tap_encode_records(incoming.clone())
+    let exists = std.sys.Fs.exists(session.path.clone()) catch {
+        _ => fail AudioError.Unavailable { detail: "cannot inspect the active playback tap" },
+    }
+    let existing_bytes = if exists {
+        std.sys.Fs.read_regular_bounded(session.path.clone(), PLAYBACK_TAP_FILE_CAPACITY * 2) catch {
+            _ => fail AudioError.Unavailable { detail: "cannot read the bounded playback tap file" },
+        }
+    } else {
+        std.bytes.Bytes.new()
+    }
+    let (packets, valid_bytes) = playback_tap_parse_records(existing_bytes.view_of())?
+    let total_bytes = valid_bytes.saturating_add(incoming_bytes.len())
+    for packet in incoming {
+        packets.push(packet.clone())
+    }
+    let compacted = false
+    while total_bytes > PLAYBACK_TAP_FILE_CAPACITY && packets.len() > 0 {
+        total_bytes = total_bytes.saturating_sub(playback_tap_record_bytes(packets[0].clone()))
+        packets.drop_front(1)
+        compacted = true
+    }
+    if total_bytes > PLAYBACK_TAP_FILE_CAPACITY {
+        fail AudioError.Format { detail: "the playback tap packet exceeds the file bound" }
+    }
+    if compacted || valid_bytes != existing_bytes.len() {
+        playback_tap_write_atomic(session.path.clone(), playback_tap_encode_records(packets).view_of())?
+    } else {
+        let fd = std.sys.Fs.open(session.path.clone(), .Append) catch {
+            _ => fail AudioError.Unavailable { detail: "cannot open the active playback tap for append" },
+        }
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.write_all(fd, incoming_bytes.view_of()) catch {
+            _ => fail AudioError.Unavailable { detail: "cannot append the active playback tap" },
+        }
+    }
+}
+
+/// Reads one sealed generation directly from its persistent path. Retries do
+/// not depend on the active descriptor, which finalization removes first.
+pub fn read_playback_tap_file(base_dir: str, generation: u64, origin_ns: u64) -> Vec<PlaybackTapSample> needs { std.sys.Fs } fails { AudioError } {
+    let session = PlaybackTapFileSession { generation: generation, origin_ns: origin_ns, path: playback_tap_data_path(base_dir, generation) }
+    let fd = playback_tap_lock(base_dir)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let exists = std.sys.Fs.exists(session.path.clone()) catch {
+        _ => fail AudioError.Unavailable { detail: "cannot inspect the sealed playback tap" },
+    }
+    if !exists {
+        fail AudioError.Unavailable { detail: "the sealed playback tap file is missing" }
+    }
+    let bytes = std.sys.Fs.read_regular_bounded(session.path, PLAYBACK_TAP_FILE_CAPACITY) catch {
+        _ => fail AudioError.Unavailable { detail: "cannot read the sealed playback tap" },
+    }
+    let (packets, _valid_bytes) = playback_tap_parse_records(bytes.view_of())?
+    packets
+}
+
+priv fn playback_tap_seal_unlocked(base_dir: str, session: PlaybackTapFileSession) needs { std.sys.Fs } fails { AudioError } {
+    if playback_tap_read_descriptor(base_dir)? is .Some(active) && active == session {
+        playback_tap_remove(playback_tap_descriptor_path(base_dir))?
+    }
+}
+
+/// Stops new appends for one generation but retains its PCM for finalization
+/// retries. A newer active generation is never sealed by an older recorder.
+pub fn seal_playback_tap_file(base_dir: str, session: PlaybackTapFileSession) needs { std.sys.Fs } fails { AudioError } {
+    let fd = playback_tap_lock(base_dir)?
+    defer std.sys.Fs.close_quiet(move fd)
+    playback_tap_seal_unlocked(base_dir, session)?
+}
+
+/// Removes one generation only after recording publication succeeds. The
+/// descriptor comparison prevents delayed cleanup from removing a new tap.
+pub fn cleanup_playback_tap_file(base_dir: str, session: PlaybackTapFileSession) needs { std.sys.Fs } fails { AudioError } {
+    let fd = playback_tap_lock(base_dir)?
+    defer std.sys.Fs.close_quiet(move fd)
+    playback_tap_seal_unlocked(base_dir, session.clone())?
+    playback_tap_remove(session.path)?
 }
 
 /// Signals both kinds of active child and advances the cancellation epoch.
@@ -1222,6 +1541,13 @@ priv fn capture_cancellable(control: view std.sync.Shared<std.sync.Mutex<AudioCo
     }
 }
 
+priv fn publish_cancellable_playback_tap(runtime: str, frame: AudioFrame, started_ns: u64) needs { std.sys.Fs } fails { AudioError } {
+    // An empty runtime path disables cross-process tap publication without
+    // making the worker layer depend on the non-shareable environment service.
+    if runtime.len() == 0 { return }
+    publish_playback_tap_file("$runtime/run/playback-tap", frame, started_ns)?
+}
+
 /// One persistent ALSA playback process for a chunk burst. The source burst is
 /// joined before resampling to preserve resampler continuity. Tap packets are
 /// published only after a complete write and clean `aplay` close; failed writes
@@ -1229,9 +1555,10 @@ priv fn capture_cancellable(control: view std.sync.Shared<std.sync.Mutex<AudioCo
 /// for every reopen, and deferred pid cleanup covers close/write failures.
 priv fn play_cancellable_chunks(
     control: view std.sync.Shared<std.sync.Mutex<AudioControl>>,
+    runtime: str,
     fmt: AudioFormat,
     chunks: Vec<AudioFrame>,
-) needs { std.sys.Process } fails { AudioError } {
+) needs { std.sys.Process, std.sys.Fs } fails { AudioError } {
     let epoch = audio_epoch(control)
     let spec = validate_format(fmt)?
     let joined = join_playback_frames(chunks)
@@ -1293,6 +1620,12 @@ priv fn play_cancellable_chunks(
         for chunk in chunks {
             record_playback_tap(control, chunk, tap_started)
         }
+        // `aplay` has accepted the complete burst. A tap publication failure
+        // is Busy (non-retryable) so the outer recovery loop cannot play the
+        // already accepted burst a second time.
+        publish_cancellable_playback_tap(runtime, joined.clone(), tap_started) catch {
+            e => fail AudioError.Busy { detail: "playback was accepted but the recording tap could not be published: ${std.text.show(e)}" },
+        }
     }
     ()
 }
@@ -1311,14 +1644,15 @@ priv fn playback_should_retry(error: AudioError, cancelled: bool) -> bool {
 /// child and re-reads the selected output. Cancellation is never retried.
 priv fn play_cancellable(
     control: view std.sync.Shared<std.sync.Mutex<AudioControl>>,
+    runtime: str,
     fmt: AudioFormat,
     chunks: Vec<AudioFrame>,
-) needs { std.sys.Process } fails { AudioError } {
+) needs { std.sys.Process, std.sys.Fs } fails { AudioError } {
     let epoch = audio_epoch(control)
     let last_error: Option<AudioError> = .None
     for _attempt in 0..PLAYBACK_REOPEN_ATTEMPTS {
         let result: std.Result<(), AudioError> = try {
-            .Ok(play_cancellable_chunks(control, fmt, chunks)?)
+            .Ok(play_cancellable_chunks(control, runtime, fmt, chunks)?)
         } catch {
             e => .Err(e),
         }
@@ -1342,7 +1676,7 @@ priv fn play_cancellable(
 /// ALSA layer with immediate cancellation. Provide one shared control with
 /// `new_audio_control`; callers cancel through [[Audio.cancel]]. Capture and
 /// playback poll the epoch while waiting, and `cancel` signals the active pid.
-pub layer CancellableLive(move control: std.sync.Shared<std.sync.Mutex<AudioControl>>): Audio needs { std.sys.Process } {
+pub layer CancellableLive(move control: std.sync.Shared<std.sync.Mutex<AudioControl>>, move runtime: str): Audio needs { std.sys.Process, std.sys.Fs } {
     fn list_input_devices() -> Vec<DeviceInfo> fails { AudioError } {
         parse_device_listing(run_device_listing("arecord")?)
     }
@@ -1357,7 +1691,7 @@ pub layer CancellableLive(move control: std.sync.Shared<std.sync.Mutex<AudioCont
 
     fn play(fmt: AudioFormat, frame: AudioFrame) fails { AudioError } {
         let owned = AudioFrame { samples: frame.samples.clone(), sample_rate: frame.sample_rate }
-        play_cancellable(control, fmt, [owned])?
+        play_cancellable(control, runtime.clone(), fmt, [owned])?
     }
 
     fn default_input() -> Option<str> fails { AudioError } {
@@ -1382,19 +1716,19 @@ pub layer CancellableLive(move control: std.sync.Shared<std.sync.Mutex<AudioCont
     fn play_device(fmt: AudioFormat, frame: AudioFrame, device: str) fails { AudioError } {
         let id = validate_device_id(device)?
         audio_select_output(control, id)?
-        play_cancellable(control, fmt, [frame.clone()])?
+        play_cancellable(control, runtime.clone(), fmt, [frame.clone()])?
     }
 
     fn persistent_playback() -> bool { true }
 
     fn play_chunks(fmt: AudioFormat, chunks: Vec<AudioFrame>) fails { AudioError } {
-        play_cancellable(control, fmt, chunks)?
+        play_cancellable(control, runtime.clone(), fmt, chunks)?
     }
 
     fn play_chunks_device(fmt: AudioFormat, chunks: Vec<AudioFrame>, device: str) fails { AudioError } {
         let id = validate_device_id(device)?
         audio_select_output(control, id)?
-        play_cancellable(control, fmt, chunks)?
+        play_cancellable(control, runtime.clone(), fmt, chunks)?
     }
 
     fn use_default_input() fails { AudioError } {

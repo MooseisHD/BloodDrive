@@ -911,6 +911,7 @@ pub fn run_session_with_records_cancellable(opts: SessionOptions, cfg: blooddriv
     // Defect 4: the session lifecycle state (the control plane's view).
     let state = ControlState.Running
     let engine_knobs = blooddrive.engine.knobs_from_config(cfg.control)
+    let context_caps: Option<blooddrive.models.ModelCaps> = .None
 
     loop {
         // Defect 12: limits are checked at every turn boundary.
@@ -1652,10 +1653,17 @@ pub fn run_session_with_records_cancellable(opts: SessionOptions, cfg: blooddriv
             }
         }
 
-        // Keep the last ~8 turns of history (user prompt + assistant reply).
+        // Retain the legacy bound until a long session actually needs a
+        // capability-aware projection. Discovery is lazy, never a startup or
+        // stopped-before-inference side effect.
         history.push(blooddrive.models.BrainMessage { role: "user", content: [blooddrive.models.BrainContent.Text { text: prompt }] })
         history.push(blooddrive.models.BrainMessage { role: "assistant", content: [blooddrive.models.BrainContent.Text { text: reply.text.clone() }] })
-        if history.len() > 16 {
+        if history.len() > 16 && context_caps is .None {
+            context_caps = .Some(blooddrive.models.probe_caps(bundle.brain))
+        }
+        if context_caps is .Some(caps) {
+            history = blooddrive.models.compact_brain_history(history, blooddrive.models.context_budget(caps))
+        } else if history.len() > 16 {
             history = history.slice(history.len() - 16, history.len())
         }
 

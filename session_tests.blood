@@ -377,6 +377,9 @@ test "protected recording persists opaque black first frames and preserves HUD p
         assert raw[4] == 0 && raw[5] == 0 && raw[6] == 0 && raw[7] == 255
         let stopped = recording_stop()?
         assert stopped.state == .Idle && !stopped.include_hud
+        // Successful video-only finalization is not an audio retry.
+        let next = recording_start(.Some("/recordings-next"), .None)?
+        assert next.state == .Recording
     }
 }
 
@@ -473,6 +476,10 @@ test "live audio tap streams a pinned WAV sidecar without replay" {
         assert recording_tap_capture_once(status)
         let pcm = "/recordings/.recording-live-audio.pcm"
         assert recording_live_audio_bytes(pcm) == 4
+        // Pin the deterministic test origin; production records the actual
+        // first capture timestamp and prefixes the corresponding silence.
+        let pinned = RecordingStatus { live_audio_origin_ns: status.started_ns, ..recording_status() }
+        write_recording_status(pinned)?
         let mux_l = mux_state.share()
         provide { RecordingWorkerMuxFake(0, move mux_l) } {
             assert finalize_tapped_recording_worker(.None) == RecordingWorkerPoll.Stopped
@@ -512,4 +519,86 @@ test "FFmpeg progress and RIFF headers require real first-frame metadata" {
     assert header.len() == 44
     assert header[0] == 'R' && header[1] == 'I' && header[2] == 'F' && header[3] == 'F'
     assert header[40] == 8 && header[41] == 0 && header[42] == 0 && header[43] == 0
+}
+
+test "recording mixes timestamped playback with delayed microphone audio" {
+    let env: std.sys.EnvMap = std.sys.EnvMap.from([("HOME", "/home/recording-cross-process-mix")])?
+    let mux_state = new_recording_mux_test_state()
+    defer std.sync.Shared.release_mutex<RecordingMuxTestState>(move mux_state)
+    provide { std.sys.Env.Fixed(move env), std.sys.MemFs, std.sys.Clock.Fixed, CaptureRecoveryFake(0), RecordingFinalizeFakeEncoder(0), RecordingCaptureFake } {
+        recording_start(.Some("/recordings"), .None)?
+        record_frame()?
+        let status = recording_status()
+        let started = status.started_ns ?? 0
+        let tap_dir = recording_playback_tap_dir() ?? ""
+        let frame = blooddrive.audio.AudioFrame {
+            samples: Vec.filled<f64>(blooddrive.audio.PLAYBACK_TAP_PACKET_SAMPLES, 0.5),
+            sample_rate: blooddrive.audio.PLAYBACK_TAP_RATE_HZ,
+        }
+        blooddrive.audio.publish_playback_tap_file(tap_dir, frame, started + 20_000_000)?
+        let pcm = "/recordings/.recording-live-audio.pcm"
+        recording_live_audio_append(pcm, [1000, 2000, 3000, 4000])?
+        let pinned = RecordingStatus { live_audio_origin_ns: .Some(started + 10_000_000), ..status }
+        write_recording_status(pinned)?
+        let mux_l = mux_state.share()
+        provide { RecordingWorkerMuxFake(0, move mux_l) } {
+            assert finalize_tapped_recording_worker(.None) == RecordingWorkerPoll.Stopped
+            let paths = recording_mux_test_audio_paths(mux_state)
+            assert paths.len() == 1
+            let wav = std.sys.Fs.read(paths[0].clone())?
+            // 10 ms of leading silence, four microphone samples, then playback
+            // at 20 ms through 40 ms: 1920 samples at 48 kHz.
+            assert wav.len() == 44 + 1920 * 2
+            assert recording_pcm_i16(wav.view_of(), 44) == 0
+            assert recording_pcm_i16(wav.view_of(), 44 + 480 * 2) == 1000
+            assert recording_pcm_i16(wav.view_of(), 44 + 481 * 2) == 2000
+            assert recording_pcm_i16(wav.view_of(), 44 + 959 * 2) == 0
+            assert recording_pcm_i16(wav.view_of(), 44 + 960 * 2) > 0
+            assert recording_pcm_i16(wav.view_of(), 44 + 1919 * 2) > 0
+            assert !std.sys.Fs.exists(pcm)?
+            assert !std.sys.Fs.exists(blooddrive.audio.playback_tap_data_path(tap_dir, status.playback_tap_generation))?
+        }
+    }
+}
+
+test "empty playback retries the pinned mixed WAV and cleans only after publication" {
+    let env: std.sys.EnvMap = std.sys.EnvMap.from([("HOME", "/home/recording-empty-playback-retry")])?
+    let mux_state = new_recording_mux_test_state()
+    defer std.sync.Shared.release_mutex<RecordingMuxTestState>(move mux_state)
+    provide { std.sys.Env.Fixed(move env), std.sys.MemFs, std.sys.Clock.Fixed, CaptureRecoveryFake(0), RecordingFinalizeFakeEncoder(0), RecordingCaptureFake } {
+        recording_start(.Some("/recordings"), .None)?
+        record_frame()?
+        let status = recording_status()
+        let started = status.started_ns ?? 0
+        let tap_dir = recording_playback_tap_dir() ?? ""
+        let pcm = "/recordings/.recording-live-audio.pcm"
+        recording_live_audio_append(pcm, [100, 200])?
+        let pinned = RecordingStatus { live_audio_origin_ns: .Some(started), ..status.clone() }
+        write_recording_status(pinned)?
+        let mux_l = mux_state.share()
+        provide { RecordingWorkerMuxFake(1, move mux_l) } {
+            let failed = try {
+                let _ = recording_stop_with_audio(.None)?
+                false
+            } catch {
+                blooddrive.telemetry.TelemetryError.Bad { .. } => true,
+                _ => assert false,
+            }
+            assert failed
+            assert recording_mux_test_calls(mux_state) == 1
+            assert std.sys.Fs.exists(pcm)?
+            assert std.sys.Fs.exists(blooddrive.audio.playback_tap_data_path(tap_dir, status.playback_tap_generation))?
+            let stopped = recording_stop_with_audio(.Some("/changed.wav"))?
+            assert stopped.state == .Idle
+            assert recording_mux_test_calls(mux_state) == 2
+            let paths = recording_mux_test_audio_paths(mux_state)
+            assert paths.len() == 2 && paths[0] == paths[1]
+            let wav = std.sys.Fs.read(paths[0].clone())?
+            assert wav.len() == 48
+            assert recording_pcm_i16(wav.view_of(), 44) == 100
+            assert recording_pcm_i16(wav.view_of(), 46) == 200
+            assert !std.sys.Fs.exists(pcm)?
+            assert !std.sys.Fs.exists(blooddrive.audio.playback_tap_data_path(tap_dir, status.playback_tap_generation))?
+        }
+    }
 }

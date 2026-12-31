@@ -260,7 +260,7 @@ test "live layer degrades gracefully over the test process layer" {
 test "cancellable live reports unavailable native devices honestly" {
     let control = new_audio_control()
     defer std.sync.Shared.release_mutex<AudioControl>(move control)
-    provide { CancellableLive(std.sync.Shared.share(control)), std.sys.Process.Test } {
+    provide { CancellableLive(std.sync.Shared.share(control), ""), std.sys.Process.Test, std.sys.Env.Test, std.sys.MemFs } {
         let capture = try {
             let _ = Audio.capture_ms(default_audio_format(), 20)?
             "ok"
@@ -283,7 +283,7 @@ test "cancellable live reports unavailable native devices honestly" {
 test "default selection clears explicit cancellable routes" {
     let control = new_audio_control()
     defer std.sync.Shared.release_mutex<AudioControl>(move control)
-    provide { CancellableLive(std.sync.Shared.share(control)), std.sys.Process.Test } {
+    provide { CancellableLive(std.sync.Shared.share(control), ""), std.sys.Process.Test, std.sys.Env.Test, std.sys.MemFs } {
         Audio.select_input("hw:1,0")?
         Audio.select_output("hw:2,0")?
         Audio.use_default_input()?
@@ -299,7 +299,7 @@ test "cancellable live control advances the operation epoch" {
     let before = audio_epoch(control)
     audio_set_capture_pid(control, 41)
     audio_set_playback_pid(control, 42)
-    provide { CancellableLive(std.sync.Shared.share(control)), std.sys.Process.Test } {
+    provide { CancellableLive(std.sync.Shared.share(control), ""), std.sys.Process.Test, std.sys.Env.Test, std.sys.MemFs } {
         Audio.select_input("hw:1,0")?
         Audio.select_output("hw:2,0")?
         Audio.cancel()?
@@ -370,7 +370,7 @@ test "audio control cancels every worker and removes stale pids" {
     audio_set_capture_pid(control, 42)
     audio_set_playback_pid(control, 43)
     audio_clear_capture_pid(control, 41)
-    provide { CancellableLive(std.sync.Shared.share(control)), std.sys.Process.Test } {
+    provide { CancellableLive(std.sync.Shared.share(control), ""), std.sys.Process.Test, std.sys.Env.Test, std.sys.MemFs } {
         Audio.register_worker(44)?
         Audio.register_worker(45)?
         Audio.cancel()?
@@ -415,4 +415,59 @@ test "playback recovery retries only reopenable failures" {
         }
     }
     assert attempts == 3
+}
+
+test "file playback tap appends across processes with generation isolation" {
+    provide { std.sys.MemFs } {
+        let first = activate_playback_tap_file("/tap", 1_000_000_000)?
+        let second = activate_playback_tap_file("/tap", 2_000_000_000)?
+        assert second.generation == first.generation + 1
+        let empty = AudioFrame { samples: [], sample_rate: PLAYBACK_TAP_RATE_HZ }
+        publish_playback_tap_file("/tap", empty, second.origin_ns)?
+        assert read_playback_tap_file("/tap", second.generation, second.origin_ns)?.len() == 0
+        let frame = AudioFrame { samples: Vec.filled<f64>(960, 0.25), sample_rate: PLAYBACK_TAP_RATE_HZ }
+        publish_playback_tap_file("/tap", frame, second.origin_ns + 20_000_000)?
+        let packets = read_playback_tap_file("/tap", second.generation, second.origin_ns)?
+        assert packets.len() == 2
+        assert packets[0].timestamp_ns == 20_000_000
+        assert packets[1].timestamp_ns == 40_000_000
+        assert packets[0].samples.len() == PLAYBACK_TAP_PACKET_SAMPLES
+        assert packets[0].samples[0] > 0
+        // Reading an older generation never adopts the active descriptor.
+        assert read_playback_tap_file("/tap", first.generation, first.origin_ns)?.len() == 0
+        seal_playback_tap_file("/tap", first.clone())?
+        cleanup_playback_tap_file("/tap", first)?
+        assert std.sys.Fs.exists(playback_tap_descriptor_path("/tap"))?
+        assert std.sys.Fs.exists(playback_tap_data_path("/tap", second.generation))?
+        seal_playback_tap_file("/tap", second.clone())?
+        // Sealing stops new appends but retains the generation for retry.
+        publish_playback_tap_file("/tap", frame, second.origin_ns + 60_000_000)?
+        assert read_playback_tap_file("/tap", second.generation, second.origin_ns)?.len() == 2
+        cleanup_playback_tap_file("/tap", second)?
+        assert !std.sys.Fs.exists(playback_tap_data_path("/tap", second.generation))?
+        assert !std.sys.Fs.exists(playback_tap_descriptor_path("/tap"))?
+    }
+}
+
+test "file playback tap compacts to its byte ceiling" {
+    provide { std.sys.MemFs } {
+        let session = activate_playback_tap_file("/tap", 1_000_000_000)?
+        let packets = Vec.new<PlaybackTapSample>()
+        for i in 0..3586u64 {
+            packets.push(PlaybackTapSample {
+                timestamp_ns: i * 20_000_000,
+                samples: Vec.filled<i16>(PLAYBACK_TAP_PACKET_SAMPLES, 100),
+            })
+        }
+        playback_tap_write_atomic(session.path.clone(), playback_tap_encode_records(packets).view_of())?
+        let frame = AudioFrame { samples: Vec.filled<f64>(PLAYBACK_TAP_PACKET_SAMPLES, 0.5), sample_rate: PLAYBACK_TAP_RATE_HZ }
+        publish_playback_tap_file("/tap", frame, session.origin_ns + 71_720_000)?
+        let retained = read_playback_tap_file("/tap", session.generation, session.origin_ns)?
+        assert retained.len() == 3586
+        assert retained[0].timestamp_ns == 20_000_000
+        assert retained[3585].timestamp_ns == 71_720_000
+        let stat = std.sys.Fs.stat(session.path)?
+        assert stat.len <= PLAYBACK_TAP_FILE_CAPACITY
+        cleanup_playback_tap_file("/tap", session)?
+    }
 }

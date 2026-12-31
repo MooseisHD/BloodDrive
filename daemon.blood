@@ -3652,7 +3652,11 @@ priv fn recording_worker_start_response(instance_id: str, output_dir: Option<str
     let _ = remove_path(ready_path)
     let _ = remove_path(stop_path)
     let audio = cfg.recording.audio_path.clone() ?? ""
-    let cmd = recording_worker_command(binary, std.os.current_pid().to_u64(), ready_path, stop_path, audio)
+    let worker_daemon_pid = match read_daemon_process() {
+        .Some(process) => process.pid,
+        .None => std.os.current_pid().to_u64(),
+    }
+    let cmd = recording_worker_command(binary, worker_daemon_pid, ready_path, stop_path, audio)
     let options = std.sys.SpawnOptions {
         stdin: std.sys.StdinMode.Null,
         stdout: std.sys.Stream.File { path: log_path, append: true },

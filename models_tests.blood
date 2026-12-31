@@ -959,6 +959,26 @@ test "frame JPEG encoding preserves dimensions and validates quality" {
     assert rejected
 }
 
+test "history compaction folds within budget and remains stable" {
+    let large = std.text.from_utf8(Vec.filled<u8>(600, 'x'))?
+    let history = Vec.new<BrainMessage>()
+    for i in 0..12 {
+        history.push(BrainMessage { role: "user".clone(), content: [.Text { text: "$large-$i" }] })
+        history.push(BrainMessage { role: "assistant".clone(), content: [.Text { text: "answer-$i" }] })
+    }
+    let compacted = compact_brain_history(history.clone(), 500)
+    assert brain_history_tokens(compacted.clone()) <= 500
+    assert compacted.len() > 0
+    let repeated = compact_brain_history(compacted.clone(), 500)
+    assert brain_history_tokens(repeated.clone()) <= brain_history_tokens(compacted)
+    assert brain_history_tokens(repeated) <= 500
+    let empty = compact_brain_history(history, 0)
+    assert empty.len() == 0
+    let ascii = BrainMessage { role: "user".clone(), content: [.Text { text: "a" }] }
+    let wide = BrainMessage { role: "user".clone(), content: [.Text { text: "界" }] }
+    assert brain_message_tokens(wide) > brain_message_tokens(ascii)
+}
+
 test "a frame whose pixels do not match its bounds fails BadResponse" {
     let f = blooddrive.desktop.Frame {
         bounds: blooddrive.desktop.Rect { x: 0, y: 0, width: 2, height: 2 },
