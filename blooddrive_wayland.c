@@ -56,6 +56,7 @@
 #include <X11/Xatom.h>
 
 #include <poll.h>
+#include <signal.h>
 #include <fcntl.h>
 #include <dlfcn.h>
 #include <sys/ioctl.h>
@@ -2099,6 +2100,39 @@ typedef struct {
 static BdAtSpiApi bd_atspi;
 static int bd_atspi_load_state = 0; // 0 unloaded, 1 loaded, -1 unavailable
 
+/* libatspi can block for seconds when the accessibility bus is unavailable.
+ * Keep semantic discovery bounded so a one-shot observation does not stall for
+ * the entire D-Bus timeout. The shim is single-threaded per process. */
+static volatile sig_atomic_t bd_atspi_timer_fired = 0;
+static struct sigaction bd_atspi_old_alarm;
+static sigset_t bd_atspi_old_mask;
+
+static void bd_atspi_timer_handler(int signal_number) {
+    (void)signal_number;
+    bd_atspi_timer_fired = 1;
+}
+
+static void bd_atspi_timer_start(void) {
+    struct sigaction action;
+    memset(&action, 0, sizeof(action));
+    action.sa_handler = bd_atspi_timer_handler;
+    sigemptyset(&action.sa_mask);
+    bd_atspi_timer_fired = 0;
+    (void)sigaction(SIGALRM, &action, &bd_atspi_old_alarm);
+    sigset_t alarm_set;
+    sigemptyset(&alarm_set);
+    sigaddset(&alarm_set, SIGALRM);
+    (void)sigprocmask(SIG_UNBLOCK, &alarm_set, &bd_atspi_old_mask);
+    alarm(1);
+}
+
+static int bd_atspi_timer_finish(void) {
+    alarm(0);
+    (void)sigaction(SIGALRM, &bd_atspi_old_alarm, NULL);
+    (void)sigprocmask(SIG_SETMASK, &bd_atspi_old_mask, NULL);
+    return bd_atspi_timer_fired;
+}
+
 static void bd_atspi_cleanup(void) {
     if (bd_atspi_load_state == 1 && bd_atspi.exit) bd_atspi.exit();
 }
@@ -2164,7 +2198,13 @@ static int bd_atspi_load(void) {
     BD_ATSPI_LOAD(object_unref, bd_atspi.gobject, "g_object_unref");
     BD_ATSPI_LOAD(free_mem, bd_atspi.glib, "g_free");
 #undef BD_ATSPI_LOAD
+    bd_atspi_timer_start();
     int init_rc = bd_atspi.init();
+    if (bd_atspi_timer_finish()) {
+        bd_set_error("libatspi initialization timed out (accessibility bus unavailable)");
+        bd_atspi_load_state = -1;
+        return 0;
+    }
     if (init_rc < 0 || init_rc > 1) { // 0 initialized, 1 already initialized
         bd_set_error("libatspi initialization failed (accessibility bus unavailable)");
         bd_atspi_load_state = -1;
@@ -2363,7 +2403,7 @@ static BdAtSpiRect bd_atspi_extents(void *object) {
 static void bd_atspi_walk(BdAtSpiWalk *walk, void *object, int depth,
                           const char *inherited_app, const char *inherited_window,
                           uint64_t inherited_pid, const char *path) {
-    if (!object || walk->found || walk->truncated) return;
+    if (!object || walk->found || walk->truncated || bd_atspi_timer_fired) return;
     if (walk->nodes >= BD_ATSPI_MAX_NODES) {
         walk->truncated = 1;
         return;
@@ -2372,6 +2412,11 @@ static void bd_atspi_walk(BdAtSpiWalk *walk, void *object, int depth,
     char *role = bd_atspi_take_string(bd_atspi.role_name(object, NULL));
     char *name = bd_atspi_take_string(bd_atspi.name(object, NULL));
     char *description = bd_atspi_take_string(bd_atspi.description(object, NULL));
+    if (bd_atspi_timer_fired) {
+        free(role); free(name); free(description);
+        walk->truncated = 1;
+        return;
+    }
     if (!role || !name || !description) {
         free(role); free(name); free(description);
         walk->truncated = 1;
@@ -2685,8 +2730,10 @@ static long bd_atspi_run(BdAtSpiMode mode, char *dst, size_t cap, int *found) {
         return -1;
     }
     if (!bd_atspi_load()) return -1;
+    bd_atspi_timer_start();
     void *desktop = bd_atspi.get_desktop(0);
     if (!desktop) {
+        (void)bd_atspi_timer_finish();
         bd_set_error("libatspi returned no desktop (accessibility bus unavailable)");
         return -1;
     }
@@ -2696,6 +2743,11 @@ static long bd_atspi_run(BdAtSpiMode mode, char *dst, size_t cap, int *found) {
     bd_atspi_walk(&walk, desktop, 0, "", "", 0, "root");
     bd_atspi.object_unref(desktop);
     bd_atspi_walk_clear(&walk);
+    if (bd_atspi_timer_finish()) {
+        free(walk.text.data);
+        bd_set_error("libatspi tree walk timed out (accessibility bus unavailable)");
+        return -1;
+    }
 
     BdAtSpiText out = {0};
     bd_atspi_text_append(&out, "H\x1f" "atspi-v1\x1f" "backend=libatspi\x1f" "mode=%s\x1f" "truncated=%d\x1e",
@@ -2788,8 +2840,10 @@ long blooddrive_atspi_press_button(const char *application, int64_t pid,
         bd_set_error("AT-SPI Action interface is unavailable");
         return -1;
     }
+    bd_atspi_timer_start();
     void *desktop = bd_atspi.get_desktop(0);
     if (!desktop) {
+        (void)bd_atspi_timer_finish();
         bd_set_error("libatspi returned no desktop for button press");
         return -1;
     }
@@ -2805,7 +2859,9 @@ long blooddrive_atspi_press_button(const char *application, int64_t pid,
     bd_atspi_walk(&walk, desktop, 0, "", "", 0, "root");
 
     int result = -1;
-    if (walk.truncated) {
+    if (bd_atspi_timer_fired) {
+        bd_set_error("AT-SPI button recheck timed out");
+    } else if (walk.truncated) {
         result = -4;
         bd_set_error("AT-SPI button recheck was truncated");
     } else if (walk.matches == 0) {
@@ -2823,6 +2879,10 @@ long blooddrive_atspi_press_button(const char *application, int64_t pid,
     if (walk.press_object_refed) bd_atspi.object_unref(walk.press_object);
     bd_atspi.object_unref(desktop);
     bd_atspi_walk_clear(&walk);
+    if (bd_atspi_timer_finish()) {
+        result = -1;
+        bd_set_error("AT-SPI button press timed out");
+    }
     return result;
 }
 
