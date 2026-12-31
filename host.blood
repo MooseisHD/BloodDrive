@@ -231,6 +231,10 @@ pub const MAX_AGENT_RECORD_BYTES: u64 = 1048576
 /// Maximum total protocol output size (8 MiB).
 pub const MAX_AGENT_CONTROL_BYTES: u64 = 8388608
 
+/// Upper bound for graceful ACP cancellation drain before the mandatory
+/// process-group abort. The peer cannot extend this deadline.
+pub const AGENT_CANCEL_DRAIN_MS: u64 = 100
+
 /// How the foreground agent receives a prompt and emits its reply.
 @derive(Copy, std.Eq, std.Show)
 pub enum AgentTransport {
@@ -303,6 +307,9 @@ pub struct AgentRequest {
     context: AgentContext,
     timeout_ms: u64,
     mcp_servers_json: str,
+    /// Optional daemon control latch polled by the live supervisor. Tests and
+    /// embedders retain `.None`; no dedicated watcher thread is required.
+    control_path: Option<str> = .None,
 }
 
 /// A completed foreground-agent turn. `handoff` can be persisted and passed as
@@ -362,6 +369,7 @@ pub fn agent_request(profile: AgentProfile, prompt: str, cwd: str) -> AgentReque
         context: empty_agent_context(),
         timeout_ms: DEFAULT_AGENT_TIMEOUT_MS,
         mcp_servers_json: "[]",
+        control_path: .None,
     }
 }
 
@@ -468,11 +476,17 @@ pub fn validate_agent_profile(profile: AgentProfile) fails { AgentError } {
         if profile.input is .Argument && !(profile.transport is .Text) {
             fail AgentError.InvalidProfile { detail: "only text transport supports argument input" }
         }
+        if profile.transport is .Text && profile.desktop_required {
+            fail AgentError.InvalidProfile { detail: "custom text transport requires desktop = 'off'" }
+        }
         return
     }
     let expected = preset_profile(profile.preset)
-    if profile.name != expected.name || profile.executable != expected.executable || profile.args != expected.args || profile.transport != expected.transport || profile.input != expected.input || profile.desktop_required != expected.desktop_required {
+    if profile.name != expected.name || profile.executable != expected.executable || profile.args != expected.args || profile.transport != expected.transport || profile.input != expected.input {
         fail AgentError.InvalidProfile { detail: "built-in agent presets use fixed launch settings" }
+    }
+    if profile.desktop_required && !(profile.preset is .OpenCode && profile.transport is .Acp) {
+        fail AgentError.InvalidProfile { detail: "only the ACP OpenCode preset can require a managed desktop" }
     }
 }
 
@@ -497,6 +511,167 @@ pub fn custom_agent_profile(
     }
     validate_agent_profile(profile)?
     profile
+}
+
+// --- Configured shell profiles ---
+
+priv fn shell_profile_error(detail: str) -> AgentError {
+    AgentError.InvalidProfile { detail: detail.clone() }
+}
+
+priv fn shell_toml_string(value: toml.Value, key: str, prefix: str) -> str fails { AgentError } {
+    let found = value.get(key)
+    let .Some(item) = found else {
+        fail shell_profile_error("${prefix}.${key} is required")
+    }
+    if item is .Str { v: text } { return text.clone() }
+    fail shell_profile_error("${prefix}.${key} must be a string")
+}
+
+priv fn shell_toml_optional_string(value: toml.Value, key: str, prefix: str) -> Option<str> fails { AgentError } {
+    if value.get(key) is .None { return .None }
+    .Some(shell_toml_string(value, key, prefix)?)
+}
+
+priv fn shell_toml_optional_u64(value: toml.Value, key: str, prefix: str) -> Option<u64> fails { AgentError } {
+    if value.get(key) is .None { return .None }
+    let found = value.get(key)
+    let .Some(item) = found else { return .None }
+    if item is .Int { v: number } {
+        if number < 0 { fail shell_profile_error("${prefix}.${key} must be positive") }
+        return .Some(number.to_u64())
+    }
+    fail shell_profile_error("${prefix}.${key} must be an integer")
+}
+
+priv fn shell_toml_optional_strings(value: toml.Value, key: str, prefix: str) -> Option<Vec<str>> fails { AgentError } {
+    if value.get(key) is .None { return .None }
+    let found = value.get(key)
+    let .Some(item) = found else { return .None }
+    if item is .Array { items } {
+        let out = Vec.new<str>()
+        for entry in items {
+            if entry is .Str { v: text } {
+                out.push(text.clone())
+            } else {
+                fail shell_profile_error("${prefix}.${key} must contain only strings")
+            }
+        }
+        return .Some(out)
+    }
+    fail shell_profile_error("${prefix}.${key} must be an array of strings")
+}
+
+priv fn shell_toml_table(value: toml.Value, key: str, prefix: str) -> Option<toml.Value> fails { AgentError } {
+    if value.get(key) is .None { return .None }
+    let found = value.get(key)
+    let .Some(table) = found else { return .None }
+    if table is .Table { .. } { return .Some(table) }
+    fail shell_profile_error("${prefix}.${key} must be a table")
+}
+
+/// Decodes the retained raw TOML without changing config.blood's public schema.
+/// The initial production slice intentionally supports native profiles with
+/// desktop='off'; managed desktop attachment remains an explicit error rather
+/// than silently launching an unbound agent.
+pub fn configured_shell_request(cfg: blooddrive.config.AppConfig, prompt: str, cwd: str) -> AgentRequest fails { AgentError } {
+    let .Some(source) = cfg.source.text.clone() else {
+        fail shell_profile_error("the active configuration has no retained shell profile source")
+    }
+    let doc = toml.parse_with(source, .V1_0) catch {
+        e => fail shell_profile_error("cannot parse shell profile TOML: ${std.text.show(e)}"),
+    }
+    let settings = shell_toml_table(doc, "shell", "root")?
+    let selected: Option<str> = match settings {
+        .Some(table) => shell_toml_optional_string(table, "selected", "shell")?,
+        .None => Option.None,
+    }
+    let .Some(selected) = selected else {
+        fail shell_profile_error("agent_shell requires shell.selected")
+    }
+    if selected.trim().len() == 0 || selected.len() > 128 || agent_word_has_control(selected) {
+        fail shell_profile_error("shell.selected is empty, too long, or contains controls")
+    }
+    let timeout_secs = match settings {
+        .Some(table) => shell_toml_optional_u64(table, "timeout_secs", "shell")? ?? 900,
+        .None => 900,
+    }
+    if timeout_secs == 0 || timeout_secs > 86400 {
+        fail shell_profile_error("shell.timeout_secs must be in 1..=86400")
+    }
+    let profiles = shell_toml_table(doc, "shells", "root")?
+    let .Some(profiles) = profiles else {
+        fail shell_profile_error("shell.selected does not name a configured profile")
+    }
+    let .Table(entries) = profiles else {
+        fail shell_profile_error("shells must be a table")
+    }
+    let selected_profile: Option<toml.Value> = Option.None
+    for entry in entries {
+        if entry.key == selected {
+            selected_profile = .Some(entry.value.clone())
+        }
+    }
+    let .Some(profile_value) = selected_profile else {
+        fail shell_profile_error("shell.selected does not name a configured profile")
+    }
+    let prefix = "shells.${selected}"
+    let kind = shell_toml_string(profile_value, "kind", prefix.clone())?
+    let desktop = shell_toml_string(profile_value, "desktop", prefix.clone())?
+    if desktop != "off" && desktop != "required" {
+        fail shell_profile_error("${prefix}.desktop must be 'off' or 'required'")
+    }
+    if desktop == "required" {
+        fail shell_profile_error("managed desktop shell attachment requires the daemon Owner integration")
+    }
+    let transport = shell_toml_optional_string(profile_value, "transport", prefix.clone())?
+    let executable = shell_toml_optional_string(profile_value, "executable", prefix.clone())?
+    let argv = shell_toml_optional_strings(profile_value, "argv", prefix.clone())?
+    let input = shell_toml_optional_string(profile_value, "input", prefix.clone())?
+    if kind == "codex" || kind == "opencode" || kind == "open-code" {
+        if transport is .Some(_) || executable is .Some(_) || argv is .Some(_) || input is .Some(_) {
+            fail shell_profile_error("built-in agent profiles use fixed launch settings")
+        }
+        let .Some(profile) = agent_preset(kind) else {
+            fail shell_profile_error("unsupported built-in agent '$kind'")
+        }
+        let request = agent_request(profile, prompt, cwd)
+        request.timeout_ms = timeout_secs * 1000
+        request
+    } else if kind == "custom" {
+        let .Some(transport) = transport else {
+            fail shell_profile_error("custom agents require transport = 'text' or 'acp'")
+        }
+        let agent_transport = if transport == "text" {
+            AgentTransport.Text
+        } else if transport == "acp" || transport == "acp_stdio" {
+            AgentTransport.Acp
+        } else {
+            fail shell_profile_error("custom agents require text or ACP transport")
+        }
+        let .Some(executable) = executable else {
+            fail shell_profile_error("custom agents require an absolute executable")
+        }
+        let agent_input = match input {
+            .Some(value) => if value == "argument" { AgentInput.Argument } else if value == "stdin" { AgentInput.Stdin } else {
+                fail shell_profile_error("custom agent input must be 'stdin' or 'argument'")
+            },
+            .None => AgentInput.Stdin,
+        }
+        let profile = custom_agent_profile(selected, executable, argv ?? [], agent_transport, agent_input, false)?
+        let request = agent_request(profile, prompt, cwd)
+        request.timeout_ms = timeout_secs * 1000
+        request
+    } else {
+        fail shell_profile_error("unsupported shell profile kind '$kind'")
+    }
+}
+
+/// Runs one configured native shell profile with the live bounded supervisor.
+pub fn run_configured_shell(cfg: blooddrive.config.AppConfig, prompt: str, cwd: str, cancel: std.tasks.CancelSource, control_path: Option<str>) -> AgentReply needs { AgentProcessRunner, std.sys.Env } fails { AgentError } {
+    let request = configured_shell_request(cfg, prompt, cwd)?
+    request.control_path = control_path.clone()
+    run_foreground_agent(request, cancel)?
 }
 
 fn validate_resume_handle(id: str) fails { AgentError } {
@@ -604,6 +779,12 @@ pub fn agent_command(request: AgentRequest) -> std.sys.Command needs { std.sys.E
     if !mcp_empty && !(request.profile.transport is .Acp) {
         fail AgentError.InvalidProfile { detail: "only ACP transport accepts a non-empty mcpServers array directly" }
     }
+    if request.profile.desktop_required && mcp_empty {
+        fail AgentError.InvalidProfile { detail: "desktop = 'required' requires a managed ACP server binding" }
+    }
+    if !request.profile.desktop_required && !mcp_empty {
+        fail AgentError.InvalidProfile { detail: "desktop = 'off' cannot carry a managed ACP server binding" }
+    }
     let prompt = render_agent_prompt(request.prompt, request.context.handoff)?
     let cmd = std.sys.command(request.profile.executable)
     if request.profile.preset is .Custom && request.profile.input is .Argument {
@@ -633,6 +814,11 @@ pub fn agent_command(request: AgentRequest) -> std.sys.Command needs { std.sys.E
     } else {
         cmd.env = .Some(safe_agent_environment())
     }
+    if request.control_path is .Some(path) {
+        let env = match cmd.env.clone() { .Some(entries) => entries, .None => [] }
+        env.push("BLOODDRIVE_AGENT_CONTROL_PATH=$path")
+        cmd.env = .Some(env)
+    }
     std.sys.in_dir(mut cmd, request.cwd)
     std.sys.timeout(mut cmd, request.timeout_ms * 1000000)
     cmd
@@ -652,6 +838,7 @@ pub service AgentProcessRunner {
         timeout_ns: u64,
         cancel: std.tasks.CancelSource,
     ) -> AgentProcessCapture fails { AgentError };
+
 }
 
 fn exit_success(exit: AgentExit) -> bool {
@@ -1321,13 +1508,14 @@ fn agent_acp_cancel_notification(parser: AgentAcpParser) -> Option<str> {
     .Some("{\"jsonrpc\":\"2.0\",\"method\":\"session/cancel\",\"params\":{\"sessionId\":${std.json.encode(session)}}}\n")
 }
 
-/// Sends the best-effort ACP cancellation before the mandatory group abort.
-/// A peer that has already closed its input cannot prevent process cleanup.
+/// Sends the best-effort ACP cancellation, closes the peer's input, and drains
+/// both pipes for a fixed 100 ms before the mandatory group abort. A peer that
+/// has already closed its input cannot extend this bound or prevent cleanup.
 fn abort_agent_on_error(
     move child: std.sys.IoChild,
     transport: AgentTransport,
     parser: AgentAcpParser,
-) needs { std.sys.Process } {
+) needs { std.sys.Process, std.sys.Clock } {
     if transport is .Acp {
         if agent_acp_cancel_notification(parser) is .Some(notification) {
             let data = std.bytes.of_str(notification)
@@ -1338,6 +1526,40 @@ fn abort_agent_on_error(
                 std.sys.IoError { .. } => false,
             }
         }
+        child.close_stdin()
+        let started = std.perf.now_ns()
+        let out_chunk = std.bytes.Bytes.with_capacity(8192)
+        let err_chunk = std.bytes.Bytes.with_capacity(8192)
+        loop {
+            if std.perf.now_ns().saturating_sub(started) >= AGENT_CANCEL_DRAIN_MS * 1_000_000 {
+                break
+            }
+            let out = try {
+                read_agent_stdout(mut child, "agent", AGENT_CANCEL_DRAIN_MS, mut out_chunk)?
+            } catch {
+                AgentError.InvalidProfile { .. } | AgentError.NotFound { .. } | AgentError.LoginRequired { .. } |
+                AgentError.ResumeUnavailable { .. } | AgentError.Timeout { .. } | AgentError.Cancelled |
+                AgentError.Busy { .. } | AgentError.ProtocolUnsupported { .. } | AgentError.Protocol { .. } |
+                AgentError.Exited { .. } | AgentError.OutputLimit { .. } | AgentError.Io { .. } => break,
+            }
+            let err = try {
+                read_agent_stderr(mut child, "agent", AGENT_CANCEL_DRAIN_MS, mut err_chunk)?
+            } catch {
+                AgentError.InvalidProfile { .. } | AgentError.NotFound { .. } | AgentError.LoginRequired { .. } |
+                AgentError.ResumeUnavailable { .. } | AgentError.Timeout { .. } | AgentError.Cancelled |
+                AgentError.Busy { .. } | AgentError.ProtocolUnsupported { .. } | AgentError.Protocol { .. } |
+                AgentError.Exited { .. } | AgentError.OutputLimit { .. } | AgentError.Io { .. } => break,
+            }
+            let exited = try {
+                child.try_wait()?
+            } catch {
+                std.sys.IoError { .. } => break,
+            }
+            if exited is .Some(_) || (out.count == 0 && err.count == 0) {
+                if exited is .Some(_) { break }
+                std.time.sleep(std.time.millis(2))
+            }
+        }
     }
     std.sys.IoChild.abort(move child)
 }
@@ -1345,7 +1567,7 @@ fn abort_agent_on_error(
 /// Live foreground-process runner. `SpawnOptions.piped()` starts a new process
 /// group; `abort` therefore terminates the leader and all descendants, including
 /// after cancellation, timeout, malformed protocol output, or spawn/write failure.
-pub layer Live: AgentProcessRunner needs { std.sys.Process, std.sys.Clock } {
+pub layer Live: AgentProcessRunner needs { std.sys.Process, std.sys.Clock, std.sys.Fs } {
     fn run(
         cmd: std.sys.Command,
         transport: AgentTransport,
@@ -1367,6 +1589,15 @@ pub layer Live: AgentProcessRunner needs { std.sys.Process, std.sys.Clock } {
         let program = cmd.program.clone()
         let launch = cmd.clone()
         launch.timeout_ns = timeout_ns
+        let control_path: Option<str> = .None
+        if cmd.env is .Some(entries) {
+            let prefix = "BLOODDRIVE_AGENT_CONTROL_PATH="
+            for entry in entries {
+                if entry.starts_with(prefix) {
+                    control_path = .Some(entry[prefix.len()..].clone())
+                }
+            }
+        }
         let child = spawn_agent_process(launch, program, timeout_ms)?
         let started = std.perf.now_ns()
         let parser = new_agent_acp_parser(prompt, cwd, resume, mcp_servers_json)
@@ -1388,6 +1619,13 @@ pub layer Live: AgentProcessRunner needs { std.sys.Process, std.sys.Clock } {
         let out_chunk = std.bytes.Bytes.with_capacity(8192)
         let err_chunk = std.bytes.Bytes.with_capacity(8192)
         loop {
+            if control_path.clone() is .Some(path) {
+                let control = std.sys.Fs.read_text(path) ?? ""
+                if control.trim() == "stop" {
+                    std.tasks.CancelSource.cancel(cancel)
+                    fail AgentError.Cancelled
+                }
+            }
             if cancel.is_cancelled() {
                 fail AgentError.Cancelled
             }

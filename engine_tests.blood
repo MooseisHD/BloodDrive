@@ -877,3 +877,19 @@ test "observation reset retires generation without reusing ids" {
     assert second.id == 2 && second.issued_ns == 20
     assert ObservationLedger.generation(ledger) == 2
 }
+
+test "captured observations hash the exact rgba bytes at the capture instant" {
+    let bounds = blooddrive.desktop.Rect { x: 0, y: 0, width: 1, height: 1 }
+    let first_frame = blooddrive.desktop.Frame { bounds, pixels: [1, 2, 3, 4] }
+    let second_frame = blooddrive.desktop.Frame { bounds, pixels: [1, 2, 3, 5] }
+    let ledger = ObservationLedger.new()
+    let first = ledger.issue_captured_at(first_frame, 1_000, 50, .None)?
+    let second = ledger.issue_captured_at(second_frame, 1_000, 75, .None)?
+    assert ObservationEntry.captured_at_ns(first) == 50
+    assert ObservationEntry.captured_at_ns(second) == 75
+    assert ObservationEntry.frame_sha256(first) == "9f64a747e1b97f131fabb6b447296c9b6f0201e79fb3c5356e6c77e89b6a806a"
+    assert ObservationEntry.frame_sha256(second) == "1571902abec0a45661de965dbe90cb0177b98c49fc58a5aabfa1edb6c678d972"
+    assert ObservationEntry.frame_hash(first) != ObservationEntry.frame_hash(second)
+    assert ledger.entry(first.id) is .Some(_)
+    assert ledger.entry(second.id) is .Some(_)
+}

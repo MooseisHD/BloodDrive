@@ -39,8 +39,12 @@ fix `b162c2b`) reports (compiler, test, lint, release, and installation gates pa
   observations were captured with correct labels. Other hardware workflows remain pending.
 
 The earlier `7dd0be3` run reported 383/383 tests and a successful build; it remains historical
-evidence, not proof for the current workspace. The packaging pass separately records shell syntax,
-installer, and unit-file checks in `HANDOFF.md`.
+evidence, not proof for the current workspace. A read-only DeskDive v0.5.2 audit estimates approximately
+**40% code-level Linux parity** (roughly 35–45%), not production readiness. Major remaining gaps are
+MCP/workflow unions and receipts, physical input takeover, condition-driven Watch, streaming
+voice/models, foreground-agent supervision, recording audio/export geometry, configuration/credential
+migration, and semantic/host protocol coverage. GNOME and physical-audio acceptance remain pending.
+The packaging pass separately records shell syntax, installer, and unit-file checks in `HANDOFF.md`.
 
 Additional named integration/hardware evidence from the verification log:
 

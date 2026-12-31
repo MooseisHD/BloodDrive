@@ -199,9 +199,9 @@ test "export publication refuses a destination directory identity change" {
     }
 }
 
-@derive(Copy)
 priv struct RecordingMuxTestState {
     calls: u64,
+    audio_paths: Vec<str>,
 }
 
 priv fn release_recording_mux_test_state(move st: std.sync.Shared<std.sync.Mutex<RecordingMuxTestState>>) {
@@ -216,18 +216,23 @@ priv fn recording_mux_test_increment(st: std.sync.Shared<std.sync.Mutex<Recordin
     std.sync.Shared.with_mutex<RecordingMuxTestState, ()>(st, |mut s: RecordingMuxTestState| -> () { s.calls += 1 })
 }
 
+priv fn recording_mux_test_audio_paths(st: std.sync.Shared<std.sync.Mutex<RecordingMuxTestState>>) -> Vec<str> {
+    std.sync.Shared.with_mutex<RecordingMuxTestState, Vec<str>>(st, |mut s: RecordingMuxTestState| -> Vec<str> { s.audio_paths.clone() })
+}
+
 layer RecordingWorkerMuxFake(mode: u64, move st: std.sync.Shared<std.sync.Mutex<RecordingMuxTestState>>): RecordingAudioMuxer needs { std.sys.Fs } {
     let state: std.sync.Shared<std.sync.Mutex<RecordingMuxTestState>> = move st
     defer release_recording_mux_test_state(move state)
     fn mux(video_path: str, audio_path: str, output_path: str) -> str fails { blooddrive.telemetry.TelemetryError, blooddrive.desktop.DesktopError } {
         recording_mux_test_increment(state)
+        std.sync.Shared.with_mutex<RecordingMuxTestState, ()>(state, |mut s: RecordingMuxTestState| -> () { s.audio_paths.push(audio_path.clone()) })
         let video = std.sys.Fs.read(video_path) catch {
             e => fail blooddrive.telemetry.TelemetryError.Io { detail: "mux fake could not read finalized video: ${e.path}" },
         }
         if video.len() == 0 || audio_path.len() == 0 {
             fail blooddrive.telemetry.TelemetryError.Bad { detail: "mux fake received an empty input" }
         }
-        if mode == 1 && recording_mux_test_calls(state) == 1 {
+        if (mode == 1 && recording_mux_test_calls(state) == 1) || (mode == 2 && recording_mux_test_calls(state) == 2) {
             fail blooddrive.telemetry.TelemetryError.Bad { detail: "synthetic audio mux failure" }
         }
         std.sys.Fs.write(output_path, std.bytes.of_str("muxed-video")) catch {
@@ -238,7 +243,7 @@ layer RecordingWorkerMuxFake(mode: u64, move st: std.sync.Shared<std.sync.Mutex<
 }
 
 fn new_recording_mux_test_state() -> std.sync.Shared<std.sync.Mutex<RecordingMuxTestState>> {
-    std.sync.Shared.new_mutex<RecordingMuxTestState>(RecordingMuxTestState { calls: 0 })
+    std.sync.Shared.new_mutex<RecordingMuxTestState>(RecordingMuxTestState { calls: 0, audio_paths: [] })
 }
 
 test "recording worker rotates, automatically finalizes, muxes audio and never replays" {
@@ -323,11 +328,168 @@ test "audio mux failure preserves finalized video for an explicit retry" {
             // stop retries only finalization, never another capture.
             let _ = recording_fail("synthetic audio mux failure")?
             assert recording_status().state == .Failed
-            let stopped = recording_stop_with_audio(.Some("/audio.wav"))?
+            let stopped = recording_stop_with_audio(.Some("/different.wav"))?
             assert stopped.state == .Idle && stopped.last_file is .Some
             assert recording_mux_test_calls(mux_state) == 2
+            assert recording_mux_test_audio_paths(mux_state) == ["/audio.wav", "/audio.wav"]
             assert std.sys.Fs.read(video_path)? == std.bytes.of_str("muxed-video")
             assert recording_history(10)?.len() == 1
         }
     }
+}
+
+
+layer RecordingCaptureFake: RecordingAudioCapture {
+    fn capture_20ms() -> Vec<i16> fails { blooddrive.telemetry.TelemetryError } {
+        [1000, -1000]
+    }
+}
+
+test "protected recording persists opaque black first frames and preserves HUD policy" {
+    let env: std.sys.EnvMap = std.sys.EnvMap.from([("HOME", "/home/protected-recording")])?
+    provide { std.sys.Env.Fixed(move env), std.sys.MemFs, std.sys.Clock.Fixed, CaptureRecoveryFake(0), RecordingFinalizeFakeEncoder(0) } {
+        let status = recording_start_with_options(.Some("/recordings"), .None, RecordingLimits{}, false, true)?
+        assert status.state == .ProtectedPaused && !status.include_hud
+        assert record_frame()? == 1
+        let active = recording_status()
+        assert active.state == .ProtectedPaused && active.frames == 1
+        let raw = std.sys.Fs.read(active.segments[0].raw_path)?
+        assert raw.len() == 8
+        assert raw[0] == 0 && raw[1] == 0 && raw[2] == 0 && raw[3] == 255
+        assert raw[4] == 0 && raw[5] == 0 && raw[6] == 0 && raw[7] == 255
+        let stopped = recording_stop()?
+        assert stopped.state == .Idle && !stopped.include_hud
+    }
+}
+
+test "clean X11 recording and unknown monitor ids fail before creating raw parts" {
+    let clean_env: std.sys.EnvMap = std.sys.EnvMap.from([("HOME", "/home/clean-recording")])?
+    provide { std.sys.Env.Fixed(move clean_env), std.sys.MemFs, std.sys.Clock.Fixed, CaptureRecoveryFake(4) } {
+        let rejected = try {
+            let _ = recording_start_with_options(.Some("/recordings"), .None, RecordingLimits{}, false, false)?
+            false
+        } catch {
+            blooddrive.telemetry.TelemetryError.Bad { detail } => detail.contains("exclude the HUD"),
+            _ => assert false,
+        }
+        assert rejected
+        assert !std.sys.Fs.exists("/recordings/.recording.part.rgba")?
+    }
+    let monitor_env: std.sys.EnvMap = std.sys.EnvMap.from([("HOME", "/home/monitor-recording")])?
+    provide { std.sys.Env.Fixed(move monitor_env), std.sys.MemFs, std.sys.Clock.Fixed, CaptureRecoveryFake(0) } {
+        let rejected = try {
+            let _ = recording_start(.Some("/recordings"), .Some("missing-monitor"))?
+            false
+        } catch {
+            blooddrive.telemetry.TelemetryError.Bad { detail } => detail.contains("unknown recording monitor"),
+            _ => assert false,
+        }
+        assert rejected
+        assert !std.sys.Fs.exists("/recordings/.recording.part.rgba")?
+        let exact = recording_monitor_bounds([blooddrive.desktop.MonitorInfo { id: "DP-4", bounds: blooddrive.desktop.Rect { x: -1920, y: 20, width: 1920, height: 1080 }, scale_factor: 1.0, primary: false }], .Some("DP-4")) ?? blooddrive.desktop.Rect { x: 0, y: 0, width: 0, height: 0 }
+        assert exact.x == -1920 && exact.y == 20
+    }
+}
+
+test "failed finalization cannot be truncated by a new recording start" {
+    let env: std.sys.EnvMap = std.sys.EnvMap.from([("HOME", "/home/recording-raw-retry")])?
+    provide { std.sys.Env.Fixed(move env), std.sys.MemFs, std.sys.Clock.Fixed, CaptureRecoveryFake(0) } {
+        recording_start(.Some("/recordings"), .None)?
+        record_frame()?
+        let before = recording_status()
+        let raw_path = before.segments[0].raw_path.clone()
+        let raw = std.sys.Fs.read(raw_path.clone())?
+        let _ = recording_fail("synthetic finalization failure")?
+        let rejected = try {
+            let _ = recording_start(.Some("/recordings"), .None)?
+            false
+        } catch {
+            blooddrive.telemetry.TelemetryError.Bad { detail } => detail.contains("finalization retry"),
+            _ => assert false,
+        }
+        assert rejected
+        assert std.sys.Fs.read(raw_path)? == raw
+    }
+}
+
+test "audio retry preserves original source and skips published segments" {
+    let env: std.sys.EnvMap = std.sys.EnvMap.from([("HOME", "/home/recording-segment-audio-retry")])?
+    let mux_state = new_recording_mux_test_state()
+    defer std.sync.Shared.release_mutex<RecordingMuxTestState>(move mux_state)
+    provide { std.sys.Env.Fixed(move env), std.sys.MemFs, std.sys.Clock.Fixed, CaptureRecoveryFake(0), RecordingFinalizeFakeEncoder(0) } {
+        recording_start_with_limits(.Some("/recordings"), .None, RecordingLimits { max_frames: 2, segment_frames: 1, ..RecordingLimits{} })?
+        record_frame()?
+        record_frame()?
+        let mux_l = mux_state.share()
+        provide { RecordingWorkerMuxFake(2, move mux_l) } {
+            let failed = try {
+                let _ = recording_stop_with_audio(.Some("/original.wav"))?
+                false
+            } catch {
+                blooddrive.telemetry.TelemetryError.Bad { .. } => true,
+                _ => assert false,
+            }
+            assert failed
+            assert recording_mux_test_calls(mux_state) == 2
+            let partial = recording_status()
+            assert partial.segments[0].audio_published && !partial.segments[1].audio_published
+            let stopped = recording_stop_with_audio(.Some("/changed.wav"))?
+            assert stopped.state == .Idle
+            assert stopped.segments[0].audio_published && stopped.segments[1].audio_published
+            assert recording_mux_test_calls(mux_state) == 3
+            assert recording_mux_test_audio_paths(mux_state) == ["/original.wav", "/original.wav", "/original.wav"]
+        }
+    }
+}
+
+test "live audio tap streams a pinned WAV sidecar without replay" {
+    let env: std.sys.EnvMap = std.sys.EnvMap.from([("HOME", "/home/recording-live-tap")])?
+    let mux_state = new_recording_mux_test_state()
+    defer std.sync.Shared.release_mutex<RecordingMuxTestState>(move mux_state)
+    provide { std.sys.Env.Fixed(move env), std.sys.MemFs, std.sys.Clock.Fixed, CaptureRecoveryFake(0), RecordingFinalizeFakeEncoder(0), RecordingCaptureFake } {
+        recording_start(.Some("/recordings"), .None)?
+        record_frame()?
+        let status = recording_status()
+        assert recording_tap_capture_once(status)
+        let pcm = "/recordings/.recording-live-audio.pcm"
+        assert recording_live_audio_bytes(pcm) == 4
+        let mux_l = mux_state.share()
+        provide { RecordingWorkerMuxFake(0, move mux_l) } {
+            assert finalize_tapped_recording_worker(.None) == RecordingWorkerPoll.Stopped
+            assert recording_mux_test_calls(mux_state) == 1
+            let paths = recording_mux_test_audio_paths(mux_state)
+            assert paths.len() == 1 && paths[0].ends_with(".recording-live-audio.wav")
+            assert !std.sys.Fs.exists(pcm)?
+            let wav = std.sys.Fs.read(paths[0].clone())?
+            assert wav.len() == 48
+            assert recording_status().state == .Idle
+        }
+    }
+}
+
+test "protected audio mute appends silence only after real audio starts" {
+    let env: std.sys.EnvMap = std.sys.EnvMap.from([("HOME", "/home/recording-protected-audio")])?
+    provide { std.sys.Env.Fixed(move env), std.sys.MemFs, std.sys.Clock.Fixed, CaptureRecoveryFake(0), RecordingCaptureFake } {
+        recording_start_with_options(.Some("/recordings"), .None, RecordingLimits{}, true, true)?
+        let status = recording_status()
+        assert recording_tap_capture_once(status)
+        let pcm = "/recordings/.recording-live-audio.pcm"
+        assert recording_live_audio_bytes(pcm) == 0
+        recording_live_audio_append(pcm, [1, 2])?
+        assert recording_tap_capture_once(status)
+        assert recording_live_audio_bytes(pcm) == 1924
+    }
+}
+
+test "FFmpeg progress and RIFF headers require real first-frame metadata" {
+    assert ffmpeg_progress_has_frame("frame=1")
+    assert ffmpeg_progress_has_frame("frame= 12\n")
+    assert !ffmpeg_progress_has_frame("frame=0")
+    assert !ffmpeg_progress_has_frame("frame=-1")
+    assert !ffmpeg_progress_has_frame("frame=1x")
+    assert !ffmpeg_progress_has_frame("fps=30")
+    let header = recording_wav_header(8)
+    assert header.len() == 44
+    assert header[0] == 'R' && header[1] == 'I' && header[2] == 'F' && header[3] == 'F'
+    assert header[40] == 8 && header[41] == 0 && header[42] == 0 && header[43] == 0
 }

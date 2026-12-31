@@ -104,6 +104,55 @@ pub layer McpInputSpy(move state: std.sync.Shared<std.sync.Mutex<McpInputState>>
     }
 }
 
+@derive(Copy)
+priv struct McpCaptureRetryState {
+    captures: u64,
+    moves: u64,
+    fail_next_capture: bool,
+}
+
+priv fn mcp_capture_retry_state() -> std.sync.Shared<std.sync.Mutex<McpCaptureRetryState>> {
+    std.sync.Shared.new_mutex(McpCaptureRetryState { captures: 0, moves: 0, fail_next_capture: false })
+}
+
+/// Capture fails once on request; input moves remain independently countable.
+pub layer McpCaptureRetryFake(move state: std.sync.Shared<std.sync.Mutex<McpCaptureRetryState>>): blooddrive.desktop.Backend {
+    fn name() -> str { "mcp-capture-retry" }
+    fn capabilities() -> blooddrive.desktop.Capabilities {
+        blooddrive.desktop.Capabilities { capture: true, input_injection: true, physical_input_monitoring: false, keyboard_confirmation: false }
+    }
+    fn monitors() -> Vec<blooddrive.desktop.MonitorInfo> fails { blooddrive.desktop.DesktopError } {
+        [blooddrive.desktop.MonitorInfo { id: "primary", bounds: blooddrive.desktop.default_headless_rect(), scale_factor: 1.0, primary: true }]
+    }
+    fn capture(bounds: blooddrive.desktop.Rect) -> blooddrive.desktop.Frame fails { blooddrive.desktop.DesktopError } {
+        let should_fail = std.sync.Shared.with_mutex<McpCaptureRetryState, bool>(state, |mut s: McpCaptureRetryState| {
+            s.captures = s.captures + 1
+            let failed = s.fail_next_capture
+            s.fail_next_capture = false
+            failed
+        })
+        if should_fail { fail blooddrive.desktop.DesktopError.Backend { detail: "injected post-capture failure" } }
+        blooddrive.desktop.Frame { bounds, pixels: Vec.filled<u8>(bounds.width.to_u64() * 4 * bounds.height.to_u64(), 0x80) }
+    }
+    fn move_to(x: i32, y: i32) fails { blooddrive.desktop.DesktopError } {
+        let _ = (x, y)
+        let _ = std.sync.Shared.with_mutex<McpCaptureRetryState, ()>(state, |mut s: McpCaptureRetryState| { s.moves = s.moves + 1 })
+    }
+    fn button(button: blooddrive.desktop.MouseButton, pressed: bool) fails { blooddrive.desktop.DesktopError } { let _ = (button, pressed) }
+    fn key(key: str, pressed: bool) fails { blooddrive.desktop.DesktopError } { let _ = (key.clone(), pressed) }
+    fn type_text(text: str) fails { blooddrive.desktop.DesktopError } { let _ = text }
+    fn wheel(delta: i32) fails { blooddrive.desktop.DesktopError } { let _ = delta }
+    fn release_all_inputs() fails { blooddrive.desktop.DesktopError } {}
+    fn pointer() -> Option<blooddrive.desktop.PointerState> fails { blooddrive.desktop.DesktopError } { .None }
+    fn foreground_window() -> Option<blooddrive.desktop.WindowInfo> fails { blooddrive.desktop.DesktopError } {
+        .Some(blooddrive.desktop.WindowInfo { id: "retry-window", title: "Retry", app: .Some("fake"), bounds: .Some(blooddrive.desktop.default_headless_rect()) })
+    }
+}
+
+priv fn mcp_capture_retry_moves(state: view std.sync.Shared<std.sync.Mutex<McpCaptureRetryState>>) -> u64 {
+    std.sync.Shared.with_mutex<McpCaptureRetryState, u64>(state, |mut s: McpCaptureRetryState| s.moves)
+}
+
 priv fn mcp_atspi_button(label: str, token: str, press_index: u64, x: i32) -> blooddrive.desktop.SemanticNode {
     blooddrive.desktop.SemanticNode {
         id: "atspi-mcp-$token", app: "editor", role: "push button", name: label.clone(),
@@ -1356,5 +1405,164 @@ test "semantic button press enforces observation policy and Run mode" {
         } else {
             assert false
         }
+    }
+}
+
+test "action update and workflow unions normalize without changing flat calls" {
+    let move_action = std.json.Value.parse("{\"move\":{\"target\":{\"point\":{\"x\":0.25,\"y\":0.75}}}}")?
+    let decoded: ActArgs = std.json.decode("{\"action\":{\"move\":{\"target\":{\"point\":{\"x\":0.25,\"y\":0.75}}}}}")?
+    assert decoded.type is .None
+    let normalized = act_args_from_action(move_action)?
+    assert normalized.type == .Some("move")
+    assert normalized.x == .Some(0.25) && normalized.y == .Some(0.75)
+
+    let update = std.json.Value.parse("{\"ready\":{\"click\":{\"target\":{\"point\":{\"x\":0.5,\"y\":0.5}},\"button\":\"right\",\"count\":2}}}")?
+    let normalized_update = normalize_act(ActArgs { type: .None, update: .Some(update) })?
+    assert normalized_update is .Single { .. }
+    if normalized_update is .Single { args } {
+        assert args.type == .Some("click") && args.count == .Some(2)
+        assert args.button == .Some("right")
+    }
+
+    let block = std.json.Value.parse("{\"block\":[{\"move\":{\"target\":{\"point\":{\"x\":0.1,\"y\":0.2}}}},{\"wait\":{\"ms\":5}}]}")?
+    let sequence = normalize_act(ActArgs { type: .None, update: .Some(block) })?
+    assert sequence is .Sequence { .. }
+    if sequence is .Sequence { workflow, .. } {
+        assert workflow.steps.len() == 2
+    }
+
+    let conflict = std.json.Value.parse("{\"move\":{\"target\":{\"point\":{\"x\":0.1,\"y\":0.1}}}}")?
+    let both = ActArgs { type: .Some("move"), action: .Some(conflict) }
+    assert (try normalize_act(both)) is .Err { .. }
+}
+
+test "workflow checkpoints are first-delivery evidence and replay stays receipt-only" {
+    provide { McpAtspiFake, blooddrive.overlay.NullHud, blooddrive.desktop.Fake, std.sys.Clock.Fixed, std.sys.Env.Test, std.sys.MemFs } {
+        std.sys.Env.Test.set("HOME", "/home/mcp-workflow-parity")
+        let cfg = blooddrive.config.default_config()
+        let state = ServerState {}
+        let observed = observe_desktop_at(ObserveArgs { include_image: .Some(false), request_id: .Some("70") }, cfg, mut state, 1_000_000_000)?
+        let source = if observed.content[0] is .Text { text: text } {
+            std.json.decode<ObservationMeta>(text.clone())?
+        } else {
+            assert false
+            ObservationMeta { observation_id: 0, captured_at_ns: 0, bounds: BoundsJson { x: 0, y: 0, width: 0, height: 0 }, source_bounds: BoundsJson { x: 0, y: 0, width: 0, height: 0 }, viewport: ViewportMeta { bounds: BoundsJson { x: 0, y: 0, width: 0, height: 0 }, width: 0, height: 0, roi: .None, max_size: .None, include_image: false }, request_id: .None, width: 0, height: 0, monitor: .None, foreground_app: .None, pointer_x: .None, pointer_y: .None, semantic: .None }
+        }
+        let steps: Vec<std.json.Value> = [
+            std.json.Value.parse("{\"move\":{\"target\":{\"point\":{\"x\":0.2,\"y\":0.3}}}}")?,
+            std.json.Value.parse("{\"wait\":{\"ms\":5}}")?,
+            std.json.Value.parse("{\"scroll\":{\"target\":{\"point\":{\"x\":0.4,\"y\":0.5}},\"delta\":-2}}")?,
+        ]
+        let workflow = WorkflowArgs { steps, checkpoints: .Some([1]) }
+        let args = ActArgs { type: .None, workflow: .Some(workflow), request_id: .Some("70"), return_observation: .Some(true) }
+        let result = act_desktop_at(args.clone(), cfg, mut state, 1_000_000_001)?
+        assert !mcp.Tool.Result.is_error(result)
+        assert result.content.len() == 3
+        if result.content[0] is .Text { text: text } {
+            let receipt = std.json.decode<ActReceipt>(text.clone())?
+            assert receipt.ok && receipt.action == "workflow"
+            assert receipt.checkpoints.len() == 1
+            assert receipt.outcome is .Some(_)
+            assert receipt.post_observation_id > 0
+            assert receipt.post_observation is .Some(_)
+            if receipt.post_observation is .Some(post) {
+                assert post.captured_at_ns >= source.captured_at_ns
+                assert post.frame_sha256.len() == 64
+                assert post.frame_hash != 0
+            }
+        } else {
+            assert false
+        }
+        let replay = act_desktop_at(args, cfg, mut state, 2_000_000_000)?
+        assert !mcp.Tool.Result.is_error(replay)
+        assert replay.content.len() == 1
+        if replay.content[0] is .Text { text: text } {
+            let receipt = std.json.decode<ActReceipt>(text.clone())?
+            assert receipt.replayed && receipt.checkpoints.len() == 1
+        } else {
+            assert false
+        }
+    }
+}
+
+test "modern state handles isolate observation correlation and annotate schemas" {
+    let env: std.sys.EnvMap = std.sys.EnvMap.from([("HOME", "/home/mcp-modern-scope")])?
+    provide { McpAtspiFake, blooddrive.overlay.NullHud, blooddrive.desktop.Fake, std.sys.Stdio.Capture, std.sys.Env.Fixed(move env), std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Unix.Live, std.sys.Net.Live } {
+        let meta = "{\"io.modelcontextprotocol/protocolVersion\":\"2026-07-28\",\"io.modelcontextprotocol/clientCapabilities\":{}}"
+        std.sys.Stdio.Capture.feed_text("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"server/discover\",\"params\":{\"_meta\":$meta}}\n{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"desktop_observe\",\"arguments\":{\"include_image\":false,\"request_id\":\"73\"},\"_meta\":$meta}}\n{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"desktop_observe\",\"arguments\":{\"include_image\":false,\"request_id\":\"73\"},\"_meta\":$meta}}\n{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"desktop_act\",\"arguments\":{\"state_handle\":\"1\",\"request_id\":\"73\",\"observation_id\":1,\"action\":{\"move\":{\"target\":{\"point\":{\"x\":0.2,\"y\":0.3}}}}},\"_meta\":$meta}}\n{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"desktop_act\",\"arguments\":{\"state_handle\":\"2\",\"request_id\":\"73\",\"observation_id\":1,\"action\":{\"move\":{\"target\":{\"point\":{\"x\":0.2,\"y\":0.3}}}}},\"_meta\":$meta}}\n")
+        run_mcp_server(false, .None)?
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        assert out.contains("serverInfo")
+        assert out.contains("state_handle")
+        let saw_first = false
+        let saw_cross_client_refusal = false
+        for line in out.lines() {
+            if line.contains("\"id\":4") && line.contains("\"ok\":true") { saw_first = true }
+            if line.contains("\"id\":5") && line.contains("not delivered to this client") { saw_cross_client_refusal = true }
+        }
+        assert saw_first && saw_cross_client_refusal
+    }
+    let tools = tool_catalog()?
+    assert tools.len() == 21
+    for tool in tools.view_of() {
+        let schema = std.json.Value.parse(tool.input_schema.as_str().to_owned())?
+        let properties = json_member(schema, "properties") ?? .Object { keys: std.buf.new<str>(), values: std.buf.new<std.json.Value>() }
+        assert json_member(properties, "state_handle") is .Some(_)
+    }
+}
+
+test "modern client scopes survive one-shot dispatch state reload" {
+    let state_path = "/tmp/opencode/mcp-modern-state-reload.json"
+    let env: std.sys.EnvMap = std.sys.EnvMap.from([
+        ("HOME", "/home/mcp-modern-reload"),
+        ("BLOODDRIVE_MCP_STATE_PATH", state_path.clone()),
+    ])?
+    provide { McpAtspiFake, blooddrive.overlay.NullHud, blooddrive.desktop.Fake, std.sys.Stdio.Capture, std.sys.Env.Fixed(move env), std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Unix.Live, std.sys.Net.Live } {
+        let _ = std.sys.Fs.remove(state_path) catch { e => { let _ = std.text.show(e); () } }
+        defer { let _ = std.sys.Fs.remove(state_path) catch { e => { let _ = std.text.show(e); () } } }
+        let meta = "{\"io.modelcontextprotocol/protocolVersion\":\"2026-07-28\",\"io.modelcontextprotocol/clientCapabilities\":{}}"
+        std.sys.Stdio.Capture.feed_text("$DISPATCH_DEFAULT_INITIALIZE\n$DISPATCH_INITIALIZED{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"desktop_observe\",\"arguments\":{\"include_image\":false,\"request_id\":\"73\"},\"_meta\":$meta}}\n")
+        run_mcp_server(false, .None)?
+        let observed = std.sys.Stdio.Capture.stdout_text()?
+        assert observed.contains("\"state_handle\":\"1\"")
+        std.sys.Stdio.CaptureControl.clear_stdout()
+        std.sys.Stdio.Capture.feed_text("$DISPATCH_DEFAULT_INITIALIZE\n$DISPATCH_INITIALIZED{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"desktop_act\",\"arguments\":{\"state_handle\":\"1\",\"request_id\":\"73\",\"observation_id\":1,\"action\":{\"move\":{\"target\":{\"point\":{\"x\":0.2,\"y\":0.3}}}}},\"_meta\":$meta}}\n")
+        run_mcp_server(false, .None)?
+        let acted = std.sys.Stdio.Capture.stdout_text()?
+        assert acted.contains("\"ok\":true")
+        assert acted.contains("\"state_handle\":\"1\"")
+    }
+}
+
+test "post-capture failure retries image without repeating input" {
+    let capture_state = mcp_capture_retry_state()
+    defer std.sync.Shared.release_mutex<McpCaptureRetryState>(move capture_state)
+    let capture_layer = capture_state.share()
+    provide { McpAtspiFake, blooddrive.overlay.NullHud, McpCaptureRetryFake(move capture_layer), std.sys.Clock.Fixed, std.sys.Env.Test, std.sys.MemFs } {
+        std.sys.Env.Test.set("HOME", "/home/mcp-capture-retry")
+        let cfg = blooddrive.config.default_config()
+        let state = ServerState {}
+        let _ = observe_desktop_at(ObserveArgs { include_image: .Some(false), request_id: .Some("70") }, cfg, mut state, 1_000_000_000)?
+        std.sync.Shared.with_mutex<McpCaptureRetryState, ()>(capture_state, |mut s: McpCaptureRetryState| { s.fail_next_capture = true })
+        let args = ActArgs { type: .Some("move"), x: .Some(0.25), y: .Some(0.75), request_id: .Some("70"), command_id: .Some("retry-capture"), return_observation: .Some(true) }
+        let failed = act_desktop_at(args.clone(), cfg, mut state, 1_000_000_001)?
+        assert !mcp.Tool.Result.is_error(failed)
+        if failed.content[0] is .Text { text: text } {
+            let receipt = std.json.decode<ActReceipt>(text.clone())?
+            assert receipt.ok && receipt.observation_error is .Some(_)
+            assert receipt.post_observation_id == 0
+        } else {
+            assert false
+        }
+        let retried = act_desktop_at(args, cfg, mut state, 1_000_000_002)?
+        assert !mcp.Tool.Result.is_error(retried)
+        assert retried.content.len() == 2
+        if retried.content[1] is .Text { text: text } {
+            let receipt = std.json.decode<ActReceipt>(text.clone())?
+            assert receipt.replayed && receipt.observation_error is .None && receipt.post_observation_id > 0
+        } else {
+            assert false
+        }
+        assert mcp_capture_retry_moves(capture_state) == 1
     }
 }

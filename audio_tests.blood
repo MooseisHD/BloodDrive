@@ -64,7 +64,9 @@ test "wake settings defaults mirror the rust control settings" {
 test "detect_wake is case-insensitive and honors the enabled flag" {
     let on = WakeSettings { enabled: true, words: ["Hey Dive", "desk dive"], early_asr_ms: 250, min_silence_ms: 600, min_speech_ms: 100 }
     assert detect_wake("hey dive, click save", on) == .Some("Hey Dive")
-    assert detect_wake("SAY DESK DIVE NOW", on) == .Some("desk dive")
+    assert detect_wake("  DESK DIVE, now", on) == .Some("desk dive")
+    assert detect_wake("SAY DESK DIVE NOW", on) == .None
+    assert detect_wake("desk dive2", on) == .None
     assert detect_wake("nothing to hear here", on) == .None
     let off = WakeSettings { enabled: false, words: ["hey dive"], early_asr_ms: 250, min_silence_ms: 600, min_speech_ms: 100 }
     assert detect_wake("hey dive click save", off) == .None
@@ -73,6 +75,22 @@ test "detect_wake is case-insensitive and honors the enabled flag" {
     // Blank configured words never match.
     let blank = WakeSettings { enabled: true, words: ["   "], early_asr_ms: 250, min_silence_ms: 600, min_speech_ms: 100 }
     assert detect_wake("anything", blank) == .None
+}
+
+test "wake phrases use start boundaries flexible separators and longest match" {
+    let settings = WakeSettings { enabled: true, words: ["", "Hey", "Hey Dive", "！ "], early_asr_ms: 250, min_silence_ms: 600, min_speech_ms: 100 }
+    assert detect_wake("  HEY   Dive，click Save!", settings) == .Some("Hey Dive")
+    let reversed = WakeSettings { words: ["！ ", "Hey Dive", "Hey", ""], ..settings.clone() }
+    assert detect_wake("  HEY   Dive，click Save!", reversed) == .Some("Hey Dive")
+    let flexible = WakeSettings { enabled: true, words: ["  hey，  DIVE！"], ..default_wake_settings() }
+    assert detect_wake("…HEY—Dive: Click, SAVE!  ", flexible) is .Some
+    let ascii = WakeSettings { enabled: true, words: ["Desk"], ..default_wake_settings() }
+    assert detect_wake("Desktop click Save", ascii) == .None
+    assert detect_wake("say Desk, click Save", ascii) == .None
+    assert detect_wake("Desk点击保存", ascii) == .None
+    let unicode = WakeSettings { enabled: true, words: ["小助手", "привет"], ..default_wake_settings() }
+    assert detect_wake("小助手点击保存", unicode) == .Some("小助手")
+    assert detect_wake("ПРИВЕТ, Открой", unicode) == .Some("привет")
 }
 
 test "frame_rms measures speech energy" {

@@ -180,7 +180,7 @@ test "deepseek-chat and ollama resolve default endpoints and models" {
             test_routes("work"),
         )
         let ol = resolve_role("brain", cfg2.routing.brain, cfg2, .None)?
-        assert ol.endpoint == .Some("http://localhost:11434/v1/chat/completions")
+        assert ol.endpoint == .Some("http://localhost:11434/api/chat")
         assert ol.model == "llama3.2"
         assert ol.api_key == .None
         assert ol.thinking == true
@@ -486,7 +486,7 @@ test "build_models resolves a sample config with a disabled role and a per-role 
         assert bundle.brain.api_key == .Some("sk-test-123")
         assert bundle.decide.kind == "ollama"
         assert bundle.decide.model == "llama3.2"
-        assert bundle.decide.endpoint == .Some("http://localhost:11434/v1/chat/completions")
+        assert bundle.decide.endpoint == .Some("http://localhost:11434/api/chat")
         assert bundle.decide.api_key == .None
         assert bundle.motor.kind == "direct"
         assert bundle.motor.endpoint == .None
@@ -566,11 +566,11 @@ test "brain_chat parses a canned OpenAI-style reply" {
 
 test "brain_chat tolerates a missing usage block and falls back to the provider model" {
     provide { http.Client.Stub(.empty()), std.tasks.Tasks.Deterministic } {
-        http.ClientStubCtrl.on_post("/v1/chat/completions", 200, "{\"choices\":[{\"message\":{\"content\":\"ok\"}}]}")
+        http.ClientStubCtrl.on_post("/api/chat", 200, "{\"done\":true,\"message\":{\"role\":\"assistant\",\"content\":\"ok\"}}")
         let p = ResolvedProvider {
             name: "local-ollama",
             kind: "ollama",
-            endpoint: .Some("http://localhost:11434/v1/chat/completions"),
+            endpoint: .Some("http://localhost:11434/api/chat"),
             model: "llama3.2",
             api_key: .None,
             thinking: false,
@@ -1377,5 +1377,129 @@ test "brain_chat_stream_failover never replays malformed SSE" {
         assert err.contains("stream chunk JSON error")
         assert http.ClientStubCtrl.request_count() == 1
         assert seen.len() == 0
+    }
+}
+
+
+priv fn test_ollama_provider(endpoint: str) -> ResolvedProvider {
+    ResolvedProvider {
+        name: "ollama-local",
+        kind: "ollama",
+        endpoint: .Some(endpoint.clone()),
+        model: "llama3.2",
+        api_key: .None,
+        thinking: false,
+        timeout_secs: .None,
+        vision_max_edge: .None,
+    }
+}
+
+test "Ollama native endpoint normalization preserves gateways and /v1" {
+    assert normalize_ollama_endpoint("http://localhost:11434") == "http://localhost:11434/api/chat"
+    assert normalize_ollama_endpoint("http://localhost:11434/api/") == "http://localhost:11434/api/chat"
+    assert normalize_ollama_endpoint("http://localhost:11434/api/chat/") == "http://localhost:11434/api/chat"
+    assert normalize_ollama_endpoint("http://localhost:11434/v1") == "http://localhost:11434/v1/api/chat"
+    assert normalize_ollama_endpoint("http://localhost:11434/tenant/api") == "http://localhost:11434/tenant/api/chat"
+    assert normalize_ollama_models_endpoint("http://localhost:11434/api/chat") == "http://localhost:11434/api/tags"
+    assert normalize_ollama_models_endpoint("http://localhost:11434/tenant/api/") == "http://localhost:11434/tenant/api/tags"
+}
+
+test "Ollama non-streaming chat uses native messages images and usage" {
+    provide { http.Client.Stub(.empty()), std.tasks.Tasks.Deterministic } {
+        http.ClientStubCtrl.on_post("/api/chat", 200, "{\"done\":true,\"message\":{\"role\":\"assistant\",\"content\":\"native ok\",\"thinking\":\"reason\"},\"prompt_eval_count\":11,\"eval_count\":2}")
+        let p = test_ollama_provider("http://localhost:11434/api")
+        let msgs: Vec<BrainMessage> = [
+            BrainMessage { role: "system", content: [BrainContent.Text { text: "be native" }] },
+            BrainMessage { role: "user", content: [BrainContent.Text { text: "look" }, BrainContent.ImagePng { bytes: [0x89u8, 0x50, 0x4e, 0x47] }] },
+        ]
+        let reply = brain_chat(p, msgs)?
+        assert reply.text == "native ok"
+        assert reply.prompt_tokens == 11 && reply.completion_tokens == 2
+        let reqs = http.ClientStubCtrl.requests()
+        assert reqs.len() == 1 && reqs[0].url == "http://localhost:11434/api/chat"
+        let body_text = match reqs[0].body {
+            http.ClientBody.Json { data: data } => data,
+            _ => "",
+        }
+        let wire = std.json.decode<WireOllamaRequest>(body_text)?
+        assert !wire.stream && wire.think == .Some(false)
+        assert wire.format == .Some("json")
+        assert wire.messages.len() == 2
+        assert wire.messages[0].content == "be native"
+        assert wire.messages[1].content == "look"
+        assert wire.messages[1].images == .Some(["iVBORw=="])
+        assert wire.options is .Some
+    }
+}
+
+test "Ollama NDJSON streaming preserves deltas and terminal usage" {
+    provide { http.Client.Stub(.empty()), std.tasks.Tasks.Deterministic } {
+        let ndjson = "{\"done\":false,\"message\":{\"role\":\"assistant\",\"content\":\"Hello\",\"thinking\":\"reason\"}}\n{\"done\":false,\"message\":{\"content\":\" world\"}}\n{\"done\":true,\"message\":{\"content\":\"\"},\"prompt_eval_count\":5,\"eval_count\":2}"
+        http.ClientStubCtrl.on_post("/api/chat", 200, ndjson)
+        let p = test_ollama_provider("http://localhost:11434")
+        let seen: Vec<str> = Vec.new()
+        let reply = brain_chat_stream(p, test_stream_messages(), |delta: str| -> bool {
+            seen.push(delta.clone())
+            true
+        })?
+        assert reply.text == "Hello world"
+        assert reply.prompt_tokens == 5 && reply.completion_tokens == 2
+        assert seen.len() == 2 && seen[0] == "Hello" && seen[1] == " world"
+        let reqs = http.ClientStubCtrl.requests()
+        assert reqs[0].headers.get("Accept") == .Some("application/x-ndjson")
+        let body_text = match reqs[0].body {
+            http.ClientBody.Json { data: data } => data,
+            _ => "",
+        }
+        let wire = std.json.decode<WireOllamaRequest>(body_text)?
+        assert wire.stream && wire.format is .None
+    }
+}
+
+test "Ollama malformed terminal record never replays partial delivery" {
+    provide { http.Client.Stub(.empty()), std.tasks.Tasks.Deterministic } {
+        http.ClientStubCtrl.on_post("/api/chat", 200, "{\"done\":false,\"message\":{\"content\":\"partial\"}}\n{\"message\":{\"content\":\"missing done\"}}\n")
+        http.ClientStubCtrl.on_post("/backup/api/chat", 200, "{\"done\":true,\"message\":{\"content\":\"backup\"}}\n")
+        let primary = test_ollama_provider("http://localhost:11434/api/chat")
+        let backup = test_ollama_provider("http://localhost:11435/api/chat")
+        backup.name = "backup"
+        let seen: Vec<str> = Vec.new()
+        let err = try {
+            let _reply = brain_chat_stream_failover([primary, backup], test_stream_messages(), |delta: str| -> bool {
+                seen.push(delta.clone())
+                true
+            })?
+            "ok"
+        } catch {
+            ModelError.BadResponse { detail: detail } => detail,
+            e => std.text.show(e),
+        }
+        assert err.contains("done")
+        assert http.ClientStubCtrl.request_count() == 1
+        assert seen.len() == 1 && seen[0] == "partial"
+    }
+}
+
+test "Ollama interrupted body fails over only before the first delta" {
+    provide { http.Client.Stub(.empty()), std.tasks.Tasks.Deterministic } {
+        test_body_error("/primary/api/chat", "")
+        http.ClientStubCtrl.on_post("/backup/api/chat", 200, "{\"done\":true,\"message\":{\"content\":\"backup after cut\"}}\n")
+        let primary = test_ollama_provider("http://localhost:11434/primary/api")
+        let backup = test_ollama_provider("http://localhost:11435/backup/api")
+        backup.name = "backup"
+        let reply = brain_chat_stream_failover([primary, backup], test_stream_messages(), |_delta: str| -> bool { true })?
+        assert reply.text == "backup after cut"
+        assert http.ClientStubCtrl.request_count() == 4
+    }
+}
+
+test "Basalt duplicate sparse entries preserve 1M context and vision" {
+    provide { http.Client.Stub(.empty()) } {
+        let body = "{\"models\":[{\"id\":\"Qwen4-35B-A3B Heretic\"}],\"data\":[{\"id\":\"Qwen4-35B-A3B Heretic\",\"meta\":{\"n_ctx\":1048576},\"architecture\":{\"input_modalities\":[\"text\",\"image\"]}}]}"
+        http.ClientStubCtrl.on_get("/v1/models", 200, body)
+        let caps = probe_caps(test_basalt_provider())
+        assert caps.context_tokens == 1048576
+        assert context_budget(caps) == 262144
+        assert caps.vision
     }
 }

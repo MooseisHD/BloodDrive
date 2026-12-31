@@ -22,6 +22,18 @@ The earlier 0.0.26 run for commit `617e1a7` passed **524/524** tests and the `7d
 remain historical evidence only. Packaging shell and installer checks are recorded in
 [HANDOFF.md](HANDOFF.md).
 
+## Remaining Linux parity work — audited 2026-12-31
+
+- Read-only DeskDive v0.5.2 comparison estimates approximately **40% code-level Linux parity**
+  (roughly 35–45%), not production readiness. Windows/macOS remain deferred.
+- Prioritized gaps: MCP action/update/workflow unions and modern discovery/metadata/state handles;
+  workflow checkpoints/post-action review receipts; client-scoped observation freshness; physical
+  XInput2/evdev takeover; condition-driven Watch and HUD suppression; streaming STT/TTS and voice
+  output; foreground-agent supervision; model retry/failover and Ollama NDJSON; live recording audio
+  and export geometry; configuration/credential migration; semantic and host protocol coverage.
+- GNOME portal authorization/reconnect, target-monitor placement/capture exclusion, physical audio,
+  multi-monitor input, native confirmations, and live performance targets remain hardware-pending.
+
 ## Native controller milestone — `519785c` / `507077c` / `56c46f1` / `617e1a7`
 
 - Real interactive pill and 11-tab panel are implemented in X11/XWayland with Xft bold text and an

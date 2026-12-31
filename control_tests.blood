@@ -812,6 +812,45 @@ test "explicit recording captures session frames only while active" {
     }
 }
 
+test "physical button takeover pauses and explicit Resume continues" {
+    provide { blooddrive.desktop.Fake, http.Client.Stub(.empty()), std.tasks.Tasks.Deterministic, std.sys.Stdio.Null, blooddrive.engine.AutoConfirm, std.sys.Env.Test, std.sys.MemFs(), std.sys.Clock.Fixed } {
+        http.ClientStubCtrl.on_post("/v1/chat/completions", 200, r#"{"choices":[{"message":{"content":"{\"actions\":[],\"summary\":\"resumed\",\"status\":\"completed\"}"}}]}"#)
+        blooddrive.policy.write_control_command(.Some("/run/control"), blooddrive.policy.ControlCommand.Resume)?
+        let opts = SessionOptions { prompt: .Some("work"), text_only: true, transcript: false, headless: false, task_kind: .Some(TaskKind.Run), config_path: .None, control_path: .Some("/run/control"), state_path: .Some("/run/session.json") }
+        opts.physical_input_injection = physical_input_injection([blooddrive.desktop.InputEvent {
+            source: .Physical,
+            kind: .Button { button: blooddrive.desktop.MouseButton.Left, pressed: true, on_overlay: false },
+        }], false)
+        let result = run_session(opts, stub_cfg(.Some(1)), stub_bundle(), [])?
+        assert result.turns == 1
+        assert !result.stopped_by_user
+        assert result.stop_reason == "model_finished"
+        assert result.summary == "resumed"
+    }
+}
+
+test "physical double Escape stops before capture or inference" {
+    provide { blooddrive.desktop.Fake, http.Client.Stub(.empty()), std.tasks.Tasks.Deterministic, std.sys.Stdio.Null, blooddrive.engine.AutoConfirm, std.sys.Env.Test, std.sys.MemFs(), std.sys.Clock.Fixed } {
+        let opts = SessionOptions { prompt: .Some("work"), text_only: true, transcript: false, headless: false, task_kind: .Some(TaskKind.Run), config_path: .None }
+        opts.physical_input_injection = physical_input_injection([], true)
+        let result = run_session(opts, stub_cfg(.None), stub_bundle(), [])?
+        assert result.turns == 0
+        assert result.observations == 0
+        assert result.stopped_by_user
+        assert result.stop_reason == "double_escape"
+        assert http.ClientStubCtrl.request_count() == 0
+    }
+}
+
+test "physical takeover categories ignore releases" {
+    let press = blooddrive.desktop.InputEvent { source: .Physical, kind: .Key { key: "a", pressed: true } }
+    let release = blooddrive.desktop.InputEvent { source: .Physical, kind: .Key { key: "a", pressed: false } }
+    assert blooddrive.desktop.evdev_takeover_category([release.clone()]) is .None
+    assert blooddrive.desktop.evdev_takeover_category([release, press]) == .Some("keyboard")
+    assert blooddrive.desktop.evdev_takeover_category([blooddrive.desktop.InputEvent { source: .Physical, kind: .Scroll { delta: 1 } }]) == .Some("scroll")
+    assert blooddrive.desktop.evdev_takeover_category([blooddrive.desktop.InputEvent { source: .Physical, kind: .Motion { dx: 1.0, dy: 0.0 } }]) == .Some("motion")
+}
+
 test "reset retires observations holds and pending prompts" {
     provide { blooddrive.desktop.Fake } {
         let bounds = blooddrive.desktop.default_headless_rect()

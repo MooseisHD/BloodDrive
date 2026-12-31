@@ -77,8 +77,30 @@ locally before those pushes.
   causing `BadWindow` in `X_GetProperty` and terminating MCP. `ff0802f` rejects `None` and
   `PointerRoot` before the property read and adds a focus-sentinel regression. **100/100** capture
   cancellation cycles and **500/500** post-Stop mutation refusals pass.
-- GNOME remains locked; no lock-state change was made. Native Wayland presentation, target-monitor
-  visuals, physical audio, portal reconnect, and live latency acceptance remain hardware-pending.
+- GNOME remains locked; no lock-state change was made. A fresh installed-binary benchmark at `ba8211a`
+  (SHA-256 `570da70390893296e79625054fd0eb1c2f9babf4bfa10f0a431e6eb19d29515d`) reported
+  `CreateSession denied (response 2)` in primary, full-desktop, and region modes: **22 errors per mode,
+  zero valid samples**. Evidence: `/tmp/opencode/blooddrive_capture_locked_current.json`. Native
+  Wayland presentation, target-monitor visuals, physical audio, portal reconnect, and live latency
+  acceptance remain hardware-pending.
+
+## Remaining Linux parity work — audited 2026-12-31
+
+- Read-only comparison against DeskDive v0.5.2 estimates approximately **40% code-level Linux
+  parity** (roughly 35–45%). This is not a production-readiness score. Windows and macOS remain
+  deferred, and no hardware verification is implied by source coverage.
+- MCP/workflow: upstream action/update/workflow unions, modern discovery/metadata/state handles,
+  workflow checkpoints/post-action review receipts, client-scoped observation correlation, real frame
+  hashes, and post-capture timestamps remain priority work.
+- Input/Watch: physical XInput2/evdev takeover for buttons, scrolling and keyboard, 350 ms
+  double-Escape handling, configured Watch conditions/decider inference, spending guards, and
+  Matched/LocalOnly/Unavailable states remain open.
+- Voice/models/hosts: strict local-only wake enforcement, streaming STT/TTS and voice-output routing,
+  foreground-agent production supervision, model retry/failover and Ollama NDJSON, live recording audio
+  and export/window geometry, configuration migration and atomic credential handling remain open.
+- GNOME portal authorization/reconnect, target-monitor placement and capture exclusion, physical audio,
+  multi-monitor input, native confirmation workflows, and live performance targets still require an
+  unlocked desktop. No lock-state change or production-readiness claim is made.
 
 ## Blood 0.0.28 migration — previous release verified
 

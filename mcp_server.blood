@@ -233,6 +233,59 @@ priv fn json_member(doc: std.json.Value, key: str) -> Option<std.json.Value> {
     .None
 }
 
+priv fn json_text(value: std.json.Value) -> Option<str> {
+    if value is .Str { value: text } { .Some(text.clone()) } else { .None }
+}
+
+priv fn json_object_put(doc: std.json.Value, key: str, value: std.json.Value) -> std.json.Value {
+    if doc is .Object { keys, values } {
+        let out_keys = std.buf.new<str>()
+        let out_values = std.buf.new<std.json.Value>()
+        let found = false
+        let n = std.num.min<u64>(keys.len(), values.len())
+        for i in 0..n {
+            if keys.get(i) == key {
+                out_keys.push(key.clone())
+                out_values.push(value.clone())
+                found = true
+            } else {
+                out_keys.push(keys.get(i).clone())
+                out_values.push(values.get(i).clone())
+            }
+        }
+        if !found {
+            out_keys.push(key.clone())
+            out_values.push(value.clone())
+        }
+        .Object { keys: out_keys, values: out_values }
+    } else {
+        doc
+    }
+}
+
+priv fn json_object_set(doc: std.json.Value, key: str, value: std.json.Value) -> std.json.Value {
+    if doc is .Object { keys, values } {
+        let out_keys = std.buf.new<str>()
+        let out_values = std.buf.new<std.json.Value>()
+        let n = std.num.min<u64>(keys.len(), values.len())
+        for i in 0..n {
+            if keys.get(i) != key {
+                out_keys.push(keys.get(i).clone())
+                out_values.push(values.get(i).clone())
+            }
+        }
+        if value is .Null {
+            .Object { keys: out_keys, values: out_values }
+        } else {
+            out_keys.push(key.clone())
+            out_values.push(value.clone())
+            .Object { keys: out_keys, values: out_values }
+        }
+    } else {
+        doc
+    }
+}
+
 /// Encodes a captured RGBA8 frame as PNG bytes via `pkg/image`.
 ///
 /// `blooddrive.desktop.Frame` carries tightly packed straight RGBA8; the pixels are lifted
@@ -249,8 +302,37 @@ fn frame_to_png(f: blooddrive.desktop.Frame) -> Vec<u8> fails { image.Error } {
 }
 
 /// Parses an input schema, mapping `pkg/mcp` errors onto `McpError.Transport`.
+/// Every tool accepts an optional opaque client handle. Legacy clients simply
+/// omit it; modern clients use it to select their observation/command scope.
 fn parse_schema(raw: str) -> mcp.Schema fails { McpError } {
-    mcp.Schema.parse(raw) catch { e => fail McpError.Transport { detail: e.message } }
+    let doc = std.json.Value.parse(raw) catch { e => fail McpError.BadArguments { detail: e.format() } }
+    let properties = json_member(doc.clone(), "properties") ?? .Object { keys: std.buf.new<str>(), values: std.buf.new<std.json.Value>() }
+    let handle_schema = std.json.Value.parse("{\"type\":\"string\",\"description\":\"Opaque client state handle returned by desktop_observe\"}") catch { e => fail McpError.BadArguments { detail: e.format() } }
+    let properties = json_object_put(properties, "state_handle", handle_schema)
+    let doc = json_object_put(doc, "properties", properties)
+    mcp.Schema.parse(std.json.Value.encode(doc)) catch { e => fail McpError.Transport { detail: e.message } }
+}
+
+/// Adds the upstream action/update/workflow union without dropping any legacy
+/// flat fields. Runtime normalization below performs the strict union and
+/// nested-target validation because `pkg/mcp` intentionally does not validate
+/// JSON Schema dialects.
+fn parse_act_schema(raw: str) -> mcp.Schema fails { McpError } {
+    let doc = std.json.Value.parse(raw) catch { e => fail McpError.BadArguments { detail: e.format() } }
+    let properties = json_member(doc.clone(), "properties") ?? .Object { keys: std.buf.new<str>(), values: std.buf.new<std.json.Value>() }
+    let object_schema = std.json.Value.parse("{\"type\":\"object\"}") catch { e => fail McpError.BadArguments { detail: e.format() } }
+    let properties = json_object_put(properties, "action", object_schema.clone())
+    let properties = json_object_put(properties, "update", object_schema.clone())
+    let properties = json_object_put(properties, "workflow", object_schema)
+    let coordinates = std.json.Value.parse("{\"type\":\"string\",\"enum\":[\"source_normalized\"]}") catch { e => fail McpError.BadArguments { detail: e.format() } }
+    let post_action = std.json.Value.parse("{\"type\":\"string\",\"enum\":[\"automatic\",\"client_managed\"]}") catch { e => fail McpError.BadArguments { detail: e.format() } }
+    let properties = json_object_put(properties, "coordinates", coordinates)
+    let properties = json_object_put(properties, "post_action", post_action)
+    let doc = json_object_put(doc, "properties", properties)
+    let doc = json_object_set(doc, "required", .Null)
+    let union = std.json.Value.parse("[{\"required\":[\"type\"]},{\"required\":[\"action\"]},{\"required\":[\"update\"]},{\"required\":[\"workflow\"]}]") catch { e => fail McpError.BadArguments { detail: e.format() } }
+    let doc = json_object_put(doc, "oneOf", union)
+    parse_schema(std.json.Value.encode(doc))?
 }
 
 // --- Tool catalog ---
@@ -268,7 +350,7 @@ pub fn tool_catalog() -> Vec<mcp.Tool> fails { McpError } {
         mcp.Tool.new(
             "desktop_act",
             "Perform one guarded desktop action against the delivered observation (observation_id/source_observation_id, or its request_id correlation). Point actions carry normalized x/y (0..1) in the observation source bounds, not the cropped viewport; key carries a keys array; drag carries from/to points; hold/release carry a mouse button; `button`/`press_button` carries a stable six-field AT-SPI target. The receipt echoes command_id/request_id and source observation identity (idempotency); return_observation adds a ledgered post-action capture.",
-            parse_schema("{\"type\":\"object\",\"required\":[\"type\"],\"properties\":{\"type\":{\"type\":\"string\",\"enum\":[\"text\",\"key\",\"click\",\"move\",\"drag\",\"scroll\",\"wait\",\"hold\",\"release\",\"release_all\",\"annotate\",\"begin_turn\",\"finish\",\"button\",\"press_button\"]},\"target\":{\"type\":\"object\",\"required\":[\"application\",\"pid\",\"label\",\"window\",\"element_token\",\"press_index\"],\"properties\":{\"application\":{\"type\":\"string\",\"minLength\":1},\"pid\":{\"type\":\"integer\",\"minimum\":1},\"label\":{\"type\":\"string\"},\"window\":{\"type\":\"string\"},\"element_token\":{\"type\":\"string\",\"minLength\":1},\"press_index\":{\"type\":\"integer\",\"minimum\":0}},\"additionalProperties\":false},\"application\":{\"type\":\"string\"},\"pid\":{\"type\":\"integer\",\"minimum\":1},\"label\":{\"type\":\"string\"},\"window\":{\"type\":\"string\"},\"element_token\":{\"type\":\"string\"},\"press_index\":{\"type\":\"integer\",\"minimum\":0},\"text\":{\"type\":\"string\"},\"keys\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"x\":{\"type\":\"number\",\"minimum\":0,\"maximum\":1},\"y\":{\"type\":\"number\",\"minimum\":0,\"maximum\":1},\"button\":{\"type\":\"string\",\"enum\":[\"left\",\"right\",\"middle\"]},\"count\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":3},\"delta\":{\"type\":\"integer\"},\"secs\":{\"type\":\"number\",\"minimum\":0,\"maximum\":60},\"from\":{\"type\":\"object\",\"properties\":{\"x\":{\"type\":\"number\",\"minimum\":0,\"maximum\":1},\"y\":{\"type\":\"number\",\"minimum\":0,\"maximum\":1}},\"additionalProperties\":false},\"to\":{\"type\":\"object\",\"properties\":{\"x\":{\"type\":\"number\",\"minimum\":0,\"maximum\":1},\"y\":{\"type\":\"number\",\"minimum\":0,\"maximum\":1}},\"additionalProperties\":false},\"shapes\":{\"type\":\"array\",\"items\":{\"type\":\"object\",\"required\":[\"kind\"],\"properties\":{\"kind\":{\"type\":\"string\",\"enum\":[\"circle\",\"box\",\"normalized_rect\",\"arrow\",\"label\"]},\"x\":{\"type\":\"number\"},\"y\":{\"type\":\"number\"},\"width\":{\"type\":\"number\"},\"height\":{\"type\":\"number\"},\"x2\":{\"type\":\"number\"},\"y2\":{\"type\":\"number\"},\"label\":{\"type\":\"string\"},\"color\":{\"type\":\"string\"},\"radius\":{\"type\":\"number\",\"exclusiveMinimum\":0},\"radius_px\":{\"type\":\"number\",\"exclusiveMinimum\":0}},\"additionalProperties\":false}},\"command_id\":{\"type\":\"string\"},\"request_id\":{\"type\":\"string\",\"pattern\":\"^[0-9]+$\"},\"observation_id\":{\"type\":\"integer\",\"minimum\":0},\"source_observation_id\":{\"type\":\"integer\",\"minimum\":0},\"topology_revision\":{\"type\":\"integer\",\"minimum\":0},\"return_observation\":{\"type\":\"boolean\"}},\"additionalProperties\":false}")?,
+            parse_act_schema("{\"type\":\"object\",\"required\":[\"type\"],\"properties\":{\"type\":{\"type\":\"string\",\"enum\":[\"text\",\"key\",\"click\",\"move\",\"drag\",\"scroll\",\"wait\",\"hold\",\"release\",\"release_all\",\"annotate\",\"begin_turn\",\"finish\",\"button\",\"press_button\"]},\"target\":{\"type\":\"object\",\"required\":[\"application\",\"pid\",\"label\",\"window\",\"element_token\",\"press_index\"],\"properties\":{\"application\":{\"type\":\"string\",\"minLength\":1},\"pid\":{\"type\":\"integer\",\"minimum\":1},\"label\":{\"type\":\"string\"},\"window\":{\"type\":\"string\"},\"element_token\":{\"type\":\"string\",\"minLength\":1},\"press_index\":{\"type\":\"integer\",\"minimum\":0}},\"additionalProperties\":false},\"application\":{\"type\":\"string\"},\"pid\":{\"type\":\"integer\",\"minimum\":1},\"label\":{\"type\":\"string\"},\"window\":{\"type\":\"string\"},\"element_token\":{\"type\":\"string\"},\"press_index\":{\"type\":\"integer\",\"minimum\":0},\"text\":{\"type\":\"string\"},\"keys\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"x\":{\"type\":\"number\",\"minimum\":0,\"maximum\":1},\"y\":{\"type\":\"number\",\"minimum\":0,\"maximum\":1},\"button\":{\"type\":\"string\",\"enum\":[\"left\",\"right\",\"middle\"]},\"count\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":3},\"delta\":{\"type\":\"integer\"},\"secs\":{\"type\":\"number\",\"minimum\":0,\"maximum\":60},\"from\":{\"type\":\"object\",\"properties\":{\"x\":{\"type\":\"number\",\"minimum\":0,\"maximum\":1},\"y\":{\"type\":\"number\",\"minimum\":0,\"maximum\":1}},\"additionalProperties\":false},\"to\":{\"type\":\"object\",\"properties\":{\"x\":{\"type\":\"number\",\"minimum\":0,\"maximum\":1},\"y\":{\"type\":\"number\",\"minimum\":0,\"maximum\":1}},\"additionalProperties\":false},\"shapes\":{\"type\":\"array\",\"items\":{\"type\":\"object\",\"required\":[\"kind\"],\"properties\":{\"kind\":{\"type\":\"string\",\"enum\":[\"circle\",\"box\",\"normalized_rect\",\"arrow\",\"label\"]},\"x\":{\"type\":\"number\"},\"y\":{\"type\":\"number\"},\"width\":{\"type\":\"number\"},\"height\":{\"type\":\"number\"},\"x2\":{\"type\":\"number\"},\"y2\":{\"type\":\"number\"},\"label\":{\"type\":\"string\"},\"color\":{\"type\":\"string\"},\"radius\":{\"type\":\"number\",\"exclusiveMinimum\":0},\"radius_px\":{\"type\":\"number\",\"exclusiveMinimum\":0}},\"additionalProperties\":false}},\"command_id\":{\"type\":\"string\"},\"request_id\":{\"type\":\"string\",\"pattern\":\"^[0-9]+$\"},\"observation_id\":{\"type\":\"integer\",\"minimum\":0},\"source_observation_id\":{\"type\":\"integer\",\"minimum\":0},\"topology_revision\":{\"type\":\"integer\",\"minimum\":0},\"return_observation\":{\"type\":\"boolean\"}},\"additionalProperties\":false}")?,
         ),
         mcp.Tool.new(
             "overlay_annotate",
@@ -601,6 +683,14 @@ priv struct StoredCommand {
 /// overlay annotation buffer and persistent command-result registry. The
 /// ledger owns observation identity and freshness; the metadata list is only a
 /// delivery/correlation index and never allocates observation IDs.
+pub struct ClientServerState {
+    handle: str,
+    delivered_observations: Vec<ObservationMeta> = Vec.new<ObservationMeta>(),
+    annotations: Vec<AnnotateShapeArgs> = Vec.new<AnnotateShapeArgs>(),
+    annotation_layer: blooddrive.overlay.AnnotationLayer = blooddrive.overlay.annotation_layer_new(),
+    completed_commands: Vec<StoredCommand> = Vec.new<StoredCommand>(),
+}
+
 pub struct ServerState {
     observations: blooddrive.engine.ObservationLedger = blooddrive.engine.ObservationLedger.new(),
     delivered_observations: Vec<ObservationMeta> = Vec.new<ObservationMeta>(),
@@ -610,6 +700,63 @@ pub struct ServerState {
     /// later call replaces or clears shapes without repeating observation IDs.
     annotation_layer: blooddrive.overlay.AnnotationLayer = blooddrive.overlay.annotation_layer_new(),
     completed_commands: Vec<StoredCommand> = Vec.new<StoredCommand>(),
+    client_scopes: Vec<ClientServerState> = Vec.new<ClientServerState>(),
+    next_client_id: u64 = 1,
+    /// Set only on a scoped copy; never persisted as client identity.
+    active_client: Option<str> = .None,
+}
+
+priv fn new_client_scope(handle: str) -> ClientServerState {
+    ClientServerState { handle: handle.clone() }
+}
+
+priv fn find_client_scope(state: ServerState, handle: str) -> Option<ClientServerState> {
+    for scope in state.client_scopes.view_of() {
+        if scope.handle == handle { return .Some(scope.clone()) }
+    }
+    .None
+}
+
+priv fn scoped_server_state(state: ServerState, handle: str) -> Option<ServerState> {
+    let .Some(scope) = find_client_scope(state, handle) else { return .None }
+    .Some(ServerState {
+        observations: state.observations.clone(),
+        delivered_observations: scope.delivered_observations.clone(),
+        annotations: scope.annotations.clone(),
+        annotation_layer: scope.annotation_layer.clone(),
+        completed_commands: scope.completed_commands.clone(),
+        active_client: .Some(handle.clone()),
+        ..state.clone()
+    })
+}
+
+priv fn commit_scoped_server_state(mut state: ServerState, handle: str, scoped: ServerState) {
+    state.observations = scoped.observations.clone()
+    // The scoped copy carries both existing scopes and a newly allocated one.
+    // Replace the list as a whole so allocation and one-shot dispatch cannot
+    // lose the incremented next ID or the new handle.
+    state.client_scopes = scoped.client_scopes.clone()
+    state.next_client_id = scoped.next_client_id
+    for i in 0..state.client_scopes.len() {
+        if state.client_scopes[i].handle == handle {
+            state.client_scopes[i].delivered_observations = scoped.delivered_observations.clone()
+            state.client_scopes[i].annotations = scoped.annotations.clone()
+            state.client_scopes[i].annotation_layer = scoped.annotation_layer.clone()
+            state.client_scopes[i].completed_commands = scoped.completed_commands.clone()
+        }
+    }
+}
+
+priv fn allocate_client_scope(mut state: ServerState) -> (str, ServerState) fails { McpError } {
+    if state.client_scopes.len() >= 128 {
+        fail McpError.BadArguments { detail: "Too many active state handles" }
+    }
+    let handle = std.text.show(state.next_client_id)
+    state.next_client_id = state.next_client_id + 1
+    state.client_scopes.push(new_client_scope(handle.clone()))
+    let scoped = scoped_server_state(state.clone(), handle.clone()) ??
+        fail McpError.Backend { detail: "could not allocate the client state handle" }
+    (handle, scoped)
 }
 
 /// The source viewport delivered by `desktop_observe`. `bounds` remains in the
@@ -644,6 +791,13 @@ pub struct ObservationMeta {
     pointer_x: Option<i32>,
     pointer_y: Option<i32>,
     semantic: Option<str>,
+    /// Legacy u64 fingerprint and full SHA-256 of the masked source raster.
+    frame_hash: u64 = 0,
+    frame_sha256: str = "",
+    state_handle: Option<str> = .None,
+    /// False for internal/checkpoint captures: explicit IDs remain valid, but
+    /// they do not become the latest or request-correlated implicit target.
+    implicit: bool = true,
 }
 
 /// A normalized ROI rectangle for `desktop_observe`.
@@ -664,6 +818,7 @@ pub struct ObserveArgs {
     max_size: Option<u32> = .None,
     roi: Option<ObserveRoi> = .None,
     request_id: Option<str> = .None,
+    state_handle: Option<str> = .None,
 }
 
 /// A normalized point in an `desktop_act` argument.
@@ -703,11 +858,21 @@ pub struct AnnotateArgs {
     topology_revision: Option<u64> = .None,
 }
 
-/// `desktop_act` arguments: a flattened action union (upstream's
-/// one-of action/update/workflow collapsed to one flat schema).
+/// Upstream `workflow_v1` payload. Steps remain JSON values until normalized
+/// into the existing guarded primitive path, so legacy flat calls keep their
+/// original behavior.
+@derive(std.Json)
+pub struct WorkflowArgs {
+    steps: Vec<std.json.Value>,
+    checkpoints: Option<Vec<u64>> = .None,
+}
+
+/// `desktop_act` arguments. The original flat `type` form remains compatible;
+/// `action`, `update.ready` and `update.block` normalize onto that path, while
+/// `workflow` uses the bounded sequence runner below.
 @derive(std.Json)
 pub struct ActArgs {
-    type: Option<str>,
+    type: Option<str> = .None,
     /// Canonical stable AT-SPI target binding for a `button` action.
     target: Option<ButtonTargetJson> = .None,
     /// Flat aliases retained for simple MCP clients.
@@ -734,6 +899,15 @@ pub struct ActArgs {
     source_observation_id: Option<u64> = .None,
     topology_revision: Option<u64> = .None,
     return_observation: Option<bool> = .None,
+    action: Option<std.json.Value> = .None,
+    update: Option<std.json.Value> = .None,
+    workflow: Option<WorkflowArgs> = .None,
+    coordinates: Option<str> = .None,
+    post_action: Option<str> = .None,
+    /// Internal sequence grounding switch. Checkpoints and an unrequested final
+    /// image do not become the next implicit delivered observation.
+    deliver_observation: Option<bool> = .None,
+    state_handle: Option<str> = .None,
 }
 
 /// `session_status` arguments (`wait_ms` is capped at 10000 upstream).
@@ -761,6 +935,36 @@ priv struct StateFile {
     pid: Option<u64> = .None,
 }
 
+/// A checkpoint is evidence only; it never acquires action authority.
+@derive(std.Json)
+pub struct CheckpointReceipt {
+    step: u64,
+    observation: ObservationMeta,
+}
+
+/// Read-only explanation of a pending local choice. It carries no approval
+/// token and never grants confirmation authority to the MCP caller.
+@derive(std.Json)
+pub struct ReviewReceiptJson {
+    review_id: str,
+    reason: str,
+    local_decision_required: bool,
+    action_summary: Option<str> = .None,
+}
+
+@derive(Copy, std.Json)
+pub struct ReviewProgressJson {
+    completed_steps: u64,
+    planned_steps: u64,
+}
+
+@derive(std.Json)
+pub struct WorkflowOutcomeJson {
+    status: str,
+    completed_steps: u64,
+    planned_steps: u64,
+}
+
 /// An execution receipt echoed back to the client (idempotency: the
 /// `command_id` is echoed unchanged).
 @derive(std.Json)
@@ -785,6 +989,17 @@ pub struct ActReceipt {
     refused: bool = false,
     /// True only when a prior command with this `command_id` was replayed.
     replayed: bool = false,
+    /// Ordered evidence captured after selected intermediate steps.
+    checkpoints: Vec<CheckpointReceipt> = [],
+    /// Pending local review explanation, when confirmation is required.
+    review: Option<ReviewReceiptJson> = .None,
+    review_progress: Option<ReviewProgressJson> = .None,
+    /// Post-action capture failure is independent of whether input landed.
+    observation_error: Option<str> = .None,
+    retryable: bool = false,
+    status: str = "executed",
+    outcome: Option<WorkflowOutcomeJson> = .None,
+    post_action: str = "automatic",
 }
 
 /// `overlay_annotate` result: the published shapes plus their source-observation
@@ -849,7 +1064,8 @@ priv fn stored_command_result(stored: StoredCommand, replayed: bool) -> mcp.Tool
     let receipt = stored.receipt.clone()
     receipt.replayed = replayed
     let structured = receipt_result(receipt, false)
-    if stored.image_base64.len() > 0 {
+    let sequence = stored.receipt.action == "workflow" || stored.receipt.action == "update_block"
+    if !sequence && stored.image_base64.len() > 0 {
         mcp.Tool.Result {
             content: [
                 .Image { data_base64: stored.image_base64.clone(), mime_type: stored.image_mime.clone() },
@@ -950,18 +1166,11 @@ priv fn bounds_json(rect: blooddrive.desktop.Rect) -> BoundsJson {
     BoundsJson { x: rect.x, y: rect.y, width: rect.width, height: rect.height }
 }
 
-/// Safest local seam for a timestamped captured observation. Blood 0.0.28's
-/// shared `issue_captured` validates geometry but only uses `std.perf.now_ns`;
-/// this wrapper retains that validation and uses the public explicit-time
-/// `ObservationLedger.issue_at` API for deterministic MCP preflight tests.
+/// Timestamped captured observation with the exact policy-masked RGBA hash.
+/// The explicit-time seam keeps freshness tests deterministic while using the
+/// same SHA-256 and legacy fingerprint as production capture paths.
 priv fn issue_captured_at(mut ledger: blooddrive.engine.ObservationLedger, frame: blooddrive.desktop.Frame, ttl_ns: u64, now_ns: u64, move expected_window: Option<blooddrive.desktop.WindowInfo>) -> blooddrive.engine.ObservationEntry fails { blooddrive.desktop.DesktopError } {
-    let b = frame.bounds
-    let expected_len = b.width.to_u64() * 4u64 * b.height.to_u64()
-    if b.width == 0 || b.height == 0 || frame.pixels.len() != expected_len {
-        fail blooddrive.desktop.DesktopError.InvalidInput { detail: "capture geometry does not match its RGBA buffer" }
-    }
-    let id = blooddrive.engine.ObservationLedger.next_id(ledger)
-    blooddrive.engine.ObservationLedger.issue_at(mut ledger, id, b, ttl_ns, now_ns, expected_window)
+    blooddrive.engine.ObservationLedger.issue_captured_at(mut ledger, frame, ttl_ns, now_ns, expected_window)?
 }
 
 /// Records only delivery/correlation metadata. Observation identity and TTL
@@ -986,8 +1195,14 @@ priv fn delivered_observation(state: ServerState, observation_id: u64) -> Option
 
 priv fn latest_delivered_observation(state: ServerState) -> Option<ObservationMeta> {
     let n = state.delivered_observations.len()
-    if n == 0 { return .None }
-    .Some(state.delivered_observations[n - 1].clone())
+    let i = n
+    while i > 0 {
+        let index = i - 1
+        let meta = state.delivered_observations[index].clone()
+        if meta.implicit { return .Some(meta) }
+        i = index
+    }
+    .None
 }
 
 /// Finds the newest observation delivered for one request correlation token.
@@ -995,7 +1210,7 @@ priv fn correlated_delivered_observation(state: ServerState, request_id: str) ->
     let found = .None
     if request_id.len() == 0 { return found }
     for meta in state.delivered_observations.view_of() {
-        if meta.request_id is .Some(correlated) && correlated == request_id {
+        if meta.implicit && meta.request_id is .Some(correlated) && correlated == request_id {
             found = .Some(meta.clone())
         }
     }
@@ -1053,6 +1268,8 @@ priv fn make_observation_meta(
     }
     let ptr = blooddrive.desktop.Backend.pointer() catch { blooddrive.desktop.DesktopError.Unavailable { .. } | blooddrive.desktop.DesktopError.StaleObservation { .. } | blooddrive.desktop.DesktopError.InvalidInput { .. } | blooddrive.desktop.DesktopError.Cancelled | blooddrive.desktop.DesktopError.Backend { .. } => .None }
     let source_json = bounds_json(source_bounds)
+    let frame_hash = blooddrive.engine.ObservationEntry.frame_hash(entry.clone())
+    let frame_sha256 = blooddrive.engine.ObservationEntry.frame_sha256(entry.clone())
     ObservationMeta {
         observation_id: entry.id,
         captured_at_ns: blooddrive.engine.ObservationEntry.captured_at_ns(entry),
@@ -1074,6 +1291,8 @@ priv fn make_observation_meta(
         pointer_x: match ptr { .Some(p) => .Some(p.x), .None => .None },
         pointer_y: match ptr { .Some(p) => .Some(p.y), .None => .None },
         semantic: .Some(semantic_button_metadata(cfg)),
+        frame_hash,
+        frame_sha256,
     }
 }
 
@@ -1107,7 +1326,8 @@ pub fn observe_desktop_at(args: ObserveArgs, cfg: blooddrive.config.AppConfig, m
     let ttl_ns = blooddrive.engine.knobs_from_config(cfg.control).observation_ttl_ns
     let entry = issue_captured_at(mut state.observations, masked, ttl_ns, now_ns, window.clone()) catch { e => fail McpError.Backend { detail: desktop_detail(e) } }
     let meta = make_observation_meta(entry, source_bounds, observed, display, window, cfg, args.request_id, args.roi, args.max_size, include_image)
-    record_delivered_observation(mut state, meta)
+    meta.state_handle = args.state_handle.clone()
+    record_delivered_observation(mut state, meta.clone())
     let meta_json = std.json.encode(meta)
     if include_image {
         let b64 = std.enc.base64_str(png.view_of(), std.enc.Base64.Standard)
@@ -1122,6 +1342,228 @@ pub fn observe_desktop_at(args: ObserveArgs, cfg: blooddrive.config.AppConfig, m
 /// use `observe_desktop_at` for deterministic TTL boundaries.
 pub fn observe_desktop(args: ObserveArgs, cfg: blooddrive.config.AppConfig, mut state: ServerState) -> mcp.Tool.Result needs { blooddrive.desktop.Backend, blooddrive.desktop.AtspiButtonOps } fails { McpError } {
     observe_desktop_at(args, cfg, mut state, std.perf.now_ns())?
+}
+
+// --- Upstream action/update/workflow union normalization ---
+
+priv fn json_f64(value: std.json.Value) -> Option<f64> { value.as_f64() }
+priv fn json_u64(value: std.json.Value) -> Option<u64> { value.as_u64() }
+priv fn json_bool(value: std.json.Value) -> Option<bool> { value.as_bool() }
+
+priv fn one_action_payload(action: std.json.Value) -> (str, std.json.Value) fails { McpError } {
+    if action is .Object { keys, values } {
+        if keys.len() != 1 || values.len() != 1 {
+            fail McpError.BadArguments { detail: "Expected exactly one action key" }
+        }
+        (keys.get(0).clone(), values.get(0).clone())
+    } else {
+        fail McpError.BadArguments { detail: "action must be a JSON object" }
+    }
+}
+
+priv fn action_point(target: std.json.Value) -> blooddrive.desktop.NormPoint fails { McpError } {
+    let point = json_member(target.clone(), "point") ?? target
+    let x = json_member(point.clone(), "x") ?? fail McpError.BadArguments { detail: "target.point.x is required" }
+    let y = json_member(point.clone(), "y") ?? fail McpError.BadArguments { detail: "target.point.y is required" }
+    let px = json_f64(x) ?? fail McpError.BadArguments { detail: "target.point.x must be a number" }
+    let py = json_f64(y) ?? fail McpError.BadArguments { detail: "target.point.y must be a number" }
+    let p = blooddrive.desktop.NormPoint { x: px, y: py }
+    if !px.is_finite() || !py.is_finite() || !blooddrive.desktop.norm_point_valid(p) {
+        fail McpError.BadArguments { detail: "target point must be finite and within 0..1" }
+    }
+    p
+}
+
+priv fn action_act_point(target: std.json.Value) -> ActPoint fails { McpError } {
+    let p = action_point(target)?
+    ActPoint { x: .Some(p.x), y: .Some(p.y) }
+}
+
+priv fn action_chord(payload: std.json.Value) -> Vec<str> fails { McpError } {
+    let chord: std.json.Value = json_member(payload, "chord") ?? fail McpError.BadArguments { detail: "key action requires chord" }
+    if chord is .List { items } {
+        let keys = Vec.new<str>()
+        for i in 0..items.len() {
+            let .Some(key) = json_text(items.get(i).clone()) else {
+                fail McpError.BadArguments { detail: "key chord entries must be strings" }
+            }
+            keys.push(key)
+        }
+        keys
+    } else {
+        fail McpError.BadArguments { detail: "key chord must be an array" }
+    }
+}
+
+priv fn action_button(payload: std.json.Value) -> str {
+    json_member(payload.clone(), "button").and_then({ move value => json_text(value) }) ?? "left"
+}
+
+priv fn act_args_from_action(action: std.json.Value) -> ActArgs fails { McpError } {
+    let (kind, payload) = one_action_payload(action)?
+    let args = ActArgs { type: .Some(kind.clone()) }
+    match kind.clone() {
+        "text" | "type_text" => {
+            let .Some(text) = json_text(payload) else {
+                fail McpError.BadArguments { detail: "text action requires literal text" }
+            }
+            args.type = .Some("text")
+            args.text = .Some(text)
+        },
+        "key" | "press_key" => {
+            args.type = .Some("key")
+            args.keys = .Some(action_chord(payload)?)
+        },
+        "click" => {
+            let target = json_member(payload.clone(), "target") ?? fail McpError.BadArguments { detail: "click requires target" }
+            let p = action_point(target)?
+            args.x = .Some(p.x)
+            args.y = .Some(p.y)
+            args.button = .Some(action_button(payload.clone()))
+            if json_member(payload, "count") is .Some(count) {
+                args.count = .Some((json_u64(count) ?? fail McpError.BadArguments { detail: "click count must be an integer" }).to_u8())
+            }
+        },
+        "move" => {
+            let target = json_member(payload, "target") ?? fail McpError.BadArguments { detail: "move requires target" }
+            let p = action_point(target)?
+            args.x = .Some(p.x)
+            args.y = .Some(p.y)
+        },
+        "drag" => {
+            let from = json_member(payload.clone(), "from") ?? fail McpError.BadArguments { detail: "drag requires from" }
+            let to = json_member(payload.clone(), "to") ?? fail McpError.BadArguments { detail: "drag requires to" }
+            args.from = .Some(action_act_point(from)?)
+            args.to = .Some(action_act_point(to)?)
+            args.button = .Some(action_button(payload))
+        },
+        "scroll" => {
+            let target = json_member(payload.clone(), "target") ?? fail McpError.BadArguments { detail: "scroll requires target" }
+            let p = action_point(target)?
+            args.x = .Some(p.x)
+            args.y = .Some(p.y)
+            let delta_value = json_member(payload, "delta") ?? fail McpError.BadArguments { detail: "scroll requires delta" }
+            let delta_i64 = delta_value.as_i64() ?? fail McpError.BadArguments { detail: "scroll delta must be an integer" }
+            args.delta = .Some(delta_i64.to_i32())
+        },
+        "wait" => {
+            let secs = if json_member(payload.clone(), "ms") is .Some(ms) {
+                (json_f64(ms) ?? fail McpError.BadArguments { detail: "wait.ms must be a number" }) / 1000.0
+            } else if json_member(payload.clone(), "nanos") is .Some(nanos) {
+                (json_f64(nanos) ?? fail McpError.BadArguments { detail: "wait.nanos must be a number" }) / 1_000_000_000.0
+            } else {
+                json_member(payload, "secs").and_then({ move value => json_f64(value) }) ?? 0.0
+            }
+            args.secs = .Some(secs)
+        },
+        "hold" | "release" => {
+            let button_payload = if kind == "hold" {
+                json_member(payload.clone(), "inputs").and_then({ move inputs => json_member(inputs, "button") }) ?? payload
+            } else {
+                payload
+            }
+            args.button = .Some(action_button(button_payload))
+        },
+        "begin_turn" | "finish" | "release_all" => {
+            // Lifecycle payloads retain their existing guarded behavior.
+        },
+        "button" | "press_button" => {
+            let target = std.json.decode<ButtonTargetJson>(std.json.Value.encode(payload)) catch {
+                e => fail McpError.BadArguments { detail: "button requires a complete stable target: ${e.format()}" }
+            }
+            args.type = .Some("button")
+            args.target = .Some(target)
+        },
+        "inspect" => fail McpError.BadArguments { detail: "inspect is observation-only and is not an actuating action" },
+        other => fail McpError.BadArguments { detail: "unsupported action '$other'" },
+    }
+    args
+}
+
+priv fn inherit_act_context(source: ActArgs, outer: ActArgs) -> ActArgs {
+    let inner = source.clone()
+    inner.command_id = outer.command_id.clone()
+    inner.request_id = outer.request_id.clone()
+    inner.observation_id = outer.observation_id
+    inner.source_observation_id = outer.source_observation_id
+    inner.topology_revision = outer.topology_revision
+    inner.return_observation = outer.return_observation
+    inner.deliver_observation = outer.deliver_observation
+    inner.coordinates = outer.coordinates.clone()
+    inner.post_action = outer.post_action.clone()
+    inner.state_handle = outer.state_handle.clone()
+    inner
+}
+
+priv enum NormalizedAct {
+    Single { args: ActArgs },
+    Sequence { args: ActArgs, workflow: WorkflowArgs, action: str },
+}
+
+priv fn validate_post_action(args: ActArgs) fails { McpError } {
+    let mode = args.post_action.clone() ?? "automatic"
+    if mode != "automatic" && mode != "client_managed" {
+        fail McpError.BadArguments { detail: "post_action must be automatic or client_managed" }
+    }
+    if mode == "client_managed" {
+        let point_action = args.type is .Some("move") || args.type is .Some("click") || args.type is .Some("scroll")
+        if !point_action {
+            fail McpError.BadArguments { detail: "client_managed post_action is limited to point move, click and scroll" }
+        }
+    }
+    if args.coordinates is .Some(space) && space != "source_normalized" {
+        fail McpError.BadArguments { detail: "only source_normalized coordinates are supported" }
+    }
+}
+
+priv fn normalize_act(args: ActArgs) -> NormalizedAct fails { McpError } {
+    let union_count = (if args.action is .Some(_) { 1u64 } else { 0 }) + (if args.update is .Some(_) { 1u64 } else { 0 }) + (if args.workflow is .Some(_) { 1u64 } else { 0 })
+    if union_count == 0 {
+        if args.type is .None {
+            fail McpError.BadArguments { detail: "desktop_act requires type or exactly one action, update or workflow" }
+        }
+        validate_post_action(args.clone())?
+        return NormalizedAct.Single { args: args.clone() }
+    }
+    if union_count != 1 || args.type is .Some(_) {
+        fail McpError.BadArguments { detail: "Provide exactly one of type, action, update or workflow" }
+    }
+    validate_post_action(args.clone())?
+    if args.workflow.clone() is .Some(workflow) {
+        let base = ActArgs { type: .Some("workflow"), ..args.clone() }
+        return NormalizedAct.Sequence { args: base, workflow, action: "workflow" }
+    }
+    let .Some(update) = args.update.clone() else {
+        if args.action is .Some(action) {
+            let inner = act_args_from_action(action)?
+            return NormalizedAct.Single { args: inherit_act_context(inner, args.clone()) }
+        }
+        fail McpError.BadArguments { detail: "missing action union" }
+    }
+    let (kind, payload): (str, std.json.Value) = one_action_payload(update)?
+    if kind == "ready" {
+        let inner = act_args_from_action(payload)?
+        return NormalizedAct.Single { args: inherit_act_context(inner, args.clone()) }
+    }
+    if kind == "block" {
+        if payload is .List { items } {
+            if items.len() == 0 || items.len() > 3 {
+                fail McpError.BadArguments { detail: "update.block requires 1 to 3 steps" }
+            }
+            let steps = Vec.new<std.json.Value>()
+            for i in 0..items.len() {
+                steps.push(items.get(i).clone())
+            }
+            let workflow = WorkflowArgs { steps, checkpoints: .None }
+            let base = ActArgs { type: .Some("update_block"), ..args.clone() }
+            return NormalizedAct.Sequence { args: base, workflow, action: "update_block" }
+        }
+        fail McpError.BadArguments { detail: "update.block must be an array" }
+    }
+    if kind == "semantic_action" {
+        fail McpError.BadArguments { detail: "semantic_action queries require an exact stable AT-SPI target" }
+    }
+    fail McpError.BadArguments { detail: "update requires ready, block or semantic_action" }
 }
 
 priv fn action_command_id(args: ActArgs) -> Option<str> {
@@ -1205,6 +1647,24 @@ priv fn action_failure(args: ActArgs, action: str, source: Option<ActionObservat
         receipt.preflight = .Some("fresh")
         receipt.warning = observed.warning.clone()
     }
+    if detail.contains("confirmation") || detail.contains("local operator confirmation") {
+        let review_id = action_command_id(args) ?? args.request_id.clone() ?? "local-review-required"
+        let summary = match action.clone() {
+            "text" => "Enter text",
+            "key" => "Press keys",
+            "click" => "Click",
+            "drag" => "Drag",
+            _ => "Apply action",
+        }
+        receipt.review = .Some(ReviewReceiptJson {
+            review_id,
+            reason: "Confirm or decline the pending action on the desktop.",
+            local_decision_required: true,
+            action_summary: .Some(summary),
+        })
+        receipt.status = "reviewing"
+    }
+    receipt.post_action = args.post_action.clone() ?? "automatic"
     receipt
 }
 
@@ -1224,8 +1684,12 @@ priv fn resolve_action_observation(args: ActArgs, cfg: blooddrive.config.AppConf
     }
     let explicit: Option<u64> = if args.observation_id is .Some(_) { args.observation_id } else { args.source_observation_id }
     if explicit is .Some(id) {
+        let delivered = delivered_observation(state, id)
+        if state.active_client is .Some(_) && delivered is .None {
+            return .Err { error: stale_action_receipt(args, action, id, blooddrive.engine.ObservationLedger.entry(state.observations, id), .None, "observation was not delivered to this client state handle") }
+        }
         if correlated is .Some(meta) && meta.observation_id != id {
-            return .Err { error: stale_action_receipt(args, action, id, blooddrive.engine.ObservationLedger.entry(state.observations, id), delivered_observation(state, id), "request_id is correlated with a different observation") }
+            return .Err { error: stale_action_receipt(args, action, id, blooddrive.engine.ObservationLedger.entry(state.observations, id), delivered, "request_id is correlated with a different observation") }
         }
         let checked = fresh_action_observation(state, id, now_ns, knobs.focus_policy)
         if checked is .Err { error: refusal } {
@@ -1234,7 +1698,6 @@ priv fn resolve_action_observation(args: ActArgs, cfg: blooddrive.config.AppConf
         let .Ok { value: entry } = checked else {
             return .Err { error: stale_action_receipt(args, action, id, .None, .None, "observation preflight failed") }
         }
-        let delivered = delivered_observation(state, id)
         if delivered is .Some(meta) && meta.source_bounds != bounds_json(entry.bounds) {
             return .Err { error: stale_action_receipt(args, action, id, .Some(entry), delivered, "delivered source bounds no longer match the ledger") }
         }
@@ -1278,7 +1741,8 @@ priv fn resolve_action_observation(args: ActArgs, cfg: blooddrive.config.AppConf
     let ttl_ns = knobs.observation_ttl_ns
     let entry = issue_captured_at(mut state.observations, masked, ttl_ns, now_ns, window.clone()) catch { e => fail McpError.Backend { detail: desktop_detail(e) } }
     let meta = make_observation_meta(entry, bounds, masked, display, window, cfg, args.request_id, .None, .None, false)
-    record_delivered_observation(mut state, meta)
+    meta.state_handle = args.state_handle.clone()
+    record_delivered_observation(mut state, meta.clone())
     let checked = fresh_action_observation(state, entry.id, now_ns, knobs.focus_policy)
     if checked is .Err { error: refusal } {
         return .Err { error: stale_action_receipt(args, action, entry.id, .Some(entry), .Some(meta), blooddrive.engine.refusal_to_str(refusal)) }
@@ -1646,9 +2110,43 @@ priv fn press_semantic_button(args: ActArgs, cfg: blooddrive.config.AppConfig, b
     .Ok { value: blooddrive.desktop.press_atspi_button(target) }
 }
 
+priv struct PostActionCapture {
+    png: Vec<u8>,
+    entry: blooddrive.engine.ObservationEntry,
+    meta: ObservationMeta,
+}
+
+/// Captures only after dispatch has completed. Failure is returned to the
+/// receipt as `observation_error`; it never causes the input to be repeated.
+priv fn capture_post_action_at(
+    args: ActArgs,
+    cfg: blooddrive.config.AppConfig,
+    mut state: ServerState,
+    action_bounds: blooddrive.desktop.Rect,
+    display: str,
+    now_ns: u64,
+    post_now_ns: u64,
+) -> PostActionCapture needs { blooddrive.desktop.Backend, blooddrive.desktop.AtspiButtonOps } fails { McpError } {
+    let post_frame = blooddrive.desktop.Backend.capture(action_bounds) catch { e => fail McpError.Backend { detail: desktop_detail(e) } }
+    let post_window = blooddrive.desktop.Backend.foreground_window() catch { e => fail McpError.Backend { detail: desktop_detail(e) } }
+    let post_masked = blooddrive.policy.apply_capture_policy(cfg, post_frame, action_bounds, .Some(display.clone()), post_window)
+    if post_masked.bounds != action_bounds {
+        fail McpError.Backend { detail: "post-action capture geometry changed" }
+    }
+    let post_png = blooddrive.models.frame_to_png_resized(post_masked.clone(), .None) catch { e => fail McpError.Backend { detail: std.text.show(e) } }
+    let ttl_ns = blooddrive.engine.knobs_from_config(cfg.control).observation_ttl_ns
+    let post_captured_at_ns = if post_now_ns == 0 { std.perf.now_ns() } else { post_now_ns }
+    let post_entry = issue_captured_at(mut state.observations, post_masked.clone(), ttl_ns, post_captured_at_ns, post_window.clone()) catch { e => fail McpError.Backend { detail: desktop_detail(e) } }
+    let post_meta = make_observation_meta(post_entry.clone(), action_bounds, post_masked, display, post_window, cfg, args.request_id, .None, .None, true)
+    post_meta.state_handle = args.state_handle.clone()
+    post_meta.implicit = args.deliver_observation ?? true
+    record_delivered_observation(mut state, post_meta.clone())
+    PostActionCapture { png: post_png, entry: post_entry, meta: post_meta }
+}
+
 /// Executes one desktop action without idempotency handling. The public
 /// `act_desktop` wrapper adds replay and structured-refusal behavior.
-fn act_desktop_once_at(args: ActArgs, cfg: blooddrive.config.AppConfig, mut state: ServerState, now_ns: u64) -> mcp.Tool.Result needs { blooddrive.desktop.Backend, blooddrive.desktop.AtspiButtonOps, blooddrive.overlay.Hud, std.sys.Clock, std.sys.Fs, std.sys.Env } fails { McpError } {
+fn act_desktop_once_at(args: ActArgs, cfg: blooddrive.config.AppConfig, mut state: ServerState, now_ns: u64, post_now_ns: u64) -> mcp.Tool.Result needs { blooddrive.desktop.Backend, blooddrive.desktop.AtspiButtonOps, blooddrive.overlay.Hud, std.sys.Clock, std.sys.Fs, std.sys.Env } fails { McpError } {
     let act = match args.type {
         .Some(s) => s.clone(),
         .None => return mcp.Tool.Result.error("desktop_act requires a 'type'"),
@@ -1825,7 +2323,7 @@ fn act_desktop_once_at(args: ActArgs, cfg: blooddrive.config.AppConfig, mut stat
         }
         other => return mcp.Tool.Result.error("unknown act type '$other'; use text, key, click, move, drag, scroll, wait, hold, release, release_all, annotate, begin_turn, finish, button or press_button"),
     }
-    let receipt = ActReceipt { ok: true, action: act.clone(), command_id: command_id.clone(), request_id: args.request_id.clone(), detail: .None }
+    let receipt = ActReceipt { ok: true, action: act.clone(), command_id: command_id.clone(), request_id: args.request_id.clone(), detail: .None, post_action: args.post_action.clone() ?? "automatic" }
     if source is .Some(observed) {
         receipt.observation_id = observed.entry.id
         receipt.source_observation_id = observed.entry.id
@@ -1837,38 +2335,408 @@ fn act_desktop_once_at(args: ActArgs, cfg: blooddrive.config.AppConfig, mut stat
     if args.return_observation ?? false {
         // Post-action observation: capture and ledger a fresh masked frame only
         // after dispatch. Its identity is separate from the source observation.
-        let post_frame = blooddrive.desktop.Backend.capture(action_bounds) catch { e => fail McpError.Backend { detail: desktop_detail(e) } }
-        let post_window = blooddrive.desktop.Backend.foreground_window() catch { e => fail McpError.Backend { detail: desktop_detail(e) } }
-        let post_masked = blooddrive.policy.apply_capture_policy(cfg, post_frame, action_bounds, .Some(display.clone()), post_window)
-        if post_masked.bounds != action_bounds {
-            fail McpError.Backend { detail: "post-action capture geometry changed" }
+        let captured_attempt: Result<PostActionCapture, McpError> = try {
+            .Ok { value: capture_post_action_at(args.clone(), cfg, mut state, action_bounds, display, now_ns, post_now_ns)? }
+        } catch {
+            e => .Err { error: e },
         }
-        let post_png = blooddrive.models.frame_to_png_resized(post_masked, .None) catch { e => fail McpError.Backend { detail: std.text.show(e) } }
-        let ttl_ns = blooddrive.engine.knobs_from_config(cfg.control).observation_ttl_ns
-        let post_entry = issue_captured_at(mut state.observations, post_masked, ttl_ns, now_ns, post_window.clone()) catch { e => fail McpError.Backend { detail: desktop_detail(e) } }
-        let post_meta = make_observation_meta(post_entry, action_bounds, post_masked, display, post_window, cfg, args.request_id, .None, .None, true)
-        record_delivered_observation(mut state, post_meta)
-        receipt.post_observation_id = post_entry.id
-        receipt.post_observation = .Some(post_meta)
-        let receipt_json = std.json.encode(receipt.clone())
-        let structured_receipt = receipt_result(receipt, false)
-        let b64 = std.enc.base64_str(post_png.view_of(), std.enc.Base64.Standard)
-        return mcp.Tool.Result { content: [.Image { data_base64: b64, mime_type: "image/png" }, .Text { text: receipt_json }], structured: structured_receipt.structured, status: mcp.Tool.Status.Ok }
+        match captured_attempt {
+            .Err { error } => {
+                receipt.observation_error = .Some(mcp_detail(error))
+                receipt.retryable = false
+                return receipt_result(receipt, false)
+            },
+            .Ok { value: captured } => {
+                receipt.post_observation_id = captured.entry.id
+                receipt.post_observation = .Some(captured.meta)
+                let receipt_json = std.json.encode(receipt.clone())
+                let structured_receipt = receipt_result(receipt, false)
+                let b64 = std.enc.base64_str(captured.png.view_of(), std.enc.Base64.Standard)
+                return mcp.Tool.Result { content: [.Image { data_base64: b64, mime_type: "image/png" }, .Text { text: receipt_json }], structured: structured_receipt.structured, status: mcp.Tool.Status.Ok }
+            },
+        }
     }
     receipt_result(receipt, false)
+}
+
+// --- Guarded workflow sequences and first-delivery image receipts ---
+
+priv struct WorkflowImage {
+    data_base64: str,
+    mime_type: str,
+}
+
+priv struct DecodedStepResult {
+    receipt: ActReceipt,
+    image: Option<WorkflowImage>,
+}
+
+priv struct WorkflowRun {
+    result: mcp.Tool.Result,
+    receipt: ActReceipt,
+    final_image: Option<WorkflowImage>,
+}
+
+priv fn decode_step_result(result: mcp.Tool.Result) -> DecodedStepResult fails { McpError } {
+    let receipt: Option<ActReceipt> = .None
+    let image: Option<WorkflowImage> = .None
+    for item in result.content.view_of() {
+        if item is .Image { data_base64: data, mime_type: mime } {
+            image = .Some(WorkflowImage { data_base64: data.clone(), mime_type: mime.clone() })
+        }
+        if item is .Text { text: text } {
+            let decoded = std.json.decode<ActReceipt>(text.clone()) catch { e => { let _ = dbg(e); continue } }
+            receipt = .Some(decoded)
+        }
+    }
+    if receipt is .None {
+        fail McpError.Backend { detail: "desktop action returned no decodable receipt" }
+    }
+    DecodedStepResult { receipt: receipt ?? fail McpError.Backend { detail: "desktop action returned no decodable receipt" }, image }
+}
+
+priv fn valid_workflow_request_id(value: Option<str>) -> bool {
+    let .Some(id) = value else { return false }
+    if id.len() == 0 || id.len() > 64 { return false }
+    for ch in id.chars() {
+        if ch < 48u32 || ch > 57u32 { return false }
+    }
+    true
+}
+
+priv fn validate_workflow_steps(steps: Vec<ActArgs>, checkpoints: Vec<u64>) fails { McpError } {
+    if steps.len() == 0 || steps.len() > 12 {
+        fail McpError.BadArguments { detail: "workflow requires 1 to 12 steps" }
+    }
+    if checkpoints.len() > 3 {
+        fail McpError.BadArguments { detail: "workflow accepts at most three checkpoints" }
+    }
+    let previous = 0u64
+    for ordinal in checkpoints.clone() {
+        if ordinal <= previous || ordinal >= steps.len() {
+            fail McpError.BadArguments { detail: "checkpoints must be strictly increasing intermediate step ordinals" }
+        }
+        previous = ordinal
+    }
+    let total_wait_ms = 0.0
+    let total_text = 0u64
+    let actuating = false
+    for step in steps.clone() {
+        let kind = step.type.clone() ?? ""
+        match kind.clone() {
+            "wait" => {
+                let secs = step.secs ?? 0.0
+                if !secs.is_finite() || secs < 0.0 || secs > 1.0 {
+                    fail McpError.BadArguments { detail: "workflow wait exceeds 1000 ms" }
+                }
+                total_wait_ms = total_wait_ms + secs * 1000.0
+                if total_wait_ms > 2000.0 {
+                    fail McpError.BadArguments { detail: "workflow waits exceed 2000 ms" }
+                }
+            },
+            "text" => {
+                let text = step.text.clone() ?? ""
+                if text.len() == 0 { fail McpError.BadArguments { detail: "workflow text step must not be empty" } }
+                for _ch in text.chars() {
+                    total_text = total_text + 1
+                }
+                if total_text > 256 { fail McpError.BadArguments { detail: "workflow text exceeds 256 Unicode scalars" } }
+                actuating = true
+            },
+            "key" => {
+                let chord = step.keys.clone() ?? Vec.new<str>()
+                if chord.len() == 0 || chord.len() > 8 { fail McpError.BadArguments { detail: "workflow chord must contain 1 to 8 keys" } }
+                for key in chord {
+                    if key.trim().len() == 0 { fail McpError.BadArguments { detail: "workflow key names must not be blank" } }
+                }
+                actuating = true
+            },
+            "click" => {
+                let count = step.count ?? 1
+                if count < 1 || count > 3 { fail McpError.BadArguments { detail: "workflow click count must be 1 to 3" } }
+                actuating = true
+            },
+            "move" | "scroll" => {
+                if kind == "scroll" {
+                    let delta = step.delta ?? 3
+                    if delta == 0 || delta < -20 || delta > 20 { fail McpError.BadArguments { detail: "workflow scroll delta must be nonzero in [-20,20]" } }
+                }
+                actuating = true
+            },
+            other => fail McpError.BadArguments { detail: "unsupported workflow step '$other'" },
+        }
+    }
+    if !actuating { fail McpError.BadArguments { detail: "workflow needs an actuating step" } }
+}
+
+priv fn checkpoint_requested(checkpoints: Vec<u64>, ordinal: u64) -> bool {
+    checkpoints.contains(ordinal)
+}
+
+priv fn sequence_receipt(base: ActArgs, action: str, completed: u64, planned: u64, checkpoints: Vec<CheckpointReceipt>, succeeded: bool) -> ActReceipt {
+    ActReceipt {
+        ok: succeeded,
+        action: action.clone(),
+        command_id: action_command_id(base.clone()),
+        request_id: base.request_id.clone(),
+        detail: .None,
+        checkpoints: checkpoints.clone(),
+        review_progress: .Some(ReviewProgressJson { completed_steps: completed, planned_steps: planned }),
+        status: if succeeded { "applied_unverified" } else { "aborted" },
+        outcome: .Some(WorkflowOutcomeJson { status: if succeeded { "completed" } else { "aborted" }, completed_steps: completed, planned_steps: planned }),
+        refused: !succeeded,
+        post_action: base.post_action.clone() ?? "automatic",
+    }
+}
+
+priv fn sequence_error(base: ActArgs, action: str, detail: str) -> mcp.Tool.Result {
+    let receipt = sequence_receipt(base, action, 0, 0, [], false)
+    receipt.detail = .Some(detail.clone())
+    receipt_result(receipt, true)
+}
+
+priv fn sequence_content(receipt: ActReceipt, checkpoint_images: Vec<WorkflowImage>, final_image: Option<WorkflowImage>) -> mcp.Tool.Result {
+    let failed = !receipt.ok
+    let structured = receipt_result(receipt.clone(), failed)
+    let content = Vec.new<mcp.Content>()
+    content.push(.Text { text: std.json.encode(receipt) })
+    for image in checkpoint_images {
+        content.push(.Image { data_base64: image.data_base64.clone(), mime_type: image.mime_type.clone() })
+    }
+    if final_image is .Some(image) {
+        content.push(.Image { data_base64: image.data_base64.clone(), mime_type: image.mime_type.clone() })
+    }
+    if content.len() == 1 {
+        structured
+    } else {
+        mcp.Tool.Result { content, structured: .None, status: if failed { mcp.Tool.Status.Error } else { mcp.Tool.Status.Ok }, meta: .None }
+    }
+}
+
+priv fn workflow_error_run(base: ActArgs, action: str, detail: str) -> WorkflowRun {
+    let receipt = sequence_receipt(base, action, 0, 0, [], false)
+    receipt.detail = .Some(detail.clone())
+    WorkflowRun { result: receipt_result(receipt.clone(), true), receipt, final_image: .None }
+}
+
+priv fn run_workflow(
+    base: ActArgs,
+    workflow: WorkflowArgs,
+    action: str,
+    cfg: blooddrive.config.AppConfig,
+    mut state: ServerState,
+    now_ns: u64,
+    post_now_ns: u64,
+) -> WorkflowRun needs { blooddrive.desktop.Backend, blooddrive.desktop.AtspiButtonOps, blooddrive.overlay.Hud, std.sys.Clock, std.sys.Fs, std.sys.Env } fails { McpError } {
+    if !valid_workflow_request_id(base.request_id.clone()) {
+        return workflow_error_run(base, action, "workflow requires a decimal request_id")
+    }
+    let checkpoints = workflow.checkpoints.clone() ?? Vec.new<u64>()
+    let converted_attempt: Result<Vec<ActArgs>, McpError> = try {
+        let steps = Vec.new<ActArgs>()
+        for raw in workflow.steps.clone() {
+            steps.push(act_args_from_action(raw)?)
+        }
+        validate_workflow_steps(steps.clone(), checkpoints.clone())?
+        .Ok { value: steps }
+    } catch {
+        e => .Err { error: e },
+    }
+    let converted = match converted_attempt {
+        .Ok { value: steps } => steps,
+        .Err { error } => return workflow_error_run(base, action, mcp_detail(error)),
+    }
+
+    // A workflow always starts from a delivered, full source observation.
+    // Internal post captures can ground later steps but never substitute for
+    // this initial client-delivered context.
+    let explicit: Option<u64> = if base.observation_id is .Some(_) { base.observation_id } else { base.source_observation_id }
+    let prior: Option<ObservationMeta> = if explicit is .Some(id) {
+        delivered_observation(state, id)
+    } else if base.request_id is .Some(id) {
+        correlated_delivered_observation(state, id)
+    } else {
+        latest_delivered_observation(state)
+    }
+    if prior is .None {
+        return workflow_error_run(base, action, "workflow requires desktop_observe before dispatch")
+    }
+    let .Some(full_source) = prior else {
+        return workflow_error_run(base, action, "workflow requires desktop_observe before dispatch")
+    }
+    if full_source.viewport.roi is .Some(_) || full_source.viewport.bounds != full_source.source_bounds {
+        return workflow_error_run(base, action, "workflow requires a full observation without roi; capture another full desktop_observe")
+    }
+
+    let monitors = blooddrive.desktop.Backend.monitors() catch { e => fail McpError.Backend { detail: desktop_detail(e) } }
+    let bounds = blooddrive.desktop.capture_bounds(blooddrive.desktop.CaptureRequest { monitor_id: cfg.control.monitor_id.clone(), max_size: .None, full_desktop: false }, monitors)
+    let display = display_for(cfg, monitors)
+    let resolved = match resolve_action_observation(base.clone(), cfg, bounds, display, mut state, now_ns)? {
+        .Ok { value: observed } => observed,
+        .Err { error: refusal } => return WorkflowRun { result: receipt_result(refusal.clone(), true), receipt: refusal, final_image: .None },
+    }
+    let previous_post_id = resolved.entry.id
+    let checkpoint_images = Vec.new<WorkflowImage>()
+    let ordered_checkpoints = Vec.new<CheckpointReceipt>()
+    let last_act_receipt: Option<ActReceipt> = .None
+    let planned = converted.len()
+    let request_id = base.request_id.clone() ?? "0"
+    let index = 0u64
+
+    for step in converted {
+        let ordinal = index + 1
+        let step_args = inherit_act_context(step, base)
+        step_args.command_id = .Some("${request_id}:step:${ordinal}")
+        step_args.observation_id = .Some(previous_post_id)
+        step_args.source_observation_id = .Some(previous_post_id)
+        if ordinal > 1 {
+            // The explicit post-frame ID is authoritative after step one;
+            // request_id still names the original client correlation.
+            step_args.request_id = .None
+        }
+        step_args.deliver_observation = .Some(false)
+        let waiting = step_args.type is .Some("wait")
+        step_args.return_observation = .Some(!waiting)
+        let result = act_desktop_impl(step_args, cfg, mut state, now_ns, post_now_ns)?
+        let decoded = decode_step_result(result)?
+        if decoded.receipt.refused || !decoded.receipt.ok {
+            let receipt = sequence_receipt(base.clone(), action.clone(), index, planned, ordered_checkpoints.clone(), false)
+            receipt.detail = decoded.receipt.detail.clone()
+            receipt.review = decoded.receipt.review.clone()
+            receipt.observation_error = decoded.receipt.observation_error.clone()
+            return WorkflowRun { result: sequence_content(receipt.clone(), checkpoint_images.clone(), .None), receipt, final_image: .None }
+        }
+        if decoded.receipt.observation_error is .Some(_) {
+            let receipt = sequence_receipt(base.clone(), action.clone(), ordinal, planned, ordered_checkpoints.clone(), true)
+            receipt.detail = decoded.receipt.detail.clone()
+            receipt.observation_error = decoded.receipt.observation_error.clone()
+            receipt.retryable = false
+            receipt.outcome = .Some(WorkflowOutcomeJson { status: "aborted", completed_steps: ordinal, planned_steps: planned })
+            return WorkflowRun { result: sequence_content(receipt.clone(), checkpoint_images.clone(), .None), receipt, final_image: .None }
+        }
+        if checkpoints.contains(ordinal) {
+            if decoded.receipt.post_observation.clone() is .Some(meta) {
+                ordered_checkpoints.push(CheckpointReceipt { step: ordinal, observation: meta })
+                if decoded.image is .Some(image) { checkpoint_images.push(image) }
+            }
+        }
+        if !waiting {
+            last_act_receipt = .Some(decoded.receipt.clone())
+            previous_post_id = decoded.receipt.post_observation_id
+        }
+        if !waiting && previous_post_id == 0 {
+            let receipt = sequence_receipt(base.clone(), action.clone(), ordinal, planned, ordered_checkpoints.clone(), true)
+            receipt.observation_error = .Some("Post-action observation unavailable; request a fresh observation without repeating the action.")
+            receipt.retryable = false
+            return WorkflowRun { result: sequence_content(receipt.clone(), checkpoint_images.clone(), .None), receipt, final_image: .None }
+        }
+        index = index + 1
+    }
+
+    let receipt = sequence_receipt(base.clone(), action.clone(), planned, planned, ordered_checkpoints.clone(), true)
+    receipt.detail = .Some("completed: all workflow steps dispatched; post-action pixels are unverified")
+    if last_act_receipt is .Some(last) {
+        receipt.observation_id = last.observation_id
+        receipt.source_observation_id = last.source_observation_id
+        receipt.source_bounds = last.source_bounds
+        receipt.viewport = last.viewport.clone()
+        receipt.preflight = last.preflight.clone()
+        receipt.warning = last.warning.clone()
+        receipt.review = last.review.clone()
+    }
+    let final_image: Option<WorkflowImage> = .None
+    if base.return_observation ?? false {
+        let final_now_ns = if post_now_ns == 0 { std.perf.now_ns() } else { post_now_ns }
+        let observed_attempt: Result<mcp.Tool.Result, McpError> = try {
+            .Ok { value: observe_desktop_at(ObserveArgs { include_image: .Some(true), request_id: base.request_id.clone(), state_handle: base.state_handle.clone() }, cfg, mut state, final_now_ns)? }
+        } catch {
+            e => .Err { error: e },
+        }
+        let observed = match observed_attempt {
+            .Ok { value: observed } => observed,
+            .Err { error } => {
+                receipt.observation_error = .Some(mcp_detail(error))
+                receipt.retryable = false
+                return WorkflowRun { result: sequence_content(receipt.clone(), checkpoint_images.clone(), .None), receipt, final_image: .None }
+            },
+        }
+        let final_meta: Option<ObservationMeta> = .None
+        let delivered_image: Option<WorkflowImage> = .None
+        for item in observed.content.view_of() {
+            if item is .Image { data_base64: data, mime_type: mime } {
+                delivered_image = .Some(WorkflowImage { data_base64: data.clone(), mime_type: mime.clone() })
+            }
+            if item is .Text { text: text } {
+                let meta = std.json.decode<ObservationMeta>(text.clone()) catch { e => { let _ = dbg(e); continue } }
+                final_meta = .Some(meta)
+            }
+        }
+        if final_meta is .None || delivered_image is .None {
+            receipt.observation_error = .Some("Post-action observation unavailable. Call desktop_observe again without repeating the workflow.")
+            receipt.retryable = false
+            return WorkflowRun { result: sequence_content(receipt.clone(), checkpoint_images.clone(), .None), receipt, final_image: .None }
+        }
+        let meta = final_meta ?? fail McpError.Backend { detail: "final observation metadata missing" }
+        receipt.post_observation_id = meta.observation_id
+        receipt.post_observation = .Some(meta)
+        let image = delivered_image ?? fail McpError.Backend { detail: "final observation image missing" }
+        return WorkflowRun { result: sequence_content(receipt.clone(), checkpoint_images.clone(), .Some(image.clone())), receipt, final_image: .Some(image) }
+    }
+    WorkflowRun { result: sequence_content(receipt.clone(), checkpoint_images.clone(), final_image), receipt, final_image }
+}
+
+priv fn act_workflow_at(
+    base: ActArgs,
+    workflow: WorkflowArgs,
+    action: str,
+    cfg: blooddrive.config.AppConfig,
+    mut state: ServerState,
+    now_ns: u64,
+    post_now_ns: u64,
+) -> mcp.Tool.Result needs { blooddrive.desktop.Backend, blooddrive.desktop.AtspiButtonOps, blooddrive.overlay.Hud, std.sys.Clock, std.sys.Fs, std.sys.Env } fails { McpError } {
+    let command_id = action_command_id(base.clone())
+    let fingerprint = std.json.encode(base.clone())
+    if command_id is .Some(id) {
+        for previous in state.completed_commands.view_of() {
+            if previous.id == id {
+                if previous.fingerprint != fingerprint || previous.receipt.action != action {
+                    return receipt_result(ActReceipt {
+                        ok: false,
+                        action: action.clone(),
+                        command_id: .Some(id.clone()),
+                        detail: .Some("command id was already used for a different workflow"),
+                        refused: true,
+                    }, true)
+                }
+                return stored_command_result(previous.clone(), true)
+            }
+        }
+    }
+    let run = run_workflow(base.clone(), workflow, action.clone(), cfg, mut state, now_ns, post_now_ns)?
+    if run.receipt.ok && run.receipt.observation_error is .None && command_id is .Some(id) {
+        let image_base64 = run.final_image.clone().map({ move image => image.data_base64 }) ?? ""
+        let image_mime = run.final_image.clone().map({ move image => image.mime_type }) ?? ""
+        state.completed_commands.push(StoredCommand {
+            id,
+            fingerprint,
+            receipt: run.receipt.clone(),
+            image_base64,
+            image_mime,
+        })
+    }
+    run.result
 }
 
 /// desktop_act: applies one guarded action and makes `command_id` genuinely
 /// idempotent. Successful tokens replay their original receipt; reusing a token
 /// for a different action is refused. Every validation/policy error is returned
 /// as a structured `ActReceipt` with `refused: true` and MCP `isError` set.
-pub fn act_desktop_at(args: ActArgs, cfg: blooddrive.config.AppConfig, mut state: ServerState, now_ns: u64) -> mcp.Tool.Result needs { blooddrive.desktop.Backend, blooddrive.desktop.AtspiButtonOps, blooddrive.overlay.Hud, std.sys.Clock, std.sys.Fs, std.sys.Env } fails { McpError } {
+priv fn act_desktop_flat_at(args: ActArgs, cfg: blooddrive.config.AppConfig, mut state: ServerState, now_ns: u64, post_now_ns: u64, fingerprint: str) -> mcp.Tool.Result needs { blooddrive.desktop.Backend, blooddrive.desktop.AtspiButtonOps, blooddrive.overlay.Hud, std.sys.Clock, std.sys.Fs, std.sys.Env } fails { McpError } {
     let action = args.type.clone() ?? ""
     let command_id: Option<str> = match args.command_id.clone() {
         .Some(id) => .Some(id),
         .None => args.request_id.clone(),
     }
-    let fingerprint = std.json.encode(args.clone())
     if command_id is .Some(id) && action.len() > 0 {
         for previous in state.completed_commands.view_of() {
             if previous.id == id {
@@ -1882,6 +2750,9 @@ pub fn act_desktop_at(args: ActArgs, cfg: blooddrive.config.AppConfig, mut state
                         replayed: false,
                     }, true)
                 }
+                if previous.receipt.observation_error is .Some(_) && (args.return_observation ?? false) {
+                    return retry_post_action_capture(previous.clone(), args.clone(), cfg, mut state, now_ns, post_now_ns)?
+                }
                 return stored_command_result(StoredCommand {
                     id: previous.id.clone(),
                     fingerprint: previous.fingerprint.clone(),
@@ -1892,7 +2763,7 @@ pub fn act_desktop_at(args: ActArgs, cfg: blooddrive.config.AppConfig, mut state
             }
         }
     }
-    let result = act_desktop_once_at(args, cfg, mut state, now_ns)?
+    let result = act_desktop_once_at(args, cfg, mut state, now_ns, post_now_ns)?
     if mcp.Tool.Result.is_error(result) {
         // Resolution and policy refusals already carry source correlation and
         // preflight metadata; do not discard it while adding the fallback.
@@ -1935,10 +2806,100 @@ pub fn act_desktop_at(args: ActArgs, cfg: blooddrive.config.AppConfig, mut state
     result
 }
 
+priv fn update_stored_command(mut state: ServerState, command: StoredCommand) {
+    for i in 0..state.completed_commands.len() {
+        if state.completed_commands[i].id == command.id {
+            state.completed_commands[i] = command.clone()
+        }
+    }
+}
+
+/// Retry only a failed post-action capture. The input receipt is already
+/// settled, so no primitive is dispatched a second time.
+priv fn retry_post_action_capture(
+    stored: StoredCommand,
+    args: ActArgs,
+    cfg: blooddrive.config.AppConfig,
+    mut state: ServerState,
+    now_ns: u64,
+    post_now_ns: u64,
+) -> mcp.Tool.Result needs { blooddrive.desktop.Backend, blooddrive.desktop.AtspiButtonOps } fails { McpError } {
+    let command = stored.clone()
+    let monitors = blooddrive.desktop.Backend.monitors() catch { e => fail McpError.Backend { detail: desktop_detail(e) } }
+    let fallback_bounds = blooddrive.desktop.capture_bounds(blooddrive.desktop.CaptureRequest { monitor_id: cfg.control.monitor_id.clone(), max_size: .None, full_desktop: false }, monitors)
+    let display = display_for(cfg, monitors)
+    let action_bounds = if command.receipt.source_bounds is .Some(bounds) {
+        blooddrive.desktop.Rect { x: bounds.x, y: bounds.y, width: bounds.width, height: bounds.height }
+    } else {
+        fallback_bounds
+    }
+    let attempt: Result<PostActionCapture, McpError> = try {
+        .Ok { value: capture_post_action_at(args.clone(), cfg, mut state, action_bounds, display, now_ns, post_now_ns)? }
+    } catch {
+        e => .Err { error: e },
+    }
+    command.receipt.replayed = true
+    match attempt {
+        .Err { error } => {
+            command.receipt.observation_error = .Some(mcp_detail(error))
+            command.receipt.retryable = false
+            update_stored_command(mut state, command.clone())
+            receipt_result(command.receipt, false)
+        },
+        .Ok { value: captured } => {
+            command.receipt.post_observation_id = captured.entry.id
+            command.receipt.post_observation = .Some(captured.meta)
+            command.receipt.observation_error = .None
+            command.receipt.retryable = false
+            update_stored_command(mut state, command.clone())
+            let receipt_json = std.json.encode(command.receipt.clone())
+            let structured = receipt_result(command.receipt.clone(), false)
+            let b64 = std.enc.base64_str(captured.png.view_of(), std.enc.Base64.Standard)
+            mcp.Tool.Result { content: [.Image { data_base64: b64, mime_type: "image/png" }, .Text { text: receipt_json }], structured: structured.structured, status: mcp.Tool.Status.Ok }
+        },
+    }
+}
+
+/// Accepts the legacy flat form and the upstream action/update/workflow union.
+/// The original union JSON is the idempotency fingerprint, so equivalent flat
+/// and union calls cannot accidentally replay one another's receipt.
+priv fn act_desktop_impl(args: ActArgs, cfg: blooddrive.config.AppConfig, mut state: ServerState, now_ns: u64, post_now_ns: u64) -> mcp.Tool.Result needs { blooddrive.desktop.Backend, blooddrive.desktop.AtspiButtonOps, blooddrive.overlay.Hud, std.sys.Clock, std.sys.Fs, std.sys.Env } fails { McpError } {
+    let fingerprint = std.json.encode(args.clone())
+    let normalized_attempt: Result<NormalizedAct, McpError> = try {
+        .Ok { value: normalize_act(args.clone())? }
+    } catch {
+        e => .Err { error: e },
+    }
+    let normalized = match normalized_attempt {
+        .Ok { value: normalized } => normalized,
+        .Err { error: e } => {
+            let action = if args.workflow is .Some(_) { "workflow" } else if args.update is .Some(_) { "update" } else { "action" }
+            return receipt_result(ActReceipt {
+                ok: false,
+                action: action.clone(),
+                command_id: action_command_id(args.clone()),
+                request_id: args.request_id.clone(),
+                detail: .Some(mcp_detail(e)),
+                refused: true,
+            }, true)
+        },
+    }
+    match normalized {
+        .Single { args: flat } => act_desktop_flat_at(flat, cfg, mut state, now_ns, post_now_ns, fingerprint)?,
+        .Sequence { args: base, workflow, action } => act_workflow_at(base, workflow, action, cfg, mut state, now_ns, post_now_ns)?,
+    }
+}
+
+/// Explicit-time entry point used by deterministic freshness tests. Both the
+/// action preflight and its post-capture use the same supplied instant.
+pub fn act_desktop_at(args: ActArgs, cfg: blooddrive.config.AppConfig, mut state: ServerState, now_ns: u64) -> mcp.Tool.Result needs { blooddrive.desktop.Backend, blooddrive.desktop.AtspiButtonOps, blooddrive.overlay.Hud, std.sys.Clock, std.sys.Fs, std.sys.Env } fails { McpError } {
+    act_desktop_impl(args, cfg, mut state, now_ns, now_ns)?
+}
+
 /// Production `desktop_act` wrapper. The explicit-time form is public for
 /// deterministic freshness tests; existing callers retain this exact API.
 pub fn act_desktop(args: ActArgs, cfg: blooddrive.config.AppConfig, mut state: ServerState) -> mcp.Tool.Result needs { blooddrive.desktop.Backend, blooddrive.desktop.AtspiButtonOps, blooddrive.overlay.Hud, std.sys.Clock, std.sys.Fs, std.sys.Env } fails { McpError } {
-    act_desktop_at(args, cfg, mut state, std.perf.now_ns())?
+    act_desktop_impl(args, cfg, mut state, std.perf.now_ns(), 0)?
 }
 
 /// overlay_annotate: publish (or clear, when the shape list is absent/empty)
@@ -2231,13 +3192,115 @@ pub fn recording_daemon(request: blooddrive.daemon.IpcRequest) -> mcp.Tool.Resul
     recording_ipc_result(move response)
 }
 
-// --- Dispatch ---
+// --- Modern protocol and client-scoped dispatch ---
+
+priv const MCP_MODERN_VERSION: str = "2026-07-28"
+priv const MCP_META_PROTOCOL_VERSION: str = "io.modelcontextprotocol/protocolVersion"
+
+priv fn copy_input_bytes(line: [u8]) -> Vec<u8> {
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_bytes(line)
+    bytes.into_vec()
+}
+
+/// Moves the optional top-level `params.state_handle` into `_meta`, where
+/// `pkg/mcp` exposes it on `Tool.Call.meta.raw`. Other request fields are left
+/// untouched unless this compatibility move is needed.
+priv fn normalize_modern_request_line(line: [u8]) -> Vec<u8> {
+    let text = std.text.from_utf8_slice(line) ?? return copy_input_bytes(line)
+    let doc = std.json.Value.parse(text.clone()) catch { std.json.Bad { .. } => return copy_input_bytes(line) }
+    let .Some(params) = json_member(doc.clone(), "params") else { return copy_input_bytes(line) }
+    let .Some(handle) = json_member(params.clone(), "state_handle") else { return copy_input_bytes(line) }
+    if !(handle is .Str { .. }) { return copy_input_bytes(line) }
+    let meta = json_member(params.clone(), "_meta") ?? .Object { keys: std.buf.new<str>(), values: std.buf.new<std.json.Value>() }
+    if json_member(meta.clone(), "state_handle") is .Some(_) { return copy_input_bytes(line) }
+    let meta = json_object_put(meta, "state_handle", handle)
+    let params = json_object_put(params, "_meta", meta)
+    let params = json_object_set(params, "state_handle", .Null)
+    let doc = json_object_put(doc, "params", params)
+    std.bytes.of_str(std.json.Value.encode(doc))
+}
+
+priv fn modern_request(call: mcp.Tool.Call) -> bool {
+    let .Some(raw) = call.meta.raw.clone() else { return false }
+    let doc = std.json.Value.parse(raw.as_str().to_owned()) catch { std.json.Bad { .. } => return false }
+    (json_member(doc, MCP_META_PROTOCOL_VERSION).and_then({ move value => json_text(value) }) ?? "") == MCP_MODERN_VERSION
+}
+
+priv fn valid_state_handle(handle: str) -> bool {
+    if handle.len() == 0 || handle.len() > 20 { return false }
+    for ch in handle.chars() {
+        if ch < 48u32 || ch > 57u32 { return false }
+    }
+    true
+}
+
+priv fn request_state_handle(call: mcp.Tool.Call) -> Option<str> fails { McpError } {
+    let args = std.json.Value.parse(call.arguments_raw.clone()) catch { e => fail McpError.BadArguments { detail: e.format() } }
+    let from_args = json_member(args, "state_handle").and_then({ move value => json_text(value) })
+    let from_meta: Option<str> = .None
+    if call.meta.raw is .Some(raw) {
+        let doc = std.json.Value.parse(raw.as_str().to_owned()) catch { e => fail McpError.BadArguments { detail: e.format() } }
+        from_meta = json_member(doc, "state_handle").and_then({ move value => json_text(value) })
+    }
+    if from_args is .Some(_) && from_meta is .Some(_) {
+        fail McpError.BadArguments { detail: "Supply state_handle only once" }
+    }
+    let handle = if from_args is .Some(_) { from_args } else { from_meta }
+    if handle is .Some(value) && !valid_state_handle(value) {
+        fail McpError.BadArguments { detail: "Invalid state_handle" }
+    }
+    handle
+}
+
+priv fn strip_call_state_handle(call: mcp.Tool.Call) -> mcp.Tool.Call {
+    let doc = std.json.Value.parse(call.arguments_raw.clone()) catch { std.json.Bad { .. } => return call.clone() }
+    let args = json_object_set(doc, "state_handle", .Null)
+    mcp.Tool.Call { arguments_raw: std.json.Value.encode(args), ..call.clone() }
+}
+
+priv fn inject_call_state_handle(call: mcp.Tool.Call, handle: str) -> mcp.Tool.Call {
+    let doc = std.json.Value.parse(call.arguments_raw.clone()) catch { std.json.Bad { .. } => return call.clone() }
+    let args = json_object_put(doc, "state_handle", .Str { value: handle.clone() })
+    mcp.Tool.Call { arguments_raw: std.json.Value.encode(args), ..call.clone() }
+}
+
+priv fn attach_call_state_handle(move result: mcp.Tool.Result, handle: str) -> mcp.Tool.Result {
+    let raw = "{\"state_handle\":${std.json.encode(handle)}}"
+    let meta: Option<mcp.JsonObject> = try { .Some(mcp.JsonObject.parse(raw)?) } catch { e => { let _ = dbg(e); .None } }
+    result.meta = meta
+    result
+}
 
 /// Decodes a `tools/call` and runs the matching tool. Tool-level failures
 /// become `isError` results; only schema/argument problems and backend
 /// refusals raise `McpError`. The server state (observation ledger and delivery
 /// correlation, annotation buffer) threads through the upstream-compatible tools.
 pub fn handle_tool_call(call: mcp.Tool.Call, cfg: blooddrive.config.AppConfig, mut state: ServerState) -> mcp.Tool.Result needs { blooddrive.desktop.Backend, blooddrive.desktop.AtspiButtonOps, blooddrive.overlay.Hud, std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Unix, std.sys.Net } fails { McpError } {
+    if !modern_request(call.clone()) {
+        return handle_tool_call_legacy(call, cfg, mut state)?
+    }
+    let name = call.name.clone()
+    let requested = request_state_handle(call.clone())?
+    let clean = strip_call_state_handle(call)
+    if name == "desktop_observe" && requested is .None {
+        let (handle, scoped) = allocate_client_scope(mut state.clone())?
+        let scoped_call = inject_call_state_handle(clean, handle.clone())
+        let result = handle_tool_call_legacy(scoped_call, cfg, mut scoped)?
+        commit_scoped_server_state(mut state, handle.clone(), scoped)
+        return attach_call_state_handle(move result, handle)
+    }
+    let .Some(handle) = requested else {
+        fail McpError.BadArguments { detail: "Missing state_handle. Start with desktop_observe." }
+    }
+    let scoped = scoped_server_state(state.clone(), handle.clone()) ??
+        fail McpError.BadArguments { detail: "Missing or expired state_handle. Start with desktop_observe." }
+    let result = handle_tool_call_legacy(clean, cfg, mut scoped)?
+    commit_scoped_server_state(mut state, handle.clone(), scoped)
+    attach_call_state_handle(move result, handle)
+}
+
+priv fn handle_tool_call_legacy(call: mcp.Tool.Call, cfg: blooddrive.config.AppConfig, mut state: ServerState) -> mcp.Tool.Result needs { blooddrive.desktop.Backend, blooddrive.desktop.AtspiButtonOps, blooddrive.overlay.Hud, std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Unix, std.sys.Net } fails { McpError } {
     let name = call.name.clone()
     let flat_mutation = name == "click" || name == "move_cursor" || name == "type_text" || name == "press_key" || name == "scroll" || name == "open_url"
     if flat_mutation && mcp_control_refusal() is .Some(reason) {
@@ -2351,7 +3414,8 @@ pub fn print_server_config(binary: str) -> str {
 /// the caller stops. Tool and handler failures are handled here (an `isError`
 /// result), so this helper is total.
 fn serve_line(mut session: mcp.Session, line: [u8], cfg: blooddrive.config.AppConfig, mut state: ServerState, mut wire: std.bytes.Bytes) -> bool needs { std.sys.Stdio, blooddrive.desktop.Backend, blooddrive.desktop.AtspiButtonOps, blooddrive.overlay.Hud, std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Unix, std.sys.Net } {
-    let event = session.feed(line)
+    let normalized = normalize_modern_request_line(line)
+    let event = session.feed(normalized.view_of())
     if event is .Some(ev) {
         match move ev {
             .CallTool(call) => {
@@ -2378,6 +3442,7 @@ fn serve_line(mut session: mcp.Session, line: [u8], cfg: blooddrive.config.AppCo
 priv fn server_session_config() -> mcp.Session.Config {
     mcp.Session.Config {
         max_message_bytes: 4_194_304,
+        instructions: .Some("Call desktop_observe first. Pass the returned state_handle to subsequent tools for this client."),
         ..mcp.Session.Config.new("blooddrive", "0.1.0")
     }
 }
@@ -2467,6 +3532,7 @@ priv struct DispatchObservationEntryJson {
     ttl_ns: u64,
     expected_window: Option<DispatchWindowJson>,
     frame_hash: u64,
+    frame_sha256: str = "",
 }
 
 @derive(std.Json)
@@ -2501,12 +3567,23 @@ priv struct DispatchAnnotationLayerJson {
 }
 
 @derive(std.Json)
+priv struct DispatchClientServerStateJson {
+    handle: str,
+    delivered_observations: Vec<ObservationMeta>,
+    annotations: Vec<AnnotateShapeArgs>,
+    annotation_layer: DispatchAnnotationLayerJson,
+    completed_commands: Vec<StoredCommand>,
+}
+
+@derive(std.Json)
 priv struct DispatchServerStateJson {
     observations: DispatchObservationLedgerJson,
     delivered_observations: Vec<ObservationMeta>,
     annotations: Vec<AnnotateShapeArgs>,
     annotation_layer: DispatchAnnotationLayerJson,
     completed_commands: Vec<StoredCommand>,
+    client_scopes: Vec<DispatchClientServerStateJson> = [],
+    next_client_id: u64 = 1,
 }
 
 priv fn dispatch_rect_json(rect: blooddrive.desktop.Rect) -> BoundsJson {
@@ -2539,6 +3616,7 @@ priv fn dispatch_observation_entry_json(entry: blooddrive.engine.ObservationEntr
         ttl_ns: entry.ttl_ns,
         expected_window: entry.expected_window.clone().map({ move window => dispatch_window_json(window) }),
         frame_hash: entry.frame_hash,
+        frame_sha256: entry.frame_sha256.clone(),
     }
 }
 
@@ -2550,6 +3628,7 @@ priv fn dispatch_observation_entry_from_json(entry: DispatchObservationEntryJson
         ttl_ns: entry.ttl_ns,
         expected_window: entry.expected_window.clone().map({ move window => dispatch_window_from_json(window) }),
         frame_hash: entry.frame_hash,
+        frame_sha256: entry.frame_sha256.clone(),
     }
 }
 
@@ -2638,23 +3717,55 @@ priv fn dispatch_annotation_layer_from_json(layer: DispatchAnnotationLayerJson) 
     }
 }
 
+priv fn dispatch_client_scope_json(scope: ClientServerState) -> DispatchClientServerStateJson {
+    DispatchClientServerStateJson {
+        handle: scope.handle.clone(),
+        delivered_observations: scope.delivered_observations.clone(),
+        annotations: scope.annotations.clone(),
+        annotation_layer: dispatch_annotation_layer_json(scope.annotation_layer),
+        completed_commands: scope.completed_commands.clone(),
+    }
+}
+
+priv fn dispatch_client_scope_from_json(scope: DispatchClientServerStateJson) -> ClientServerState fails { McpError } {
+    ClientServerState {
+        handle: scope.handle.clone(),
+        delivered_observations: scope.delivered_observations.clone(),
+        annotations: scope.annotations.clone(),
+        annotation_layer: dispatch_annotation_layer_from_json(scope.annotation_layer)?,
+        completed_commands: scope.completed_commands.clone(),
+    }
+}
+
 priv fn dispatch_server_state_json(state: ServerState) -> DispatchServerStateJson {
+    let client_scopes = Vec.new<DispatchClientServerStateJson>()
+    for scope in state.client_scopes.clone() {
+        client_scopes.push(dispatch_client_scope_json(scope))
+    }
     DispatchServerStateJson {
         observations: dispatch_ledger_json(state.observations),
         delivered_observations: state.delivered_observations.clone(),
         annotations: state.annotations.clone(),
         annotation_layer: dispatch_annotation_layer_json(state.annotation_layer),
         completed_commands: state.completed_commands.clone(),
+        client_scopes,
+        next_client_id: state.next_client_id,
     }
 }
 
 priv fn dispatch_server_state_from_json(state: DispatchServerStateJson) -> ServerState fails { McpError } {
+    let client_scopes = Vec.new<ClientServerState>()
+    for scope in state.client_scopes.clone() {
+        client_scopes.push(dispatch_client_scope_from_json(scope)?)
+    }
     ServerState {
         observations: dispatch_ledger_from_json(state.observations),
         delivered_observations: state.delivered_observations.clone(),
         annotations: state.annotations.clone(),
         annotation_layer: dispatch_annotation_layer_from_json(state.annotation_layer)?,
         completed_commands: state.completed_commands.clone(),
+        client_scopes,
+        next_client_id: state.next_client_id,
     }
 }
 
@@ -2901,18 +4012,19 @@ priv fn dispatch_serve_line(
     cfg_path: Option<str>,
     mut wire: std.bytes.Bytes,
 ) -> bool needs { std.sys.Stdio, McpDispatchRunner } {
-    let method = dispatch_request_method(line)
-    let wanted_id = dispatch_request_id(line)
-    let event = session.feed(line)
+    let normalized = normalize_modern_request_line(line)
+    let method = dispatch_request_method(normalized.view_of())
+    let wanted_id = dispatch_request_id(normalized.view_of())
+    let event = session.feed(normalized.view_of())
     if method == .Some("initialize") && mcp.Session.phase(session) is .Initializing { .. } {
         // Remember the exact successful handshake so a child negotiates the
         // same MCP revision and capabilities as the parent session.
-        initialize_line = dispatch_line_text(line)
+        initialize_line = dispatch_line_text(normalized.view_of())
     }
     if event is .Some(ev) {
         match move ev {
             .CallTool(call) => {
-                return dispatch_call(mut session, call, line, initialize_line, wanted_id, binary, headless, cfg_path, mut wire)
+                return dispatch_call(mut session, call, normalized.view_of(), initialize_line, wanted_id, binary, headless, cfg_path, mut wire)
             },
             _ => (),
         }

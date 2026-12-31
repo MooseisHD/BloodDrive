@@ -141,6 +141,341 @@ pub fn default_watch_limits() -> WatchLimits {
     }
 }
 
+// --- Configured conditions, local decider predicates and spending ---
+
+/// Passive Watch presentation state. No variant implies that a remote model
+/// ran: LocalOnly explicitly means a remote route was configured but disallowed.
+@derive(Copy, std.Eq, std.Show)
+pub enum WatchMatchStatus {
+    Idle,
+    Watching,
+    Matched,
+    LocalOnly,
+    Unavailable,
+}
+
+@derive(std.Eq, std.Show)
+pub struct WatchStatus {
+    state: WatchMatchStatus,
+    condition: Option<str>,
+    last_match_ns: Option<u64>,
+    calls_used: u64,
+    note: str,
+}
+
+/// The upstream `[watch]` condition keys plus the session spending ceiling.
+/// The existing config adapter preserves the source text, so this parser can
+/// retain those keys without changing the shared `WatchSettings` shape.
+@derive(std.Eq, std.Show)
+pub struct WatchConditionConfig {
+    enabled: bool,
+    interval_ms: u64,
+    allow_remote: bool,
+    max_calls: Option<u64>,
+    condition: Option<str>,
+    max_spend_micros: Option<u64>,
+    valid: bool,
+}
+
+pub fn default_watch_condition_config() -> WatchConditionConfig {
+    WatchConditionConfig {
+        enabled: false,
+        interval_ms: 2000,
+        allow_remote: false,
+        max_calls: .None,
+        condition: .None,
+        max_spend_micros: .None,
+        valid: true,
+    }
+}
+
+/// Parses condition settings from the retained TOML source. Invalid or
+/// out-of-range values fail closed instead of silently enabling remote work.
+pub fn decode_watch_condition_config(source: Option<str>) -> WatchConditionConfig {
+    let config = default_watch_condition_config()
+    let .Some(text) = source else { return config }
+    let doc = toml.parse(text) catch {
+        e => {
+            let _ = dbg(e)
+            config.valid = false
+            return config
+        }
+    }
+    let .Some(table) = doc.get_table("watch") else { return config }
+    if table.get("enabled") is .Some(_) {
+        let .Some(value) = table.get_bool("enabled") else {
+            config.valid = false
+            return config
+        }
+        config.enabled = value
+    }
+    if table.get("interval_ms") is .Some(_) {
+        let .Some(value) = table.get_int("interval_ms") else {
+            config.valid = false
+            return config
+        }
+        if value <= 0 { config.valid = false; return config }
+        config.interval_ms = value.to_u64()
+    }
+    if table.get("allow_remote") is .Some(_) {
+        let .Some(value) = table.get_bool("allow_remote") else {
+            config.valid = false
+            return config
+        }
+        config.allow_remote = value
+    }
+    if table.get("max_calls") is .Some(_) {
+        let .Some(value) = table.get_int("max_calls") else {
+            config.valid = false
+            return config
+        }
+        if value <= 0 { config.valid = false; return config }
+        config.max_calls = .Some(value.to_u64())
+    }
+    if table.get("condition") is .Some(_) {
+        let .Some(value) = table.get_str("condition") else {
+            config.valid = false
+            return config
+        }
+        let condition = value.trim()
+        if condition.len() == 0 || condition.len() > 4000 { config.valid = false; return config }
+        config.condition = .Some(condition.clone())
+    }
+    let control = doc.get_table("control")
+    if control is .Some(table) {
+        if table.get("max_session_micro_usd") is .Some(_) {
+            let .Some(value) = table.get_int("max_session_micro_usd") else {
+                config.valid = false
+                return config
+            }
+            if value < 0 { config.valid = false; return config }
+            config.max_spend_micros = .Some(value.to_u64())
+        }
+    }
+    if !config.valid { config.enabled = false }
+    config
+}
+
+pub fn watch_condition_interval_ns(config: WatchConditionConfig) -> u64 {
+    config.interval_ms.saturating_mul(1_000_000)
+}
+
+pub fn watch_condition_interval_ms(config: WatchConditionConfig) -> i64 {
+    config.interval_ms.to_i64()
+}
+
+/// Session spending guard. Local deterministic predicates are free. Remote
+/// calls are blocked at the limit and whenever their price is unknown.
+@derive(Copy, std.Eq, std.Show)
+pub struct WatchSpendGuard {
+    limit_micros: Option<u64>,
+    spent_micros: u64,
+    unpriced_requests: u64,
+}
+
+pub fn new_watch_spend_guard(limit_micros: Option<u64>) -> WatchSpendGuard {
+    WatchSpendGuard { limit_micros, spent_micros: 0, unpriced_requests: 0 }
+}
+
+pub fn watch_spend_allows(guard: WatchSpendGuard, local: bool) -> bool {
+    if local { return true }
+    let .Some(limit) = guard.limit_micros else { return true }
+    if guard.spent_micros >= limit { return false }
+    guard.unpriced_requests == 0
+}
+
+pub fn watch_spend_record(move guard: WatchSpendGuard, cost_usd: f64, cost_known: bool) -> WatchSpendGuard {
+    if !cost_known {
+        guard.unpriced_requests = guard.unpriced_requests + 1
+    } else if cost_usd > 0.0 {
+        guard.spent_micros = guard.spent_micros.saturating_add((cost_usd * 1_000_000.0).to_u64())
+    }
+    guard
+}
+
+/// Pure HUD capture gate. A trusted local confirmation suppresses sampling;
+/// every hide has exactly one matching restore request.
+@derive(Copy, std.Eq, std.Show)
+pub struct WatchHudGate {
+    hidden: bool,
+    restore_pending: bool,
+    trusted_active: bool,
+}
+
+pub fn new_watch_hud_gate() -> WatchHudGate {
+    WatchHudGate { hidden: false, restore_pending: false, trusted_active: false }
+}
+
+pub fn watch_hud_hide_for_capture(mut gate: WatchHudGate) -> bool {
+    if gate.trusted_active { return false }
+    if gate.hidden { return true }
+    gate.hidden = true
+    gate.restore_pending = true
+    true
+}
+
+pub fn watch_hud_restore_after_capture(mut gate: WatchHudGate) -> bool {
+    if !gate.restore_pending { return false }
+    gate.hidden = false
+    gate.restore_pending = false
+    true
+}
+
+pub fn watch_hud_set_trusted(mut gate: WatchHudGate, active: bool) {
+    gate.trusted_active = active
+    if active && gate.hidden {
+        // The capture is still being restored by its owner. Keep the token so
+        // a trusted confirmation cannot leave the native surface hidden.
+        gate.hidden = false
+    }
+}
+
+/// True only for an explicitly trusted local confirmation, never for an
+/// untrusted/status-only HUD or a remote confirmation request.
+pub fn watch_trusted_hud_recorder(recorder: blooddrive.overlay.HudRecorder) -> bool {
+    recorder.content.confirmation is .Some(_)
+}
+
+/// Native HUD seams for the resident-loop integrator. Keeping these behind the
+/// existing Hud service avoids constructing a second overlay in Watch tests.
+pub fn watch_hud_hide() needs { blooddrive.overlay.Hud } {
+    blooddrive.overlay.Hud.hide() catch { e => { let _ = dbg(e); () } }
+}
+
+pub fn watch_hud_restore(opts: blooddrive.overlay.HudOptions) needs { blooddrive.overlay.Hud } {
+    blooddrive.overlay.Hud.show(opts) catch { e => { let _ = dbg(e); () } }
+}
+
+pub fn watch_status_text(status: WatchMatchStatus) -> str {
+    match status {
+        .Idle => "Idle",
+        .Watching => "Watching",
+        .Matched => "Matched",
+        .LocalOnly => "LocalOnly",
+        .Unavailable => "Unavailable",
+    }
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum LocalConditionVerdict {
+    Match,
+    NoMatch,
+    Unsupported,
+}
+
+/// Deterministic local visual predicates. Unknown natural-language conditions
+/// remain Unsupported; they are never guessed from pixels.
+pub fn local_condition_verdict(condition: str, frame: blooddrive.desktop.Frame, sample: ConditionVerdict) -> LocalConditionVerdict {
+    let text = std.text.ascii_lower_str(condition.trim())
+    if text == "frame changed" || text == "screen changed" || text == "change detected" {
+        return if sample is .Changed { .Match } else { .NoMatch }
+    }
+    if text == "screen unchanged" || text == "frame unchanged" {
+        return if sample is .Unchanged { .Match } else { .NoMatch }
+    }
+    let black = text == "screen is black" || text == "black screen"
+    let white = text == "screen is white" || text == "white screen"
+    let dark = text == "screen is dark" || text == "dark screen"
+    let bright = text == "screen is bright" || text == "bright screen"
+    if !black && !white && !dark && !bright { return .Unsupported }
+    if frame.pixels.len() < 4 { return .Unsupported }
+    let pixels = frame.pixels.len() / 4
+    let luminance: u64 = 0
+    let black_pixels: u64 = 0
+    let white_pixels: u64 = 0
+    for i in 0..pixels {
+        let at = i * 4
+        let r = frame.pixels[at].to_u64()
+        let g = frame.pixels[at + 1].to_u64()
+        let b = frame.pixels[at + 2].to_u64()
+        luminance = luminance + (r * 299 + g * 587 + b * 114) / 1000
+        if r == 0 && g == 0 && b == 0 { black_pixels = black_pixels + 1 }
+        if r == 255 && g == 255 && b == 255 { white_pixels = white_pixels + 1 }
+    }
+    if pixels == 0 { return .Unsupported }
+    let mean = luminance / pixels
+    if black && black_pixels == pixels { return .Match }
+    if white && white_pixels == pixels { return .Match }
+    if dark && mean < 64 { return .Match }
+    if bright && mean > 192 { return .Match }
+    .NoMatch
+}
+
+/// Configured condition state owned by one explicitly started Watch worker.
+pub struct WatchConditionState {
+    config: WatchConditionConfig,
+    status: WatchStatus,
+    spend: WatchSpendGuard,
+    hud: WatchHudGate,
+}
+
+pub fn new_watch_condition_state(cfg: blooddrive.config.AppConfig) -> WatchConditionState {
+    let config = decode_watch_condition_config(cfg.source.text)
+    let condition = config.condition.clone()
+    let state = if !config.valid {
+        WatchMatchStatus.Unavailable
+    } else if config.enabled && condition is .Some(_) {
+        WatchMatchStatus.Watching
+    } else {
+        WatchMatchStatus.Idle
+    }
+    WatchConditionState {
+        spend: new_watch_spend_guard(config.max_spend_micros),
+        config,
+        status: WatchStatus { state, condition, last_match_ns: .None, calls_used: 0, note: if state is .Unavailable { "invalid Watch condition configuration" } else { "" } },
+        hud: new_watch_hud_gate(),
+    }
+}
+
+priv fn watch_condition_unavailable(mut state: WatchConditionState, note: str) {
+    state.status.state = .Unavailable
+    state.status.note = note.clone()
+}
+
+/// Assesses one changed/baseline frame. `decider_kind` is inspected only to
+/// choose an honest status; this function never starts a model request.
+pub fn assess_watch_condition(
+    move state: WatchConditionState,
+    frame: blooddrive.desktop.Frame,
+    sample: ConditionVerdict,
+    now_ns: u64,
+    decider_kind: str,
+) -> WatchConditionState {
+    if !state.config.enabled || !state.config.valid || state.config.condition is .None { return state }
+    if !(sample is .Baseline || sample is .Changed) { return state }
+    if state.config.max_calls is .Some(limit) && state.status.calls_used >= limit {
+        watch_condition_unavailable(mut state, "Watch call limit reached")
+        return state
+    }
+    let condition = state.config.condition.clone() ?? ""
+    let local = local_condition_verdict(condition, frame, sample)
+    if local is .Unsupported {
+        let remote = decider_kind != "disabled" && decider_kind != "local" && decider_kind != "passthrough" && decider_kind != "direct" && decider_kind != "os"
+        if !remote {
+            watch_condition_unavailable(mut state, "Decider lacks visual condition support")
+        } else if !state.config.allow_remote {
+            state.status.state = .LocalOnly
+            state.status.note = "Remote decider inference is disabled"
+        } else if state.config.max_calls is .None {
+            watch_condition_unavailable(mut state, "Remote watching requires a call limit")
+        } else if !watch_spend_allows(state.spend, false) {
+            watch_condition_unavailable(mut state, "Session spending limit reached")
+        } else {
+            watch_condition_unavailable(mut state, "Remote visual decider inference is not wired")
+        }
+        return state
+    }
+    state.status.calls_used = state.status.calls_used + 1
+    state.status.note = ""
+    if local is .Match {
+        state.status.state = .Matched
+        state.status.last_match_ns = .Some(now_ns)
+    } else {
+        state.status.state = .Watching
+    }
+    state
+}
+
 /// A captured frame plus the metadata needed to reject stale or mismatched work.
 pub struct WatchObservation {
     generation: u64,
@@ -333,19 +668,67 @@ pub fn poll_watch_once(
     captured_ns: u64,
     now_ns: u64,
 ) -> ConditionVerdict needs { blooddrive.desktop.Backend } fails { blooddrive.desktop.DesktopError, WatchError } {
+    let (verdict, _frame) = poll_watch_condition_once(mut state, scope, captured_ns, now_ns)?
+    verdict
+}
+
+/// Condition-aware adapter variant retaining the just-captured frame for a
+/// local decider predicate. The original passive API remains a wrapper.
+pub fn poll_watch_condition_once(
+    mut state: WatchState,
+    scope: WatchScope,
+    captured_ns: u64,
+    now_ns: u64,
+) -> (ConditionVerdict, Option<blooddrive.desktop.Frame>) needs { blooddrive.desktop.Backend } fails { blooddrive.desktop.DesktopError, WatchError } {
     let monitors = blooddrive.desktop.Backend.monitors()?
     let _ = change_scope(mut state, scope, monitors)?
     if sampling_verdict(state, now_ns) != ConditionVerdict.Due {
-        return sampling_verdict(state, now_ns)
+        return (sampling_verdict(state, now_ns), .None)
     }
-    let .Some(bounds) = state.capture_bounds else { return ConditionVerdict.ScopeChanged }
+    let .Some(bounds) = state.capture_bounds else { return (ConditionVerdict.ScopeChanged, .None) }
     let frame = blooddrive.desktop.Backend.capture(bounds)?
     let observation = WatchObservation {
         generation: state.generation,
         captured_ns,
         frame,
     }
-    sample(mut state, observation, now_ns)
+    let verdict = sample(mut state, observation, now_ns)
+    (verdict, .Some(observation.frame))
+}
+
+/// Fail-soft condition sampling outcome. Capture/scope failures become an
+/// Unavailable status instead of skipping HUD restoration or replaying work.
+@derive(std.Show)
+pub enum WatchConditionPoll {
+    Sample { verdict: ConditionVerdict, frame: blooddrive.desktop.Frame },
+    Idle { verdict: ConditionVerdict },
+    Failed { note: str },
+}
+
+pub fn poll_watch_condition_safe(
+    mut state: WatchState,
+    scope: WatchScope,
+    captured_ns: u64,
+    now_ns: u64,
+) -> WatchConditionPoll needs { blooddrive.desktop.Backend } {
+    let monitors = blooddrive.desktop.Backend.monitors() catch {
+        e => return WatchConditionPoll.Failed { note: std.text.show(e) },
+    }
+    let _ = change_scope(mut state, scope, monitors) catch {
+        e => return WatchConditionPoll.Failed { note: std.text.show(e) },
+    }
+    if sampling_verdict(state, now_ns) != ConditionVerdict.Due {
+        return WatchConditionPoll.Idle { verdict: sampling_verdict(state, now_ns) }
+    }
+    let .Some(bounds) = state.capture_bounds else {
+        return WatchConditionPoll.Failed { note: "Watch scope is unavailable" }
+    }
+    let frame = blooddrive.desktop.Backend.capture(bounds) catch {
+        e => return WatchConditionPoll.Failed { note: std.text.show(e) },
+    }
+    let observation = WatchObservation { generation: state.generation, captured_ns, frame }
+    let verdict = sample(mut state, observation, now_ns)
+    WatchConditionPoll.Sample { verdict, frame: observation.frame }
 }
 
 priv fn resident_pid_alive(pid: u64) -> bool needs { std.sys.Fs } {
@@ -377,11 +760,117 @@ priv fn publish_resident_ready(generation: u64, stamp: u64) -> bool needs { std.
     }
 }
 
+/// Explicit condition-Watch worker. It starts only from `WatchStart`; local
+/// predicates never start a microphone, capture session or model request.
+priv fn resident_condition_watch_loop(
+    cfg: blooddrive.config.AppConfig,
+    daemon_pid: u64,
+    move condition: WatchConditionState,
+) -> bool needs { blooddrive.desktop.Backend, std.sys.Clock, std.sys.Fs, std.sys.Env } {
+    let monitors = blooddrive.desktop.Backend.monitors() catch {
+        e => { let _ = dbg(e); return false }
+    }
+    let state = new_watch_state(cfg.watch.limits)
+    start(mut state, cfg.watch.scope, monitors) catch {
+        e => { let _ = dbg(e); return false }
+    }
+    state.limits.idle_interval_ns = watch_condition_interval_ns(condition.config)
+    if !publish_condition_ready(state.generation, std.perf.now_ns(), condition) { return false }
+    if !condition.config.valid { stop(mut state); return false }
+    if !condition.config.enabled || condition.config.condition is .None {
+        stop(mut state)
+        return true
+    }
+    let bundle = blooddrive.models.build_models(cfg, .None) catch {
+        e => { let _ = dbg(e); return false }
+    }
+    let decider_kind = bundle.decide.kind.clone()
+    loop {
+        if !resident_pid_alive(daemon_pid) {
+            stop(mut state)
+            if condition.hud.hidden {
+                watch_hud_restore_after_capture(mut condition.hud)
+            }
+            return true
+        }
+        if condition.hud.trusted_active {
+            // A trusted local confirmation owns the desktop. Do not capture or
+            // assess until the confirmation clears.
+            std.time.sleep(std.time.millis(50))
+            continue
+        }
+        let hide_requested = watch_hud_hide_for_capture(mut condition.hud)
+        let now = std.perf.now_ns()
+        let polled = poll_watch_condition_safe(mut state, cfg.watch.scope, now, now)
+        // Restoration is unconditional after every attempted capture, including
+        // backend failures and stale generations.
+        if hide_requested { watch_hud_restore_after_capture(mut condition.hud) }
+        match polled {
+            WatchConditionPoll.Failed { note } => {
+                watch_condition_unavailable(mut condition, "Passive capture unavailable: $note")
+                if !publish_condition_ready(state.generation, now, condition) { return false }
+                std.time.sleep(std.time.millis(watch_condition_interval_ms(condition.config)))
+                continue
+            },
+            WatchConditionPoll.Idle { verdict } => {
+                if verdict is .BudgetExhausted {
+                    watch_condition_unavailable(mut condition, "Watch call limit reached")
+                    stop(mut state)
+                    return true
+                }
+                if verdict is .NotStarted || verdict is .StaleGeneration || verdict is .ScopeChanged {
+                    stop(mut state)
+                    return false
+                }
+            },
+            WatchConditionPoll.Sample { verdict, frame } => {
+                condition = assess_watch_condition(move condition, frame, verdict, now, decider_kind)
+                if !publish_condition_ready(state.generation, now, condition) { return false }
+                if condition.status.state is .LocalOnly || condition.status.state is .Unavailable {
+                    stop(mut state)
+                    return true
+                }
+                if verdict is .BudgetExhausted {
+                    watch_condition_unavailable(mut condition, "Watch call limit reached")
+                    stop(mut state)
+                    return true
+                }
+            },
+        }
+        std.time.sleep(std.time.millis(watch_condition_interval_ms(condition.config)))
+    }
+}
+
+/// Appends condition status after the existing generation/stamp fields. The
+/// daemon's generation reader ignores trailing fields, so older supervisors
+/// remain compatible while newer clients can inspect the status row.
+priv fn publish_condition_ready(generation: u64, stamp: u64, condition: WatchConditionState) -> bool needs { std.sys.Fs, std.sys.Env } {
+    match std.sys.Env.var("BLOODDRIVE_WATCH_READY") {
+        .Some(path) => {
+            let pid = std.os.current_pid().to_u64()
+            let status = watch_status_text(condition.status.state)
+            let note = condition.status.note.replace("\n", " ")
+            std.sys.write_text(path, "${pid} ${generation} $stamp status=$status calls=${condition.status.calls_used} note=$note") catch {
+                e => { let _ = dbg(e); return false }
+            }
+            true
+        },
+        .None => true,
+    }
+}
+
 /// Process entry for the daemon's passive Watch worker. The wrapper supplies
 /// the ready path and watchdog; this function publishes readiness only after
 /// the initial scope resolves. Backend or scope failures exit rather than
 /// replaying work, and call-budget exhaustion also terminates the worker.
 pub fn resident_watch_loop(cfg: blooddrive.config.AppConfig, daemon_pid: u64) -> bool needs { blooddrive.desktop.Backend, std.sys.Clock, std.sys.Fs, std.sys.Env } {
+    // Parsing configuration has no side effects. A configured condition selects
+    // the explicit condition worker; older scope/digest configurations retain
+    // the original passive loop below.
+    let condition = new_watch_condition_state(cfg)
+    if condition.config.condition is .Some(_) {
+        return resident_condition_watch_loop(cfg, daemon_pid, move condition)
+    }
     let monitors = blooddrive.desktop.Backend.monitors() catch {
         e => { let _ = dbg(e); return false }
     }

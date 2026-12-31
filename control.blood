@@ -385,10 +385,28 @@ pub struct SessionResult {
     /// Why the loop ended (defect 12: accurate limit/timeout reporting):
     /// "model_finished", "model_blocked", "max_task_responses",
     /// "max_task_secs", "stop_command", "user_pointer", "user_quit",
-    /// "stdin_closed" or "blocked_app".
+    /// "stdin_closed", "blocked_app" or "double_escape".
     stop_reason: str = "",
     /// Conversation messages retained for the next caller-driven turn.
     history: Vec<blooddrive.models.BrainMessage> = [],
+}
+
+/// Default-disabled deterministic physical-input injection for control tests.
+/// Production leaves this disabled and reads evdev through the native backend.
+@derive(std.Eq, std.Show)
+pub struct PhysicalInputInjection {
+    enabled: bool,
+    available: bool,
+    events: Vec<blooddrive.desktop.InputEvent>,
+    double_escape: bool,
+}
+
+pub fn disabled_physical_input_injection() -> PhysicalInputInjection {
+    PhysicalInputInjection { enabled: false, available: false, events: Vec.new<blooddrive.desktop.InputEvent>(), double_escape: false }
+}
+
+pub fn physical_input_injection(move events: Vec<blooddrive.desktop.InputEvent>, double_escape: bool) -> PhysicalInputInjection {
+    PhysicalInputInjection { enabled: true, available: true, events, double_escape }
 }
 
 /// How the caller drives a session. `prompt` `.None` means an interactive
@@ -416,6 +434,8 @@ pub struct SessionOptions {
     claim: Option<blooddrive.engine.Claim> = .None,
     /// Optional prior conversation messages for caller-driven multi-turn chats.
     history: Vec<blooddrive.models.BrainMessage> = [],
+    /// Test-only physical input; defaults to real on-demand evdev monitoring.
+    physical_input_injection: PhysicalInputInjection = disabled_physical_input_injection(),
 }
 
 // --- The session loop ---
@@ -552,6 +572,24 @@ priv fn reset_execution(
     (observation_ledger.clone(), holds.clone(), stdin_lines.clone())
 }
 
+priv fn poll_session_physical(
+    mut injection: PhysicalInputInjection,
+    mut monitor: blooddrive.desktop.EvdevMonitor,
+    now_ns: u64,
+) -> blooddrive.desktop.EvdevBatch needs { std.sys.Fs } {
+    if !injection.enabled { return blooddrive.desktop.poll_evdev(mut monitor, now_ns) }
+    let batch = blooddrive.desktop.EvdevBatch {
+        available: injection.available,
+        events: std.mem.take(mut injection.events),
+        double_escape: injection.double_escape,
+    }
+    // Each injected batch is consumed once, like a queue drain. Subsequent
+    // polls fall back to the pointer comparison rather than repeating takeover.
+    injection.double_escape = false
+    injection.available = false
+    batch
+}
+
 /// Waits while the session is paused: writes the paused state, then polls
 /// the control file every 200 ms until a resume (true) or stop (false)
 /// arrives. Poll failures are swallowed and retried.
@@ -564,10 +602,18 @@ priv fn wait_while_paused(
     mut observation_ledger: blooddrive.engine.ObservationLedger,
     mut holds: blooddrive.engine.HoldRegistry,
     mut stdin_lines: Vec<str>,
+    mut physical_injection: PhysicalInputInjection,
+    mut physical_monitor: blooddrive.desktop.EvdevMonitor,
+    mut double_escape_stop: bool,
 ) -> (bool, Vec<blooddrive.models.BrainMessage>, blooddrive.engine.ObservationLedger, blooddrive.engine.HoldRegistry, Vec<str>) needs { blooddrive.desktop.Backend, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { blooddrive.desktop.DesktopError } {
     write_state_snapshot(state_path, "paused", turn, summary)
     loop {
         std.time.sleep(std.time.millis(200))
+        let physical = poll_session_physical(mut physical_injection, mut physical_monitor, std.perf.now_ns())
+        if physical.double_escape {
+            double_escape_stop = true
+            return (false, history, observation_ledger.clone(), holds.clone(), stdin_lines.clone())
+        }
         let cmd = blooddrive.policy.poll_control_command(control_path) catch {
             std.sys.IoError { .. } => .None,
         }
@@ -819,6 +865,12 @@ priv fn record_explicit_frame() needs { std.sys.Env, std.sys.Fs, blooddrive.desk
 /// Defect 6: `defer` guarantees `Backend.release_all_inputs()` on every exit
 /// path — success, failure and interruption alike.
 pub fn run_session_with_records_cancellable(opts: SessionOptions, cfg: blooddrive.config.AppConfig, bundle: blooddrive.models.ModelBundle, memory: Vec<str>, cancel: std.tasks.CancelSource) -> (SessionResult, Vec<TurnRecord>) needs { blooddrive.desktop.Backend, http.Client, std.sys.Stdio, std.sys.Clock, std.sys.Fs, std.tasks.Tasks, blooddrive.engine.ConfirmGate, std.sys.Env } fails { ControlError, blooddrive.models.ModelError, blooddrive.desktop.DesktopError, blooddrive.config.ConfigError } {
+    // Native backends opt into lazy evdev monitoring through their actual
+    // capability probe. Fake/headless sessions never open input devices.
+    let physical_monitor = blooddrive.desktop.new_evdev_monitor(blooddrive.desktop.Backend.capabilities().physical_input_monitoring)
+    defer blooddrive.desktop.close_evdev_monitor(mut physical_monitor)
+    let physical_injection = opts.physical_input_injection.clone()
+    let double_escape_stop = false
     // Defect 6: release every input the automation holds on ALL exit paths
     // (fallthrough, `?` failures and interruption alike). Cleanup is
     // best-effort: a release failure is reported but never masks the
@@ -881,6 +933,36 @@ pub fn run_session_with_records_cancellable(opts: SessionOptions, cfg: blooddriv
             write_state_snapshot(opts.state_path, "stopped", turn, summary)
             break
         }
+        // Physical input pauses at a prompt/turn boundary. Previous injected
+        // events were drained here, so they cannot trigger the next turn.
+        let physical = poll_session_physical(mut physical_injection, mut physical_monitor, std.perf.now_ns())
+        if physical.double_escape {
+            stopped_by_user = true
+            double_escape_stop = true
+            stop_reason = "double_escape"
+            ended_note = "stopped: Escape pressed twice within 350 ms"
+            let _ = blooddrive.engine.hold_release_all(mut holds)?
+            write_state_snapshot(opts.state_path, "stopped", turn, summary)
+            break
+        }
+        if blooddrive.desktop.evdev_takeover_category(physical.events) is .Some(_) {
+            let _ = blooddrive.engine.hold_release_all(mut holds)?
+            state = ControlState.Paused
+            let (resumed, paused_history, paused_ledger, paused_holds, paused_stdin) = wait_while_paused(opts.control_path, opts.state_path, turn, summary, move history, mut observation_ledger, mut holds, mut stdin_lines, mut physical_injection, mut physical_monitor, mut double_escape_stop)?
+            history = paused_history
+            observation_ledger = paused_ledger
+            holds = paused_holds
+            stdin_lines = paused_stdin
+            state = ControlState.Running
+            if !resumed {
+                stopped_by_user = true
+                stop_reason = if double_escape_stop { "double_escape" } else { "stop_command" }
+                ended_note = if double_escape_stop { "stopped: Escape pressed twice within 350 ms" } else { "stopped by the stop command" }
+                write_state_snapshot(opts.state_path, "stopped", turn, summary)
+                break
+            }
+            continue
+        }
         // Defect 4: the control plane (stop/pause/resume/reset written by
         // `blooddrive stop` / `blooddrive session ...`).
         let cmd = blooddrive.policy.poll_control_command(opts.control_path) catch {
@@ -919,7 +1001,7 @@ pub fn run_session_with_records_cancellable(opts: SessionOptions, cfg: blooddriv
             break
         }
         if state is .Paused {
-            let (resumed, paused_history, paused_ledger, paused_holds, paused_stdin) = wait_while_paused(opts.control_path, opts.state_path, turn, summary, move history, mut observation_ledger, mut holds, mut stdin_lines)?
+            let (resumed, paused_history, paused_ledger, paused_holds, paused_stdin) = wait_while_paused(opts.control_path, opts.state_path, turn, summary, move history, mut observation_ledger, mut holds, mut stdin_lines, mut physical_injection, mut physical_monitor, mut double_escape_stop)?
             history = paused_history
             observation_ledger = paused_ledger
             holds = paused_holds
@@ -927,8 +1009,8 @@ pub fn run_session_with_records_cancellable(opts: SessionOptions, cfg: blooddriv
             state = ControlState.Running
             if !resumed {
                 stopped_by_user = true
-                stop_reason = "stop_command"
-                ended_note = "stopped by the stop command"
+                stop_reason = if double_escape_stop { "double_escape" } else { "stop_command" }
+                ended_note = if double_escape_stop { "stopped: Escape pressed twice within 350 ms" } else { "stopped by the stop command" }
                 write_state_snapshot(opts.state_path, "stopped", turn, summary)
                 break
             }
@@ -1112,13 +1194,46 @@ pub fn run_session_with_records_cancellable(opts: SessionOptions, cfg: blooddriv
         }
         usage_prompt = usage_prompt + reply.prompt_tokens
         usage_completion = usage_completion + reply.completion_tokens
+        // Poll physical input after inference and before applying actions.
+        // A deliberate press pauses and discards this stale reply; explicit
+        // Resume starts a fresh turn. Double-Escape terminates immediately.
+        let physical = poll_session_physical(mut physical_injection, mut physical_monitor, std.perf.now_ns())
+        if physical.double_escape {
+            stopped_by_user = true
+            double_escape_stop = true
+            stop_reason = "double_escape"
+            ended_note = "stopped: Escape pressed twice within 350 ms"
+            let _ = blooddrive.engine.hold_release_all(mut holds)?
+            write_state_snapshot(opts.state_path, "stopped", turn, summary)
+            break
+        }
+        if blooddrive.desktop.evdev_takeover_category(physical.events) is .Some(_) {
+            let _ = blooddrive.engine.hold_release_all(mut holds)?
+            state = ControlState.Paused
+            let (resumed, paused_history, paused_ledger, paused_holds, paused_stdin) = wait_while_paused(opts.control_path, opts.state_path, turn, summary, move history, mut observation_ledger, mut holds, mut stdin_lines, mut physical_injection, mut physical_monitor, mut double_escape_stop)?
+            history = paused_history
+            observation_ledger = paused_ledger
+            holds = paused_holds
+            stdin_lines = paused_stdin
+            state = ControlState.Running
+            if !resumed {
+                stopped_by_user = true
+                stop_reason = if double_escape_stop { "double_escape" } else { "stop_command" }
+                ended_note = if double_escape_stop { "stopped: Escape pressed twice within 350 ms" } else { "stopped by the stop command" }
+                write_state_snapshot(opts.state_path, "stopped", turn, summary)
+                break
+            }
+            continue
+        }
         // Compare after the reply, BEFORE applying actions: whatever moved
-        // since the baseline is the user, not the agent.
+        // since the baseline is the user, not the agent. Native evdev motion
+        // uses the pause path above; pointer polling remains the fallback.
         let ptr_now = blooddrive.desktop.Backend.pointer()?
-        let took_over = match (ptr_baseline, ptr_now) {
+        let pointer_moved = match (ptr_baseline, ptr_now) {
             (.Some(before), .Some(after)) => after.x != before.x || after.y != before.y,
             _ => false,
         }
+        let took_over = !physical.available && pointer_moved
         if took_over {
             stopped_by_user = true
             ended_note = "stopped: the user took over the pointer"
@@ -1139,7 +1254,7 @@ pub fn run_session_with_records_cancellable(opts: SessionOptions, cfg: blooddriv
             },
             .Some(blooddrive.engine.Refusal.Paused) => {
                 state = ControlState.Paused
-                let (resumed, paused_history, paused_ledger, paused_holds, paused_stdin) = wait_while_paused(opts.control_path, opts.state_path, turn, summary, move history, mut observation_ledger, mut holds, mut stdin_lines)?
+                let (resumed, paused_history, paused_ledger, paused_holds, paused_stdin) = wait_while_paused(opts.control_path, opts.state_path, turn, summary, move history, mut observation_ledger, mut holds, mut stdin_lines, mut physical_injection, mut physical_monitor, mut double_escape_stop)?
                 history = paused_history
                 observation_ledger = paused_ledger
                 holds = paused_holds
@@ -1147,8 +1262,8 @@ pub fn run_session_with_records_cancellable(opts: SessionOptions, cfg: blooddriv
                 state = ControlState.Running
                 if !resumed {
                     stopped_by_user = true
-                    stop_reason = "stop_command"
-                    ended_note = "stopped by the stop command"
+                    stop_reason = if double_escape_stop { "double_escape" } else { "stop_command" }
+                    ended_note = if double_escape_stop { "stopped: Escape pressed twice within 350 ms" } else { "stopped by the stop command" }
                     let _ = blooddrive.engine.hold_release_all(mut holds)?
                     write_state_snapshot(opts.state_path, "stopped", turn, summary)
                     break
@@ -1188,6 +1303,29 @@ pub fn run_session_with_records_cancellable(opts: SessionOptions, cfg: blooddriv
         let segment_index: u64 = 0
         let workflow_stopped = false
         while action_index < parsed.actions.len() && action_interrupt is .None && !workflow_stopped {
+            // Action/segment boundaries also honor physical takeover. A long
+            // engine segment is interrupted at its next observable boundary.
+            let physical = poll_session_physical(mut physical_injection, mut physical_monitor, std.perf.now_ns())
+            if physical.double_escape {
+                double_escape_stop = true
+                action_interrupt = .Some(blooddrive.engine.Refusal.Cancelled { reason: "physical input interrupted the action" })
+                break
+            }
+            if blooddrive.desktop.evdev_takeover_category(physical.events) is .Some(_) {
+                let _ = blooddrive.engine.hold_release_all(mut holds)?
+                state = ControlState.Paused
+                let (resumed, paused_history, paused_ledger, paused_holds, paused_stdin) = wait_while_paused(opts.control_path, opts.state_path, turn, summary, move history, mut observation_ledger, mut holds, mut stdin_lines, mut physical_injection, mut physical_monitor, mut double_escape_stop)?
+                history = paused_history
+                observation_ledger = paused_ledger
+                holds = paused_holds
+                stdin_lines = paused_stdin
+                state = ControlState.Running
+                if !resumed {
+                    action_interrupt = .Some(blooddrive.engine.Refusal.Cancelled { reason: "physical input interrupted the action" })
+                    break
+                }
+                continue
+            }
             if parsed.actions[action_index] is .Wait {
                 let secs = match parsed.actions[action_index] { .Wait { secs } => secs, _ => 0.0 }
                 if is_run && secs > 0.0 {
@@ -1198,6 +1336,27 @@ pub fn run_session_with_records_cancellable(opts: SessionOptions, cfg: blooddriv
                         let step = std.num.min<i64>(chunk_ms, total_ms - slept_ms)
                         std.time.sleep(std.time.millis(step))
                         slept_ms = slept_ms + step
+                        let physical = poll_session_physical(mut physical_injection, mut physical_monitor, std.perf.now_ns())
+                        if physical.double_escape {
+                            double_escape_stop = true
+                            action_interrupt = .Some(blooddrive.engine.Refusal.Cancelled { reason: "physical input interrupted the action" })
+                            break
+                        }
+                        if blooddrive.desktop.evdev_takeover_category(physical.events) is .Some(_) {
+                            let _ = blooddrive.engine.hold_release_all(mut holds)?
+                            state = ControlState.Paused
+                            let (resumed, paused_history, paused_ledger, paused_holds, paused_stdin) = wait_while_paused(opts.control_path, opts.state_path, turn, summary, move history, mut observation_ledger, mut holds, mut stdin_lines, mut physical_injection, mut physical_monitor, mut double_escape_stop)?
+                            history = paused_history
+                            observation_ledger = paused_ledger
+                            holds = paused_holds
+                            stdin_lines = paused_stdin
+                            state = ControlState.Running
+                            if !resumed {
+                                action_interrupt = .Some(blooddrive.engine.Refusal.Cancelled { reason: "physical input interrupted the action" })
+                                break
+                            }
+                            continue
+                        }
                         match blooddrive.engine.check_cancellation(cancel, opts.control_path) {
                             .Some(r) => {
                                 action_interrupt = .Some(r)
@@ -1364,7 +1523,7 @@ pub fn run_session_with_records_cancellable(opts: SessionOptions, cfg: blooddriv
         }
         if action_interrupt is .Some(blooddrive.engine.Refusal.Paused) {
             state = ControlState.Paused
-            let (resumed, paused_history, paused_ledger, paused_holds, paused_stdin) = wait_while_paused(opts.control_path, opts.state_path, turn, summary, move history, mut observation_ledger, mut holds, mut stdin_lines)?
+            let (resumed, paused_history, paused_ledger, paused_holds, paused_stdin) = wait_while_paused(opts.control_path, opts.state_path, turn, summary, move history, mut observation_ledger, mut holds, mut stdin_lines, mut physical_injection, mut physical_monitor, mut double_escape_stop)?
             history = paused_history
             observation_ledger = paused_ledger
             holds = paused_holds
@@ -1372,16 +1531,16 @@ pub fn run_session_with_records_cancellable(opts: SessionOptions, cfg: blooddriv
             state = ControlState.Running
             if !resumed {
                 stopped_by_user = true
-                stop_reason = "stop_command"
-                ended_note = "stopped by the stop command"
+                stop_reason = if double_escape_stop { "double_escape" } else { "stop_command" }
+                ended_note = if double_escape_stop { "stopped: Escape pressed twice within 350 ms" } else { "stopped by the stop command" }
                 write_state_snapshot(opts.state_path, "stopped", turn, summary)
                 break
             }
         }
         if action_interrupt is .Some(blooddrive.engine.Refusal.Cancelled { .. }) {
             stopped_by_user = true
-            stop_reason = "stop_command"
-            ended_note = "stopped by the stop command"
+            stop_reason = if double_escape_stop { "double_escape" } else { "stop_command" }
+            ended_note = if double_escape_stop { "stopped: Escape pressed twice within 350 ms" } else { "stopped by the stop command" }
             let _ = blooddrive.engine.hold_release_all(mut holds)?
             write_state_snapshot(opts.state_path, "stopped", turn, summary)
             break

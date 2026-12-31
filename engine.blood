@@ -449,11 +449,15 @@ pub struct ObservationEntry {
     ttl_ns: u64,
     expected_window: Option<blooddrive.desktop.WindowInfo>,
     frame_hash: u64,
+    /// Full SHA-256 of the policy-masked RGBA frame. The legacy u64 fingerprint
+    /// remains for IPC compatibility; this value lets receipts verify content.
+    frame_sha256: str = "",
 }
 
 pub fn ObservationEntry.captured_at_ns(entry: ObservationEntry) -> u64 { entry.issued_ns }
 pub fn ObservationEntry.bounds(entry: ObservationEntry) -> blooddrive.desktop.Rect { entry.bounds }
 pub fn ObservationEntry.frame_hash(entry: ObservationEntry) -> u64 { entry.frame_hash }
+pub fn ObservationEntry.frame_sha256(entry: ObservationEntry) -> str { entry.frame_sha256.clone() }
 
 /// How a window-focus mismatch is treated (config knob `focus_mismatch`).
 @derive(Copy, std.Eq, std.Show)
@@ -481,7 +485,7 @@ pub fn ObservationLedger.new() -> ObservationLedger {
 
 /// FNV-1a over the captured RGBA bytes. This is a receipt fingerprint, not a
 /// cryptographic hash or a semantic verification verdict.
-priv fn observation_frame_hash(pixels: Vec<u8>) -> u64 {
+priv fn observation_frame_hash(pixels: [u8]) -> u64 {
     let h: u64 = 14_695_981_039_346_656_037u64
     for b in pixels {
         h = (h ^ b.to_u64()).wrapping_mul(1_099_511_628_211u64)
@@ -489,9 +493,15 @@ priv fn observation_frame_hash(pixels: Vec<u8>) -> u64 {
     h
 }
 
-priv fn store_observation_at(mut reg: ObservationLedger, id: u64, bounds: blooddrive.desktop.Rect, ttl_ns: u64, now_ns: u64, move expected_window: Option<blooddrive.desktop.WindowInfo>, frame_hash: u64) -> ObservationEntry {
+/// Cryptographic content identity of the exact masked frame delivered to the
+/// observation ledger. No PNG encoding or resizing changes this digest.
+priv fn observation_frame_sha256(pixels: [u8]) -> str {
+    std.enc.hex_str(std.crypto.sha256(pixels))
+}
+
+priv fn store_observation_at(mut reg: ObservationLedger, id: u64, bounds: blooddrive.desktop.Rect, ttl_ns: u64, now_ns: u64, move expected_window: Option<blooddrive.desktop.WindowInfo>, frame_hash: u64, move frame_sha256: str) -> ObservationEntry {
     let actual_id = if id == 0 { reg.next_id } else { id }
-    let entry = ObservationEntry { id: actual_id, bounds: bounds, issued_ns: now_ns, ttl_ns: ttl_ns, expected_window: expected_window, frame_hash: frame_hash }
+    let entry = ObservationEntry { id: actual_id, bounds: bounds, issued_ns: now_ns, ttl_ns: ttl_ns, expected_window: expected_window, frame_hash: frame_hash, frame_sha256 }
     let kept = Vec.new<ObservationEntry>()
     for e in reg.entries {
         if e.id != actual_id {
@@ -510,13 +520,13 @@ priv fn store_observation_at(mut reg: ObservationLedger, id: u64, bounds: bloodd
 /// Issues (or re-issues) an observation at an explicit instant — the pure,
 /// test-driven seam. `expected_window` is the focus the observation saw.
 pub fn ObservationLedger.issue_at(mut reg: ObservationLedger, id: u64, bounds: blooddrive.desktop.Rect, ttl_ns: u64, now_ns: u64, move expected_window: Option<blooddrive.desktop.WindowInfo>) -> ObservationEntry {
-    store_observation_at(mut reg, id, bounds, ttl_ns, now_ns, expected_window, 0)
+    store_observation_at(mut reg, id, bounds, ttl_ns, now_ns, expected_window, 0, "")
 }
 
 /// Issues the next monotonically increasing observation ID.
 pub fn ObservationLedger.issue_next_at(mut reg: ObservationLedger, bounds: blooddrive.desktop.Rect, ttl_ns: u64, now_ns: u64, move expected_window: Option<blooddrive.desktop.WindowInfo>) -> ObservationEntry {
     let id = reg.next_id
-    store_observation_at(mut reg, id, bounds, ttl_ns, now_ns, expected_window, 0)
+    store_observation_at(mut reg, id, bounds, ttl_ns, now_ns, expected_window, 0, "")
 }
 
 /// Issues an observation on the wall clock, with no expected window recorded.
@@ -524,16 +534,25 @@ pub fn ObservationLedger.issue(mut reg: ObservationLedger, id: u64, bounds: bloo
     ObservationLedger.issue_at(mut reg, id, bounds, ttl_ns, std.perf.now_ns(), .None)
 }
 
-/// Records an already captured frame. The caller has applied the capture
-/// privacy policy; this function validates its geometry and timestamps it.
-pub fn ObservationLedger.issue_captured(mut reg: ObservationLedger, frame: blooddrive.desktop.Frame, ttl_ns: u64, move expected_window: Option<blooddrive.desktop.WindowInfo>) -> ObservationEntry fails { blooddrive.desktop.DesktopError } {
+/// Records an already captured frame at an explicit instant. The caller has
+/// applied the capture privacy policy; geometry, legacy fingerprint and full
+/// SHA-256 all describe the same RGBA bytes.
+pub fn ObservationLedger.issue_captured_at(mut reg: ObservationLedger, frame: blooddrive.desktop.Frame, ttl_ns: u64, now_ns: u64, move expected_window: Option<blooddrive.desktop.WindowInfo>) -> ObservationEntry fails { blooddrive.desktop.DesktopError } {
     let b = frame.bounds
     let expected_len = b.width.to_u64() * 4u64 * b.height.to_u64()
     if b.width == 0 || b.height == 0 || frame.pixels.len() != expected_len {
         fail blooddrive.desktop.DesktopError.InvalidInput { detail: "capture geometry does not match its RGBA buffer" }
     }
-    let hash = observation_frame_hash(frame.pixels)
-    store_observation_at(mut reg, reg.next_id, b, ttl_ns, std.perf.now_ns(), expected_window, hash)
+    let hash = observation_frame_hash(frame.pixels.view_of())
+    let sha256 = observation_frame_sha256(frame.pixels.view_of())
+    store_observation_at(mut reg, reg.next_id, b, ttl_ns, now_ns, expected_window, hash, sha256)
+}
+
+/// Records an already captured frame. The caller has applied the capture
+/// privacy policy; this function validates its geometry and timestamps it
+/// after the backend capture has completed.
+pub fn ObservationLedger.issue_captured(mut reg: ObservationLedger, frame: blooddrive.desktop.Frame, ttl_ns: u64, move expected_window: Option<blooddrive.desktop.WindowInfo>) -> ObservationEntry fails { blooddrive.desktop.DesktopError } {
+    ObservationLedger.issue_captured_at(mut reg, frame, ttl_ns, std.perf.now_ns(), expected_window)?
 }
 
 /// Captures, masks and ledgers an observation with an explicit ID.
@@ -546,8 +565,9 @@ pub fn ObservationLedger.observe_at(mut reg: ObservationLedger, id: u64, cfg: bl
     if b != bounds || b.width == 0 || b.height == 0 || masked.pixels.len() != expected_len {
         fail blooddrive.desktop.DesktopError.InvalidInput { detail: "capture geometry changed during observation" }
     }
-    let hash = observation_frame_hash(masked.pixels)
-    store_observation_at(mut reg, id, b, ttl_ns, std.perf.now_ns(), window, hash)
+    let hash = observation_frame_hash(masked.pixels.view_of())
+    let sha256 = observation_frame_sha256(masked.pixels.view_of())
+    store_observation_at(mut reg, id, b, ttl_ns, std.perf.now_ns(), window, hash, sha256)
 }
 
 /// Captures, masks and ledgers the next observation in one operation.

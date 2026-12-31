@@ -91,6 +91,247 @@ pub fn resolve_keysym(name: str) -> Option<u64> {
     .None
 }
 
+// --- Passive Linux evdev monitoring ---
+
+/// Two Escape presses no more than 350 ms apart terminate automation.
+pub const DOUBLE_ESCAPE_WINDOW_NS: u64 = 350_000_000
+
+/// Caller-owned, on-demand evdev monitor state. Device paths are retired by
+/// `close_evdev_monitor`; each read closes its own descriptor. No background
+/// thread or persistent worker is created.
+pub struct EvdevMonitor {
+    enabled: bool,
+    initialized: bool,
+    last_discovery_ns: u64,
+    paths: Vec<str>,
+    pending: Vec<u8>,
+    last_escape_ns: Option<u64>,
+}
+
+/// A nonblocking snapshot of physical input. `available` is false when no
+/// readable evdev keyboard/pointer device could be opened.
+@derive(std.Eq, std.Show)
+pub struct EvdevBatch {
+    available: bool,
+    events: Vec<blooddrive.desktop.InputEvent>,
+    double_escape: bool,
+}
+
+pub fn new_evdev_monitor(enabled: bool) -> EvdevMonitor {
+    EvdevMonitor {
+        enabled,
+        initialized: false,
+        last_discovery_ns: 0,
+        paths: Vec.new<str>(),
+        pending: Vec.new<u8>(),
+        last_escape_ns: .None,
+    }
+}
+
+priv fn empty_evdev_batch(available: bool) -> EvdevBatch {
+    EvdevBatch { available, events: Vec.new<blooddrive.desktop.InputEvent>(), double_escape: false }
+}
+
+/// Retires every device path owned by the monitor. Safe to call more than once.
+pub fn close_evdev_monitor(mut state: EvdevMonitor) {
+    // Device handles are scoped to each nonblocking read. Clearing the paths
+    // retires the monitor without leaving a linear descriptor behind.
+    state.paths.clear()
+    state.pending.clear()
+    state.initialized = false
+}
+
+/// Opens each currently readable event device without grabbing it. Permission
+/// failures are skipped; an empty result is an honest unavailable capability.
+priv fn discover_evdev(mut state: EvdevMonitor, now_ns: u64) needs { std.sys.Fs } {
+    state.initialized = true
+    state.last_discovery_ns = now_ns
+    let entries = std.sys.Fs.list("/dev/input") catch { std.sys.IoError { .. } => return }
+    for entry in entries {
+        if !entry.name.starts_with("event") { continue }
+        let path = "/dev/input/${entry.name}"
+        let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow) catch {
+            std.sys.IoError { .. } => continue,
+        }
+        std.sys.Fs.close_quiet(move fd)
+        state.paths.push(entry.name.clone())
+    }
+}
+
+/// True when at least one physical evdev device is readable right now. The
+/// probe closes its descriptors immediately and never starts Watch or inference.
+pub fn evdev_available() -> bool needs { std.sys.Fs } {
+    let state = new_evdev_monitor(true)
+    discover_evdev(mut state, 0)
+    let available = state.paths.len() > 0
+    close_evdev_monitor(mut state)
+    available
+}
+
+/// Maps the evdev key codes needed for takeover and the emergency chord. Other
+/// keys retain a stable code name; key text is never collected.
+pub fn evdev_key_name(code: u16) -> str {
+    match code {
+        1 => "escape",
+        2 => "1", 3 => "2", 4 => "3", 5 => "4", 6 => "5",
+        7 => "6", 8 => "7", 9 => "8", 10 => "9", 11 => "0",
+        12 => "minus", 13 => "equal", 14 => "backspace", 15 => "tab",
+        16 => "q", 17 => "w", 18 => "e", 19 => "r", 20 => "t",
+        21 => "y", 22 => "u", 23 => "i", 24 => "o", 25 => "p",
+        26 => "leftbrace", 27 => "rightbrace", 28 => "enter", 29 => "ctrl",
+        30 => "a", 31 => "s", 32 => "d", 33 => "f", 34 => "g",
+        35 => "h", 36 => "j", 37 => "k", 38 => "l", 39 => "semicolon",
+        40 => "apostrophe", 41 => "grave", 42 | 54 => "shift",
+        43 => "backslash", 44 => "z", 45 => "x", 46 => "c", 47 => "v",
+        48 => "b", 49 => "n", 50 => "m", 51 => "comma", 52 => "dot",
+        53 => "slash", 55 => "kpasterisk", 56 => "alt", 57 => "space",
+        58 => "capslock",
+        59 => "f1", 60 => "f2", 61 => "f3", 62 => "f4", 63 => "f5",
+        64 => "f6", 65 => "f7", 66 => "f8", 67 => "f9", 68 => "f10",
+        69 => "numlock", 70 => "scrolllock",
+        74 => "kpminus", 78 => "kpplus", 83 => "kpdot",
+        87 => "f11", 88 => "f12", 96 => "enter", 97 => "ctrl",
+        98 => "kpslash", 99 => "printscreen", 100 => "alt",
+        102 => "home", 103 => "up", 104 => "pageup",
+        105 => "left", 106 => "right", 107 => "end", 108 => "down",
+        109 => "pagedown", 110 => "insert", 111 => "delete",
+        113 => "mute", 114 => "volumedown", 115 => "volumeup",
+        116 => "power", 117 => "kpequal", 119 => "pause",
+        126 | 127 => "super",
+        183 => "f13", 184 => "f14", 185 => "f15", 186 => "f16",
+        187 => "f17", 188 => "f18", 189 => "f19", 190 => "f20",
+        191 => "f21", 192 => "f22", 193 => "f23", 194 => "f24",
+        _ => "key-$code",
+    }
+}
+
+/// Decodes one 64-bit Linux `struct input_event` (24 bytes, little endian).
+/// EV_SYN and unsupported codes are ignored. Key/button releases are retained
+/// for provenance but do not independently trigger takeover.
+pub fn parse_evdev_record(record: Vec<u8>) -> Option<blooddrive.desktop.InputEvent> {
+    if record.len() < 24 { return .None }
+    let kind = std.bytes.load_u16_le(record.view_of(), 16)
+    let code = std.bytes.load_u16_le(record.view_of(), 18)
+    let value = std.bytes.load_i32_le(record.view_of(), 20)
+    if kind == 1 {
+        let pressed = value == 1
+        if value == 0 || value == 1 {
+            if code == 0x110 || code == 0x111 || code == 0x112 {
+                let button = if code == 0x110 { blooddrive.desktop.MouseButton.Left } else if code == 0x111 { blooddrive.desktop.MouseButton.Right } else { blooddrive.desktop.MouseButton.Middle }
+                return .Some(blooddrive.desktop.InputEvent {
+                    source: .Physical,
+                    kind: .Button { button, pressed, on_overlay: false },
+                })
+            }
+            return .Some(blooddrive.desktop.InputEvent {
+                source: .Physical,
+                kind: .Key { key: evdev_key_name(code), pressed },
+            })
+        }
+        return .None
+    }
+    if kind == 2 && value != 0 {
+        if code == 0 || code == 1 {
+            let dx: f64 = if code == 0 { value.to_f64() } else { 0.0 }
+            let dy: f64 = if code == 0 { 0.0 } else { value.to_f64() }
+            return .Some(blooddrive.desktop.InputEvent {
+                source: .Physical,
+                kind: .Motion { dx, dy },
+            })
+        }
+        if code == 8 || code == 6 {
+            return .Some(blooddrive.desktop.InputEvent {
+                source: .Physical,
+                kind: .Scroll { delta: value },
+            })
+        }
+        if code == 11 {
+            // High-resolution wheels use 120 units per notch. Preserve the
+            // notch when possible and still report sub-notch activity honestly
+            // as a one-notch takeover signal rather than dropping it.
+            let delta = if value >= 120 || value <= -120 { value / 120 } else if value > 0 { 1 } else { -1 }
+            return .Some(blooddrive.desktop.InputEvent {
+                source: .Physical,
+                kind: .Scroll { delta },
+            })
+        }
+    }
+    .None
+}
+
+priv fn evdev_event_time_ns(record: Vec<u8>, fallback_ns: u64) -> u64 {
+    if record.len() < 24 { return fallback_ns }
+    let seconds = std.bytes.load_i64_le(record.view_of(), 0)
+    let micros = std.bytes.load_i64_le(record.view_of(), 8)
+    if seconds <= 0 || micros < 0 { return fallback_ns }
+    seconds.to_u64().saturating_mul(1_000_000_000).saturating_add(micros.to_u64().saturating_mul(1000))
+}
+
+priv fn escape_press(mut state: EvdevMonitor, now_ns: u64) -> bool {
+    let previous_escape = state.last_escape_ns ?? now_ns
+    if now_ns < previous_escape {
+        state.last_escape_ns = .Some(now_ns)
+        return false
+    }
+    if state.last_escape_ns is .Some(last) && now_ns - last <= DOUBLE_ESCAPE_WINDOW_NS {
+        state.last_escape_ns = .None
+        return true
+    }
+    state.last_escape_ns = .Some(now_ns)
+    false
+}
+
+/// Drains all currently queued records from every opened evdev device. Reads
+/// are nonblocking and partial trailing records are retained for the next poll.
+pub fn poll_evdev(mut state: EvdevMonitor, now_ns: u64) -> EvdevBatch needs { std.sys.Fs } {
+    if !state.enabled { return empty_evdev_batch(false) }
+    if !state.initialized || (state.paths.len() == 0 && now_ns >= state.last_discovery_ns && now_ns - state.last_discovery_ns >= 1_000_000_000) {
+        discover_evdev(mut state, now_ns)
+    }
+    let batch = empty_evdev_batch(false)
+    for i in 0..state.paths.len() {
+        let path = state.paths[i].clone()
+        let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow) catch {
+            std.sys.IoError { .. } => continue,
+        }
+        batch.available = true
+        loop {
+            let bytes = std.bytes.Bytes.new()
+            let n = std.sys.Fs.read_some(fd, mut bytes) catch {
+                std.sys.IoError { .. } => 0,
+            }
+            if n == 0 { break }
+            for byte in bytes.view_of() { state.pending.push(byte) }
+            while state.pending.len() >= 24 {
+                let record = state.pending.slice(0, 24)
+                state.pending = state.pending.slice(24, state.pending.len())
+                let event_ns = evdev_event_time_ns(record, now_ns)
+                let .Some(event) = parse_evdev_record(record) else { continue }
+                if event.kind is .Key { key: key, pressed: true } {
+                    if key == "escape" && escape_press(mut state, event_ns) { batch.double_escape = true }
+                }
+                batch.events.push(event)
+            }
+        }
+        std.sys.Fs.close_quiet(move fd)
+    }
+    batch
+}
+
+/// The first deliberate physical action category, or .None for releases and
+/// empty polls. Motion, button press, scroll and key press each take over.
+pub fn evdev_takeover_category(events: Vec<blooddrive.desktop.InputEvent>) -> Option<str> {
+    for event in events {
+        match event.kind {
+            .Motion { dx, dy } => if dx != 0.0 || dy != 0.0 { return .Some("motion") },
+            .Button { pressed, .. } => if pressed { return .Some("button") },
+            .Scroll { delta } => if delta != 0 { return .Some("scroll") },
+            .Key { pressed, .. } => if pressed { return .Some("keyboard") },
+        }
+    }
+    .None
+}
+
 // --- The layer ---
 
 /// Opens the default display (`$DISPLAY`), failing with the same message
@@ -109,11 +350,11 @@ priv fn valid_focus_window(status: i32, focus: u64) -> bool {
 
 /// The live X11 backend: root-window capture through the C shim and XTEST
 /// input injection, one connection per call (phase 1).
-pub layer X11: Backend needs { X11Sys, std.mem.Arena } {
+pub layer X11: Backend needs { X11Sys, std.mem.Arena, std.sys.Fs } {
     fn name() -> str { "x11" }
 
     fn capabilities() -> Capabilities {
-        Capabilities { capture: true, input_injection: true, physical_input_monitoring: false, keyboard_confirmation: false }
+        Capabilities { capture: true, input_injection: true, physical_input_monitoring: evdev_available(), keyboard_confirmation: false }
     }
 
     fn monitors() -> Vec<MonitorInfo> fails { DesktopError } {
@@ -300,4 +541,63 @@ test "resolve keysym vocabulary" {
     assert resolve_keysym("F5") == .Some(0xffc2)
     assert resolve_keysym("a") == .Some(97)
     assert resolve_keysym("42") == .None
+}
+
+priv fn test_evdev_record(kind: u16, code: u16, value: i32) -> Vec<u8> {
+    let record = Vec.filled<u8>(24, 0)
+    record[16] = (kind & 0xff).to_u8()
+    record[17] = (kind >> 8).to_u8()
+    record[18] = (code & 0xff).to_u8()
+    record[19] = (code >> 8).to_u8()
+    let raw = value.to_u32()
+    record[20] = (raw & 0xff).to_u8()
+    record[21] = ((raw >> 8) & 0xff).to_u8()
+    record[22] = ((raw >> 16) & 0xff).to_u8()
+    record[23] = ((raw >> 24) & 0xff).to_u8()
+    record
+}
+
+priv fn test_input_event() -> blooddrive.desktop.InputEvent {
+    blooddrive.desktop.InputEvent { source: .Physical, kind: .Key { key: "", pressed: false } }
+}
+
+test "evdev records decode physical buttons scrolling motion and keys" {
+    let button = parse_evdev_record(test_evdev_record(1, 0x110, 1)) ?? test_input_event()
+    assert button.source is .Physical
+    assert button.kind is .Button { button: blooddrive.desktop.MouseButton.Left, pressed: true, .. }
+    let wheel = parse_evdev_record(test_evdev_record(2, 8, -2)) ?? test_input_event()
+    assert wheel.kind is .Scroll { delta: -2 }
+    let motion = parse_evdev_record(test_evdev_record(2, 1, 7)) ?? test_input_event()
+    if motion.kind is .Motion { dx, dy } {
+        assert dx == 0.0 && dy == 7.0
+    } else {
+        assert false
+    }
+    let key = parse_evdev_record(test_evdev_record(1, 1, 1)) ?? test_input_event()
+    assert key.kind is .Key { key: "escape", pressed: true }
+    let release = parse_evdev_record(test_evdev_record(1, 0x110, 0)) ?? test_input_event()
+    assert release.kind is .Button { pressed: false, .. }
+    assert evdev_takeover_category([release]) is .None
+    assert parse_evdev_record(test_evdev_record(1, 30, 2)) is .None
+}
+
+test "evdev kernel timestamps preserve the Escape window" {
+    let record = test_evdev_record(1, 1, 1)
+    record[0] = 2
+    record[8] = 0x30
+    record[9] = 0x57
+    record[10] = 0x05
+    assert evdev_event_time_ns(record, 999) == 2_350_000_000
+    assert evdev_event_time_ns(test_evdev_record(1, 1, 1), 999) == 999
+}
+
+test "double Escape uses a 350 ms press window and ignores repeat" {
+    let state = new_evdev_monitor(true)
+    assert !escape_press(mut state, 1_000_000_000)
+    assert escape_press(mut state, 1_350_000_000)
+    assert !escape_press(mut state, 1_350_000_001)
+    let state = new_evdev_monitor(true)
+    assert !escape_press(mut state, 10)
+    assert escape_press(mut state, 350_000_000)
+    assert !escape_press(mut state, 350_000_001)
 }

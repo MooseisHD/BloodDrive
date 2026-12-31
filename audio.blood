@@ -101,26 +101,112 @@ pub fn wake_settings_from(
     WakeSettings { enabled, words: words.clone(), early_asr_ms, min_silence_ms, min_speech_ms }
 }
 
-/// Case-insensitive wake-word detection (the pure subset of the Rust
-/// `strip_wake_word` keyword rule): returns the first configured word that is a
-/// case-insensitive substring of `transcript`, or `.None` when wake is disabled,
-/// no words are configured, or nothing matches.
+/// DeskDive wake separators: Unicode whitespace plus the ASCII and typographic
+/// punctuation accepted at wake-word/command boundaries.
+priv fn wake_separator(c: std.text.Char) -> bool {
+    std.text.is_whitespace(c) || c == 44 || c == 46 || c == 33 || c == 63 || c == 58 || c == 59 || c == 45
+        || c == 12290 || c == 65292 || c == 65281 || c == 65311 || c == 12289 || c == 65306 || c == 65307 || c == 8230 || c == 8212 || c == 8211
+}
+
+/// Advances over separator scalars without splitting UTF-8.
+priv fn skip_wake_separators(text: str, at: u64) -> u64 {
+    let cursor = at
+    while cursor < text.len() {
+        let decoded = std.text.decode_char(text, cursor)
+        if !wake_separator(decoded.c) {
+            break
+        }
+        cursor = cursor + decoded.len
+    }
+    cursor
+}
+
+/// Finds the non-separator core of a configured wake phrase. Separators inside
+/// the core remain significant; leading/trailing separators are ignored.
+priv fn wake_word_core(word: str) -> Option<(u64, u64)> {
+    let start = skip_wake_separators(word, 0)
+    if start >= word.len() {
+        return .None
+    }
+    let at = start
+    let end = start
+    while at < word.len() {
+        let decoded = std.text.decode_char(word, at)
+        if !wake_separator(decoded.c) {
+            end = at + decoded.len
+        }
+        at = at + decoded.len
+    }
+    if end == start { .None } else { .Some((start, end)) }
+}
+
+/// Matches one wake phrase at the start of `transcript`. Returns the matched
+/// prefix end and the command start (after the following separator run).
+/// ASCII phrases require a word boundary; non-ASCII phrases may touch a command,
+/// matching DeskDive's `keyword.rs` behavior.
+pub fn wake_match_bounds(transcript: str, matched: str) -> Option<(u64, u64)> {
+    let .Some(core) = wake_word_core(matched) else { return .None }
+    let text_start = skip_wake_separators(transcript, 0)
+    let word_at = core.0
+    let text_at = text_start
+    let ascii = true
+    while word_at < core.1 {
+        let wanted = std.text.decode_char(matched, word_at)
+        if wake_separator(wanted.c) {
+            if text_at >= transcript.len() {
+                return .None
+            }
+            let actual = std.text.decode_char(transcript, text_at)
+            if !wake_separator(actual.c) {
+                return .None
+            }
+            while word_at < core.1 && wake_separator(std.text.decode_char(matched, word_at).c) {
+                word_at = word_at + std.text.decode_char(matched, word_at).len
+            }
+            while text_at < transcript.len() && wake_separator(std.text.decode_char(transcript, text_at).c) {
+                text_at = text_at + std.text.decode_char(transcript, text_at).len
+            }
+            continue
+        }
+        if text_at >= transcript.len() {
+            return .None
+        }
+        let actual = std.text.decode_char(transcript, text_at)
+        if std.text.lower_char(wanted.c) != std.text.lower_char(actual.c) {
+            return .None
+        }
+        if wanted.c >= 128 {
+            ascii = false
+        }
+        word_at = word_at + wanted.len
+        text_at = text_at + actual.len
+    }
+    if ascii && text_at < transcript.len() && !wake_separator(std.text.decode_char(transcript, text_at).c) {
+        return .None
+    }
+    .Some((text_at, skip_wake_separators(transcript, text_at)))
+}
+
+/// Case-insensitive DeskDive wake-word detection. A phrase must match at the
+/// transcript start (leading separators are allowed), separators within a phrase
+/// are flexible, and the longest valid prefix wins regardless of configured order.
 pub fn detect_wake(transcript: str, settings: WakeSettings) -> Option<str> {
     if !settings.enabled {
         return .None
     }
-    let hay: str = std.text.ascii_lower_str(transcript)
-    for w in settings.words {
-        let word: str = w.trim()
+    let best_end = 0u64
+    let best: Option<str> = .None
+    for configured in settings.words {
+        let word: str = configured.trim()
         if word.len() == 0 {
             continue
         }
-        let needle: str = std.text.ascii_lower_str(word)
-        if hay.contains(needle) {
-            return .Some(word)
+        if wake_match_bounds(transcript, word) is .Some(bounds) && bounds.0 > best_end {
+            best_end = bounds.0
+            best = .Some(word)
         }
     }
-    .None
+    best
 }
 
 // --- Energy heuristics ---

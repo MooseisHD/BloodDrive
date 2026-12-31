@@ -729,3 +729,53 @@ test "resident recording starts once, stops idempotently, cancels and never repl
         assert std.sys.Fs.read_text("$root/finalized")?.lines().len() == 4
     }
 }
+
+test "workflow and observation receipts use client-scoped persistent results" {
+    let env: std.sys.EnvMap = std.sys.EnvMap.from([("HOME", "/home/daemon-workflow-receipts")])?
+    provide { std.sys.Env.Fixed(move env), std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Process.Test, blooddrive.desktop.Fake } {
+        let hash = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+        let checkpoint = WorkflowCheckpointReceipt { step: 1, observation_id: 41, captured_at_ns: 100, frame_hash: 7, frame_sha256: hash.clone() }
+        let receipt = WorkflowReceipt {
+            request_id: "9",
+            status: "completed",
+            completed_steps: 2,
+            planned_steps: 2,
+            checkpoints: [checkpoint],
+            post_observation_id: 42,
+            review: .Some(WorkflowReviewReceipt { review_id: "review-9", reason: "local decision", local_decision_required: true, action_summary: .Some("Click") }),
+        }
+        let submit = IpcEnvelope {
+            version: IPC_PROTOCOL_VERSION,
+            token: "instance-a",
+            client_id: "client-a",
+            request: IpcRequest.WorkflowSubmit { client_id: "client-a", request_id: "9", receipt: receipt.clone() },
+            request_id: .Some("9"),
+        }
+        let (submitted, stop) = make_ipc_reply("instance-a", mut 0u64, .None, 0, 0, .Some(std.json.encode(submit)))
+        assert !stop
+        assert desktop_payload(submitted.response) is .Workflow { .. }
+        let looked_up = desktop_payload(handle_request_scoped(IpcRequest.WorkflowResult { client_id: "client-a", request_id: "9" }, "instance-a"))
+        assert looked_up is .Workflow { receipt: WorkflowReceipt { request_id: "9", completed_steps: 2, planned_steps: 2, .. } }
+        if looked_up is .Workflow { receipt } {
+            assert receipt.checkpoints.len() == 1 && receipt.checkpoints[0].frame_sha256 == hash
+            assert receipt.review is .Some(_)
+        }
+
+        let observation = ObservationReceipt { client_id: "client-a", request_id: "10", observation_id: 42, captured_at_ns: 123456, frame_hash: 7, frame_sha256: hash.clone(), state_handle: .Some("1") }
+        let put = IpcEnvelope {
+            version: IPC_PROTOCOL_VERSION,
+            token: "instance-a",
+            client_id: "client-a",
+            request: IpcRequest.Observation { client_id: "client-a", request_id: "10", observation },
+            request_id: .Some("10"),
+        }
+        let (stored, stop) = make_ipc_reply("instance-a", mut 0u64, .None, 0, 0, .Some(std.json.encode(put)))
+        assert !stop
+        assert desktop_payload(stored.response) is .Observation { .. }
+        let correlated = desktop_payload(handle_request_scoped(IpcRequest.ObservationResult { client_id: "client-a", request_id: "10" }, "instance-a"))
+        assert correlated is .Observation { observation: ObservationReceipt { observation_id: 42, captured_at_ns: 123456, .. } }
+        assert desktop_payload(handle_request_scoped(IpcRequest.ObservationResult { client_id: "client-b", request_id: "10" }, "instance-a")) is .Error { .. }
+        // Lookup is read-only and cannot replace the original workflow receipt.
+        assert desktop_payload(handle_request_scoped(IpcRequest.WorkflowResult { client_id: "client-a", request_id: "9" }, "instance-a")) is .Workflow { .. }
+    }
+}

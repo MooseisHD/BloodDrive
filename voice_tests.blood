@@ -127,6 +127,22 @@ pub layer CancelAfterFirstPlay(
     }
 }
 
+/// Records each playback call so streaming tests can prove incremental delivery.
+pub layer RecordingPlayback(move frames: std.sync.Shared<std.sync.Mutex<Vec<blooddrive.audio.AudioFrame>>>): blooddrive.audio.Audio {
+    fn list_input_devices() -> Vec<blooddrive.audio.DeviceInfo> fails { blooddrive.audio.AudioError } { [] }
+    fn list_output_devices() -> Vec<blooddrive.audio.DeviceInfo> fails { blooddrive.audio.AudioError } { [] }
+    fn capture_ms(fmt: blooddrive.audio.AudioFormat, ms: u64) -> blooddrive.audio.AudioFrame fails { blooddrive.audio.AudioError } {
+        blooddrive.audio.AudioFrame { samples: Vec.filled<f64>(ms * 16, 0.0), sample_rate: 16000 }
+    }
+    fn play(fmt: blooddrive.audio.AudioFormat, frame: blooddrive.audio.AudioFrame) fails { blooddrive.audio.AudioError } {
+        let _ = fmt
+        std.sync.Shared.with_mutex<Vec<blooddrive.audio.AudioFrame>, ()>(frames, |mut recorded: Vec<blooddrive.audio.AudioFrame>| {
+            recorded.push(frame.clone())
+        })
+    }
+    fn default_input() -> Option<str> fails { blooddrive.audio.AudioError } { .None }
+}
+
 /// A canned STT layer for pipeline tests. It proves that capture/gating, not
 /// engine availability, determines whether text becomes a command.
 pub layer PipelineSTT(text: str): SpeechToText {
@@ -472,6 +488,13 @@ test "local stt service round-trips a stubbed transcription" {
         assert t.text == "click save"
         assert t.final
         assert t.language == .Some("en")
+        let requests = http.ClientStubCtrl.requests()
+        assert requests.len() == 1
+        let request_body: str = match requests[0].body.clone() {
+            http.ClientBody.Bytes { data } => std.text.from_utf8_lossy(data.view_of()),
+            _ => "",
+        }
+        assert request_body.contains("name=\"stream\"\r\n\r\ntrue\r\n")
     }
 }
 
@@ -509,6 +532,7 @@ test "transcription multipart matches the openai-compatible shape" {
     assert text.contains("whisper-1")
     assert text.contains("name=\"language\"")
     assert text.contains("en")
+    assert text.contains("name=\"stream\"\r\n\r\ntrue\r\n")
     assert text.contains("filename=\"audio.wav\"")
     assert text.contains("audio/wav")
     assert text.contains("--blooddrive-voice-7f3a9c21--")
@@ -634,6 +658,58 @@ test "local tts parses a pcm speech response" {
             g.latency.synthesis is .Some
         })
         assert measured
+    }
+}
+
+test "local tts plays incremental PCM across one-byte HTTP reads" {
+    let gate = new_shared_gate()
+    let frames: std.sync.Shared<std.sync.Mutex<Vec<blooddrive.audio.AudioFrame>>> = std.sync.Shared.new_mutex<Vec<blooddrive.audio.AudioFrame>>(Vec.new<blooddrive.audio.AudioFrame>())
+    defer std.sync.Shared.release_mutex<PlaybackGate>(move gate)
+    defer std.sync.Shared.release_mutex<Vec<blooddrive.audio.AudioFrame>>(move frames)
+    provide {
+        LocalTts(default_tts_endpoint(), "tts", std.sync.Shared.share(gate)),
+        RecordingPlayback(std.sync.Shared.share(frames)),
+        http.Client.Stub(.empty()),
+    } {
+        http.ClientStubCtrl.on_post("/v1/audio/speech", 200, "abcdefghijkl")
+        http.ClientStubCtrl.set_chunk_size(1)
+        TextToSpeech.speak("hello", default_voice_options())?
+    }
+    let played: Vec<blooddrive.audio.AudioFrame> = std.sync.Shared.with_mutex<Vec<blooddrive.audio.AudioFrame>, Vec<blooddrive.audio.AudioFrame>>(frames, |mut recorded: Vec<blooddrive.audio.AudioFrame>| {
+        recorded.clone()
+    })
+    assert played.len() == 6
+    let samples = 0u64
+    for frame in played {
+        samples = samples + frame.samples.len()
+    }
+    assert samples == 6
+}
+
+test "streaming local tts rejects empty and odd-byte PCM responses" {
+    let gate = new_shared_gate()
+    defer std.sync.Shared.release_mutex<PlaybackGate>(move gate)
+    provide { LocalTts(default_tts_endpoint(), "tts", std.sync.Shared.share(gate)), http.Client.Stub(.empty()), blooddrive.audio.Silent } {
+        http.ClientStubCtrl.on_post("/v1/audio/speech", 200, "")
+        let empty = try {
+            TextToSpeech.speak("hello", default_voice_options())?
+            "accepted"
+        } catch {
+            VoiceError.BadResponse { .. } => "bad-response",
+            e => { let _ = dbg(e); "other" },
+        }
+        assert empty == "bad-response"
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.on_post("/v1/audio/speech", 200, "abc")
+        http.ClientStubCtrl.set_chunk_size(1)
+        let odd = try {
+            TextToSpeech.speak("hello", default_voice_options())?
+            "accepted"
+        } catch {
+            VoiceError.BadResponse { .. } => "bad-response",
+            e => { let _ = dbg(e); "other" },
+        }
+        assert odd == "bad-response"
     }
 }
 
@@ -849,14 +925,30 @@ test "wake gating integration strips the matched word" {
     // Absent word -> unchanged; lone word -> empty.
     assert strip_wake_word("no match here", "hey") == "no match here"
     assert strip_wake_word("hey", "hey") == ""
+    assert strip_wake_word("they dive", "hey") == "they dive"
+    assert strip_wake_word("say hey dive", "hey") == "say hey dive"
+    assert strip_wake_word("hey2 dive", "hey") == "hey2 dive"
+    assert strip_wake_word("…HEY—Dive: Click, SAVE!  ", "  hey，  DIVE！") == "Click, SAVE!  "
+    assert strip_wake_word("小助手点击保存", "小助手") == "点击保存"
     assert blooddrive.audio.detect_wake("nothing relevant", wake) == .None
 }
 
 test "loopback check gates wake-word privacy" {
     assert is_loopback_endpoint("http://127.0.0.1:8178/v1/audio/transcriptions")
+    assert is_loopback_endpoint("http://127.0.0.2:8178/x")
+    assert is_loopback_endpoint("http://127.1.2.3:8178/x")
+    assert !is_loopback_endpoint("http://128.0.0.1:8178/x")
+    assert !is_loopback_endpoint("http://[::2]:8178/x")
     assert is_loopback_endpoint("http://localhost:8178/x")
     assert is_loopback_endpoint("http://[::1]:8178/x")
     assert !is_loopback_endpoint("https://api.example.com/v1")
+    assert !is_loopback_endpoint("http://localhost.example.com:8178/x")
+    assert !is_loopback_endpoint("http://127.0.0.1.example.com:8178/x")
+    assert !is_loopback_endpoint("http://localhost.evil/127.0.0.1")
+    assert !is_loopback_endpoint("http://127.0.0.1@example.com:8178/x")
+    assert !is_loopback_endpoint("http://example.com@127.0.0.1:8178/x")
+    assert !is_loopback_endpoint("http://[::1].example.com/x")
+    assert !is_loopback_endpoint("not a url 127.0.0.1")
     let remote = try {
         let _ = require_local_for_wake("https://api.example.com/v1")?
         "ok"
@@ -979,6 +1071,41 @@ test "voice settings consume the ControlSettings voice fields" {
     assert s2.tts_volume == 1.0
     assert !s2.push_to_talk
     assert s2.echo_suppression
+}
+
+test "voice output config maps only TTS and preserves Basalt speech and brain routes" {
+    let cfg = blooddrive.config.default_config()
+    cfg.control.stt_model = .Some("basalt-stt")
+    cfg.routing.brain = blooddrive.config.RoleRoute { provider: "basalt", model: .Some("context-model") }
+    cfg.voice_output = blooddrive.config.VoiceOutputSettings {
+        enabled: true,
+        endpoint: .Some("http://127.0.0.1:9178/v1/audio/speech"),
+        model: .Some("local-tts"),
+        voice: .Some("alloy"),
+        sample_rate: .Some(24000),
+        stream_sentences: true,
+        api_key_env: .None,
+        credential_name: .None,
+    }
+    let s = voice_settings_from(cfg)
+    assert s.stt_model == "basalt-stt"
+    assert s.stt_endpoint == default_stt_endpoint()
+    assert cfg.routing.brain.provider == "basalt"
+    assert cfg.routing.brain.model == .Some("context-model")
+    assert s.tts_endpoint == "http://127.0.0.1:9178/v1/audio/speech"
+    assert s.tts_model == "local-tts"
+    assert s.tts_voice == .Some("alloy")
+    assert s.tts_sample_rate == .Some(24000)
+    assert s.tts_stream_sentences
+    cfg.voice_output.sample_rate = .Some(16000)
+    let rejected = try {
+        let _ = production_voice_settings_from(cfg)?
+        "accepted"
+    } catch {
+        VoiceError.Unavailable { .. } => "rejected",
+        e => std.text.show(e),
+    }
+    assert rejected == "rejected"
 }
 
 test "voice_services_for composes the pipeline from the config" {
@@ -1429,6 +1556,38 @@ test "barge-in poll recognizes stop and rejects ambient noise" {
     }
     provide { QuietMic, PipelineSTT("stop please"), std.sys.Clock.Fixed } {
         assert !poll_emergency_stop(1)?
+    }
+}
+
+test "emergency STT and watch reject remote endpoints before transcription" {
+    provide { SpeechMic, PipelineSTT("stop"), std.sys.Clock.Fixed } {
+        let rejected = try {
+            let _ = poll_emergency_stop(1, "http://localhost.example.com/v1/audio/transcriptions")?
+            "accepted"
+        } catch {
+            VoiceError.Unavailable { .. } => "rejected",
+            e => { let _ = dbg(e); "other" },
+        }
+        assert rejected == "rejected"
+    }
+    let cancel = std.tasks.CancelSource.new()
+    defer std.tasks.CancelSource.close(move cancel)
+    let request = WatchSpeechRequest {
+        opts: default_whisper_options(),
+        endpoint: "https://api.example.com/v1/audio/transcriptions",
+        model: "whisper-1",
+        engine: "local",
+        data_dir: "",
+    }
+    provide { SpeechMic, PipelineWatchSTT("stop"), std.sys.Clock.Fixed } {
+        let rejected = try {
+            let _ = poll_watch_emergency_stop(cancel, .None, request, 1)?
+            "accepted"
+        } catch {
+            VoiceError.Unavailable { .. } => "rejected",
+            e => { let _ = dbg(e); "other" },
+        }
+        assert rejected == "rejected"
     }
 }
 

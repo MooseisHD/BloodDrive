@@ -195,13 +195,28 @@ priv fn recording_audio_from_env(fallback: Option<str>) -> Option<str> needs { s
 /// Process entry for the daemon's single resident recording worker. The daemon
 /// initializes recording state before spawning this command; the loop only
 /// captures, finalizes and exits without replaying work.
-pub fn record_worker_command(cfg: config.AppConfig) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, desktop.Backend, session.RecordingEncoder, session.RecordingAudioMuxer } {
+pub fn record_worker_command(cfg: config.AppConfig) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process, audio.Audio, desktop.Backend, session.RecordingEncoder, session.RecordingAudioMuxer } {
     let .Some(daemon_pid) = daemon_pid_from_env() else {
         std.sys.Stdio.eprintln("error: record-worker requires a positive BLOODDRIVE_DAEMON_PID")
         return EXIT_USAGE
     }
     let audio_path = recording_audio_from_env(cfg.recording.audio_path)
-    let completed = session.resident_recording_loop(daemon_pid, audio_path)
+    let initial = session.recording_status()
+    if initial.state == .Recording || initial.state == .ProtectedPaused || initial.state == .Stopping {
+        let _encoder = session.probe_ffmpeg() catch {
+            e => {
+                std.sys.Stdio.eprintln("error: recording encoder probe failed: ${std.text.show(e)}")
+                return EXIT_UNAVAILABLE
+            }
+        }
+    }
+    let completed = if initial.state == .Recording || initial.state == .ProtectedPaused || initial.state == .Stopping {
+        provide { session.AudioCaptureLive } {
+            session.resident_recording_loop_tapped(daemon_pid, audio_path)
+        }
+    } else {
+        session.resident_recording_loop(daemon_pid, audio_path)
+    }
     if completed {
         EXIT_OK
     } else {
@@ -808,7 +823,93 @@ priv fn hud_current_monitor(cfg: config.AppConfig) -> Option<desktop.Rect> needs
     hud_monitor_from_config(cfg, hud_presentation_monitors())
 }
 
+/// Daemon-reentered foreground-agent task. This path preserves the running /
+/// completed RunState and TaskOutput contracts used by task-result reconciliation,
+/// while bypassing local-brain model construction entirely.
+priv fn agent_shell_task_command(json: bool, cfg: config.AppConfig, detected: session.Session, dir: Option<str>, config_dir: str, opts: cli.TaskOptions) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.tasks.Tasks, blooddrive.engine.ConfirmGate, blooddrive.engine.Engine, overlay.Hud } fails { telemetry.TelemetryError, std.sys.IoError } {
+    let state_path = state_file_path(dir)
+    let control_path = control_file_path(dir)
+    write_control_file(control_path, "")?
+    write_run_state(state_path, "running", 0, "")?
+    if !opts.headless {
+        match detected {
+            .Headless => (),
+            .X11 | .Wayland => {
+                let hud_opts = hud_options_from_config(cfg.clone())
+                let _ = overlay.Hud.show(hud_opts) catch { e => { let _ = dbg(e); () } }
+                defer overlay.Hud.hide() catch { e => { let _ = dbg(e); () } }
+            },
+        }
+    }
+    if task_backend_note(detected, opts.headless) is .Some(note) {
+        if detected is session.Session.Headless { print_line(note)? } else { std.sys.Stdio.eprintln("error: $note") }
+    }
+    let claim_result = try { blooddrive.engine.Engine.claim("agent-shell")? } catch {
+        e => { let _ = dbg(e); return EXIT_UNAVAILABLE }
+    }
+    let claim = match claim_result {
+        .Ok { value: claim } => claim,
+        .Err { error: refusal } => {
+            std.sys.Stdio.eprintln("error: cannot acquire agent-shell engine claim: ${blooddrive.engine.refusal_to_str(refusal)}")
+            write_run_state(state_path, "failed", 0, "engine claim refused")?
+            return EXIT_RUNTIME
+        },
+    }
+    defer blooddrive.engine.Engine.release(claim) catch { e => { let _ = dbg(e); () } }
+    let pwd = std.sys.Env.var("PWD") ?? ""
+    let cwd = if std.path.is_abs(pwd) { pwd.clone() } else if std.path.is_abs(config_dir) { config_dir.clone() } else { "/" }
+    let cancel = std.tasks.CancelSource.new()
+    defer std.tasks.CancelSource.close(move cancel)
+    let outcome: Result<host.AgentReply, host.AgentError> = try {
+        Result.Ok(provide { host.Live } {
+            host.run_configured_shell(cfg.clone(), opts.prompt.clone() ?? "", cwd, cancel, control_path)?
+        })
+    } catch {
+        e => Result.Err(e),
+    }
+    let reply = match outcome {
+        .Ok(reply) => reply,
+        .Err(error) => {
+            let stopped = error is .Cancelled
+            let summary = std.text.show(error)
+            write_run_state(state_path, if stopped { "stopped" } else { "failed" }, 0, summary.clone())?
+            if stopped { return EXIT_BLOCKED }
+            std.sys.Stdio.eprintln("error: foreground agent: $summary")
+            return EXIT_RUNTIME
+        },
+    }
+    let output = TaskOutput {
+        status: "completed".clone(),
+        summary: reply.text.clone(),
+        turns: 1,
+        observations: 0,
+        applied: 0,
+        stopped_by_user: false,
+        stop_reason: "end_turn".clone(),
+    }
+    if json {
+        print_line(std.json.encode(output.clone()))?
+    } else {
+        print_kv("status", "completed")?
+        print_kv("summary", reply.text.clone())?
+        print_kv("turns", "1")?
+        print_kv("observations", "0")?
+        print_kv("applied", "0")?
+        print_kv("stopped_by_user", "no")?
+        print_kv("stop_reason", "end_turn")?
+    }
+    write_run_state(state_path, "completed", 1, reply.text.clone())?
+    if telemetry.ledger() is .Some(ledger) {
+        let kind = control.task_kind_from_str(cfg.control.task_kind) ?? control.TaskKind.Run
+        telemetry.record_history(ledger, telemetry.HistoryRecord { ts: now_ts(), task: control.task_kind_to_str(kind), status: "completed".clone(), turns: 1 })?
+    }
+    EXIT_OK
+}
+
 priv fn task_command(json: bool, cfg: config.AppConfig, detected: session.Session, dir: Option<str>, config_dir: str, kind_override: Option<str>, opts: cli.TaskOptions, dev: bool) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, http.Client, audio.Audio, voice.WatchSpeechToText, desktop.Backend, std.tasks.Tasks, blooddrive.engine.ConfirmGate, blooddrive.engine.Engine, overlay.Hud } fails { config.ConfigError, models.ModelError, control.ControlError, desktop.DesktopError, telemetry.TelemetryError, std.sys.IoError } {
+    if cfg.routing.prompt_target == "agent_shell" {
+        return agent_shell_task_command(json, cfg, detected, dir, config_dir, opts)?
+    }
     let kind = match kind_override {
         .Some(s) => {
             let parsed = control.task_kind_from_str(s)
@@ -4141,15 +4242,15 @@ test "watch-worker validates its supervisor and reports honest exit codes" {
 
 test "record-worker validates its supervisor and audio environment" {
     let missing: std.sys.EnvMap = std.sys.EnvMap.from([("HOME", "/home/record-worker-missing")])?
-    provide { desktop.Fake, std.sys.Env.Fixed(move missing), std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Null, std.sys.Process.Test, session.FfmpegEncoder, session.FfmpegAudioMuxer } {
+    provide { desktop.Fake, std.sys.Env.Fixed(move missing), std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Null, std.sys.Process.Test, audio.Silent, session.FfmpegEncoder, session.FfmpegAudioMuxer } {
         assert record_worker_command(config.default_config()) == EXIT_USAGE
     }
     let malformed: std.sys.EnvMap = std.sys.EnvMap.from([("HOME", "/home/record-worker-malformed"), ("BLOODDRIVE_DAEMON_PID", "not-a-pid")])?
-    provide { desktop.Fake, std.sys.Env.Fixed(move malformed), std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Null, std.sys.Process.Test, session.FfmpegEncoder, session.FfmpegAudioMuxer } {
+    provide { desktop.Fake, std.sys.Env.Fixed(move malformed), std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Null, std.sys.Process.Test, audio.Silent, session.FfmpegEncoder, session.FfmpegAudioMuxer } {
         assert record_worker_command(config.default_config()) == EXIT_USAGE
     }
     let empty_audio: std.sys.EnvMap = std.sys.EnvMap.from([("HOME", "/home/record-worker-empty"), ("BLOODDRIVE_DAEMON_PID", "999999999"), ("BLOODDRIVE_RECORDING_AUDIO", "")])?
-    provide { desktop.Fake, std.sys.Env.Fixed(move empty_audio), std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Null, std.sys.Process.Test, session.FfmpegEncoder, session.FfmpegAudioMuxer } {
+    provide { desktop.Fake, std.sys.Env.Fixed(move empty_audio), std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Null, std.sys.Process.Test, audio.Silent, session.FfmpegEncoder, session.FfmpegAudioMuxer } {
         // No recording was initialized, so the worker honestly exits unavailable
         // instead of replaying an idle recording.
         assert record_worker_command(config.default_config()) == EXIT_UNAVAILABLE
@@ -4335,5 +4436,38 @@ test "HUD history export writes bounded telemetry JSONL" {
         assert exported
         let exported_text = std.sys.Fs.read_text("$runtime/exports/history.jsonl")?
         assert exported_text.contains("\"task\":\"run\"")
+    }
+}
+
+
+test "agent_shell production task runs a configured foreground agent" {
+    if std.os.target() is .Windows | .Wasm { return }
+    let root = "/tmp/opencode/blooddrive-agent-task-${std.os.current_pid()}"
+    let env: std.sys.EnvMap = std.sys.EnvMap.from([("HOME", root.clone()), ("PWD", "/tmp")])?
+    let cfg = blooddrive.config.AppConfig {
+        routing: blooddrive.config.RoleRoutes { prompt_target: "agent_shell".clone(), ..blooddrive.config.default_config().routing.clone() },
+        source: blooddrive.config.ConfigSource { text: .Some("""
+[shell]
+selected = 'printf'
+[shells.printf]
+kind = 'custom'
+desktop = 'off'
+transport = 'text'
+executable = '/usr/bin/printf'
+argv = ['{prompt}']
+input = 'argument'
+""".clone()), ..blooddrive.config.default_config().source.clone() },
+        ..blooddrive.config.default_config()
+    }
+    let opts = cli.TaskOptions { prompt: .Some("production-agent".clone()), text_only: true, transcript: false, headless: true, voice: false }
+    provide { desktop.Fake, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live, std.tasks.PoolTasks, std.sys.Env.Fixed(move env), std.sys.Stdio.Capture, blooddrive.engine.ConsoleConfirm, blooddrive.engine.Permissive, overlay.NullHud } {
+        defer { let _ = std.sys.Fs.remove_tree(root.clone()) catch { e => { let _ = dbg(e); () } } }
+        let code = agent_shell_task_command(true, cfg, session.Session.Headless, .Some(root.clone()), "/tmp", opts)?
+        assert code == EXIT_OK
+        let output = std.sys.Stdio.CaptureControl.stdout_text()?
+        assert output.contains("production-agent")
+        let state_text = std.sys.Fs.read_text("$root/run/session.json")?
+        let state = std.json.decode<RunState>(state_text)?
+        assert state.status == "completed" && state.turns == 1
     }
 }

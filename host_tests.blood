@@ -855,3 +855,132 @@ test "live ACP runner drives initialize session and prompt" {
         assert reply.conversation_id == .Some("live-acp")
     }
 }
+
+
+priv fn shell_test_config(source: str) -> blooddrive.config.AppConfig {
+    let cfg = blooddrive.config.default_config()
+    blooddrive.config.AppConfig {
+        routing: blooddrive.config.RoleRoutes { prompt_target: "agent_shell".clone(), ..cfg.routing.clone() },
+        source: blooddrive.config.ConfigSource { text: .Some(source.clone()), ..cfg.source.clone() },
+        ..cfg
+    }
+}
+
+test "configured shell profiles decode native presets and timeout" {
+    let cfg = shell_test_config("""
+[routing]
+prompt_target = 'agent_shell'
+[shell]
+selected = 'private-codex'
+timeout_secs = 45
+[shells.private-codex]
+kind = 'codex'
+desktop = 'off'
+""")
+    let request = configured_shell_request(cfg, "inspect", "/workspace")?
+    assert request.profile.preset is .Codex
+    assert request.timeout_ms == 45000
+    assert request.mcp_servers_json == "[]"
+    let env = test_env()?
+    provide { std.sys.Env.Fixed(move env) } {
+        let cmd = agent_command(request)?
+        assert cmd.program == "codex"
+        assert cmd.args == ["exec", "--skip-git-repo-check", "--json", "-"]
+    }
+}
+
+test "configured custom shell profile substitutes one prompt argument" {
+    let cfg = shell_test_config("""
+[shell]
+selected = 'print'
+timeout_secs = 10
+[shells.print]
+kind = 'custom'
+desktop = 'off'
+transport = 'text'
+executable = '/usr/bin/printf'
+argv = ['{prompt}']
+input = 'argument'
+""")
+    let request = configured_shell_request(cfg, "hello shell", "/workspace")?
+    assert request.timeout_ms == 10000
+    let env = test_env()?
+    provide { std.sys.Env.Fixed(move env) } {
+        let cmd = agent_command(request)?
+        assert cmd.program == "/usr/bin/printf"
+        assert cmd.args == ["hello shell"]
+    }
+}
+
+test "configured shell profiles fail closed without owner attachment" {
+    let required = shell_test_config("""
+[shell]
+selected = 'codex'
+[shells.codex]
+kind = 'codex'
+desktop = 'required'
+""")
+    let rejected = try {
+        let _ = configured_shell_request(required, "p", "/workspace")?
+        false
+    } catch {
+        AgentError.InvalidProfile { .. } => true,
+        e => { let _ = dbg(e); false },
+    }
+    assert rejected
+    let missing = shell_test_config("[shell]\nselected='ghost'\n[shells.other]\nkind='codex'\ndesktop='off'\n")
+    let missing_rejected = try {
+        let _ = configured_shell_request(missing, "p", "/workspace")?
+        false
+    } catch {
+        AgentError.InvalidProfile { .. } => true,
+        e => { let _ = dbg(e); false },
+    }
+    assert missing_rejected
+    let bad_timeout = shell_test_config("[shell]\nselected='codex'\ntimeout_secs=86401\n[shells.codex]\nkind='codex'\ndesktop='off'\n")
+    let timeout_rejected = try {
+        let _ = configured_shell_request(bad_timeout, "p", "/workspace")?
+        false
+    } catch {
+        AgentError.InvalidProfile { .. } => true,
+        e => { let _ = dbg(e); false },
+    }
+    assert timeout_rejected
+}
+
+test "ACP cancellation drain has a fixed upper bound" {
+    assert AGENT_CANCEL_DRAIN_MS == 100
+    let parser = new_agent_acp_parser("p", "/tmp", .None, "[]")
+    let _ = agent_acp_start(mut parser)
+    let _ = agent_acp_record(mut parser, "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":1}}")?
+    let _ = agent_acp_record(mut parser, "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"sessionId\":\"drain-session\"}}")?
+    assert agent_acp_cancel_notification(parser) == .Some("{\"jsonrpc\":\"2.0\",\"method\":\"session/cancel\",\"params\":{\"sessionId\":\"drain-session\"}}\n")
+}
+
+
+test "live supervisor polls the configured control latch" {
+    if std.os.target() is .Windows | .Wasm { return }
+    let root = "/tmp/opencode/dd-agent-control-latch-${std.os.current_pid()}"
+    let control = "$root/control"
+    let cancel = std.tasks.CancelSource.new()
+    defer std.tasks.CancelSource.close(move cancel)
+    provide { std.sys.Host, Live } {
+        defer { let _ = std.sys.Fs.remove_tree(root.clone()) catch { e => { let _ = dbg(e); () } } }
+        std.sys.Fs.make_dir_all(root.clone())?
+        std.sys.write_text(control.clone(), "stop")?
+        let profile = custom_agent_profile("sleep", "/bin/sleep", ["{prompt}"], .Text, .Argument, false)?
+        let request = agent_request(profile, "30", "/tmp")
+        request.control_path = .Some(control.clone())
+        let cmd = agent_command(request)?
+        let env = match cmd.env.clone() { .Some(entries) => entries, .None => [] }
+        assert env.contains("BLOODDRIVE_AGENT_CONTROL_PATH=$control")
+        let cancelled = try {
+            let _ = AgentProcessRunner.run(cmd, .Text, .Argument, "30", "/tmp", .None, "[]", 5000000000, cancel)?
+            false
+        } catch {
+            AgentError.Cancelled => true,
+            e => { let _ = dbg(e); false },
+        }
+        assert cancelled
+    }
+}

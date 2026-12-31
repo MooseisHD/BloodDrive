@@ -42,6 +42,51 @@ pub struct LocalConfirmationRecord {
     instance_id: str,
 }
 
+/// A workflow checkpoint is evidence only and never grants action authority.
+@derive(std.Eq, std.Show, std.Json)
+pub struct WorkflowCheckpointReceipt {
+    step: u64,
+    observation_id: u64,
+    captured_at_ns: u64,
+    frame_hash: u64,
+    frame_sha256: str,
+}
+
+/// Read-only local review metadata. No approval token or decision is carried.
+@derive(std.Eq, std.Show, std.Json)
+pub struct WorkflowReviewReceipt {
+    review_id: str,
+    reason: str,
+    local_decision_required: bool,
+    action_summary: Option<str> = .None,
+}
+
+/// Typed workflow outcome retained by the daemon's client/request result cache.
+@derive(std.Eq, std.Show, std.Json)
+pub struct WorkflowReceipt {
+    request_id: str,
+    status: str,
+    completed_steps: u64,
+    planned_steps: u64,
+    checkpoints: Vec<WorkflowCheckpointReceipt> = [],
+    post_observation_id: u64 = 0,
+    observation_error: Option<str> = .None,
+    retryable: bool = false,
+    review: Option<WorkflowReviewReceipt> = .None,
+}
+
+/// Client-scoped observation correlation retained without raster payloads.
+@derive(std.Eq, std.Show, std.Json)
+pub struct ObservationReceipt {
+    client_id: str,
+    request_id: str,
+    observation_id: u64,
+    captured_at_ns: u64,
+    frame_hash: u64,
+    frame_sha256: str,
+    state_handle: Option<str> = .None,
+}
+
 /// Structural events delivered in an activity subscription batch. Activity
 /// rows reuse the session journal's privacy-safe structural event schema.
 @derive(std.Eq, std.Show, std.Json)
@@ -119,6 +164,12 @@ pub enum IpcRequest {
     /// Retrieve metadata retained by the telemetry history ledger. The payload
     /// is `.None` unless a future executor stores a result payload.
     TaskResult { task_id: str },
+    /// Submit and retrieve typed workflow receipts within one client scope.
+    WorkflowSubmit { client_id: str, request_id: str, receipt: WorkflowReceipt },
+    WorkflowResult { client_id: str, request_id: str },
+    /// Retain observation identity/hash/timestamp without a raster payload.
+    Observation { client_id: str, request_id: str, observation: ObservationReceipt },
+    ObservationResult { client_id: str, request_id: str },
     RecordingStart { output_dir: Option<str>, monitor_id: Option<str> },
     RecordingStop,
     RecordingStatus,
@@ -156,6 +207,8 @@ pub enum DesktopResponse {
     Providers { providers: Vec<ProviderEntry> },
     Activity { session_id: str, events: Vec<IpcEvent>, next_cursor: u64 },
     TaskResult { task_id: str, status: str, turns: u64, recorded_at: str, payload: Option<str>, summary: str = "", pid: Option<u64> = .None, queued: u64 = 0 },
+    Workflow { receipt: WorkflowReceipt },
+    Observation { observation: ObservationReceipt },
     RecordingStatus { status: blooddrive.session.RecordingStatus },
     RecordingHistory { records: Vec<blooddrive.session.RecordingHistoryRecord> },
     Diagnostics { self_check: blooddrive.doctor.SelfCheckResult, recording: blooddrive.session.RecordingStatus, daemon: str },
@@ -587,6 +640,16 @@ priv fn valid_result_request(value: str) -> bool {
     true
 }
 
+/// Result lookups never execute or overwrite the mutation they read.
+priv fn result_lookup_scope(req: IpcRequest) -> Option<(str, str)> {
+    match req {
+        .GetResult { client_id, request_id } => .Some((client_id.clone(), request_id.clone())),
+        .WorkflowResult { client_id, request_id } => .Some((client_id.clone(), request_id.clone())),
+        .ObservationResult { client_id, request_id } => .Some((client_id.clone(), request_id.clone())),
+        _ => .None,
+    }
+}
+
 /// Canonicalizes leading zeroes without parsing, retaining the full wire range.
 priv fn normalize_result_request(value: str) -> Option<str> {
     if !valid_result_request(value) { return .None }
@@ -694,6 +757,12 @@ pub fn decode_result_payload(response: IpcResponse) -> Option<IpcResponse> {
     } else {
         .None
     }
+}
+
+priv fn cached_desktop_result(client_id: str, request_id: str, instance_id: str) -> Option<DesktopResponse> needs { std.sys.Fs, std.sys.Env } {
+    let record = read_persistent_result(client_id, request_id, instance_id) ?? return .None
+    let response = std.json.decode<IpcResponse>(record.payload.clone()) catch { std.json.Bad { .. } => return .None }
+    decode_desktop_result_payload(response)
 }
 
 /// Reads one bounded request/response frame through EOF. Non-blocking reads
@@ -894,23 +963,24 @@ fn make_ipc_reply(token: str, mut connection_id: u64, peer_pid: Option<i32>, pee
     let request_id = envelope.request_id.clone()
     let valid_request = request_id is .None || valid_result_request(request_id ?? "")
     let fingerprint = std.json.encode(envelope.request.clone())
-    let is_lookup = envelope.request is .GetResult { .. }
+    let lookup_scope = result_lookup_scope(envelope.request.clone())
+    let is_lookup = lookup_scope is .Some(_)
     let lookup_error: Option<str> = if !is_lookup {
         .None
     } else if request_id is .Some(_) {
-        .Some("GetResult uses its payload request_id and must not carry an envelope request_id")
-    } else if envelope.request is .GetResult { client_id: scope, request_id: lookup_id } {
+        .Some("result lookup uses its payload request_id and must not carry an envelope request_id")
+    } else if lookup_scope is .Some((scope, lookup_id)) {
         if !valid_result_client(scope) {
-            .Some("invalid client_id in GetResult")
+            .Some("invalid client_id in result lookup")
         } else if !valid_result_request(lookup_id) {
-            .Some("request_id must contain 1..64 decimal digits in GetResult")
+            .Some("request_id must contain 1..64 decimal digits in result lookup")
         } else if scope != envelope.client_id {
-            .Some("GetResult client_id must match the envelope client_id")
+            .Some("result lookup client_id must match the envelope client_id")
         } else {
             .None
         }
     } else {
-        .Some("bad GetResult request scope")
+        .Some("bad result lookup scope")
     }
     let (response, stop) = if !valid_version || envelope.token != token {
         (IpcResponse.Error { detail: "IPC authentication failed" }, false)
@@ -3331,8 +3401,24 @@ priv fn recording_worker_stop_response(instance_id: str) -> DesktopResponse need
 /// idempotent failed status rather than inventing an output.
 priv fn recording_worker_stop_with_retry_response(instance_id: str) -> DesktopResponse needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } {
     let response = recording_worker_stop_response(instance_id)
-    if response is .RecordingStatus { status } {
-        if status.state == .Failed && status.frames > 0 && status.segments.len() > 0 {
+    if response is .RecordingStatus { .. } {
+        // Explicit MCP stop is a synchronous lifecycle boundary: wait for the
+        // child's bounded finalization before another recording can start.
+        // Lifecycle Stop remains asynchronous and uses the other response path.
+        if recording_worker_state_present() {
+            let .Some(_lock) = acquire_recording_worker_lock() else {
+                return DesktopResponse.Error { detail: "recording worker supervisor is busy with another dispatcher" }
+            }
+            defer _lock.release()
+            let worker_record = read_recording_worker_record()
+            if worker_record is .Some(record) && recording_worker_record_alive(record) {
+                if !stop_recording_worker_record(record) {
+                    return DesktopResponse.Error { detail: "recording worker did not finalize within the stop budget" }
+                }
+            }
+        }
+        let status = blooddrive.session.recording_status()
+        if (status.state == .Failed || status.state == .Stopping) && status.frames > 0 && status.segments.len() > 0 {
             let cfg = blooddrive.config.load_config(.None) catch {
                 e => return DesktopResponse.Error { detail: "recording configuration read failed during finalization retry: ${std.text.show(e)}" }
             }
@@ -3343,6 +3429,7 @@ priv fn recording_worker_stop_with_retry_response(instance_id: str) -> DesktopRe
             }
             return DesktopResponse.RecordingStatus { status: retried }
         }
+        return DesktopResponse.RecordingStatus { status }
     }
     response
 }
@@ -3497,6 +3584,50 @@ fn handle_request_scoped(req: IpcRequest, instance_id: str) -> IpcResponse needs
         .ConfigGet => desktop_ipc_response("config.get", config_get_response()),
         .ActivitySubscribe { session_id, after } => desktop_ipc_response("activity.subscribe", activity_response(session_id, after)),
         .TaskResult { task_id } => desktop_ipc_response("task.result", task_result_response(task_id)),
+        .WorkflowSubmit { client_id, request_id, receipt } => {
+            if !valid_result_client(client_id) || !valid_result_request(request_id) || receipt.request_id != request_id {
+                return desktop_ipc_response("workflow.submit", DesktopResponse.Error { detail: "invalid workflow client/request scope" })
+            }
+            if receipt.planned_steps == 0 || receipt.planned_steps > 12 || receipt.completed_steps > receipt.planned_steps || receipt.checkpoints.len() > 3 {
+                return desktop_ipc_response("workflow.submit", DesktopResponse.Error { detail: "invalid workflow receipt bounds" })
+            }
+            desktop_ipc_response("workflow.submit", DesktopResponse.Workflow { receipt: receipt.clone() })
+        },
+        .WorkflowResult { client_id, request_id } => {
+            if !valid_result_client(client_id) || !valid_result_request(request_id) {
+                return desktop_ipc_response("workflow.result", DesktopResponse.Error { detail: "invalid workflow result scope" })
+            }
+            match cached_desktop_result(client_id, request_id, instance_id) {
+                .Some(response) => if response is .Workflow { .. } {
+                    desktop_ipc_response("workflow.result", response.clone())
+                } else {
+                    desktop_ipc_response("workflow.result", DesktopResponse.Error { detail: "cached result is not a workflow receipt" })
+                },
+                .None => desktop_ipc_response("workflow.result", DesktopResponse.Error { detail: "result_unavailable for workflow request" }),
+            }
+        },
+        .Observation { client_id, request_id, observation } => {
+            if !valid_result_client(client_id) || !valid_result_request(request_id) || observation.client_id != client_id || observation.request_id != request_id {
+                return desktop_ipc_response("observation.put", DesktopResponse.Error { detail: "invalid observation client/request scope" })
+            }
+            if observation.observation_id == 0 || observation.captured_at_ns == 0 || observation.frame_sha256.len() != 64 {
+                return desktop_ipc_response("observation.put", DesktopResponse.Error { detail: "observation requires identity, post-capture timestamp and SHA-256" })
+            }
+            desktop_ipc_response("observation.put", DesktopResponse.Observation { observation: observation.clone() })
+        },
+        .ObservationResult { client_id, request_id } => {
+            if !valid_result_client(client_id) || !valid_result_request(request_id) {
+                return desktop_ipc_response("observation.result", DesktopResponse.Error { detail: "invalid observation result scope" })
+            }
+            match cached_desktop_result(client_id, request_id, instance_id) {
+                .Some(response) => if response is .Observation { .. } {
+                    desktop_ipc_response("observation.result", response.clone())
+                } else {
+                    desktop_ipc_response("observation.result", DesktopResponse.Error { detail: "cached result is not an observation receipt" })
+                },
+                .None => desktop_ipc_response("observation.result", DesktopResponse.Error { detail: "result_unavailable for observation request" }),
+            }
+        },
         .GetResult { client_id, request_id } => {
             if !valid_result_client(client_id) {
                 return IpcResponse.Error { detail: "invalid client_id in result lookup" }
@@ -4022,7 +4153,7 @@ priv fn daemon_run_signalled() needs { std.sys.Fs, std.sys.Env, std.sys.Clock, s
     }
     daemon_log("daemon started (pid $pid)")
     let running = true
-    let idle_shutdown = false
+    let idle_resume = false
     let connection_id = 0u64
     let connections: Vec<SocketConnection> = Vec.new_linear()
     while running {
@@ -4071,7 +4202,8 @@ priv fn daemon_run_signalled() needs { std.sys.Fs, std.sys.Env, std.sys.Clock, s
         }
         if daemon_idle_expired(last_activity_ns) {
             daemon_log("on-demand idle timeout: shutting down")
-            idle_shutdown = true
+            let control = std.sys.Fs.read_text("$dir/control") ?? ""
+            idle_resume = control.trim() != "stop"
             running = false
             continue
         }
@@ -4083,9 +4215,9 @@ priv fn daemon_run_signalled() needs { std.sys.Fs, std.sys.Env, std.sys.Clock, s
         std.time.sleep(std.time.millis(5))
     }
     shutdown_session_resident()
-    if idle_shutdown {
-        // Idle cleanup releases resources but must not leave the next explicit
-        // on-demand session stopped. Emergency Stop never takes this path.
+    if idle_resume {
+        // Ordinary idle cleanup releases the latch for the next explicit
+        // on-demand session. An explicit Emergency Stop remains latched.
         let _ = write_control(blooddrive.policy.ControlCommand.Resume)
     }
     connections.drain_with({ move connection => std.sys.Net.close_quiet(move connection.fd) })

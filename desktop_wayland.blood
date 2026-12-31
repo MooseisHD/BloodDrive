@@ -1650,7 +1650,11 @@ priv fn runtime_wayland_capabilities() -> Capabilities needs { WaylandSys, Porta
     // only a live combined session advertises portal capture/input.
     let portal_capture = portal > 0 && (portal & 4) != 0
     let portal_input = portal > 0 && (portal & 4) != 0
-    wayland_capabilities_from_probe(shm, kms, portal_capture, portal_input, x11_input_available())
+    let capabilities = wayland_capabilities_from_probe(shm, kms, portal_capture, portal_input, x11_input_available())
+    // evdev works for native Wayland keyboards and pointers without requiring
+    // XWayland. Probe lazily; no monitor thread or capture session is started.
+    capabilities.physical_input_monitoring = blooddrive.desktop.evdev_available()
+    capabilities
 }
 
 // --- The layer ---

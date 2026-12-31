@@ -43,6 +43,11 @@ Updated 2026-12-31 by the integration lead. Status levels: 0 missing, 1 designed
 
 ## Verification log
 
+- Read-only DeskDive v0.5.2 parity audit: approximately **40% code-level Linux parity** (roughly
+  35–45%), not production readiness. Remaining priorities are MCP/workflow unions and receipts,
+  physical input takeover, condition-driven Watch, streaming voice/models, foreground-agent
+  supervision, recording audio/export geometry, configuration/credential migration, and semantic/host
+  protocol coverage. GNOME and physical-audio acceptance remain hardware-pending.
 - `b162c2b`: fixed inherited D-Bus connection and `atexit` ownership across forked tray processes. The
   old implementation fails the new child-exit regression. The fixed private-bus suite passed **100**
   repeated initialization/interaction/shutdown runs (100 lifecycle cycles per run), ASan/UBSan, and

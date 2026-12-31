@@ -516,6 +516,57 @@ priv struct WireStreamChunk {
     model: Option<str>,
 }
 
+// --- Native Ollama /api/chat wire types ---
+
+/// Ollama messages use string content and bare base64 images rather than
+/// OpenAI content parts and data URLs. Tool calls are decoded as unknown
+/// fields for forward compatibility; BrainReply does not expose tool calls.
+@derive(std.Eq, std.Show, std.Json)
+priv struct WireOllamaRequestMessage {
+    role: str,
+    content: str,
+    images: Option<Vec<str>>,
+    thinking: Option<str>,
+    tool_name: Option<str>,
+}
+
+@derive(std.Eq, std.Show, std.Json)
+priv struct WireOllamaOptions {
+    temperature: Option<f64>,
+    num_predict: Option<u64>,
+}
+
+/// Native request body. `think` is always explicit so thinking = false wins;
+/// non-streaming decider calls request deterministic JSON output.
+@derive(std.Eq, std.Show, std.Json)
+priv struct WireOllamaRequest {
+    model: str,
+    messages: Vec<WireOllamaRequestMessage>,
+    stream: bool,
+    think: Option<bool>,
+    format: Option<str>,
+    options: Option<WireOllamaOptions>,
+}
+
+/// One complete or incremental Ollama record. `done` is required by the
+/// protocol, including on the terminal NDJSON record.
+@derive(std.Eq, std.Show, std.Json)
+priv struct WireOllamaMessage {
+    content: Option<str>,
+    thinking: Option<str>,
+}
+
+@derive(std.Eq, std.Show, std.Json)
+priv struct WireOllamaRecord {
+    done: Option<bool>,
+    done_reason: Option<str>,
+    message: Option<WireOllamaMessage>,
+    model: Option<str>,
+    prompt_eval_count: Option<u64>,
+    eval_count: Option<u64>,
+    error: Option<str>,
+}
+
 // --- Model-list wire types ---
 
 /// Basalt's per-model metadata block (`meta.n_ctx`, sometimes
@@ -623,6 +674,40 @@ priv fn normalize_endpoint(endpoint: str, suffix: str) -> str {
 /// `http://127.0.0.1:8081/v1/chat/completions` (no doubled `/v1`).
 pub fn normalize_chat_endpoint(endpoint: str) -> str {
     normalize_endpoint(endpoint, "/chat/completions")
+}
+
+/// Ollama's native chat route is deliberately separate from the OpenAI
+/// `/v1/chat/completions` route. Preserve gateway prefixes and an existing
+/// `/api/chat`, remove one terminal `/api`, and append `/api/chat`.
+pub fn normalize_ollama_endpoint(endpoint: str) -> str {
+    let base = endpoint.trim().clone()
+    while base.len() > 0 && base.ends_with("/") {
+        base = base[0..base.len() - 1].clone()
+    }
+    if base.ends_with("/api/chat") {
+        return base
+    }
+    if base.ends_with("/api") {
+        base = base[0..base.len() - 4].clone()
+    }
+    "$base/api/chat"
+}
+
+/// Ollama discovery mirrors the native chat route while preserving any
+/// gateway prefix. Basalt and OpenAI-compatible providers never take this path.
+pub fn normalize_ollama_models_endpoint(endpoint: str) -> str {
+    let base = endpoint.trim().clone()
+    while base.len() > 0 && base.ends_with("/") {
+        base = base[0..base.len() - 1].clone()
+    }
+    if base.ends_with("/api/chat") {
+        base = base[0..base.len() - 9].clone()
+    } else if base.ends_with("/api/tags") {
+        base = base[0..base.len() - 9].clone()
+    } else if base.ends_with("/api") {
+        base = base[0..base.len() - 4].clone()
+    }
+    "$base/api/tags"
 }
 
 /// The models-list URL for an endpoint base (defect 14): same rule as
@@ -748,6 +833,9 @@ priv fn adapter_for(kind: str, protocol: Option<str>) -> str {
     }
     if selected == "openai-realtime" || selected == "realtime" || selected == "qwen-omni-realtime" || selected == "dashscope-realtime" || selected == "gemini-live" {
         return "realtime"
+    }
+    if selected == "ollama" || selected == "ollama-native" {
+        return "ollama"
     }
     "chat"
 }
@@ -909,6 +997,7 @@ priv fn resolve_role(
         "anthropic" => normalize_anthropic_endpoint(base),
         "gemini" => normalize_gemini_endpoint(base, model),
         "realtime" => normalize_realtime_endpoint(base),
+        "ollama" => normalize_ollama_endpoint(base),
         _ => normalize_chat_endpoint(base),
     }
     // API key: env var, then the env file, then the credentials file. Keyless
@@ -1060,11 +1149,8 @@ priv fn provider_models_url(p: ResolvedProvider) -> str fails { ModelError } {
     let .Some(base) = p.endpoint.clone() else {
         fail ModelError.Http { detail: "provider '${p.name}' has no endpoint" }
     }
-    if p.kind == "ollama" {
-        let catalog = strip_chat_suffix(base)
-        let root = if catalog.ends_with("/v1") { catalog[0..catalog.len() - 3].clone() } else { catalog }
-        if root.ends_with("/api") { return "$root/tags" }
-        return "$root/api/tags"
+    if p.kind == "ollama" || provider_adapter(p) == "ollama" {
+        return normalize_ollama_models_endpoint(base)
     }
     let adapter = provider_adapter(p)
     if adapter == "realtime" {
@@ -1254,6 +1340,49 @@ priv fn apply_provider_auth(move req: http.ClientRequest, p: ResolvedProvider, a
     }
 }
 
+/// Builds Ollama's native string-content message shape. Images remain bare
+/// base64 (not OpenAI data URLs), and system/user/assistant roles stay in the
+/// messages array as required by `/api/chat`.
+priv fn ollama_request(p: ResolvedProvider, messages: Vec<BrainMessage>, stream: bool) -> http.ClientRequest fails { ModelError } {
+    let .Some(url) = p.endpoint.clone() else {
+        fail ModelError.Http { detail: "provider '${p.name}' has no Ollama chat endpoint" }
+    }
+    let wire_messages = Vec.new<WireOllamaRequestMessage>()
+    for m in messages.clone() {
+        let content = ""
+        let images = Vec.new<str>()
+        for c in m.content.clone() {
+            match c {
+                .Text { text } => content.push(text),
+                .ImagePng { bytes } => {
+                    let url = png_data_url(bytes.clone(), p.vision_max_edge)?
+                    let prefix = "data:image/png;base64,"
+                    if !url.starts_with(prefix) {
+                        fail ModelError.BadResponse { detail: "Ollama image did not produce a PNG data URL" }
+                    }
+                    images.push(url[prefix.len()..].clone())
+                },
+            }
+        }
+        wire_messages.push(WireOllamaRequestMessage {
+            role: m.role.clone(),
+            content: content.clone(),
+            images: if images.len() == 0 { .None } else { .Some(images.clone()) },
+            thinking: .None,
+            tool_name: .None,
+        })
+    }
+    let body = WireOllamaRequest {
+        model: p.model.clone(),
+        messages: wire_messages.clone(),
+        stream: stream,
+        think: .Some(p.thinking),
+        format: if stream { .None } else { .Some("json") },
+        options: if stream { .None } else { .Some(WireOllamaOptions { temperature: .Some(0.0), num_predict: .None }) },
+    }
+    http.ClientRequest.post(url).with_json(body)
+}
+
 /// Builds the request for the selected adapter. Basalt and all existing
 /// OpenAI-compatible providers retain their original chat-completions body.
 priv fn chat_request_with_stream(p: ResolvedProvider, messages: Vec<BrainMessage>, stream: bool) -> http.ClientRequest fails { ModelError } {
@@ -1270,6 +1399,8 @@ priv fn chat_request_with_stream(p: ResolvedProvider, messages: Vec<BrainMessage
         normalize_anthropic_endpoint(url)
     } else if adapter == "gemini" {
         normalize_gemini_endpoint(url, p.model)
+    } else if adapter == "ollama" {
+        normalize_ollama_endpoint(url)
     } else {
         normalize_chat_endpoint(url)
     }
@@ -1285,7 +1416,9 @@ priv fn chat_request_with_stream(p: ResolvedProvider, messages: Vec<BrainMessage
         protocol: p.protocol.clone(),
         fallbacks: p.fallbacks.clone(),
     }
-    let req = if adapter == "responses" {
+    let req = if adapter == "ollama" {
+        ollama_request(request_provider, messages, stream)?
+    } else if adapter == "responses" {
         responses_request(request_provider, messages, stream)?
     } else if adapter == "anthropic" {
         anthropic_request(request_provider, messages, stream)?
@@ -1322,7 +1455,8 @@ priv fn chat_request(p: ResolvedProvider, messages: Vec<BrainMessage>) -> http.C
 /// `Accept: text/event-stream`.
 priv fn stream_chat_request(p: ResolvedProvider, messages: Vec<BrainMessage>) -> http.ClientRequest fails { ModelError } {
     let req = chat_request_with_stream(p, messages, true)?
-    req.with_header("Accept", "text/event-stream") catch {
+    let accept = if provider_adapter(p) == "ollama" { "application/x-ndjson" } else { "text/event-stream" }
+    req.with_header("Accept", accept) catch {
         _ => fail ModelError.Http { detail: "cannot set the Accept header" },
     }
 }
@@ -1394,10 +1528,10 @@ priv fn classify_client_error(e: http.ClientError) -> AttemptOutcome {
     }
 }
 
-/// Sleeps the retry backoff for `attempt` (250 ms, then 500 ms ...). A
-/// cancellation during the backoff surfaces as an `Http` error.
+/// Sleeps the upstream retry backoff (100 ms, then 250 ms). A cancellation
+/// during the backoff surfaces as an `Http` error.
 priv fn sleep_backoff(attempt: u64) needs { std.tasks.Tasks } fails { ModelError } {
-    let ms: i64 = 250 * attempt.to_i64()
+    let ms: i64 = if attempt <= 1 { 100 } else { 250 }
     std.tasks.sleep(std.time.millis(ms)) catch {
         _ => fail ModelError.Http { detail: "cancelled during retry backoff" },
     }
@@ -1560,12 +1694,39 @@ priv fn gemini_reply_from_wire(wire: WireGeminiResponse, p: ResolvedProvider) ->
     BrainReply { text: text, model: p.model.clone(), prompt_tokens: pt, completion_tokens: ct }
 }
 
+/// Converts one complete native Ollama record. A missing or false terminal
+/// `done` is malformed rather than a successful empty answer.
+priv fn ollama_reply_from_record(record: WireOllamaRecord, p: ResolvedProvider) -> BrainReply fails { ModelError } {
+    if record.error is .Some(detail) && detail.len() > 0 {
+        fail ModelError.BadResponse { detail: "Ollama chat failed: $detail" }
+    }
+    if record.done != .Some(true) {
+        fail ModelError.BadResponse { detail: "Ollama response is missing terminal done=true" }
+    }
+    let message = match record.message {
+        .Some(message) => message,
+        .None => fail ModelError.BadResponse { detail: "Ollama response has no message" },
+    }
+    BrainReply {
+        text: message.content.clone() ?? "",
+        model: record.model.clone() ?? p.model.clone(),
+        prompt_tokens: record.prompt_eval_count ?? 0,
+        completion_tokens: record.eval_count ?? 0,
+    }
+}
+
 /// Decodes whichever non-streaming protocol the resolved provider selected.
 priv fn reply_from_http(r: http.ClientResponse, p: ResolvedProvider) -> BrainReply fails { ModelError } {
     let body = r.text() catch {
         e => fail ModelError.BadResponse { detail: e.describe() },
     }
     let adapter = provider_adapter(p)
+    if adapter == "ollama" {
+        let record = std.json.decode<WireOllamaRecord>(body) catch {
+            std.json.Bad { field: f, .. } => fail ModelError.BadResponse { detail: "Ollama chat JSON error at field '$f'" },
+        }
+        return ollama_reply_from_record(record, p)?
+    }
     if adapter == "responses" {
         let wire = std.json.decode<WireResponsesResponse>(body) catch {
             std.json.Bad { field: f, .. } => fail ModelError.BadResponse { detail: "Responses JSON error at field '$f'" },
@@ -1797,6 +1958,9 @@ priv struct StreamState {
     reply_model: Option<str>,
     events: u64,
     stopped: bool,
+    /// Native Ollama streams require a terminal done=true record. This is
+    /// distinct from `stopped`, which also means the delta callback stopped.
+    completed: bool,
 }
 
 /// Creates an empty stream accumulator.
@@ -1809,6 +1973,7 @@ priv fn stream_state_new() -> StreamState {
         reply_model: .None,
         events: 0,
         stopped: false,
+        completed: false,
     }
 }
 
@@ -1934,6 +2099,182 @@ priv fn absorb_stream_data(mut state: StreamState, adapter: str, data: str, on_d
     stream_emit(mut state, delta_text, on_delta)
 }
 
+/// Absorbs one native Ollama NDJSON record. Thinking and tool-call payloads
+/// remain outside BrainReply's text-only contract, but content and final usage
+/// are preserved exactly.
+priv fn absorb_ollama_record(mut state: StreamState, record: WireOllamaRecord, on_delta: |str| -> bool) -> bool fails { ModelError } {
+    state.events = state.events + 1
+    if record.error is .Some(detail) && detail.len() > 0 {
+        fail ModelError.BadResponse { detail: "Ollama stream failed: $detail" }
+    }
+    if record.done is .None {
+        fail ModelError.BadResponse { detail: "Ollama stream record is missing boolean done" }
+    }
+    if record.message is .Some(message) {
+        if message.content is .Some(text) {
+            if !stream_emit(mut state, text, on_delta) {
+                return false
+            }
+        }
+    }
+    if record.prompt_eval_count is .Some(count) {
+        state.prompt_tokens = count
+    }
+    if record.eval_count is .Some(count) {
+        state.completion_tokens = count
+    }
+    if record.model is .Some(model) {
+        state.reply_model = .Some(model.clone())
+    }
+    if record.done == .Some(true) {
+        state.completed = true
+    }
+    true
+}
+
+priv struct OllamaNdjsonParser {
+    pending: Vec<u8>,
+}
+
+priv fn ollama_ndjson_parser_new() -> OllamaNdjsonParser {
+    OllamaNdjsonParser { pending: Vec.new() }
+}
+
+priv fn decode_ollama_record_line(line: str) -> WireOllamaRecord fails { ModelError } {
+    let trimmed = line.trim()
+    if trimmed.len() == 0 {
+        fail ModelError.BadResponse { detail: "Ollama NDJSON record is empty" }
+    }
+    std.json.decode<WireOllamaRecord>(trimmed) catch {
+        std.json.Bad { field: f, .. } => fail ModelError.BadResponse { detail: "Ollama NDJSON error at field '$f'" },
+    }
+}
+
+/// Feeds arbitrary body chunks into newline-delimited JSON. The final chunk
+/// may terminate a record without a trailing newline. Returns false when the
+/// terminal record or callback stop ends the stream.
+priv fn consume_ollama_ndjson(
+    mut parser: OllamaNdjsonParser,
+    mut state: StreamState,
+    bytes: [u8],
+    final_chunk: bool,
+    on_delta: |str| -> bool,
+) -> bool fails { ModelError } {
+    for byte in bytes {
+        if byte == '\n' {
+            let line = std.text.from_utf8_slice(parser.pending.view_of()) catch {
+                _ => fail ModelError.BadResponse { detail: "Ollama NDJSON record is not UTF-8" },
+            }
+            parser.pending.clear()
+            if line.trim().len() == 0 {
+                continue
+            }
+            let record = decode_ollama_record_line(line)?
+            if !absorb_ollama_record(mut state, record, on_delta)? || state.completed {
+                return false
+            }
+        } else {
+            parser.pending.push(byte)
+            if parser.pending.len() > 1_048_576 {
+                fail ModelError.BadResponse { detail: "Ollama NDJSON record exceeds 1 MiB" }
+            }
+        }
+    }
+    if final_chunk && parser.pending.len() > 0 {
+        let line = std.text.from_utf8_slice(parser.pending.view_of()) catch {
+            _ => fail ModelError.BadResponse { detail: "Ollama NDJSON record is not UTF-8" },
+        }
+        parser.pending.clear()
+        if line.trim().len() > 0 {
+            let record = decode_ollama_record_line(line)?
+            if !absorb_ollama_record(mut state, record, on_delta)? || state.completed {
+                return false
+            }
+        }
+    }
+    !state.completed && !state.stopped
+}
+
+priv fn finish_ollama_body(move body: http.BodyHandle, outcome: StreamAttemptOutcome) -> StreamAttemptOutcome needs { http.Client } {
+    http.Client.close_body_quiet(move body)
+    outcome.clone()
+}
+
+/// Reads either one complete `application/json` document or an NDJSON body.
+/// Ollama can answer a streaming request with one JSON object, so content type
+/// selects the decoder instead of assuming every response is line-streamed.
+priv fn read_ollama_stream_body(
+    p: ResolvedProvider,
+    move body: http.BodyHandle,
+    mut state: StreamState,
+    on_delta: |str| -> bool,
+    cancel: Option<std.tasks.CancelToken>,
+    single_json: bool,
+) -> StreamAttemptOutcome needs { http.Client, std.tasks.Tasks } {
+    let parser = ollama_ndjson_parser_new()
+    let complete = Vec.new<u8>()
+    loop {
+        let cancelled = match cancel {
+            .Some(token) => token.is_cancelled(),
+            .None => false,
+        }
+        if cancelled {
+            return finish_ollama_body(move body, .Permanent { err: ModelError.Http { detail: "model stream cancelled" } })
+        }
+        let chunk = http.Client.read_body(mut body, 16384) catch {
+            e => return finish_ollama_body(move body, stream_client_outcome(e)),
+        }
+        let done = chunk.done
+        if single_json {
+            for byte in chunk.data {
+                complete.push(byte)
+            }
+            if complete.len() > 8_388_608 {
+                return finish_ollama_body(move body, .Permanent { err: ModelError.BadResponse { detail: "Ollama JSON response exceeds 8 MiB" } })
+            }
+        } else {
+            let consumed: Result<bool, ModelError> = try {
+                Result.Ok(consume_ollama_ndjson(mut parser, mut state, chunk.data.view_of(), done, on_delta)?)
+            } catch {
+                e => Result.Err(e),
+            }
+            match consumed {
+                .Ok(true) => (),
+                .Ok(false) => break,
+                .Err(err) => return finish_ollama_body(move body, .Permanent { err: err.clone() }),
+            }
+        }
+        if done || state.stopped || state.completed {
+            break
+        }
+    }
+    let reply: Result<BrainReply, ModelError> = try {
+        if single_json {
+            if complete.len() == 0 {
+                fail ModelError.BadResponse { detail: "Ollama JSON response is empty" }
+            }
+            let text = std.text.from_utf8_slice(complete.view_of()) catch {
+                _ => fail ModelError.BadResponse { detail: "Ollama JSON response is not UTF-8" },
+            }
+            let record = std.json.decode<WireOllamaRecord>(text) catch {
+                std.json.Bad { field: f, .. } => fail ModelError.BadResponse { detail: "Ollama JSON stream error at field '$f'" },
+            }
+            let _ = absorb_ollama_record(mut state, record, on_delta)?
+        }
+        if !state.completed {
+            fail ModelError.BadResponse { detail: "Ollama stream ended before terminal done=true" }
+        }
+        Result.Ok(stream_state_reply(state, p)?)
+    } catch {
+        e => Result.Err(e),
+    }
+    let outcome: StreamAttemptOutcome = match reply {
+        .Ok(reply) => .Complete { reply: reply },
+        .Err(err) => .Permanent { err: err },
+    }
+    finish_ollama_body(move body, outcome)
+}
+
 /// Converts an accumulated stream into the common reply shape.
 priv fn stream_state_reply(state: StreamState, p: ResolvedProvider) -> BrainReply fails { ModelError } {
     if state.events == 0 {
@@ -1991,14 +2332,22 @@ priv fn read_stream_attempt(
     let opened = http.Client.open(req) catch {
         e => return stream_client_outcome(e),
     }
-    let (status, _headers, body) = http.OpenedResponse.into_parts(move opened)
-    defer http.Client.close_body_quiet(move body)
+    let (status, headers, body) = http.OpenedResponse.into_parts(move opened)
     if status < 200 || status >= 300 {
+        http.Client.close_body_quiet(move body)
         if retryable_status(status) {
             return .Transient { timeout: false, detail: "HTTP $status from provider" }
         }
         return .Permanent { err: ModelError.Http { detail: "HTTP $status from provider" } }
     }
+    if adapter == "ollama" {
+        let content_type = headers.get("content-type") ?? headers.get("Content-Type") ?? ""
+        let single_json = std.text.contains(content_type, "application/json")
+            && !std.text.contains(content_type, "jsonl")
+            && !std.text.contains(content_type, "jsonlines")
+        return read_ollama_stream_body(p, move body, mut state, on_delta, cancel, single_json)
+    }
+    defer http.Client.close_body_quiet(move body)
     let parser: http.SseParser = http.SseParser.new()
     loop {
         let cancelled = match cancel {
@@ -2527,18 +2876,26 @@ pub fn probe_caps(p: ResolvedProvider) -> ModelCaps needs { http.Client } {
     let list = std.json.decode<WireModelList>(text) catch {
         std.json.Bad { .. } => return defaults,
     }
+    // Basalt may repeat an id in both `data` and `models`, with only one
+    // entry carrying metadata. Merge every match so a sparse duplicate cannot
+    // erase a rich 1M context or vision capability.
+    let matched = false
+    let vision = defaults.vision
+    let context_tokens = defaults.context_tokens
     for entry in model_entries(list) {
-        let id = model_identifier(entry)
-        if id != p.model {
+        if model_identifier(entry) != p.model {
             continue
         }
-        let mods = modality_input(entry)
-        let vision = match mods {
-            .Some(ms) => ms.contains("image"),
-            .None => defaults.vision,
+        matched = true
+        if modality_input(entry) is .Some(ms) && ms.contains("image") {
+            vision = true
         }
         let ctx = entry_context(entry)
-        let context_tokens = if ctx > 0 { ctx } else { defaults.context_tokens }
+        if ctx > context_tokens {
+            context_tokens = ctx
+        }
+    }
+    if matched {
         return ModelCaps {
             vision: vision,
             tools: false,

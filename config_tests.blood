@@ -473,3 +473,86 @@ test "password manager protection and unknown capture identities fail closed" {
     let masked2 = blooddrive.policy.apply_capture_policy(allowed, frame2, bounds, .None, .None)
     for b in masked2.pixels { assert b == 0 }
 }
+
+test "voice output settings decode validate and round-trip" {
+    let source = """
+[voice_output]
+enabled = true
+endpoint = 'http://127.0.0.1:9178/v1/audio/speech'
+model = 'local-tts'
+voice = 'alloy'
+sample_rate = 24000
+stream_sentences = true
+api_key_env = 'VOICE_KEY'
+credential_name = 'voice'
+"""
+    let cfg = decode_config(toml.parse(source)?)?
+    assert cfg.voice_output.enabled
+    assert cfg.voice_output.endpoint == .Some("http://127.0.0.1:9178/v1/audio/speech")
+    assert cfg.voice_output.model == .Some("local-tts")
+    assert cfg.voice_output.voice == .Some("alloy")
+    assert cfg.voice_output.sample_rate == .Some(24000)
+    assert cfg.voice_output.stream_sentences
+    assert cfg.voice_output.api_key_env == .Some("VOICE_KEY")
+    assert cfg.voice_output.credential_name == .Some("voice")
+    let again = decode_config(toml.parse(encode_config(cfg))?)?
+    assert again.voice_output == cfg.voice_output
+
+    let missing = try {
+        let _ = decode_config(toml.parse("[voice_output]\nenabled = true\n")?)?
+        "accepted"
+    } catch {
+        ConfigError.InvalidValue { key: "voice_output.endpoint" } => "rejected",
+        e => fail e,
+    }
+    assert missing == "rejected"
+    let zero_rate = try {
+        let _ = decode_config(toml.parse("[voice_output]\nsample_rate = 0\n")?)?
+        "accepted"
+    } catch {
+        ConfigError.InvalidValue { key: "voice_output.sample_rate" } => "rejected",
+        e => fail e,
+    }
+    assert zero_rate == "rejected"
+    let wrong_type = try {
+        let _ = decode_config(toml.parse("[voice_output]\nsample_rate = '24000'\n")?)?
+        "accepted"
+    } catch {
+        ConfigError.InvalidValue { key: "voice_output.sample_rate" } => "rejected",
+        e => fail e,
+    }
+    assert wrong_type == "rejected"
+}
+
+test "voice output edits preserve unknown source keys" {
+    provide { std.sys.MemFs() } {
+        let path = "/voice-output/blooddrive.toml"
+        let source = """
+# retain this header
+[voice_output]
+enabled = false
+endpoint = 'http://127.0.0.1:9000/v1/audio/speech'
+model = 'old-tts'
+future_voice_key = 'keep-me'
+
+[ui]
+locale = 'en'
+"""
+        std.sys.Fs.make_dir_all("/voice-output")?
+        std.sys.write_text(path, source)?
+        let cfg = load_config_file(path)?
+        cfg.voice_output.endpoint = .Some("http://127.0.0.1:9178/v1/audio/speech")
+        cfg.voice_output.model = .Some("new-tts")
+        save_config(path, cfg)?
+        let expected = toml.set_value(source, "voice_output.endpoint", toml.format_toml_string("http://127.0.0.1:9178/v1/audio/speech"))?
+        let expected = toml.set_value(expected, "voice_output.model", toml.format_toml_string("new-tts"))?
+        let after = std.sys.Fs.read_text(path)?
+        assert after == expected
+        assert after.contains("future_voice_key = 'keep-me'")
+        assert after.contains("# retain this header")
+        let reloaded = load_config_file(path)?
+        assert reloaded.voice_output.endpoint == .Some("http://127.0.0.1:9178/v1/audio/speech")
+        assert reloaded.voice_output.model == .Some("new-tts")
+        assert reloaded.ui.locale == .Some("en")
+    }
+}

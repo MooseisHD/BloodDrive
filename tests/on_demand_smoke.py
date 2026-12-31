@@ -117,6 +117,8 @@ def main():
         dispatch([initialize(), {"jsonrpc": "2.0", "method": "notifications/initialized"},
                   call(2, "watch_status")], allow_error_ids=(2,))
         assert not os.path.exists(MARKER)
+        control_path = os.path.join(ENV["XDG_DATA_HOME"], "blooddrive", "run", "control")
+        assert open(control_path, encoding="utf-8").read().strip() == "stop"
 
         # Concurrent dispatchers serialize full-server execution and both finish.
         with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:

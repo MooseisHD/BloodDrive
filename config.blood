@@ -91,6 +91,35 @@ pub struct ControlSettings {
     echo_suppression: bool = true,
 }
 
+/// Optional final-reply PCM synthesis (`[voice_output]`). This is independent
+/// of the Basalt provider routes: it never changes brain models, context,
+/// credentials or speech-route selection.
+@derive(std.Eq, std.Show, std.Json)
+pub struct VoiceOutputSettings {
+    enabled: bool = false,
+    endpoint: Option<str> = .None,
+    model: Option<str> = .None,
+    voice: Option<str> = .None,
+    sample_rate: Option<u32> = .None,
+    stream_sentences: bool = false,
+    api_key_env: Option<str> = .None,
+    credential_name: Option<str> = .None,
+}
+
+/// Disabled final-reply voice output with no endpoint or credential overrides.
+pub fn default_voice_output_settings() -> VoiceOutputSettings {
+    VoiceOutputSettings {
+        enabled: false,
+        endpoint: .None,
+        model: .None,
+        voice: .None,
+        sample_rate: .None,
+        stream_sentences: false,
+        api_key_env: .None,
+        credential_name: .None,
+    }
+}
+
 /// Passive desktop Watch settings (`[watch]`). The core types stay in
 /// `blooddrive.watch`; this adapter is the only configuration-facing wrapper.
 @derive(std.Eq, std.Show)
@@ -188,6 +217,9 @@ pub struct AppConfig {
     excluded_apps: Vec<str> = [],
     allow_desktop: bool = false,
     allow_primary_taskbar: bool = false,
+    /// Optional DeskDive final-reply voice output; older configuration
+    /// literals inherit the disabled default.
+    voice_output: VoiceOutputSettings = VoiceOutputSettings { enabled: false, endpoint: .None, model: .None, voice: .None, sample_rate: .None, stream_sentences: false, api_key_env: .None, credential_name: .None },
     pub source: ConfigSource = ConfigSource { text: .None, path: .None },
 }
 
@@ -253,6 +285,7 @@ pub fn default_config() -> AppConfig {
         excluded_apps: [],
         allow_desktop: false,
         allow_primary_taskbar: false,
+        voice_output: default_voice_output_settings(),
     }
 }
 
@@ -633,6 +666,32 @@ priv fn validate_config(cfg: AppConfig) fails { ConfigError } {
     if cfg.control.tts_engine != "local" && cfg.control.tts_engine != "piper" && cfg.control.tts_engine != "kokoro" && cfg.control.tts_engine != "flite" && cfg.control.tts_engine != "echo" {
         fail ConfigError.InvalidValue { key: "control.tts_engine", detail: "expected local, piper, kokoro, flite or echo" }
     }
+    if cfg.voice_output.enabled && cfg.voice_output.endpoint is .None {
+        fail ConfigError.InvalidValue { key: "voice_output.endpoint", detail: "enabled voice output requires an endpoint" }
+    }
+    if cfg.voice_output.endpoint is .Some(endpoint) {
+        let parsed: std.url.Url = std.url.parse(endpoint) catch {
+            std.Malformed { .. } => fail ConfigError.InvalidValue { key: "voice_output.endpoint", detail: "expected an absolute HTTP(S) endpoint" },
+        }
+        if (parsed.scheme != "http" && parsed.scheme != "https") || parsed.userinfo.len() > 0 || parsed.query is .Some(_) || parsed.fragment is .Some(_) {
+            fail ConfigError.InvalidValue { key: "voice_output.endpoint", detail: "expected HTTP(S) without userinfo, query or fragment" }
+        }
+    }
+    if cfg.voice_output.api_key_env is .Some(name) && name.trim().is_empty() {
+        fail ConfigError.InvalidValue { key: "voice_output.api_key_env", detail: "credential reference must not be empty" }
+    }
+    if cfg.voice_output.credential_name is .Some(name) && name.trim().is_empty() {
+        fail ConfigError.InvalidValue { key: "voice_output.credential_name", detail: "credential reference must not be empty" }
+    }
+    if cfg.voice_output.sample_rate is .Some(0) {
+        fail ConfigError.InvalidValue { key: "voice_output.sample_rate", detail: "sample rate must be positive" }
+    }
+    if cfg.voice_output.model is .Some(model) && model.trim().is_empty() {
+        fail ConfigError.InvalidValue { key: "voice_output.model", detail: "model must not be empty" }
+    }
+    if cfg.voice_output.voice is .Some(voice) && voice.trim().is_empty() {
+        fail ConfigError.InvalidValue { key: "voice_output.voice", detail: "voice must not be empty" }
+    }
     if cfg.control.execution_speed is .Some(v) && (!v.is_finite() || v <= 0.0) {
         fail ConfigError.InvalidValue { key: "control.execution_speed", detail: "expected a positive finite number" }
     }
@@ -941,6 +1000,27 @@ pub fn decode_config(doc: toml.Value) -> AppConfig fails { ConfigError } {
         cfg.allow_desktop = opt_bool(t, "allow_desktop", "privacy")? ?? false
         cfg.allow_primary_taskbar = opt_bool(t, "allow_primary_taskbar", "privacy")? ?? false
     }
+    let voice_output_table = optional_table(doc, "voice_output", "root")?
+    if voice_output_table is .Some(t) {
+        let d = cfg.voice_output
+        let endpoint = opt_str(t, "endpoint", "voice_output")?
+        let model = opt_str(t, "model", "voice_output")?
+        let voice = opt_str(t, "voice", "voice_output")?
+        let sample_rate = opt_u32(t, "sample_rate", "voice_output")?
+        let stream_sentences = opt_bool(t, "stream_sentences", "voice_output")?
+        let api_key_env = opt_str(t, "api_key_env", "voice_output")?
+        let credential_name = opt_str(t, "credential_name", "voice_output")?
+        cfg.voice_output = VoiceOutputSettings {
+            enabled: opt_bool(t, "enabled", "voice_output")? ?? d.enabled,
+            endpoint: if endpoint is .Some(v) { .Some(v) } else { d.endpoint },
+            model: if model is .Some(v) { .Some(v) } else { d.model },
+            voice: if voice is .Some(v) { .Some(v) } else { d.voice },
+            sample_rate: if sample_rate is .Some(v) { .Some(v) } else { d.sample_rate },
+            stream_sentences: stream_sentences ?? d.stream_sentences,
+            api_key_env: if api_key_env is .Some(v) { .Some(v) } else { d.api_key_env },
+            credential_name: if credential_name is .Some(v) { .Some(v) } else { d.credential_name },
+        }
+    }
     cfg.source.unknown_keys = unknown_root_keys(doc)
     validate_config(cfg.clone())?
     cfg
@@ -1169,6 +1249,15 @@ pub fn encode_config(cfg: AppConfig) -> str {
     if cfg.control.tts_volume is .Some(v) { out.push_str("tts_volume = $v\n") }
     out.push_str("push_to_talk = ${cfg.control.push_to_talk}\n")
     out.push_str("echo_suppression = ${cfg.control.echo_suppression}\n")
+    out.push_str("\n[voice_output]\n")
+    out.push_str("enabled = ${cfg.voice_output.enabled}\n")
+    if cfg.voice_output.endpoint is .Some(endpoint) { out.push_str("endpoint = ${toml.format_toml_string(endpoint)}\n") }
+    if cfg.voice_output.model is .Some(model) { out.push_str("model = ${toml.format_toml_string(model)}\n") }
+    if cfg.voice_output.voice is .Some(voice) { out.push_str("voice = ${toml.format_toml_string(voice)}\n") }
+    if cfg.voice_output.sample_rate is .Some(rate) { out.push_str("sample_rate = $rate\n") }
+    if cfg.voice_output.stream_sentences { out.push_str("stream_sentences = true\n") }
+    if cfg.voice_output.api_key_env is .Some(name) { out.push_str("api_key_env = ${toml.format_toml_string(name)}\n") }
+    if cfg.voice_output.credential_name is .Some(name) { out.push_str("credential_name = ${toml.format_toml_string(name)}\n") }
     out.push_str("\n[watch]\n")
     match cfg.watch.scope.clone() {
         blooddrive.watch.WatchScope.FullDesktop => out.push_str("scope = \"full_desktop\"\n"),
@@ -1552,6 +1641,15 @@ priv fn merge_document(
         doc_table(default_doc, "control"),
         "control",
         ["task_kind", "model_timeout_secs", "max_task_responses", "max_task_secs", "monitor_id", "default_capture_source", "visible_reply_bytes", "wake_enabled", "wake_words", "early_asr_ms", "min_silence_ms", "min_speech_ms", "execution_speed", "max_actions_per_turn", "confirm_destructive", "observation_ttl_ns", "claim_ttl_ns", "focus_mismatch", "stt_engine", "stt_model", "stt_language", "tts_engine", "tts_voice", "tts_speed", "tts_volume", "push_to_talk", "echo_suppression"],
+    )?
+    let out = sync_known_table(
+        out,
+        current_doc,
+        doc_table(base_doc, "voice_output"),
+        doc_table(desired_doc, "voice_output"),
+        doc_table(default_doc, "voice_output"),
+        "voice_output",
+        ["enabled", "endpoint", "model", "voice", "sample_rate", "stream_sentences", "api_key_env", "credential_name"],
     )?
     let out = sync_known_table(
         out,

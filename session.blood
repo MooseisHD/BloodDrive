@@ -675,6 +675,9 @@ pub struct RecordingSegment {
     raw_path: str,
     output_path: str,
     published: bool = false,
+    /// Audio muxing is independently retryable. Once a segment has been muxed,
+    /// later failures must not remux it or replace its original audio source.
+    audio_published: bool = false,
 }
 
 /// Recording is idle until `recording_start` is called explicitly. No status
@@ -697,6 +700,9 @@ pub struct RecordingStatus {
     origin_x: i32 = 0,
     origin_y: i32 = 0,
     include_hud: bool,
+    /// Original live/configured audio source, retained across finalization
+    /// retries so a later caller cannot silently substitute different audio.
+    audio_path: Option<str> = .None,
     error_detail: Option<str>,
     last_capture_latency_ms: Option<f64> = .None,
     last_capture_memory: Option<blooddrive.telemetry.ResourceMetric> = .None,
@@ -730,7 +736,33 @@ pub service RecordingEncoder {
 pub fn ffmpeg_rawvideo_argv(raw_path: str, output_path: str, width: u32, height: u32, frame_rate: u32) -> Vec<str> {
     let size = "${width}x${height}"
     let rate = std.text.show(frame_rate)
-    ["ffmpeg", "-y", "-f", "rawvideo", "-pixel_format", "rgba", "-video_size", size, "-framerate", rate, "-i", raw_path.clone(), "-c:v", "libx264", "-pix_fmt", "yuv420p", output_path.clone()]
+    ["ffmpeg", "-y", "-progress", "pipe:1", "-f", "rawvideo", "-pixel_format", "rgba", "-video_size", size, "-framerate", rate, "-i", raw_path.clone(), "-c:v", "libx264", "-pix_fmt", "yuv420p", output_path.clone()]
+}
+
+/// FFmpeg's MP4 header is not proof of an encoded frame. Only a positive
+/// `frame=` progress count authorizes first-frame readiness.
+pub fn ffmpeg_progress_has_frame(line: str) -> bool {
+    if !line.starts_with("frame=") { return false }
+    let count = line["frame=".len()..].trim()
+    let parsed = std.num.parse_u64(count) catch { std.Malformed { .. } | std.Overflow { .. } => 0 }
+    parsed > 0
+}
+
+/// Probes the actual start-time encoder dependency before a worker can publish
+/// readiness. The process still encodes at finalization; this check only makes
+/// a missing/non-executable ffmpeg an honest start failure.
+pub fn probe_ffmpeg() -> str needs { std.sys.Process } fails { blooddrive.telemetry.TelemetryError } {
+    let cmd = std.sys.argv_command(["ffmpeg", "-hide_banner", "-nostats", "-loglevel", "error", "-version"])
+    let _output = std.sys.Process.run(cmd) catch {
+        std.sys.IoError { kind, .. } => {
+            if kind is .NotFound {
+                fail blooddrive.telemetry.TelemetryError.Bad { detail: "ffmpeg was not found on PATH" }
+            }
+            fail blooddrive.telemetry.TelemetryError.Io { detail: "ffmpeg probe could not start" }
+        },
+        std.sys.Nonzero { output } => fail blooddrive.telemetry.TelemetryError.Bad { detail: "ffmpeg probe failed: ${output.stderr}" },
+    }
+    "FFmpeg rawvideo / libx264 (software)".clone()
 }
 
 /// ffmpeg rawvideo encoder. Start remains default-off; this layer is provided
@@ -739,9 +771,20 @@ pub layer FfmpegEncoder: RecordingEncoder needs { std.sys.Process } {
     fn encode(raw_path: str, output_path: str, width: u32, height: u32, frame_rate: u32) -> str fails { blooddrive.telemetry.TelemetryError } {
         let argv = ffmpeg_rawvideo_argv(raw_path, output_path, width, height, frame_rate)
         let cmd = std.sys.argv_command(argv)
-        let _output = std.sys.Process.run(cmd) catch {
+        cmd.stdout = .Capture
+        cmd.stderr = .Capture
+        let output = std.sys.Process.run(cmd) catch {
             std.sys.IoError { .. } => fail blooddrive.telemetry.TelemetryError.Bad { detail: "ffmpeg could not start" },
             std.sys.Nonzero { output } => fail blooddrive.telemetry.TelemetryError.Bad { detail: "ffmpeg exited nonzero: ${output.stderr}" },
+        }
+        let first_frame = false
+        for line in output.stdout.lines() {
+            if ffmpeg_progress_has_frame(line) {
+                first_frame = true
+            }
+        }
+        if !first_frame {
+            fail blooddrive.telemetry.TelemetryError.Bad { detail: "ffmpeg did not report a positive first-frame progress count" }
         }
         output_path.clone()
     }
@@ -753,6 +796,7 @@ pub fn ffmpeg_audio_mux_argv(video_path: str, audio_path: str, output_path: str)
     ["ffmpeg", "-y", "-i", video_path.clone(), "-i", audio_path.clone(), "-map", "0:v:0", "-map", "1:a:0", "-c:v", "copy", "-c:a", "aac", "-shortest", "-movflags", "+faststart", output_path.clone()]
 }
 
+@derive(std.Show)
 priv enum RecordingFinalizeError {
     Io { detail: str },
     Invalid { detail: str },
@@ -786,6 +830,91 @@ priv fn copy_recording_staged(staged: std.sys.AtomicFile, source: str) -> Result
     .Ok { value: () }
 }
 
+priv fn recording_live_pcm_path(output_dir: str) -> str {
+    "$output_dir/.recording-live-audio.pcm"
+}
+
+priv fn recording_live_wav_path(output_dir: str) -> str {
+    "$output_dir/.recording-live-audio.wav"
+}
+
+priv fn recording_live_audio_bytes(path: str) -> u64 needs { std.sys.Fs } {
+    let exists = std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => return 0 }
+    if !exists { return 0 }
+    let stat = std.sys.Fs.stat(path) catch { std.sys.IoError { .. } => return 0 }
+    if stat.kind == std.sys.FileKind.File { stat.len } else { 0 }
+}
+
+/// Appends signed 16-bit little-endian samples without loading the recording
+/// into memory. The spool is capped below RIFF's 4 GiB data-size ceiling.
+priv fn recording_live_audio_append(path: str, samples: Vec<i16>) needs { std.sys.Fs } fails { blooddrive.telemetry.TelemetryError } {
+    if samples.len() == 0 { return }
+    let additional = samples.len() * 2
+    if recording_live_audio_bytes(path).saturating_add(additional) > 3_500_000_000u64 {
+        fail blooddrive.telemetry.TelemetryError.Bad { detail: "live recording audio exceeds the RIFF sidecar ceiling" }
+    }
+    let fd = std.sys.Fs.open(path, .Append) catch {
+        e => fail blooddrive.telemetry.TelemetryError.Io { detail: "cannot open the live audio sidecar: ${e.path}" },
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    let bytes = std.bytes.Bytes.new()
+    for sample in samples {
+        bytes.push_u16_le(std.i16.to_u16(sample))
+    }
+    std.sys.Fs.write_all(fd, bytes.view_of()) catch {
+        _ => fail blooddrive.telemetry.TelemetryError.Io { detail: "cannot append the live audio sidecar" },
+    }
+}
+
+/// Builds a canonical 48 kHz mono S16LE RIFF/WAVE header.
+pub fn recording_wav_header(data_bytes: u64) -> Vec<u8> {
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_str("RIFF")
+    bytes.push_u32_le((36 + data_bytes).to_u32())
+    bytes.push_str("WAVEfmt ")
+    bytes.push_u32_le(16)
+    bytes.push_u16_le(1)
+    bytes.push_u16_le(1)
+    bytes.push_u32_le(48000)
+    bytes.push_u32_le(96000)
+    bytes.push_u16_le(2)
+    bytes.push_u16_le(16)
+    bytes.push_str("data")
+    bytes.push_u32_le(data_bytes.to_u32())
+    bytes.view_of().to_vec()
+}
+
+/// Wraps the streamed PCM spool in a complete WAV beside the recording. The
+/// source remains in place until audio mux succeeds, so retries never drain or
+/// replace the original live audio.
+priv fn recording_live_audio_finish(output_dir: str) -> str needs { std.sys.Fs } fails { blooddrive.telemetry.TelemetryError } {
+    let pcm = recording_live_pcm_path(output_dir)
+    let data_bytes = recording_live_audio_bytes(pcm)
+    if data_bytes == 0 || data_bytes > 3_500_000_000u64 {
+        fail blooddrive.telemetry.TelemetryError.Bad { detail: "live recording audio sidecar is empty or too large" }
+    }
+    let wav = recording_live_wav_path(output_dir)
+    let staged: std.sys.AtomicFile = std.sys.AtomicFile.create(wav, 0o600) catch {
+        e => fail blooddrive.telemetry.TelemetryError.Io { detail: "cannot stage the live audio WAV: ${e.path}" },
+    }
+    std.sys.AtomicFile.write_all(staged, recording_wav_header(data_bytes).view_of()) catch {
+        e => {
+            std.sys.AtomicFile.abort(move staged)
+            fail blooddrive.telemetry.TelemetryError.Io { detail: "cannot write the live audio WAV header: ${e.path}" }
+        }
+    }
+    copy_recording_staged(staged, pcm) catch {
+        e => {
+            std.sys.AtomicFile.abort(move staged)
+            fail blooddrive.telemetry.TelemetryError.Bad { detail: "cannot copy the live audio PCM: ${std.text.show(e)}" }
+        }
+    }
+    std.sys.AtomicFile.commit_durable_staged(move staged, .Stable) catch {
+        e => fail blooddrive.telemetry.TelemetryError.Io { detail: "cannot publish the live audio WAV: ${std.text.show(e)}" },
+    }
+    wav.clone()
+}
+
 /// Muxes an audio stream into an MP4 through a sibling staging file. A failed
 /// or cancelled ffmpeg process removes the staging file and leaves any prior
 /// destination untouched.
@@ -799,6 +928,27 @@ pub service RecordingAudioMuxer {
 pub layer FfmpegAudioMuxer: RecordingAudioMuxer needs { std.sys.Fs, std.sys.Process } {
     fn mux(video_path: str, audio_path: str, output_path: str) -> str fails { blooddrive.telemetry.TelemetryError, blooddrive.desktop.DesktopError } {
         ffmpeg_mux_audio(video_path, audio_path, output_path)?
+    }
+}
+
+/// Live recording audio source. The production adapter captures 20 ms of
+/// 48 kHz mono PCM; deterministic workers can inject packets without ALSA.
+pub service RecordingAudioCapture {
+    fn capture_20ms() -> Vec<i16> fails { blooddrive.telemetry.TelemetryError };
+}
+
+pub layer AudioCaptureLive: RecordingAudioCapture needs { blooddrive.audio.Audio } {
+    fn capture_20ms() -> Vec<i16> fails { blooddrive.telemetry.TelemetryError } {
+        let format = blooddrive.audio.AudioFormat { sample_rate: 48000, channels: 1, bits_per_sample: 16 }
+        let frame = blooddrive.audio.Audio.capture_ms(format, 20) catch {
+            e => fail blooddrive.telemetry.TelemetryError.Bad { detail: "live recording audio capture failed: ${std.text.show(e)}" },
+        }
+        let samples = Vec.new<i16>()
+        for sample in frame.samples {
+            let clamped = audio.clamp_f64(sample, -1.0, 1.0)
+            samples.push(std.f64.to_i16(clamped * 32767.0))
+        }
+        samples
     }
 }
 
@@ -965,15 +1115,49 @@ priv fn recording_segment_full(segment: RecordingSegment, limits: RecordingLimit
 /// Starts an explicitly requested raw-frame recording with the conservative
 /// default bounds. No frames are captured by this call.
 pub fn recording_start(output_dir: Option<str>, monitor_id: Option<str>) -> RecordingStatus needs { std.sys.Env, std.sys.Fs, blooddrive.desktop.Backend } fails { blooddrive.telemetry.TelemetryError, blooddrive.desktop.DesktopError } {
-    recording_start_with_limits(output_dir, monitor_id, default_recording_limits())?
+    recording_start_with_options(output_dir, monitor_id, default_recording_limits(), true, false)?
 }
 
 /// Session-local configuration seam for a resident worker. The daemon can pass
 /// its recording policy here without changing the capture request or policy.
 pub fn recording_start_with_limits(output_dir: Option<str>, monitor_id: Option<str>, limits: RecordingLimits) -> RecordingStatus needs { std.sys.Env, std.sys.Fs, blooddrive.desktop.Backend } fails { blooddrive.telemetry.TelemetryError, blooddrive.desktop.DesktopError } {
+    recording_start_with_options(output_dir, monitor_id, limits, true, false)?
+}
+
+/// Exact monitor selection for recording. Unlike generic capture fallback, an
+/// unknown explicit id is an error and can never silently record the primary.
+pub fn recording_monitor_bounds(monitors: Vec<blooddrive.desktop.MonitorInfo>, monitor_id: Option<str>) -> Option<blooddrive.desktop.Rect> {
+    let .Some(id) = monitor_id else {
+        return .Some(blooddrive.desktop.capture_bounds(blooddrive.desktop.CaptureRequest { monitor_id: .None, max_size: .None, full_desktop: false }, monitors))
+    }
+    for monitor in monitors {
+        if monitor.id == id {
+            return .Some(monitor.bounds)
+        }
+    }
+    .None
+}
+
+/// Starts with explicit HUD and protected-pause policy. X11 and Wayland root
+/// capture cannot prove HUD exclusion, so include_hud=false fails closed there;
+/// the honest default for those backends is include_hud=true. Protected sessions
+/// persist black RGBA frames instead of capturing private HUD pixels.
+pub fn recording_start_with_options(output_dir: Option<str>, monitor_id: Option<str>, limits: RecordingLimits, include_hud: bool, protected_paused: bool) -> RecordingStatus needs { std.sys.Env, std.sys.Fs, blooddrive.desktop.Backend } fails { blooddrive.telemetry.TelemetryError, blooddrive.desktop.DesktopError } {
     let current = read_recording_status()
     if current.state == .Recording || current.state == .ProtectedPaused || current.state == .Stopping {
         fail blooddrive.telemetry.TelemetryError.Bad { detail: "recording is already active" }
+    }
+    // A failed finalization may still own raw frames. Never truncate them by
+    // starting a new recording; the caller must retry finalization first.
+    for segment in current.segments.clone() {
+        let audio_pending = current.audio_path is .Some(_) && !segment.audio_published
+        if segment.frames > 0 && (!segment.published || audio_pending) {
+            fail blooddrive.telemetry.TelemetryError.Bad { detail: "recording finalization retry is required before a new start" }
+        }
+    }
+    let backend = blooddrive.desktop.Backend.name()
+    if !include_hud && (backend == "x11" || backend == "wayland") {
+        fail blooddrive.telemetry.TelemetryError.Bad { detail: "clean recording is unsupported: this capture backend cannot reliably exclude the HUD" }
     }
     let .Some(runtime) = blooddrive.telemetry.runtime_dir() else {
         fail blooddrive.telemetry.TelemetryError.Io { detail: "no runtime directory for recording" }
@@ -986,7 +1170,10 @@ pub fn recording_start_with_limits(output_dir: Option<str>, monitor_id: Option<s
         _ => fail blooddrive.telemetry.TelemetryError.Io { detail: "cannot create the recording directory" },
     }
     let monitors = blooddrive.desktop.Backend.monitors()?
-    let bounds = blooddrive.desktop.capture_bounds(blooddrive.desktop.CaptureRequest { monitor_id: monitor_id.clone(), max_size: .None, full_desktop: false }, monitors)
+    let bounds = recording_monitor_bounds(monitors, monitor_id.clone())
+    let .Some(bounds) = bounds else {
+        fail blooddrive.telemetry.TelemetryError.Bad { detail: "unknown recording monitor id" }
+    }
     let .Some(frame_bytes) = expected_capture_bytes(bounds) else {
         fail blooddrive.telemetry.TelemetryError.Bad { detail: "recording geometry is empty, overflowing, or above the byte ceiling" }
     }
@@ -1001,7 +1188,7 @@ pub fn recording_start_with_limits(output_dir: Option<str>, monitor_id: Option<s
     }
     let segment = new_recording_segment(output, started, 0)
     let status = RecordingStatus {
-        state: .Recording,
+        state: if protected_paused { .ProtectedPaused } else { .Recording },
         started_ns: .Some(started),
         elapsed_secs: .Some(0),
         output_dir: .Some(output),
@@ -1011,7 +1198,8 @@ pub fn recording_start_with_limits(output_dir: Option<str>, monitor_id: Option<s
         height: bounds.height,
         origin_x: bounds.x,
         origin_y: bounds.y,
-        include_hud: false,
+        include_hud: include_hud,
+        audio_path: .None,
         error_detail: .None,
         bytes: 0,
         limits: normalized,
@@ -1032,6 +1220,30 @@ pub fn recording_status() -> RecordingStatus needs { std.sys.Env, std.sys.Fs } {
     } else { status }
 }
 
+/// Produces a real protected recording frame: tightly packed, opaque black
+/// RGBA. This is persisted like any other frame so ProtectedPaused with zero
+/// prior frames can still finalize without fabricating an empty movie.
+priv fn protected_black_frame(bounds: blooddrive.desktop.Rect) -> CapturedFrame {
+    let .Some(bytes) = expected_capture_bytes(bounds) else {
+        // record_frame validates geometry before calling this helper.
+        return CapturedFrame {
+            frame: blooddrive.desktop.Frame { bounds: bounds, pixels: [] },
+            measurement: CaptureMeasurement { latency_ms: .None, attempts: 0, failures: 0, retries: 0, recovered: false, stale_frames: 0, memory: .None },
+        }
+    }
+    let pixels = Vec.filled<u8>(bytes, 0)
+    let pixel_count = bytes / 4
+    for i in 0..pixel_count {
+        pixels[i * 4 + 3] = 255
+    }
+    let timer = blooddrive.telemetry.OperationTimer.start()
+    let measurement = finish_capture(timer, 1, 0, 0, true)
+    CapturedFrame {
+        frame: blooddrive.desktop.Frame { bounds: bounds, pixels: move pixels },
+        measurement: measurement,
+    }
+}
+
 /// Captures and appends one RGBA frame only while recording is active. Overall
 /// limits move the persisted state to `Stopping`; a resident worker must call
 /// `recording_stop` to encode and clean the parts. Segment rotation only adds a
@@ -1041,7 +1253,7 @@ pub fn record_frame() -> u64 needs { std.sys.Env, std.sys.Fs, blooddrive.desktop
     if status.state == .Stopping {
         fail blooddrive.telemetry.TelemetryError.Bad { detail: "recording limit reached; recording_stop must finalize it" }
     }
-    if status.state != .Recording {
+    if status.state != .Recording && status.state != .ProtectedPaused {
         fail blooddrive.telemetry.TelemetryError.Bad { detail: "record_frame requires an active explicit recording" }
     }
     let .Some(output) = status.output_dir.clone() else {
@@ -1065,7 +1277,12 @@ pub fn record_frame() -> u64 needs { std.sys.Env, std.sys.Fs, blooddrive.desktop
         write_recording_status(next)?
         fail blooddrive.telemetry.TelemetryError.Bad { detail: "recording limit reached; stop to finalize" }
     }
-    match capture_with_recovery(bounds, MAX_CAPTURE_ATTEMPTS) {
+    let capture_outcome: Result<CapturedFrame, CaptureFailure> = if status.state == .ProtectedPaused {
+        .Ok { value: protected_black_frame(bounds) }
+    } else {
+        capture_with_recovery(bounds, MAX_CAPTURE_ATTEMPTS)
+    }
+    match capture_outcome {
         .Err { error: CaptureFailure { error: capture_error, measurement: measurement } } => {
             let next = RecordingStatus {
                 last_capture_latency_ms: measurement.latency_ms,
@@ -1315,7 +1532,7 @@ priv fn finish_recording(status: RecordingStatus) -> RecordingStatus needs { std
         fail blooddrive.telemetry.TelemetryError.Bad { detail: "finalized recording has no monotonic start" }
     }
     let last_file = status.segments[status.segments.len() - 1].output_path.clone()
-    let idle = RecordingStatus { state: .Idle, started_ns: .None, elapsed_secs: .None, output_dir: .Some(output), last_file: .Some(last_file), include_hud: false, error_detail: .None, ..status.clone() }
+    let idle = RecordingStatus { state: .Idle, started_ns: .None, elapsed_secs: .None, output_dir: .Some(output), last_file: .Some(last_file), audio_path: .None, error_detail: .None, ..status.clone() }
     write_recording_status(idle.clone())?
     if recording_history_path() is .Some(path) {
         for segment in idle.segments.clone() {
@@ -1330,6 +1547,7 @@ priv fn finish_recording(status: RecordingStatus) -> RecordingStatus needs { std
 
 /// Stops the active recording and publishes every video part without audio.
 pub fn recording_stop() -> RecordingStatus needs { std.sys.Env, std.sys.Fs, std.sys.Clock, RecordingEncoder } fails { blooddrive.telemetry.TelemetryError } {
+    let _stopping = mark_recording_stopping()?
     finish_recording(finalize_recording_video()?)?
 }
 
@@ -1337,9 +1555,21 @@ pub fn recording_stop() -> RecordingStatus needs { std.sys.Env, std.sys.Fs, std.
 /// each segment. A mux failure leaves the finalized videos and published
 /// segment metadata intact for an explicit retry.
 pub fn recording_stop_with_audio(audio_path: Option<str>) -> RecordingStatus needs { std.sys.Env, std.sys.Fs, std.sys.Clock, RecordingEncoder, RecordingAudioMuxer } fails { blooddrive.telemetry.TelemetryError } {
+    let _stopping = mark_recording_stopping()?
     let status = finalize_recording_video()?
-    if audio_path is .Some(audio) {
+    // The first finalization attempt pins the source. Explicit retries reuse
+    // that exact path even if the caller's configuration has changed.
+    let selected: Option<str> = match status.audio_path.clone() {
+        .Some(original) => Option.Some(original),
+        .None => audio_path.clone(),
+    }
+    if status.audio_path is .None && selected is .Some(_) {
+        status.audio_path = selected.clone()
+        write_recording_status(status.clone())?
+    }
+    if selected is .Some(audio) {
         for i in 0..status.segments.len() {
+            if status.segments[i].audio_published { continue }
             let segment = status.segments[i].clone()
             let _ = RecordingAudioMuxer.mux(segment.output_path, audio, segment.output_path) catch {
                 blooddrive.telemetry.TelemetryError.Io { detail } => fail blooddrive.telemetry.TelemetryError.Io { detail },
@@ -1350,6 +1580,8 @@ pub fn recording_stop_with_audio(audio_path: Option<str>) -> RecordingStatus nee
                 blooddrive.desktop.DesktopError.Cancelled => fail blooddrive.telemetry.TelemetryError.Bad { detail: "audio mux cancelled" },
                 blooddrive.desktop.DesktopError.Backend { detail } => fail blooddrive.telemetry.TelemetryError.Bad { detail: "audio mux backend failed: $detail" },
             }
+            status.segments[i].audio_published = true
+            write_recording_status(status.clone())?
         }
     }
     finish_recording(status)?
@@ -1381,7 +1613,21 @@ priv fn recording_worker_capture_failed(detail: str) -> RecordingWorkerPoll need
     recording_worker_failed(detail)
 }
 
+priv fn mark_recording_stopping() -> RecordingStatus needs { std.sys.Env, std.sys.Fs } fails { blooddrive.telemetry.TelemetryError } {
+    let status = read_recording_status()
+    if status.state == .Recording || status.state == .ProtectedPaused {
+        let stopping = RecordingStatus { state: .Stopping, ..status }
+        write_recording_status(stopping.clone())?
+        stopping
+    } else {
+        status
+    }
+}
+
 priv fn finalize_recording_worker(audio_path: Option<str>) -> RecordingWorkerPoll needs { std.sys.Env, std.sys.Fs, std.sys.Clock, RecordingEncoder, RecordingAudioMuxer } {
+    let _stopping = mark_recording_stopping() catch {
+        e => return recording_worker_failed("cannot persist recording stopping state: ${std.text.show(e)}")
+    }
     let _finalized = recording_stop_with_audio(audio_path) catch {
         blooddrive.telemetry.TelemetryError.Io { detail } => return recording_worker_failed("recording finalization failed: $detail"),
         blooddrive.telemetry.TelemetryError.Bad { detail } => return recording_worker_failed("recording finalization failed: $detail"),
@@ -1438,12 +1684,20 @@ priv fn recording_stop_requested() -> bool needs { std.sys.Fs, std.sys.Env } {
 pub fn resident_recording_loop(daemon_pid: u64, audio_path: Option<str>) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Clock, blooddrive.desktop.Backend, RecordingEncoder, RecordingAudioMuxer } {
     let initial = recording_status()
     if initial.state != .Recording && initial.state != .ProtectedPaused && initial.state != .Stopping { return false }
-    if !publish_recording_ready() { return false }
+    let ready = false
     loop {
         let daemon_alive = recording_resident_pid_alive(daemon_pid)
         let stop = !daemon_alive || recording_stop_requested()
         match recording_worker_poll_with_audio(daemon_alive, stop, audio_path) {
-            RecordingWorkerPoll.Capture => std.time.sleep(std.time.millis(500)),
+            RecordingWorkerPoll.Capture => {
+                // Readiness means a real normal or protected black frame is
+                // durable. A failed first capture never publishes readiness.
+                if !ready {
+                    if !publish_recording_ready() { return false }
+                    ready = true
+                }
+                std.time.sleep(std.time.millis(500))
+            },
             RecordingWorkerPoll.Finalize => (),
             RecordingWorkerPoll.Stopped => return true,
             RecordingWorkerPoll.Failed => return false,
@@ -1459,8 +1713,7 @@ priv fn recording_worker_poll_with_audio(daemon_alive: bool, stop_requested: boo
     if !daemon_alive || stop_requested || status.state == .Stopping {
         return finalize_recording_worker(audio_path)
     }
-    if status.state == .ProtectedPaused { return RecordingWorkerPoll.Capture }
-    if status.state != .Recording {
+    if status.state != .Recording && status.state != .ProtectedPaused {
         return recording_worker_failed("recording worker found an invalid active state")
     }
     let _frames = record_frame() catch {
@@ -1473,6 +1726,111 @@ priv fn recording_worker_poll_with_audio(daemon_alive: bool, stop_requested: boo
         blooddrive.desktop.DesktopError.Backend { detail } => return recording_worker_capture_failed("recording capture failed: $detail"),
     }
     if recording_status().state == .Stopping { RecordingWorkerPoll.Finalize } else { RecordingWorkerPoll.Capture }
+}
+
+/// Captures one live audio quantum. Protected intervals emit silence only after
+/// real audio has started; delayed pre-pause packets cannot reappear afterward.
+priv fn recording_tap_capture_once(status: RecordingStatus) -> bool needs { std.sys.Env, std.sys.Fs, RecordingAudioCapture } {
+    let .Some(output) = status.output_dir.clone() else { return false }
+    let pcm = recording_live_pcm_path(output)
+    if status.state == .ProtectedPaused {
+        if recording_live_audio_bytes(pcm) > 0 {
+            recording_live_audio_append(pcm, Vec.filled<i16>(960, 0)) catch {
+                e => {
+                    let _ = dbg(e)
+                    let _ = recording_worker_failed("live audio sidecar append failed")
+                    return false
+                }
+            }
+        }
+        return true
+    }
+    let samples = RecordingAudioCapture.capture_20ms() catch {
+        // A missing audio device must not discard otherwise valid video.
+        blooddrive.telemetry.TelemetryError.Io { .. } |
+        blooddrive.telemetry.TelemetryError.Bad { .. } => return true
+    }
+    recording_live_audio_append(pcm, samples) catch {
+        e => {
+            let _ = dbg(e)
+            let _ = recording_worker_failed("live audio sidecar append failed")
+            return false
+        }
+    }
+    true
+}
+
+priv fn finalize_tapped_recording_worker(fallback_audio: Option<str>) -> RecordingWorkerPoll needs { std.sys.Env, std.sys.Fs, std.sys.Clock, RecordingEncoder, RecordingAudioMuxer } {
+    let status = recording_status()
+    let .Some(output) = status.output_dir.clone() else {
+        return recording_worker_failed("live recording has no output directory")
+    }
+    let pcm = recording_live_pcm_path(output)
+    let selected: Option<str> = if recording_live_audio_bytes(pcm) > 0 {
+        Option.Some(recording_live_audio_finish(output) catch {
+            e => return recording_worker_failed("cannot finish live recording audio: ${std.text.show(e)}")
+        })
+    } else {
+        fallback_audio
+    }
+    let poll = finalize_recording_worker(selected)
+    if poll == RecordingWorkerPoll.Stopped {
+        let _ = std.sys.Fs.remove(pcm) catch { e => { let _ = dbg(e); () } }
+    }
+    poll
+}
+
+/// Audio-aware resident loop with independent 20 ms audio and 500 ms video
+/// cadences. It retains the original no-replay/finalization state machine and
+/// publishes readiness only after the first durable video frame.
+pub fn resident_recording_loop_tapped(daemon_pid: u64, audio_path: Option<str>) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Clock, blooddrive.desktop.Backend, RecordingEncoder, RecordingAudioMuxer, RecordingAudioCapture } {
+    let initial = recording_status()
+    if initial.state != .Recording && initial.state != .ProtectedPaused && initial.state != .Stopping { return false }
+    let .Some(output) = initial.output_dir.clone() else { return false }
+    let pcm = recording_live_pcm_path(output)
+    std.sys.write_text(pcm, "") catch { e => { let _ = dbg(e); return false } }
+    let ready = false
+    let next_video_ns: u64 = 0
+    loop {
+        let daemon_alive = recording_resident_pid_alive(daemon_pid)
+        let stop = !daemon_alive || recording_stop_requested()
+        let status = recording_status()
+        let now = std.perf.now_ns()
+        if !daemon_alive || stop || status.state == .Stopping {
+            let _ = recording_tap_capture_once(status)
+            match finalize_tapped_recording_worker(audio_path) {
+                RecordingWorkerPoll.Stopped => return true,
+                RecordingWorkerPoll.Failed => return false,
+                RecordingWorkerPoll.Capture | RecordingWorkerPoll.Finalize => return false,
+            }
+        }
+        if now >= next_video_ns {
+            next_video_ns = now + 500_000_000
+            let poll = recording_worker_poll_with_audio(true, false, .None)
+            if poll == RecordingWorkerPoll.Finalize {
+                let _ = recording_tap_capture_once(status)
+                match finalize_tapped_recording_worker(audio_path) {
+                    RecordingWorkerPoll.Stopped => return true,
+                    RecordingWorkerPoll.Failed => return false,
+                    RecordingWorkerPoll.Capture | RecordingWorkerPoll.Finalize => return false,
+                }
+            }
+            if poll == RecordingWorkerPoll.Capture {
+                let _ = recording_tap_capture_once(status)
+                if !ready {
+                    if !publish_recording_ready() { return false }
+                    ready = true
+                }
+            } else if poll == RecordingWorkerPoll.Stopped {
+                return recording_status().state == .Idle
+            } else if poll == RecordingWorkerPoll.Failed {
+                return false
+            }
+        } else {
+            let _ = recording_tap_capture_once(status)
+        }
+        std.time.sleep(std.time.millis(20))
+    }
 }
 
 /// Reads recording metadata history and compacts it to `max_rows` newest rows.
@@ -1957,7 +2315,7 @@ test "x11 display normalizes" {
 /// malformed, and cancelled respectively.
 pub layer CaptureRecoveryFake(mode: u64): blooddrive.desktop.Backend {
     let calls: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
-    fn name() -> str { "capture-recovery-fake" }
+    fn name() -> str { if mode == 4 { "x11" } else { "capture-recovery-fake" } }
     fn capabilities() -> blooddrive.desktop.Capabilities {
         blooddrive.desktop.Capabilities { capture: true, input_injection: true, physical_input_monitoring: false, keyboard_confirmation: false }
     }
@@ -2122,7 +2480,7 @@ priv fn recording_test_no_temps(dir: str) needs { std.sys.Fs } fails { std.sys.I
 }
 
 test "recording ffmpeg argv preserves raw encoding and copies video for mux" {
-    assert ffmpeg_rawvideo_argv("in.rgba", "out.mp4", 2, 1, 2) == ["ffmpeg", "-y", "-f", "rawvideo", "-pixel_format", "rgba", "-video_size", "2x1", "-framerate", "2", "-i", "in.rgba", "-c:v", "libx264", "-pix_fmt", "yuv420p", "out.mp4"]
+    assert ffmpeg_rawvideo_argv("in.rgba", "out.mp4", 2, 1, 2) == ["ffmpeg", "-y", "-progress", "pipe:1", "-f", "rawvideo", "-pixel_format", "rgba", "-video_size", "2x1", "-framerate", "2", "-i", "in.rgba", "-c:v", "libx264", "-pix_fmt", "yuv420p", "out.mp4"]
     assert ffmpeg_audio_mux_argv("video.mp4", "audio.wav", "muxed.mp4") == ["ffmpeg", "-y", "-i", "video.mp4", "-i", "audio.wav", "-map", "0:v:0", "-map", "1:a:0", "-c:v", "copy", "-c:a", "aac", "-shortest", "-movflags", "+faststart", "muxed.mp4"]
 }
 

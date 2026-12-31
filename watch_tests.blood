@@ -419,6 +419,134 @@ value = 'keep-root'
     }
 }
 
+priv fn assess_test_condition(move state: WatchConditionState, frame: blooddrive.desktop.Frame, sample: ConditionVerdict, now_ns: u64, kind: str) -> WatchConditionState {
+    assess_watch_condition(move state, frame, sample, now_ns, kind)
+}
+
+test "watch condition config preserves upstream keys and rejects invalid limits" {
+    let cfg = decode_watch_condition_config(.Some("""
+[watch]
+enabled = true
+interval_ms = 25
+allow_remote = true
+max_calls = 4
+condition = "screen is black"
+[control]
+max_session_micro_usd = 0
+"""))
+    assert cfg.valid && cfg.enabled
+    assert cfg.interval_ms == 25 && cfg.allow_remote
+    assert cfg.max_calls == .Some(4)
+    assert cfg.condition == .Some("screen is black")
+    assert cfg.max_spend_micros == .Some(0)
+    assert watch_condition_interval_ns(cfg) == 25_000_000
+    assert watch_condition_interval_ms(cfg) == 25
+    let invalid = decode_watch_condition_config(.Some("[watch]\nmax_calls = 0\n"))
+    assert !invalid.valid && !invalid.enabled
+    let missing = decode_watch_condition_config(.None)
+    assert missing.valid && !missing.enabled && missing.condition is .None
+}
+
+test "local Watch predicates are explicit and never guess unknown conditions" {
+    let bounds = test_rect(0, 0, 2, 1)
+    assert local_condition_verdict("screen is black", test_frame(bounds, 0), ConditionVerdict.Baseline) is .Match
+    assert local_condition_verdict("screen is white", test_frame(bounds, 0), ConditionVerdict.Baseline) is .NoMatch
+    assert local_condition_verdict("frame changed", test_frame(bounds, 1), ConditionVerdict.Changed) is .Match
+    assert local_condition_verdict("frame changed", test_frame(bounds, 1), ConditionVerdict.Unchanged) is .NoMatch
+    assert local_condition_verdict("is the editor ready?", test_frame(bounds, 1), ConditionVerdict.Changed) is .Unsupported
+}
+
+test "Watch spending guard blocks remote but not deterministic local work" {
+    let guard = new_watch_spend_guard(.Some(0))
+    assert watch_spend_allows(guard, true)
+    assert !watch_spend_allows(guard, false)
+    let unpriced_base = new_watch_spend_guard(.Some(100))
+    let unpriced = watch_spend_record(move unpriced_base, 0.0, false)
+    assert !watch_spend_allows(unpriced, false)
+    let paid_base = new_watch_spend_guard(.Some(100))
+    let paid = watch_spend_record(move paid_base, 0.000001, true)
+    assert paid.spent_micros == 1 && watch_spend_allows(paid, false)
+}
+
+test "Watch statuses distinguish Matched LocalOnly and Unavailable" {
+    let cfg = blooddrive.config.default_config()
+    cfg.source.text = .Some("[watch]\nenabled = true\ncondition = \"screen is black\"\n")
+    let state = new_watch_condition_state(cfg)
+    assert state.status.state is .Watching
+    let matched = assess_test_condition(state, test_frame(test_rect(0, 0, 1, 1), 0), ConditionVerdict.Baseline, 100, "local")
+    assert matched.status.state is .Matched
+    assert matched.status.last_match_ns == .Some(100)
+    assert matched.status.calls_used == 1
+
+    let remote_cfg = blooddrive.config.default_config()
+    remote_cfg.source.text = .Some("[watch]\nenabled = true\nallow_remote = false\ncondition = \"is the editor ready?\"\n")
+    let local_only = assess_test_condition(new_watch_condition_state(remote_cfg), test_frame(test_rect(0, 0, 1, 1), 0), ConditionVerdict.Baseline, 100, "ollama")
+    assert local_only.status.state is .LocalOnly
+
+    let unavailable_cfg = blooddrive.config.default_config()
+    unavailable_cfg.source.text = .Some("[watch]\nenabled = true\nallow_remote = true\nmax_calls = 1\ncondition = \"is the editor ready?\"\n[control]\nmax_session_micro_usd = 0\n")
+    let unavailable = assess_test_condition(new_watch_condition_state(unavailable_cfg), test_frame(test_rect(0, 0, 1, 1), 0), ConditionVerdict.Baseline, 100, "ollama")
+    assert unavailable.status.state is .Unavailable
+    assert unavailable.status.note.contains("spending")
+}
+
+test "condition ready row appends status without changing generation" {
+    let env: std.sys.EnvMap = std.sys.EnvMap.from([("BLOODDRIVE_WATCH_READY", "/watch.ready")])?
+    provide { std.sys.MemFs(), std.sys.Env.Fixed(move env) } {
+        let cfg = blooddrive.config.default_config()
+        cfg.source.text = .Some("[watch]\nenabled = true\ncondition = \"screen is black\"\n")
+        let matched = assess_test_condition(new_watch_condition_state(cfg), test_frame(test_rect(0, 0, 1, 1), 0), ConditionVerdict.Baseline, 100, "local")
+        assert publish_condition_ready(7, 123, matched)
+        let row = std.sys.Fs.read_text("/watch.ready")?
+        assert row.contains(" 7 123 ")
+        assert row.contains("status=Matched")
+        assert row.contains("calls=1")
+    }
+}
+
+test "Watch HUD gate restores and suppresses trusted confirmations" {
+    let gate = new_watch_hud_gate()
+    assert watch_hud_hide_for_capture(mut gate)
+    assert gate.hidden && gate.restore_pending
+    assert watch_hud_restore_after_capture(mut gate)
+    assert !gate.hidden && !gate.restore_pending
+    assert !watch_hud_restore_after_capture(mut gate)
+    let during_capture = new_watch_hud_gate()
+    assert watch_hud_hide_for_capture(mut during_capture)
+    watch_hud_set_trusted(mut during_capture, true)
+    assert during_capture.restore_pending
+    assert watch_hud_restore_after_capture(mut during_capture)
+    watch_hud_set_trusted(mut gate, true)
+    assert gate.trusted_active
+    assert !watch_hud_hide_for_capture(mut gate)
+    watch_hud_set_trusted(mut gate, false)
+    assert watch_hud_hide_for_capture(mut gate)
+    assert watch_hud_restore_after_capture(mut gate)
+    let recorder = blooddrive.overlay.HudRecorder.new()
+    assert !watch_trusted_hud_recorder(recorder)
+    let confirmed = blooddrive.overlay.HudRecorder.request_confirmation(recorder, "Apply?")
+    assert watch_trusted_hud_recorder(confirmed)
+}
+
+test "condition capture adapter returns a frame without adding input calls" {
+    let backend = new_passive_backend_state()
+    defer std.sync.Shared.release_mutex<PassiveBackendState>(move backend)
+    let bounds = test_rect(0, 0, 2, 1)
+    let state = new_watch_state(test_limits(2, 0, 1000))
+    start(mut state, dp_region(bounds), test_monitors())?
+    provide { PassiveCountingDesktop(backend) } {
+        let polled = poll_watch_condition_safe(mut state, dp_region(bounds), 100, 100)
+        assert polled is .Sample { verdict: ConditionVerdict.Baseline, .. }
+        if polled is .Sample { frame, .. } {
+            assert frame.bounds == bounds
+        }
+    }
+    let snapshot: PassiveBackendState = std.sync.Shared.with_mutex<PassiveBackendState, PassiveBackendState>(backend, |mut s: PassiveBackendState| s)
+    assert snapshot.captures == 1
+    assert snapshot.inputs == 0
+    assert snapshot.other_calls == 0
+}
+
 test "resident capture adapter injects no input and honors idle polling" {
     let backend = new_passive_backend_state()
     defer std.sync.Shared.release_mutex<PassiveBackendState>(move backend)

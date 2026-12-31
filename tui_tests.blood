@@ -480,6 +480,10 @@ test "provider tests record outcomes only after HTTP requests" {
     provide { std.sys.MemFs(), std.sys.Env.Test, http.Client.Stub(.empty()), std.tasks.Tasks.Deterministic } {
         std.sys.Env.Test.set("XDG_CONFIG_HOME", "/provider-config")
         let session = ConsoleSession { state: state_from_config(.Providers, persistence_config()) }
+        // This test exercises the OpenAI-compatible chat stub. Keep the
+        // shared persistence fixture Ollama-native for the other console tests.
+        session.state.config.providers[0].1.kind = "openai-compatible"
+        session.state.config.providers[0].1.endpoint = .Some("http://127.0.0.1:11434/v1")
         let missing = ConsoleSession.handle_persistent(session, "test missing")
         assert missing.state.provider_test_results.len() == 0
         assert missing.state.notice.contains("no request sent")
