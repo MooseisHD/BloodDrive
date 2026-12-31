@@ -29,7 +29,7 @@
 #define HUD_PANEL_BASE_WIDTH 520
 #define HUD_PANEL_BASE_HEIGHT 640
 #define HUD_PANEL_TAB_COUNT 11
-#define HUD_PANEL_CONTROL_CAP 18
+#define HUD_PANEL_CONTROL_CAP 21
 
 /* Stable native intent ABI. Zero means that no event is queued; -1 requests
  * the controller to close its HUD polling loop. */
@@ -113,6 +113,9 @@ enum HudPanelControl {
     HUD_PANEL_PAUSE = 15,
     HUD_PANEL_STOP = 16,
     HUD_PANEL_CLOSE = 17,
+    HUD_PANEL_RECORD_START = 18,
+    HUD_PANEL_RECORD_STOP = 19,
+    HUD_PANEL_RECORD_STATUS = 20,
 };
 
 typedef struct {
@@ -297,6 +300,10 @@ static int hud_panel_control_enabled(int control) {
     case HUD_PANEL_STOP:
     case HUD_PANEL_CLOSE:
         return 1;
+    case HUD_PANEL_RECORD_START:
+    case HUD_PANEL_RECORD_STOP:
+    case HUD_PANEL_RECORD_STATUS:
+        return hud_panel_tab_index(hud_panel_tab) == HUD_PANEL_AUTOMATION && !hud_confirmation_pending;
     default:
         return 0;
     }
@@ -324,8 +331,8 @@ static HudRect hud_panel_rect(int dx, int dy, int dw, int dh) {
 }
 
 /* Order is eleven tabs, prompt, Submit, Approve, Reject, Pause/Resume, Stop,
- * Close. Disabled controls remain in ShapeInput so their state is visible,
- * but hit-testing does not arm them. */
+ * Close, then Automation-only recording controls. Disabled controls remain in
+ * ShapeInput so their state is visible, but hit-testing does not arm them. */
 static int hud_panel_control_rects(HudRect out[HUD_PANEL_CONTROL_CAP]) {
     if (!hud_is_expanded_panel()) return 0;
     for (int i = 0; i < HUD_PANEL_TAB_COUNT; i++) {
@@ -340,6 +347,9 @@ static int hud_panel_control_rects(HudRect out[HUD_PANEL_CONTROL_CAP]) {
     out[HUD_PANEL_PAUSE] = hud_panel_rect(12, 518, 156, 36);
     out[HUD_PANEL_STOP] = hud_panel_rect(182, 518, 156, 36);
     out[HUD_PANEL_CLOSE] = hud_panel_rect(352, 518, 156, 36);
+    out[HUD_PANEL_RECORD_START] = hud_panel_rect(12, 292, 156, 28);
+    out[HUD_PANEL_RECORD_STOP] = hud_panel_rect(182, 292, 156, 28);
+    out[HUD_PANEL_RECORD_STATUS] = hud_panel_rect(352, 292, 156, 28);
     return HUD_PANEL_CONTROL_CAP;
 }
 
@@ -473,6 +483,18 @@ static void hud_queue_panel_event(int control, int32_t x, int32_t y) {
         break;
     case HUD_PANEL_CLOSE:
         hud_queue_event(HUD_EVENT_PANEL_CLOSE, x, y);
+        break;
+    case HUD_PANEL_RECORD_START:
+        if (hud_panel_control_enabled(control))
+            hud_queue_event_payload(HUD_EVENT_PROMPT_SUBMIT, x, y, "record start");
+        break;
+    case HUD_PANEL_RECORD_STOP:
+        if (hud_panel_control_enabled(control))
+            hud_queue_event_payload(HUD_EVENT_PROMPT_SUBMIT, x, y, "record stop");
+        break;
+    case HUD_PANEL_RECORD_STATUS:
+        if (hud_panel_control_enabled(control))
+            hud_queue_event_payload(HUD_EVENT_PROMPT_SUBMIT, x, y, "record status");
         break;
     default:
         break;
@@ -1069,7 +1091,7 @@ static const char *hud_panel_tab_hint(int control) {
     case HUD_PANEL_MODELS: return "ACTIVE MODEL CONTEXT";
     case HUD_PANEL_VOICE: return "VOICE INPUT AND TRANSCRIPT";
     case HUD_PANEL_DESKTOP: return "DESKTOP AND GUIDE ANNOTATIONS";
-    case HUD_PANEL_AUTOMATION: return "AUTOMATION AND TASK CONTROL";
+    case HUD_PANEL_AUTOMATION: return "AUTOMATION, TASK AND RECORDING CONTROL";
     case HUD_PANEL_CONNECTIONS: return "LOCAL CONNECTIONS";
     case HUD_PANEL_MEMORY: return "RETAINED MEMORY CONTEXT";
     case HUD_PANEL_HISTORY: return "LOCAL TASK HISTORY";
@@ -1203,6 +1225,12 @@ static void hud_draw_panel_chrome(void) {
         if (i == HUD_PANEL_STOP) label = "Stop";
         if (i == HUD_PANEL_CLOSE) label = "Close";
         hud_draw_panel_button(rects[i], i, label, 0);
+    }
+    if (selected == HUD_PANEL_AUTOMATION && !hud_confirmation_pending) {
+        const char *recording_labels[] = { "Record", "Stop rec", "Status" };
+        for (int i = HUD_PANEL_RECORD_START; i <= HUD_PANEL_RECORD_STATUS; i++) {
+            hud_draw_panel_button(rects[i], i, recording_labels[i - HUD_PANEL_RECORD_START], 0);
+        }
     }
     HudRect bottom_band = hud_panel_rect(0, 572, w, 68);
     hud_fill_rect(bottom_band.x, bottom_band.y, bottom_band.width, bottom_band.height, 0xFF181519);

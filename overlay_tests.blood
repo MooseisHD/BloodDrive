@@ -618,7 +618,7 @@ test "expanded panel geometry contains eleven tabs and all actions" {
     assert hud_is_expanded_layout(layout) && !hud_is_collapsed_layout(layout)
     let content = hud_content_new()
     let controls = panel_control_rects(layout, content)
-    assert controls.len() == 18
+    assert controls.len() == 21
     for index in 0..11 {
         assert controls[index].control == panel_tab_control(index)
         assert panel_tab_name(index).len() > 0
@@ -635,6 +635,15 @@ test "expanded panel geometry contains eleven tabs and all actions" {
     assert controls[15].control == .PauseResume
     assert controls[16].control == .Stop && controls[16].enabled
     assert controls[17].control == .Close && controls[17].enabled
+    assert controls[18].control == .RecordStart && !controls[18].enabled
+    assert controls[19].control == .RecordStop && !controls[19].enabled
+    assert controls[20].control == .RecordStatus && !controls[20].enabled
+    let automation = set_panel_tab(content.clone(), "Automation")
+    let recording = panel_control_rects(layout, automation)
+    assert recording[18].enabled && recording[19].enabled && recording[20].enabled
+    let confirmed_recording = set_confirmation_text(automation, .Some("Delete this file?"))
+    let disabled_recording = panel_control_rects(layout, confirmed_recording)
+    assert !disabled_recording[18].enabled && !disabled_recording[19].enabled && !disabled_recording[20].enabled
     let prompted = set_panel_prompt(content.clone(), "first line\nsecond line")
     let confirmed = set_confirmation_text(prompted, .Some("Delete this file?"))
     let enabled = panel_control_rects(layout, confirmed)

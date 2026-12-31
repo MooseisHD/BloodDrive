@@ -281,6 +281,30 @@ static void test_panel_intents_and_multiline_payload(void) {
     expect_event(HUD_EVENT_PANEL_CLOSE, 118, 229, "panel_close");
 }
 
+static void test_panel_recording_controls(void) {
+    use_panel_fixture();
+    assert(!hud_panel_control_enabled(HUD_PANEL_RECORD_START));
+    assert(blooddrive_hud_set_panel_tab("Automation") == 0);
+    HudRect rects[HUD_PANEL_CONTROL_CAP];
+    assert(hud_panel_control_rects(rects) == HUD_PANEL_CONTROL_CAP);
+    assert(hud_panel_control_enabled(HUD_PANEL_RECORD_START));
+    assert(hud_panel_control_enabled(HUD_PANEL_RECORD_STOP));
+    assert(hud_panel_control_enabled(HUD_PANEL_RECORD_STATUS));
+    click_panel_control(HUD_PANEL_RECORD_START, 120, 230);
+    expect_event(HUD_EVENT_PROMPT_SUBMIT, 120, 230, "record start");
+    click_panel_control(HUD_PANEL_RECORD_STOP, 121, 231);
+    expect_event(HUD_EVENT_PROMPT_SUBMIT, 121, 231, "record stop");
+    click_panel_control(HUD_PANEL_RECORD_STATUS, 122, 232);
+    expect_event(HUD_EVENT_PROMPT_SUBMIT, 122, 232, "record status");
+    hud_confirmation_pending = 1;
+    strcpy(hud_prompt, "Delete this file?");
+    assert(!hud_panel_control_enabled(HUD_PANEL_RECORD_START));
+    assert(blooddrive_hud_set_panel_tab("Home") == 0);
+    assert(!hud_panel_control_enabled(HUD_PANEL_RECORD_STOP));
+    click_panel_control(HUD_PANEL_RECORD_STOP, 121, 231);
+    assert(blooddrive_hud_poll_event() == 0);
+}
+
 static void test_panel_keyboard_editing_and_navigation(void) {
     use_panel_fixture();
     click_panel_control(HUD_PANEL_PROMPT, 120, 230);
@@ -360,6 +384,7 @@ int main(void) {
     test_stop_survives_queue_pressure();
     test_panel_geometry_and_disabled_states();
     test_panel_intents_and_multiline_payload();
+    test_panel_recording_controls();
     test_panel_keyboard_editing_and_navigation();
     puts("hud_native_tests: all native HUD event tests passed");
     return 0;

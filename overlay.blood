@@ -1055,6 +1055,9 @@ pub enum HudPanelControl {
     PauseResume,
     Stop,
     Close,
+    RecordStart,
+    RecordStop,
+    RecordStatus,
 }
 
 /// A local physical-pixel panel region. Disabled regions stay renderable and
@@ -1144,8 +1147,9 @@ fn panel_rect_at(
     }
 }
 
-/// The eleven tabs, prompt, Submit, Approve, Reject, Pause/Resume, Stop and
-/// Close. Coordinates are the same 520x640 design grid as `blooddrive_hud.c`.
+/// The eleven tabs, prompt, Submit, Approve, Reject, Pause/Resume, Stop, Close,
+/// and Automation-only recording controls. Coordinates are the same 520x640
+/// design grid as `blooddrive_hud.c`.
 pub fn panel_control_rects(layout: PillLayout, content: HudContent) -> Vec<HudPanelRect> {
     let items: Vec<HudPanelRect> = Vec.new<HudPanelRect>()
     if !hud_is_expanded_layout(layout) { return items }
@@ -1176,6 +1180,10 @@ pub fn panel_control_rects(layout: PillLayout, content: HudContent) -> Vec<HudPa
     items.push(panel_rect_at(layout, .PauseResume, 12, 518, 156, 36, true))
     items.push(panel_rect_at(layout, .Stop, 182, 518, 156, 36, true))
     items.push(panel_rect_at(layout, .Close, 352, 518, 156, 36, true))
+    let recording_enabled = !has_confirmation && panel_tab_index(content.panel_tab) == 5
+    items.push(panel_rect_at(layout, .RecordStart, 12, 292, 156, 28, recording_enabled))
+    items.push(panel_rect_at(layout, .RecordStop, 182, 292, 156, 28, recording_enabled))
+    items.push(panel_rect_at(layout, .RecordStatus, 352, 292, 156, 28, recording_enabled))
     items
 }
 
@@ -2066,7 +2074,7 @@ fn panel_tab_hint(tab: str) -> str {
         "models" => "ACTIVE MODEL CONTEXT",
         "voice" => "VOICE INPUT AND TRANSCRIPT",
         "desktop" => "DESKTOP AND GUIDE ANNOTATIONS",
-        "automation" => "AUTOMATION AND TASK CONTROL",
+        "automation" => "AUTOMATION, TASK AND RECORDING CONTROL",
         "connections" => "LOCAL CONNECTIONS",
         "memory" => "RETAINED MEMORY CONTEXT",
         "history" => "LOCAL TASK HISTORY",
@@ -2104,7 +2112,7 @@ fn render_expanded_panel(
     draw_local_text_clipped(mut pixels, width, height, 16, 40, width.to_i32() - 32, status, panel_rgba(alpha, 0x00C2BFB8))
 
     let controls = panel_control_rects(layout, content)
-    if controls.len() == 18 {
+    if controls.len() == 21 {
         let selected_tab = panel_tab_index(content.panel_tab)
         let tab_index: u64 = 0
         while tab_index < 11 {
@@ -2170,6 +2178,20 @@ fn render_expanded_panel(
             }
             draw_panel_button(mut pixels, width, height, control, label, false, alpha)
             action_index = action_index + 1
+        }
+        if selected_tab == 5 && content.confirmation is .None {
+            let recording_index: u64 = 18
+            while recording_index < 21 {
+                let control = controls[recording_index]
+                let label = match control.control {
+                    .RecordStart => "Record",
+                    .RecordStop => "Stop rec",
+                    .RecordStatus => "Status",
+                    _ => "",
+                }
+                draw_panel_button(mut pixels, width, height, control, label, false, alpha)
+                recording_index = recording_index + 1
+            }
         }
     }
     draw_local_text_clipped(mut pixels, width, height, 16, 584, width.to_i32() - 32, "TAB / ARROWS NAVIGATE   ESC CLOSE", panel_rgba(alpha, 0x009A929A))
@@ -2530,6 +2552,7 @@ pub fn HudRecorder.click(move r: HudRecorder, x: i32, y: i32) -> HudRecorder {
                     r.calls.push("intent:stop")
                 },
                 .Close => r.calls.push("intent:panel_close"),
+                .RecordStart | .RecordStop | .RecordStatus => r.calls.push("intent:prompt_submit"),
             }
         }
         return r
