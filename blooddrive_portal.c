@@ -1961,15 +1961,26 @@ static int64_t portal_capture_region_connected(DBusConnection *conn, uint8_t *ds
         int cached = 1;
         for (int n = 0; n < active_count; n++) {
             int i = active[n];
+            int64_t got;
             if (direct_single) {
-                if (bd_persistent_copy(i, dst, (int64_t)canvas_need) != (int64_t)canvas_need) cached = 0;
-            } else {
-                int64_t got = bd_persistent_copy(i, frames[i], (int64_t)frame_needs[i]);
-                if (got != (int64_t)frame_needs[i]) {
-                    cached = 0;
-                } else {
-                    frame_got[i] = got;
+                got = bd_persistent_copy(i, dst, (int64_t)canvas_need);
+                if (got != (int64_t)canvas_need) {
+                    // Recover this reader independently: restart only the
+                    // failed reader and retry its copy once.
+                    bd_persistent_stop_one(i);
+                    if (bd_persistent_start_one(i) == 0)
+                        got = bd_persistent_copy(i, dst, (int64_t)canvas_need);
                 }
+                if (got != (int64_t)canvas_need) cached = 0;
+            } else {
+                got = bd_persistent_copy(i, frames[i], (int64_t)frame_needs[i]);
+                if (got != (int64_t)frame_needs[i]) {
+                    bd_persistent_stop_one(i);
+                    if (bd_persistent_start_one(i) == 0)
+                        got = bd_persistent_copy(i, frames[i], (int64_t)frame_needs[i]);
+                }
+                if (got != (int64_t)frame_needs[i]) cached = 0;
+                else frame_got[i] = got;
             }
         }
         if (cached) {
