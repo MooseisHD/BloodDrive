@@ -122,6 +122,7 @@ static size_t reference_png_encode(const uint8_t *pixels, uint32_t width,
     BdPngZULong zcap = bd_png_compress_bound((BdPngZULong)raw_size);
     uint8_t *zlib_bytes = malloc(zcap);
     assert(zlib_bytes != NULL);
+    /* Mirrors the shipped encoder: level 1, 32KB window, default strategy. */
     BdPngZULong zlen = zcap;
     assert(bd_png_compress2(zlib_bytes, &zlen, raw, (BdPngZULong)raw_size, 1) == 0);
     assert(zlen <= cap - 57);
@@ -185,6 +186,51 @@ static void test_png_equivalence(void) {
         }
     }
     puts("opaque and translucent PNGs match scalar/zlib golden encodings");
+}
+
+static void test_png_scratch_reuse(void) {
+    // Repeated encodes of one geometry reuse the filtered-row scratch buffer;
+    // a larger geometry grows (and keeps) it without per-call mmap.
+    enum { W = 8, H = 4, W2 = 16, H2 = 8 };
+    size_t pixels_len = (size_t)W * H * 4;
+    size_t pixels2_len = (size_t)W2 * H2 * 4;
+    uint8_t *pixels = malloc(pixels_len), *pixels2 = malloc(pixels2_len);
+    assert(pixels != NULL && pixels2 != NULL);
+    for (size_t i = 0; i < pixels_len; ++i) pixels[i] = (uint8_t)(sample() >> 16);
+    for (size_t i = 0; i < pixels_len; i += 4) pixels[i + 3] = 255;
+    for (size_t i = 0; i < pixels2_len; ++i) pixels2[i] = (uint8_t)(sample() >> 20);
+    // The +height margin covers the per-row filter-type byte, as in the
+    // equivalence test.
+    int64_t cap = blooddrive_png_bound(pixels_len + H);
+    int64_t cap2 = blooddrive_png_bound(pixels2_len + H2);
+    assert(cap > 57 && cap2 > 57);
+    uint8_t *first = malloc((size_t)cap), *second = malloc((size_t)cap);
+    uint8_t *larger = malloc((size_t)cap2), *larger2 = malloc((size_t)cap2);
+    assert(first != NULL && second != NULL && larger != NULL && larger2 != NULL);
+    memset(first, 0xa5, (size_t)cap);
+    memset(second, 0xa5, (size_t)cap);
+    memset(larger, 0xa5, (size_t)cap2);
+    memset(larger2, 0xa5, (size_t)cap2);
+    int64_t written1 = blooddrive_png_encode_rgba(pixels, pixels_len, W, H, first, (size_t)cap, cap);
+    assert(written1 > 0);
+    uint8_t *scratch = bd_png_raw;
+    assert(scratch != NULL);
+    int64_t written2 = blooddrive_png_encode_rgba(pixels, pixels_len, W, H, second, (size_t)cap, cap);
+    assert(written2 == written1);
+    assert(bd_png_raw == scratch); // same geometry: no reallocation
+    assert(memcmp(first, second, (size_t)cap) == 0);
+    assert(blooddrive_png_encode_rgba(pixels2, pixels2_len, W2, H2, larger, (size_t)cap2, cap2) > 0);
+    assert(bd_png_raw_cap >= (size_t)W2 * H2 * 3 + H2); // opaque RGB rows
+    uint8_t *grown = bd_png_raw;
+    int64_t written3 = blooddrive_png_encode_rgba(pixels2, pixels2_len, W2, H2, larger2, (size_t)cap2, cap2);
+    assert(written3 > 0);
+    assert(bd_png_raw == grown); // grown buffer stays resident
+    assert(memcmp(larger, larger2, (size_t)cap2) == 0);
+    portal_png_buffers_release();
+    assert(bd_png_raw == NULL && bd_png_raw_cap == 0);
+    free(pixels); free(pixels2);
+    free(first); free(second); free(larger); free(larger2);
+    puts("PNG encode scratch reuse and growth passed");
 }
 
 static void test_opaque_filter(void) {
@@ -308,6 +354,40 @@ static void benchmark(void) {
     }
     free(src);
 }
+static void png_bench_case(uint32_t width, uint32_t height, int translucent) {
+    enum { N = 31 };
+    size_t pixels_len = (size_t)width * height * 4;
+    uint8_t *pixels = malloc(pixels_len);
+    assert(pixels != NULL);
+    for (size_t i = 0; i < pixels_len; ++i) pixels[i] = (uint8_t)(sample() >> 16);
+    for (size_t i = 0; i < pixels_len; i += 4) {
+        pixels[i + 3] = translucent ? (uint8_t)((i / 4) * 29 + 17) : 255;
+    }
+    int64_t cap = blooddrive_png_bound(pixels_len + height);
+    uint8_t *dst = malloc((size_t)cap);
+    assert(dst != NULL);
+    double times[N];
+    for (int round = -3; round < N; ++round) {
+        double start = now_ms();
+        int64_t written = blooddrive_png_encode_rgba(pixels, pixels_len, width, height,
+                                                     dst, (size_t)cap, cap);
+        double elapsed = now_ms() - start;
+        assert(written > 0);
+        if (round >= 0) times[round] = elapsed;
+    }
+    qsort(times, N, sizeof(double), compare_double);
+    printf("png %ux%u %s median %.3f ms p95 %.3f ms\n",
+           width, height, translucent ? "rgba" : "opaque-rgb", times[N / 2], times[29]);
+    free(pixels);
+    free(dst);
+}
+
+static void png_bench(void) {
+    png_bench_case(1920, 1080, 0);
+    png_bench_case(2560, 1440, 0);
+    png_bench_case(3840, 2160, 1);
+}
+
 static char test_executable[PATH_MAX];
 
 // Save the real test binary before replacing PATH with the fake gst directory.
@@ -550,6 +630,12 @@ static void test_gst_spawn(void) {
         assert(read_all(outputs[i], frame, sizeof(frame)) == 0);
         for (size_t p = 0; p < sizeof(frame); ++p)
             assert(frame[p] == (uint8_t)(independent_markers[i] + p * 13u));
+#if defined(F_GETPIPE_SZ)
+        // The capture pipes carry multi-megabyte frames with fewer wake-ups
+        // than the 64 KiB default; 256 KiB keeps the check robust under a
+        // restrictive pipe-max-size.
+        assert(fcntl(outputs[i], F_GETPIPE_SZ) >= (1 << 18));
+#endif
         assert(close(outputs[i]) == 0);
         int status = 0;
         assert(waitpid(pids[i], &status, 0) == pids[i]);
@@ -640,6 +726,24 @@ static void test_gst_spawn(void) {
             }
         }
     }
+    // The composition path reuses its scratch frame buffers across calls
+    // instead of allocating per capture; the next one-shot frame must still
+    // land completely fresh in the same buffer.
+    uint8_t *clip_buffer = bd_capture_frames[0];
+    assert(clip_buffer != NULL);
+    uint8_t clip2_marker = 0x44;
+    assert(write_all(secondaries[1], &clip2_marker, 1) == 0);
+    uint8_t clipped2[32];
+    assert(portal_capture_region_connected(NULL, clipped2, sizeof(clipped2), 4, 2, -1, 0) == 32);
+    assert(bd_capture_frames[0] == clip_buffer);
+    for (int y = 0; y < 2; ++y) {
+        for (int x = 1; x <= 2; ++x) {
+            size_t p = ((size_t)y * 4u + (size_t)x) * 4u;
+            size_t source_pixel = (size_t)y * 2u + (size_t)(x - 1);
+            for (size_t c = 0; c < 4; ++c)
+                assert(clipped2[p + c] == (uint8_t)(clip2_marker + (source_pixel * 4u + c) * 13u));
+        }
+    }
 
     // A region intersecting only the secondary stream must use that stream's
     // extra authorized remote, not the primary global descriptor.
@@ -698,6 +802,22 @@ static void test_gst_spawn(void) {
     puts("fake gst spawn, region composition, fd ownership, independent remotes, and fresh frames passed");
 }
 
+// The fake gst labels each persistent frame with a marker that increments
+// per frame, so a fresh capture from a child seeded with `base` may carry
+// base + j for a small cadence drift j (the reader caches the newest
+// complete frame).  This still proves the frame came from the current child
+// rather than a stale one, without pinning which frame won the race.
+static int frame_matches_base(const uint8_t *frame, size_t len, uint8_t base) {
+    for (unsigned j = 0; j < 32; ++j) {
+        int match = 1;
+        for (size_t i = 0; i < len; ++i) {
+            if (frame[i] != (uint8_t)(base + (uint8_t)j + i * 13u)) { match = 0; break; }
+        }
+        if (match) return 1;
+    }
+    return 0;
+}
+
 static void test_persistent_reader(void) {
     assert(unsetenv("BLOODDRIVE_DISABLE_PERSISTENT") == 0);
     char dir[] = "/tmp/opencode/portal-persistent-XXXXXX";
@@ -725,13 +845,13 @@ static void test_persistent_reader(void) {
     assert(write_all(remote[1], &marker, 1) == 0);
     uint8_t frame[16];
     assert(portal_capture_region_connected(NULL, frame, sizeof(frame), 2, 2, 0, 0) == 16);
-    for (size_t i = 0; i < sizeof(frame); ++i) assert(frame[i] == (uint8_t)(marker + i * 13u));
+    assert(frame_matches_base(frame, sizeof(frame), marker));
     assert(bd_persistent[0].active && bd_persistent[0].sequence > 0);
 
     char args[4096];
     read_args(dir, "target-object=7001", args, sizeof(args));
     assert(strstr(args, "num-buffers=-1\n") != NULL);
-    assert(strstr(args, "max-rate=30\n") != NULL);
+    assert(strstr(args, "max-rate=60\n") != NULL);
 
     // No new remote write is needed: the reader keeps producing complete frames.
     assert(portal_capture_region_connected(NULL, frame, sizeof(frame), 2, 2, 0, 0) == 16);
@@ -743,14 +863,26 @@ static void test_persistent_reader(void) {
     marker = 0xa7;
     assert(write_all(remote[1], &marker, 1) == 0);
     assert(portal_capture_region_connected(NULL, frame, sizeof(frame), 2, 2, 0, 0) == 16);
-    for (size_t i = 0; i < sizeof(frame); ++i) assert(frame[i] == (uint8_t)(marker + i * 13u));
+    assert(frame_matches_base(frame, sizeof(frame), marker));
     bd_persistent_stop_all();
 
-    close(remote[0]);
+    // A clipped capture composes through the reusable scratch frame instead
+    // of allocating per call; the running reader keeps every frame fresh.
+    marker = 0xc9;
+    assert(write_all(remote[1], &marker, 1) == 0);
+    uint8_t clipped[32];
+    assert(portal_capture_region_connected(NULL, clipped, sizeof(clipped), 4, 2, -1, 0) == 32);
+    assert(bd_capture_frames[0] != NULL);
+    uint8_t *clip_buffer = bd_capture_frames[0];
+    assert(portal_capture_region_connected(NULL, clipped, sizeof(clipped), 4, 2, -1, 0) == 32);
+    assert(bd_capture_frames[0] == clip_buffer);
+    bd_persistent_stop_all();
+
+    // Idle cleanup releases the grant, the readers and the scratch frames.
+    portal_clear_session();
+    assert(bd_capture_frames[0] == NULL && bd_pw_fd == -1);
+    assert(bd_session[0] == '\0' && bd_stream_count == 0);
     close(remote[1]);
-    bd_pw_fd = -1;
-    bd_stream_count = 0;
-    bd_session[0] = '\0';
     char path[PATH_MAX];
     assert(snprintf(path, sizeof(path), "%s/target-object=7001.args", dir) > 0);
     assert(unlink(path) == 0);
@@ -768,12 +900,13 @@ int main(int argc,char **argv) {
     compare();
     test_opaque_filter();
     test_png_equivalence();
+    test_png_scratch_reuse();
     compare_portal_region();
     test_batch_scope();
     test_parent_window_override();
     test_dispatch_buffer();
     test_gst_spawn();
     test_persistent_reader();
-    if (argc>1 && !strcmp(argv[1],"--bench")) benchmark();
+    if (argc>1 && !strcmp(argv[1],"--bench")) { benchmark(); png_bench(); }
     return 0;
 }

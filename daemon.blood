@@ -1055,7 +1055,10 @@ fn read_socket_message_timeout(fd: std.os.Fd, timeout_ns: u64) -> Option<str> ne
             },
             .Err(std.sys.IoError { kind: .WouldBlock, .. }) => {
                 if std.perf.now_ns().saturating_sub(started) > timeout_ns { return .None }
-                std.time.sleep(std.time.millis(10))
+                // 1 ms polling keeps a warm authenticated round trip close to
+                // the daemon's own service cadence; the timeout bounds still
+                // decide failure, so only latency shrinks.
+                std.time.sleep(std.time.millis(1))
             },
             .Err(_) => return .None,
         }
@@ -1252,7 +1255,10 @@ fn make_ipc_reply(token: str, mut connection_id: u64, peer_pid: Option<i32>, pee
     let valid_client = valid_result_client(envelope.client_id)
     let request_id = envelope.request_id.clone()
     let valid_request = request_id is .None || valid_result_request(request_id ?? "")
-    let fingerprint = std.json.encode(envelope.request.clone())
+    // The idempotency fingerprint is only compared or persisted for
+    // ID-carrying requests; anonymous traffic (portal operations, status
+    // probes) skips the extra JSON encode of the whole request.
+    let fingerprint = if request_id is .Some(_) { std.json.encode(envelope.request.clone()) } else { "" }
     let lookup_scope = result_lookup_scope(envelope.request.clone())
     let is_lookup = lookup_scope is .Some(_)
     let lookup_error: Option<str> = if !is_lookup {
@@ -4736,7 +4742,10 @@ priv fn daemon_run_signalled() needs { std.sys.Fs, std.sys.Env, std.sys.Clock, s
         if daemon_on_demand() && daemon_deliberate_work_active() {
             last_activity_ns = std.perf.now_ns()
         }
-        if daemon_idle_expired(last_activity_ns) {
+        // A queued connection already proves activity; skipping the file-heavy
+        // idle scan during bursts keeps the 1 ms service cadence cheap.  An
+        // idle daemon still evaluates the full expiry decision every pass.
+        if connections.len() == 0 && daemon_idle_expired(last_activity_ns) {
             daemon_log("on-demand idle timeout: shutting down")
             let control = std.sys.Fs.read_text("$dir/control") ?? ""
             idle_resume = control.trim() != "stop"
@@ -4748,7 +4757,10 @@ priv fn daemon_run_signalled() needs { std.sys.Fs, std.sys.Env, std.sys.Clock, s
         supervise_voice_watch(token)
         supervise_desktop_watch(token)
         supervise_recording_worker(token)
-        std.time.sleep(std.time.millis(5))
+        // A queued IPC connection is active work: service bursts at 1 ms so a
+        // warm round trip never waits for the idle tick.  An idle daemon keeps
+        // the cheap 5 ms cadence and its bounded per-pass file work.
+        std.time.sleep(std.time.millis(if connections.len() > 0 { 1 } else { 5 }))
     }
     shutdown_session_resident(idle_resume)
     connections.drain_with({ move connection => std.sys.Net.close_quiet(move connection.fd) })
@@ -4842,6 +4854,14 @@ priv fn daemon_start_mode(binary: str, on_demand: bool) -> IpcResponse needs { s
     let .Some(d) = daemon_dir() else { return IpcResponse.Error { detail: "no runtime directory (HOME unset)" } }
     if daemon_stop_latched(on_demand, d) {
         return IpcResponse.Error { detail: "session is stopped; local resume required before starting the on-demand daemon" }
+    }
+    // A warm owner answers one cheap status probe before any startup work:
+    // no directories, locks or spawn when a daemon is already listening.
+    // The probe never starts or consents by itself; a cold miss falls
+    // through to the full startup path below unchanged.
+    let warm = ipc_request_with_timeout("start-probe-${std.os.current_pid().to_u64()}", IpcRequest.StatusCurrent, 100_000_000u64)
+    if warm is .Status {
+        return IpcResponse.Ok { detail: "daemon already responding on its IPC socket" }
     }
     std.sys.Fs.make_dir_all("$d/ipc/requests") catch { std.sys.IoError { .. } => return IpcResponse.Error { detail: "cannot create the daemon IPC request directory" } }
     std.sys.Fs.make_dir_all("$d/ipc/responses") catch { std.sys.IoError { .. } => return IpcResponse.Error { detail: "cannot create the daemon IPC response directory" } }

@@ -13,10 +13,20 @@
 //       Captures one output (name NULL/empty = first) via the wlroots
 //       zwlr_screencopy shm protocol into tightly packed RGBA8 (stride w*4).
 //       Returns bytes written (w*h*4), or negative on error.
+//   blooddrive_wl_capture_canvas(records, dst, dst_len, canvas_w, canvas_h)
+//       Batched multi-output capture into one RGBA canvas: one connection,
+//       one bind batch, every screencopy frame requested before any wait
+//       (concurrent compositor capture), BGRA->RGBA conversion and blit done
+//       in C. `records` is "name\x1fx\x1fy\x1f" triples (empty name = next
+//       unused output; canvas-relative positions). Returns canvas_w*canvas_h*4
+//       or negative on error.
 //   blooddrive_wl_foreground()
 //       XWayland EWMH: the _NET_ACTIVE_WINDOW window id (0 when none).
 //   blooddrive_wl_window_title(win, dst, cap)
 //       _NET_WM_NAME / WM_NAME of a window as NUL-terminated UTF-8.
+//   blooddrive_wl_active_window_title(win_out, dst, cap)
+//       The EWMH active window id and its title from one X connection; the
+//       cheap foreground_window() fallback uses this instead of two opens.
 //   blooddrive_wl_overlay_create(output, x, y, click_through)
 //       Opaque persistent xdg-toplevel overlay. output NULL/empty selects the
 //       output containing (x,y), or the first output. xdg-toplevel cannot move
@@ -758,8 +768,10 @@ static long bd_serialize_outputs(struct bd_ctx *ctx, char *dst, size_t cap) {
             return -1;
         }
         size_t need = (size_t)n + (i + 1 < ctx->nouts ? 1 : 0);
-        if (used + need > cap) {
-            bd_set_error("output buffer too small (%zu < %zu)", cap, used + need);
+        // Reserve one byte so the record list is always NUL-terminated for
+        // C-string consumers; the length-based Blood parse ignores it.
+        if (used + need + 1 > cap) {
+            bd_set_error("output buffer too small (%zu < %zu)", cap, used + need + 1);
             return -1;
         }
         memcpy(dst + used, rec, (size_t)n);
@@ -767,6 +779,7 @@ static long bd_serialize_outputs(struct bd_ctx *ctx, char *dst, size_t cap) {
         if (i + 1 < ctx->nouts)
             dst[used++] = '\x1e';
     }
+    dst[used] = '\0';
     return (long)used;
 }
 
@@ -2423,9 +2436,14 @@ static void bd_atspi_walk(BdAtSpiWalk *walk, void *object, int depth,
         return;
     }
     walk->nodes++;
+    // Lean modes (foreground-fast, observation) never consume the description
+    // field; skipping the libatspi call saves a round trip per node while the
+    // empty field keeps the record shape intact for parse_atspi_node.
+    int lean = walk->mode == BD_ATSPI_FOREGROUND_FAST || walk->mode == BD_ATSPI_OBSERVE;
     char *role = bd_atspi_take_string(bd_atspi.role_name(object, NULL));
     char *name = bd_atspi_take_string(bd_atspi.name(object, NULL));
-    char *description = bd_atspi_take_string(bd_atspi.description(object, NULL));
+    char *description = lean ? bd_atspi_take_string(NULL)
+                             : bd_atspi_take_string(bd_atspi.description(object, NULL));
     if (bd_atspi_timer_fired) {
         free(role); free(name); free(description);
         walk->truncated = 1;
@@ -2452,7 +2470,9 @@ static void bd_atspi_walk(BdAtSpiWalk *walk, void *object, int depth,
     }
     char *native_id = NULL;
     const char *element_token = fallback_token;
-    if (bd_atspi.accessible_id) {
+    // Foreground-fast never binds press targets, so the structural path token
+    // is enough; the other modes keep the native stable accessible id.
+    if (bd_atspi.accessible_id && walk->mode != BD_ATSPI_FOREGROUND_FAST) {
         native_id = bd_atspi_take_string(bd_atspi.accessible_id(object, NULL));
         if (native_id && native_id[0]) {
             bd_atspi_clean(native_id);
@@ -2518,7 +2538,13 @@ static void bd_atspi_walk(BdAtSpiWalk *walk, void *object, int depth,
                              element_token, (unsigned long long)press_index);
         if (walk->text.failed) walk->truncated = 1;
     }
-    if (match && walk->mode != BD_ATSPI_FOREGROUND && walk->mode != BD_ATSPI_FOREGROUND_FAST && walk->mode != BD_ATSPI_OBSERVE) walk->found = 1;
+    if (match) {
+        // Foreground-fast only needs the strongest candidate: an active
+        // window outranks every focused-only match.  A focused-only match
+        // must keep scanning because a later active window wins.
+        if (walk->mode == BD_ATSPI_FOREGROUND_FAST && active) walk->found = 1;
+        else if (walk->mode != BD_ATSPI_FOREGROUND && walk->mode != BD_ATSPI_OBSERVE) walk->found = 1;
+    }
 
     if (walk->mode == BD_ATSPI_PRESS && is_button &&
         strcmp(app ? app : "", walk->wanted_application) == 0 &&
@@ -2540,9 +2566,12 @@ static void bd_atspi_walk(BdAtSpiWalk *walk, void *object, int depth,
 
     if (!walk->found && !walk->truncated) {
         int children = bd_atspi.child_count(object, NULL);
-        if (children > 0 && depth >= BD_ATSPI_MAX_DEPTH) {
-            walk->truncated = 1;
-        } else {
+        int max_depth = BD_ATSPI_MAX_DEPTH;
+        // A top-level foreground scan needs desktop -> application -> window,
+        // not every panel/label below it.  The shallow scan is partial but is
+        // sufficient for active-first window selection.
+        if (walk->mode == BD_ATSPI_FOREGROUND_FAST) max_depth = 3;
+        if (children > 0 && depth < max_depth) {
             for (int i = 0; i < children && !walk->found && !walk->truncated; i++) {
                 void *child = bd_atspi.child_at(object, i, NULL);
                 if (!child) continue;
@@ -2751,7 +2780,10 @@ static long bd_atspi_run(BdAtSpiMode mode, char *dst, size_t cap, int *found) {
         return -1;
     }
     if (!bd_atspi_load()) return -1;
-    bd_atspi_timer_start_us((mode == BD_ATSPI_OBSERVE || mode == BD_ATSPI_FOREGROUND_FAST) ? 100000u : 1000000u);
+    // Foreground-fast and the metadata observation walk share the 30ms gate;
+    // the remaining bounded walks keep the 1s discovery budget.
+    bd_atspi_timer_start_us((mode == BD_ATSPI_FOREGROUND_FAST || mode == BD_ATSPI_OBSERVE)
+                                ? 30000u : 1000000u);
     void *desktop = bd_atspi.get_desktop(0);
     if (!desktop) {
         (void)bd_atspi_timer_finish();
@@ -2764,7 +2796,14 @@ static long bd_atspi_run(BdAtSpiMode mode, char *dst, size_t cap, int *found) {
     bd_atspi_walk(&walk, desktop, 0, "", "", 0, "root");
     bd_atspi.object_unref(desktop);
     bd_atspi_walk_clear(&walk);
-    if (bd_atspi_timer_finish()) {
+    int timed_out = bd_atspi_timer_finish();
+    if (timed_out && (mode == BD_ATSPI_FOREGROUND_FAST || mode == BD_ATSPI_OBSERVE))
+        // The shallow foreground scan and the metadata observation walk may
+        // stop before every node.  Their partial active/focused/button
+        // snapshot is still usable; Blood marks it truncated and falls back
+        // only when it contains no window.
+        walk.truncated = 1;
+    if (timed_out && mode != BD_ATSPI_FOREGROUND_FAST && mode != BD_ATSPI_OBSERVE) {
         free(walk.text.data);
         bd_set_error("libatspi tree walk timed out (accessibility bus unavailable)");
         return -1;
@@ -3169,6 +3208,323 @@ long blooddrive_wl_capture_output(const char *name, unsigned char *dst, size_t d
     return (long)(nw * nh * 4u);
 }
 
+// Batched shm capture: ONE connection and ONE bind batch for every output,
+// all screencopy frames requested before any wait (the compositor captures
+// them in a single frame cycle instead of sequential round-trips), and each
+// frame converted BGRA->RGBA and blitted straight into the caller's canvas.
+// `records` is a \x1f-separated triple list "name\x1fx\x1fy\x1f" (empty name =
+// next unused output; positions are canvas-relative, negative allowed). The
+// conversion matches blooddrive_wl_capture_output exactly (y_invert, XRGB
+// alpha, cols = min(frame width, native width)). Returns the canvas byte
+// count (canvas_w*canvas_h*4) or negative with bd_set_error.
+struct bd_canvas_slot {
+    struct bd_output *out;
+    int32_t x, y;
+};
+
+struct bd_canvas_pool {
+    unsigned char *mem;
+    size_t pool_size;
+    int fd;
+    struct wl_shm_pool *pool;
+    struct wl_buffer *buffer;
+};
+
+long blooddrive_wl_capture_canvas(const char *records, unsigned char *dst, size_t dst_len,
+                                  uint32_t canvas_w, uint32_t canvas_h) {
+    if (!dst) {
+        bd_set_error("canvas capture buffer is null");
+        return -1;
+    }
+    if (canvas_w == 0 || canvas_h == 0) {
+        bd_set_error("canvas dimensions are zero");
+        return -1;
+    }
+    size_t need = (size_t)canvas_w * (size_t)canvas_h * 4u;
+    if (need > BD_MAX_PIXELS * 4u || dst_len < need) {
+        bd_set_error("canvas buffer too small (%zu bytes < %u x %u x 4)",
+                     dst_len, canvas_w, canvas_h);
+        return -1;
+    }
+    struct bd_ctx *ctx = bd_ctx_new();
+    if (!ctx)
+        return -1;
+    if (bd_roundtrip(ctx, BD_ROUNDTRIP_MS) != 0) {
+        bd_ctx_free(ctx);
+        return -1;
+    }
+    struct bd_global *mgr_g = bd_find_global(ctx, "zwlr_screencopy_manager_v1");
+    if (!mgr_g) {
+        bd_set_error("compositor does not expose zwlr_screencopy_manager_v1 "
+                     "(wlroots-style shm capture); use the ScreenCast portal seam");
+        bd_ctx_free(ctx);
+        return -4;
+    }
+    struct bd_global *shm_g = bd_find_global(ctx, "wl_shm");
+    if (!shm_g) {
+        bd_set_error("compositor does not expose wl_shm");
+        bd_ctx_free(ctx);
+        return -8;
+    }
+    struct wl_proxy *mgr = wl_proxy_marshal_constructor(
+        (struct wl_proxy *)ctx->registry, 0 /* wl_registry.bind */,
+        &zwlr_screencopy_manager_iface, mgr_g->name, "zwlr_screencopy_manager_v1",
+        mgr_g->version < 1 ? 1 : (mgr_g->version < 3 ? mgr_g->version : 3), NULL);
+    if (!mgr) {
+        bd_set_error("zwlr_screencopy_manager_v1 bind failed");
+        bd_ctx_free(ctx);
+        return -1;
+    }
+    ctx->screencopy_mgr = mgr;
+    struct wl_proxy *xdg_mgr = bd_bind_xdg_manager(ctx);
+    bd_bind_outputs(ctx);
+    if (bd_roundtrip(ctx, BD_ROUNDTRIP_MS) != 0) {
+        bd_ctx_free(ctx);
+        return -3;
+    }
+    bd_attach_xdg_outputs(ctx, xdg_mgr);
+    if (bd_roundtrip(ctx, BD_ROUNDTRIP_MS) != 0) {
+        bd_ctx_free(ctx);
+        return -3;
+    }
+    if (ctx->nouts == 0) {
+        bd_set_error("compositor exposed no wl_output");
+        bd_ctx_free(ctx);
+        return -9;
+    }
+    struct wl_shm *shm = wl_registry_bind(ctx->registry, shm_g->name, &wl_shm_interface, 1);
+    if (!shm) {
+        bd_set_error("wl_shm bind failed");
+        bd_ctx_free(ctx);
+        return -8;
+    }
+
+    // Parse the "name\x1fx\x1fy\x1f" triples into canvas slots.
+    struct bd_canvas_slot slots[BD_MAX_OUTPUTS];
+    int nslots = 0;
+    char *copy = strdup(records ? records : "");
+    if (!copy) {
+        bd_set_error("out of memory");
+        bd_ctx_free(ctx);
+        return -1;
+    }
+    {
+        char *save = NULL;
+        char *field = strtok_r(copy, "\x1f", &save);
+        const char *pending_name = NULL;
+        int32_t pending_x = 0;
+        int expect = 0;
+        while (field && nslots < BD_MAX_OUTPUTS) {
+            if (expect == 0) {
+                pending_name = field;
+                expect = 1;
+            } else if (expect == 1) {
+                pending_x = (int32_t)strtol(field, NULL, 10);
+                expect = 2;
+            } else {
+                struct bd_output *out = NULL;
+                if (pending_name && pending_name[0]) {
+                    for (int i = 0; i < ctx->nouts; i++)
+                        if (strcmp(ctx->outs[i].name, pending_name) == 0) {
+                            out = &ctx->outs[i];
+                            break;
+                        }
+                }
+                if (!out && nslots < ctx->nouts)
+                    out = &ctx->outs[nslots];
+                if (out) {
+                    slots[nslots].out = out;
+                    slots[nslots].x = pending_x;
+                    slots[nslots].y = (int32_t)strtol(field, NULL, 10);
+                    nslots++;
+                }
+                pending_name = NULL;
+                expect = 0;
+            }
+            field = strtok_r(NULL, "\x1f", &save);
+        }
+    }
+    free(copy);
+    if (nslots == 0) {
+        bd_set_error("canvas capture received no monitor records");
+        bd_ctx_free(ctx);
+        return -1;
+    }
+
+    long rc = -1;
+    int nframes = 0;
+    struct bd_frame_state *states = calloc((size_t)nslots, sizeof(*states));
+    struct wl_proxy **frames = calloc((size_t)nslots, sizeof(*frames));
+    struct bd_canvas_pool pool_slots[BD_MAX_OUTPUTS];
+    if (!states || !frames) {
+        bd_set_error("out of memory");
+        free(states);
+        free(frames);
+        bd_ctx_free(ctx);
+        return -1;
+    }
+    for (int i = 0; i < BD_MAX_OUTPUTS; i++) {
+        pool_slots[i].mem = NULL;
+        pool_slots[i].pool_size = 0;
+        pool_slots[i].fd = -1;
+        pool_slots[i].pool = NULL;
+        pool_slots[i].buffer = NULL;
+    }
+
+    // Create every screencopy frame up front so the compositor can capture
+    // all outputs within one frame cycle.
+    for (int i = 0; i < nslots; i++) {
+        uint32_t nw, nh;
+        bd_output_native(slots[i].out, &nw, &nh);
+        if (nw == 0 || nh == 0) {
+            bd_set_error("output '%s' has zero size", slots[i].out->name);
+            goto cleanup;
+        }
+        frames[i] = wl_proxy_marshal_constructor(
+            mgr, 0 /* capture_output */, &zwlr_screencopy_frame_iface,
+            NULL /* frame new_id */, 1 /* overlay_cursor */, slots[i].out->output, NULL);
+        if (!frames[i]) {
+            bd_set_error("capture_output request failed");
+            goto cleanup;
+        }
+        nframes = i + 1;
+        wl_proxy_add_listener(frames[i], (void (**)(void))&bd_frame_listener, &states[i]);
+    }
+
+    // One round-trip delivers every buffer event.
+    if (bd_roundtrip(ctx, BD_ROUNDTRIP_MS) != 0)
+        goto cleanup;
+
+    for (int i = 0; i < nslots; i++) {
+        if (bd_wait_flag(ctx, &states[i].have_buffer, BD_CAPTURE_MS) != 0) {
+            bd_set_error("screencopy frame gave no buffer within %dms", BD_CAPTURE_MS);
+            goto cleanup;
+        }
+        size_t pool_size = (size_t)states[i].stride * states[i].height;
+        if (pool_size == 0 || pool_size > BD_MAX_PIXELS * 4u) {
+            bd_set_error("screencopy frame geometry is implausible (%u x %u stride %u)",
+                         states[i].width, states[i].height, states[i].stride);
+            goto cleanup;
+        }
+        int fd = memfd_create("blooddrive-cap", 0);
+        if (fd < 0) {
+            bd_set_error("memfd_create: %s", strerror(errno));
+            goto cleanup;
+        }
+        pool_slots[i].fd = fd;
+        if (ftruncate(fd, (off_t)pool_size) != 0) {
+            bd_set_error("ftruncate: %s", strerror(errno));
+            goto cleanup;
+        }
+        unsigned char *mem = mmap(NULL, pool_size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+        if (mem == MAP_FAILED) {
+            bd_set_error("mmap: %s", strerror(errno));
+            pool_slots[i].mem = NULL;
+            goto cleanup;
+        }
+        pool_slots[i].mem = mem;
+        pool_slots[i].pool_size = pool_size;
+        struct wl_shm_pool *pool = wl_shm_create_pool(shm, fd, (int32_t)pool_size);
+        struct wl_buffer *buffer = pool
+            ? wl_shm_pool_create_buffer(pool, 0, (int32_t)states[i].width,
+                                        (int32_t)states[i].height,
+                                        (int32_t)states[i].stride, states[i].format)
+            : NULL;
+        if (!pool || !buffer) {
+            bd_set_error("wl_shm buffer creation failed");
+            goto cleanup;
+        }
+        pool_slots[i].pool = pool;
+        pool_slots[i].buffer = buffer;
+        wl_proxy_marshal(frames[i], 0 /* copy */, buffer, NULL);
+    }
+
+    // One round-trip delivers every ready event; the frames were captured
+    // concurrently rather than in sequential per-output waits.
+    if (bd_roundtrip(ctx, BD_ROUNDTRIP_MS) != 0)
+        goto cleanup;
+    for (int i = 0; i < nslots; i++) {
+        if (bd_wait_flag(ctx, &states[i].ready, BD_CAPTURE_MS) != 0 && !states[i].failed) {
+            bd_set_error("screencopy frame did not become ready within %dms", BD_CAPTURE_MS);
+            goto cleanup;
+        }
+        if (states[i].failed) {
+            bd_set_error("screencopy frame failed");
+            goto cleanup;
+        }
+    }
+
+    // Convert BGRA->RGBA and blit each frame straight into the canvas.
+    for (int i = 0; i < nslots; i++) {
+        uint32_t nw, nh;
+        bd_output_native(slots[i].out, &nw, &nh);
+        (void)nh;
+        int y_invert = (states[i].flags & 1u) != 0;
+        uint32_t cols = states[i].width < nw ? states[i].width : nw;
+        int alpha_keep = (states[i].format == 0 || states[i].format == 0x34325241);
+        unsigned char *mem = pool_slots[i].mem;
+        if (!mem) {
+            bd_set_error("canvas capture lost a frame buffer");
+            goto cleanup;
+        }
+        if (slots[i].x >= 0 && slots[i].y >= 0 &&
+            (uint64_t)slots[i].x + cols <= canvas_w &&
+            (uint64_t)slots[i].y + states[i].height <= canvas_h) {
+            // Unclipped fast path: tight per-row conversion.
+            for (uint32_t y = 0; y < states[i].height; y++) {
+                uint32_t src_row = y_invert ? (states[i].height - 1 - y) : y;
+                const unsigned char *src = mem + (size_t)src_row * states[i].stride;
+                unsigned char *out = dst + ((size_t)(slots[i].y + (int32_t)y) * canvas_w +
+                                            (size_t)slots[i].x) * 4u;
+                for (uint32_t x = 0; x < cols; x++) {
+                    out[x * 4 + 0] = src[x * 4 + 2]; // R
+                    out[x * 4 + 1] = src[x * 4 + 1]; // G
+                    out[x * 4 + 2] = src[x * 4 + 0]; // B
+                    out[x * 4 + 3] = alpha_keep ? src[x * 4 + 3] : 255;
+                }
+            }
+        } else {
+            // Clipped path: per-pixel bounds like copy_region.
+            for (uint32_t y = 0; y < states[i].height; y++) {
+                int32_t cy = slots[i].y + (int32_t)y;
+                if (cy < 0 || cy >= (int32_t)canvas_h)
+                    continue;
+                uint32_t src_row = y_invert ? (states[i].height - 1 - y) : y;
+                const unsigned char *src = mem + (size_t)src_row * states[i].stride;
+                for (uint32_t x = 0; x < cols; x++) {
+                    int32_t cx = slots[i].x + (int32_t)x;
+                    if (cx < 0 || cx >= (int32_t)canvas_w)
+                        continue;
+                    unsigned char *out = dst + ((size_t)cy * canvas_w + (size_t)cx) * 4u;
+                    out[x * 4 + 0] = src[x * 4 + 2];
+                    out[x * 4 + 1] = src[x * 4 + 1];
+                    out[x * 4 + 2] = src[x * 4 + 0];
+                    out[x * 4 + 3] = alpha_keep ? src[x * 4 + 3] : 255;
+                }
+            }
+        }
+    }
+    rc = (long)need;
+
+cleanup:
+    for (int i = 0; i < nslots; i++) {
+        if (pool_slots[i].buffer)
+            wl_buffer_destroy(pool_slots[i].buffer);
+        if (pool_slots[i].pool)
+            wl_shm_pool_destroy(pool_slots[i].pool);
+        if (i < nframes && frames[i])
+            wl_proxy_marshal(frames[i], 1 /* destroy */, NULL);
+        if (pool_slots[i].mem)
+            munmap(pool_slots[i].mem, pool_slots[i].pool_size);
+        if (pool_slots[i].fd >= 0)
+            close(pool_slots[i].fd);
+    }
+    free(states);
+    free(frames);
+    bd_ctx_free(ctx);
+    return rc;
+}
+
 unsigned long blooddrive_wl_foreground(void) {
     Display *dpy = XOpenDisplay(NULL);
     if (!dpy)
@@ -3307,4 +3663,64 @@ long blooddrive_wl_window_title(unsigned long win, char *dst, size_t dst_cap) {
     }
     XCloseDisplay(dpy);
     return copied;
+}
+
+// EWMH fallback in a single X connection.  foreground_window() previously
+// opened the display twice (once for _NET_ACTIVE_WINDOW, once for the title).
+// *win_out receives the active window id (0 when none); the return is the
+// title byte count (>=0), or -1 when no title property exists or X is
+// unavailable.  An active window without a name property yields rc -1 with a
+// non-zero *win_out, matching blooddrive_wl_window_title's "no title" result.
+long blooddrive_wl_active_window_title(unsigned long *win_out, char *dst, size_t dst_cap) {
+    if (!win_out)
+        return -1;
+    *win_out = 0;
+    if (!dst || dst_cap == 0)
+        return -1;
+    dst[0] = 0;
+    Display *dpy = XOpenDisplay(NULL);
+    if (!dpy)
+        return -1;
+    long rc = -1;
+    Window root = XDefaultRootWindow(dpy);
+    Atom active = XInternAtom(dpy, "_NET_ACTIVE_WINDOW", False);
+    Atom actual_type = None;
+    int actual_format = 0;
+    unsigned long nitems = 0, bytes_after = 0;
+    unsigned char *data = NULL;
+    int status = XGetWindowProperty(dpy, root, active, 0, 1, False, XA_WINDOW,
+                                    &actual_type, &actual_format, &nitems,
+                                    &bytes_after, &data);
+    if (status == Success && data && actual_format == 32 && nitems >= 1)
+        *win_out = *(unsigned long *)data;
+    if (data)
+        XFree(data);
+    if (*win_out != 0) {
+        const char *names[2] = { "_NET_WM_NAME", "WM_NAME" };
+        for (int i = 0; i < 2; i++) {
+            Atom prop = XInternAtom(dpy, names[i], False);
+            if (prop == None)
+                continue;
+            actual_type = None;
+            actual_format = 0;
+            nitems = 0;
+            bytes_after = 0;
+            data = NULL;
+            status = XGetWindowProperty(dpy, (Window)*win_out, prop, 0, 4096, False,
+                                        AnyPropertyType, &actual_type, &actual_format,
+                                        &nitems, &bytes_after, &data);
+            if (status == Success && data && actual_format == 8 && nitems > 0) {
+                size_t n = nitems < dst_cap - 1 ? nitems : dst_cap - 1;
+                memcpy(dst, data, n);
+                dst[n] = 0;
+                rc = (long)n;
+                XFree(data);
+                break;
+            }
+            if (data)
+                XFree(data);
+        }
+    }
+    XCloseDisplay(dpy);
+    return rc;
 }

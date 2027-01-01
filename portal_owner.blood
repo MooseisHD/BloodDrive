@@ -88,28 +88,6 @@ priv fn request(req: blooddrive.daemon.IpcRequest, start: bool) -> Option<bloodd
     .Some(portal_ipc(client, req))
 }
 
-priv fn typed_error(response: blooddrive.daemon.IpcResponse) -> Option<str> {
-    if response is .Result { .. } {
-        let decoded = blooddrive.daemon.decode_desktop_result_payload(response)
-        if decoded is .Some(blooddrive.daemon.DesktopResponse.Error { detail }) { .Some(detail.clone()) } else { .None }
-    } else {
-        .None
-    }
-}
-
-priv fn frame_wire(response: blooddrive.daemon.IpcResponse) -> Option<PortalFrameWire> {
-    if response is .Result { .. } {
-        let decoded = blooddrive.daemon.decode_desktop_result_payload(response)
-        if decoded is .Some(blooddrive.daemon.DesktopResponse.PortalFrame { path, x, y, width, height, byte_count }) {
-            .Some(PortalFrameWire { path: path.clone(), x, y, width, height, byte_count })
-        } else {
-            .None
-        }
-    } else {
-        .None
-    }
-}
-
 /// Captures through the owner.  RGBA pixels cross the IPC boundary as a private
 /// file, avoiding the daemon's 1 MiB JSON frame limit.
 pub fn capture(bounds: blooddrive.desktop.Rect) -> blooddrive.desktop.Frame needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Unix, std.sys.Net, std.sys.Clock } fails { blooddrive.desktop.DesktopError } {
@@ -128,10 +106,18 @@ pub fn capture(bounds: blooddrive.desktop.Rect) -> blooddrive.desktop.Frame need
         x: bounds.x, y: bounds.y, width: bounds.width, height: bounds.height,
     })
     if response is .Error { .. } { fail failure(response, "portal capture failed") }
-    if typed_error(response) is .Some(detail) {
+    // One payload decode feeds both the typed-error check and the frame
+    // handoff; the same JSON used to be decoded twice per capture.
+    let decoded = blooddrive.daemon.decode_desktop_result_payload(response)
+    if decoded is .Some(blooddrive.daemon.DesktopResponse.Error { detail }) {
         fail blooddrive.desktop.DesktopError.Backend { detail: detail.clone() }
     }
-    let .Some(wire) = frame_wire(response) else {
+    let .Some(wire) = match decoded {
+        .Some(blooddrive.daemon.DesktopResponse.PortalFrame { path, x, y, width, height, byte_count }) => {
+            .Some(PortalFrameWire { path: path.clone(), x, y, width, height, byte_count })
+        },
+        _ => .None,
+    } else {
         fail blooddrive.desktop.DesktopError.Backend { detail: "portal owner returned an invalid capture response" }
     }
     if wire.byte_count == 0 || wire.byte_count > 1073741824 {

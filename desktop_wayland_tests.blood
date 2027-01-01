@@ -540,6 +540,26 @@ test "native AT-SPI foreground prefers active within one snapshot" {
     assert node.name == "Active window"
 }
 
+test "lean foreground and observation records keep the full field shape" {
+    // The optimized walk skips the description fetch for foreground-fast and
+    // observation, and foreground-fast uses the structural path token. The
+    // 19-field record must still parse so window selection and button binding
+    // keep working with the leaner native records.
+    let rec = "N\x1f2\x1fatspi-000011\x1fgedit\x1fwindow\x1fNotes\x1f\x1f1\x1f0\x1f1\x1f1\x1f100\x1f50\x1f800\x1f600\x1f4242\x1fNotes\x1fpath:root/0/1/2\x1f0\x1e"
+    let node = parse_atspi_node(rec) ?? test_node()
+    assert node.description == ""
+    assert node.element_token == "path:root/0/1/2"
+    assert node.role == "window" && node.name == "Notes"
+    assert node.app == "gedit" && node.active && !node.focused
+    assert node.bounds == .Some(Rect { x: 100, y: 50, width: 800, height: 600 })
+    // A truncated foreground-fast snapshot still resolves active-first.
+    let text = "H\x1fatspi-v1\x1fbackend=libatspi\x1fmode=foreground-fast\x1ftruncated=1\x1e${rec}"
+    let tree = parse_atspi_tree(text) ?? test_tree()
+    assert tree.truncated && tree.nodes.len() == 1
+    let fg = atspi_foreground_from_tree(tree) ?? test_node()
+    assert fg.name == "Notes"
+}
+
 test "native AT-SPI focus and truncation are explicit" {
     let focused = "H\x1fatspi-v1\x1fbackend=libatspi\x1fmode=focus\x1ftruncated=0\x1eN\x1f7\x1fatspi-000042\x1fapp\x1ftext\x1fSearch\x1f\x1f0\x1f1\x1f1\x1f1\x1f10\x1f20\x1f300\x1f40\x1e"
     let node = atspi_focus_from_text(focused) ?? test_node()

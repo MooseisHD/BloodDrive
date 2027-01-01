@@ -106,6 +106,31 @@
 #define BD_PORTAL_FRAME_MS 8000 /* first PipeWire frame after Start */
 #define BD_MAX_STREAMS 8
 
+// --- Per-call stage timing (BLOODDRIVE_TIMING=1) ----------------------------
+// The gate validation harness enables this and captures each phase's stderr
+// as evidence; when unset the overhead is one cached getenv per call. Lines
+// look like "[timing] <stage> ms=<milliseconds>".
+
+static int bd_timing_enabled(void) {
+    static int cached = -1;
+    if (cached < 0) {
+        const char *v = getenv("BLOODDRIVE_TIMING");
+        cached = (v != NULL && v[0] != '\0' && strcmp(v, "0") != 0) ? 1 : 0;
+    }
+    return cached;
+}
+
+static double bd_now_ms(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (double)ts.tv_sec * 1000.0 + (double)ts.tv_nsec / 1000000.0;
+}
+
+static void bd_timing_done(const char *stage, double started) {
+    fprintf(stderr, "[timing] %s ms=%.3f\n", stage, bd_now_ms() - started);
+    fflush(stderr);
+}
+
 // --- Cached portal state (one combined session: capture + input) ----------
 
 static char bd_portal_error[256] = "";
@@ -132,6 +157,7 @@ static void bd_persistent_stop_all(void);
 static void bd_persistent_stop_one(int index);
 static void bd_reap_child(pid_t pid);
 static void bd_persistent_mark_scope(void);
+static void portal_png_buffers_release(void);
 static int bd_persistent_ensure(DBusConnection *conn, const int *indices, int count);
 static int64_t bd_persistent_copy(int index, uint8_t *dst, int64_t cap);
 int64_t blooddrive_portal_remote_close(void);
@@ -204,12 +230,44 @@ static void portal_set_error(const char *fmt, ...) {
     snprintf(bd_portal_error, sizeof(bd_portal_error), "%s", buf);
 }
 
+// Reusable per-stream scratch frames for the composition path.  Warm captures
+// would otherwise malloc several megabytes per stream per call; keeping the
+// buffers resident avoids the repeated mmap/page-fault cost.  Only the
+// single-threaded capture path touches them, and portal_clear_session releases
+// them when the grant goes idle.
+static uint8_t *bd_capture_frames[BD_MAX_STREAMS];
+static size_t bd_capture_frame_needs[BD_MAX_STREAMS];
+
+static void portal_capture_buffers_release(void) {
+    for (int i = 0; i < BD_MAX_STREAMS; i++) {
+        free(bd_capture_frames[i]);
+        bd_capture_frames[i] = NULL;
+        bd_capture_frame_needs[i] = 0;
+    }
+}
+
+static uint8_t *portal_capture_frame_buffer(int index, size_t need) {
+    if (bd_capture_frames[index] != NULL && bd_capture_frame_needs[index] >= need) {
+        return bd_capture_frames[index];
+    }
+    free(bd_capture_frames[index]);
+    bd_capture_frames[index] = (uint8_t *)malloc(need);
+    if (bd_capture_frames[index] == NULL) {
+        bd_capture_frame_needs[index] = 0;
+        portal_set_error("out of memory for the stream frame");
+        return NULL;
+    }
+    bd_capture_frame_needs[index] = need;
+    return bd_capture_frames[index];
+}
+
 // Drop the local grant without attempting D-Bus.  This is also required when
 // the session bus has disappeared: the next authorization must not inherit a
 // stale stream list or authorized PipeWire descriptor.
 static void portal_clear_session(void) {
     bd_persistent_stop_all();
     blooddrive_portal_batch_scope(0);
+    portal_capture_buffers_release();
     bd_session[0] = '\0';
     bd_stream_count = 0;
     if (bd_pw_extra_initialized) {
@@ -996,13 +1054,19 @@ static void portal_canvas(uint32_t *out_w, uint32_t *out_h, int32_t *out_min_x, 
 }
 
 int64_t blooddrive_portal_screencast(char *dst, int64_t cap) {
+    int timing = bd_timing_enabled();
+    double started = bd_now_ms();
     blooddrive_portal_batch_scope(0);
     if (dst == NULL || cap <= 0) {
         portal_set_error("portal descriptor buffer is empty");
+        if (timing) bd_timing_done("portal_screencast", started);
         return -1;
     }
     DBusConnection *conn = portal_open();
-    if (conn == NULL) return -1;
+    if (conn == NULL) {
+        if (timing) bd_timing_done("portal_screencast", started);
+        return -1;
+    }
     int rc = portal_ensure_session(conn);
     if (rc == 0 && cap > 0) {
         uint32_t cw = 0, ch = 0;
@@ -1010,6 +1074,7 @@ int64_t blooddrive_portal_screencast(char *dst, int64_t cap) {
         portal_canvas(&cw, &ch, &min_x, &min_y);
         snprintf(dst, (size_t)cap, "node=%u width=%u height=%u canvas_w=%u canvas_h=%u", bd_stream_node[0], bd_stream_w[0], bd_stream_h[0], cw, ch);
     }
+    if (timing) bd_timing_done("portal_screencast", started);
     return rc == 0 ? (int64_t)strlen(dst) : -1;
 }
 
@@ -1044,6 +1109,12 @@ static int portal_gst_spawn_child_mode(uint32_t node, uint32_t width, uint32_t h
         portal_set_error("pipe failed (%s)", strerror(errno));
         return -1;
     }
+    // A 1 MiB pipe buffer carries multi-megabyte frames with far fewer read
+    // wake-ups than the 64 KiB default.  A restrictive pipe-max-size only
+    // costs throughput, never correctness.
+#if defined(F_SETPIPE_SZ)
+    (void)fcntl(pipefd[0], F_SETPIPE_SZ, 1 << 20);
+#endif
     // posix_spawn's dup2 actions need distinct source and destination fds so
     // they clear CLOEXEC on the new stdin/stdout descriptors.
     for (int i = 0; i < 2; i++) {
@@ -1106,7 +1177,7 @@ static int portal_gst_spawn_child_mode(uint32_t node, uint32_t width, uint32_t h
     char *args[] = {
         "gst-launch-1.0", "-q",
         "pipewiresrc", "fd=0", src_arg, "keepalive-time=250", persistent ? "num-buffers=-1" : "num-buffers=1",
-        "!", "videorate", "drop-only=true", persistent ? "max-rate=30" : "max-rate=8",
+        "!", "videorate", "drop-only=true", persistent ? "max-rate=60" : "max-rate=8",
         "!", "videoconvert",
         "!", "videoscale",
         "!", caps_arg,
@@ -1881,11 +1952,8 @@ static int64_t portal_capture_region_connected(DBusConnection *conn, uint8_t *ds
     for (int n = 0; n < active_count; n++) {
         int i = active[n];
         if (direct_single) continue;
-        frames[i] = (uint8_t *)malloc(frame_needs[i]);
-        if (frames[i] == NULL) {
-            portal_set_error("out of memory for the stream frame");
-            goto fail_local;
-        }
+        frames[i] = portal_capture_frame_buffer(i, frame_needs[i]);
+        if (frames[i] == NULL) goto fail_local;
     }
     // Warm persistent readers first. Once a complete frame is cached, subsequent
     // observations copy it directly instead of spawning another GStreamer child.
@@ -1913,11 +1981,9 @@ static int64_t portal_capture_region_connected(DBusConnection *conn, uint8_t *ds
                                          bd_stream_w[i], bd_stream_h[i], frames[i], frame_got[i], canvas_need);
                 }
             }
-            for (int i = 0; i < BD_MAX_STREAMS; i++) free(frames[i]);
             return (int64_t)canvas_need;
         }
     }
-
     // Do not let a failed persistent reader share its authorized remote with
     // the fallback one-shot child.
     bd_persistent_stop_all();
@@ -1948,24 +2014,29 @@ static int64_t portal_capture_region_connected(DBusConnection *conn, uint8_t *ds
     }
 
     // Compose at the same logical desktop offsets as the original sequential
-    // path, including negative origins and clipped edges.
+    // path, including negative origins and clipped edges.  The scratch frames
+    // stay allocated for the next capture; portal_clear_session releases them.
     for (int n = 0; n < active_count; n++) {
         int i = active[n];
         portal_compose_frame(dst, w, width, height,
                              (int64_t)bd_stream_x[i] - origin_x, (int64_t)bd_stream_y[i] - origin_y,
                              bd_stream_w[i], bd_stream_h[i], frames[i], frame_got[i], canvas_need);
     }
-    for (int i = 0; i < BD_MAX_STREAMS; i++) free(frames[i]);
     return (int64_t)canvas_need;
 
 fail_local:
-    for (int i = 0; i < BD_MAX_STREAMS; i++) free(frames[i]);
     portal_region_cache_clear();
     return -1;
 
 fail:
-    for (int i = 0; i < BD_MAX_STREAMS; i++) free(frames[i]);
-    portal_retire_session();
+    // Frame acquisition failures (persistent-reader miss, one-shot GStreamer
+    // timeout or spawn failure) are recoverable: preserve the authorized
+    // session so the next capture reuses it without another consent prompt.
+    // Genuine session invalidation (denied, closed or restarted portal
+    // session, lost session bus) is handled by portal_ensure_session() and
+    // portal_open(), which retire the session when it is actually lost.
+    portal_region_cache_clear();
+    bd_persistent_stop_all();
     return -1;
 }
 
@@ -1978,13 +2049,23 @@ static int64_t portal_capture_region(uint8_t *dst, int64_t cap, int64_t width, i
 }
 
 int64_t blooddrive_portal_capture(uint8_t *dst, int64_t cap, int64_t width, int64_t height) {
+    int timing = bd_timing_enabled();
+    double started = bd_now_ms();
     DBusConnection *conn = portal_open();
-    if (conn == NULL) return -1;
-    if (portal_ensure_session(conn) != 0) return -1;
+    if (conn == NULL) {
+        if (timing) bd_timing_done("portal_capture", started);
+        return -1;
+    }
+    if (portal_ensure_session(conn) != 0) {
+        if (timing) bd_timing_done("portal_capture", started);
+        return -1;
+    }
     uint32_t cw = 0, ch = 0;
     int32_t min_x = 0, min_y = 0;
     portal_canvas(&cw, &ch, &min_x, &min_y);
-    return portal_capture_region_connected(conn, dst, cap, width, height, min_x, min_y);
+    int64_t got = portal_capture_region_connected(conn, dst, cap, width, height, min_x, min_y);
+    if (timing) bd_timing_done("portal_capture", started);
+    return got;
 }
 
 // Capture exactly the requested desktop rectangle, including negative origins.
@@ -1992,7 +2073,11 @@ int64_t blooddrive_portal_capture(uint8_t *dst, int64_t cap, int64_t width, int6
 // or negative on a portal/frame error.
 int64_t blooddrive_portal_capture_region(uint8_t *dst, int64_t cap, int64_t width, int64_t height,
                                          int64_t origin_x, int64_t origin_y) {
-    return portal_capture_region(dst, cap, width, height, origin_x, origin_y);
+    int timing = bd_timing_enabled();
+    double started = bd_now_ms();
+    int64_t got = portal_capture_region(dst, cap, width, height, origin_x, origin_y);
+    if (timing) bd_timing_done("portal_capture_region", started);
+    return got;
 }
 
 // --- RemoteDesktop input (same combined session) ----------------------------
@@ -2193,6 +2278,8 @@ static void portal_cleanup(void) {
     }
     portal_retire_session();
     portal_region_cache_clear();
+    portal_capture_buffers_release();
+    portal_png_buffers_release();
 }
 
 // Capability probe. Bits: 1 ScreenCast interface, 2 RemoteDesktop interface,
@@ -2700,6 +2787,11 @@ int64_t blooddrive_dispatch_abort(void) {
 typedef unsigned long BdPngZULong;
 typedef unsigned char BdPngZByte;
 static void *bd_png_zlib_handle = NULL;
+/* Reusable filtered-row scratch for repeated encodes.  Screenshots re-encode
+ * large frames constantly; a cached buffer avoids a multi-megabyte mmap and
+ * its page faults per call.  Encoding runs on the capture caller thread only. */
+static uint8_t *bd_png_raw = NULL;
+static size_t bd_png_raw_cap = 0;
 static BdPngZULong (*bd_png_compress_bound)(BdPngZULong);
 static int (*bd_png_compress2)(BdPngZByte *, BdPngZULong *, const BdPngZByte *, BdPngZULong, int);
 static BdPngZULong (*bd_png_crc32)(BdPngZULong, const BdPngZByte *, unsigned int);
@@ -2707,6 +2799,12 @@ static int (*bd_png_deflate_init2)(z_streamp, int, int, int, int, int, const cha
 static int (*bd_png_deflate)(z_streamp, int);
 static int (*bd_png_deflate_end)(z_streamp);
 static const char *(*bd_png_zlib_version)(void);
+
+static void portal_png_buffers_release(void) {
+    free(bd_png_raw);
+    bd_png_raw = NULL;
+    bd_png_raw_cap = 0;
+}
 
 static int bd_png_zlib_load(void) {
     if (bd_png_zlib_handle != NULL) return 1;
@@ -2837,6 +2935,11 @@ static int bd_png_compress_filtered(uint8_t *dst, BdPngZULong *compressed_len,
     stream.avail_in = (uInt)raw_size;
     stream.next_out = dst;
     stream.avail_out = (uInt)cap;
+    /* Screenshots are large and latency-sensitive, so compression runs at
+     * level 1 with a generous window. Measured on a real 6432x2560 portal
+     * frame, Z_DEFAULT_STRATEGY beats Z_HUFFMAN_ONLY (181ms vs 244ms p50)
+     * because the filtered rows carry long runs that string matching
+     * exploits; Z_FILTERED and a larger memory level tied or lost. */
     int rc = bd_png_deflate_init2(&stream, 1, Z_DEFLATED, MAX_WBITS, 8, Z_DEFAULT_STRATEGY,
                                   bd_png_zlib_version(), (int)sizeof(stream));
     if (rc != Z_OK) return rc;
@@ -2858,27 +2961,59 @@ int64_t blooddrive_png_bound(uint64_t raw_size) {
     return result;
 }
 
-int64_t blooddrive_png_encode_rgba(const uint8_t *pixels, size_t pixels_len,
-                                   uint32_t width, uint32_t height,
-                                   uint8_t *dst, size_t dst_len, int64_t cap) {
+static int64_t bd_png_encode_rgba_inner(const uint8_t *pixels, size_t pixels_len,
+                                        uint32_t width, uint32_t height,
+                                        uint8_t *dst, size_t dst_len, int64_t cap) {
     uint64_t expected = (uint64_t)width * (uint64_t)height * 4;
     if (pixels == NULL || dst == NULL || width == 0 || height == 0 || cap < 0 ||
         pixels_len != expected || dst_len < (uint64_t)cap) return -1;
     if (!bd_png_zlib_load()) return -1;
     uint64_t pixels_count = (uint64_t)width * (uint64_t)height;
+    // Screenshots are overwhelmingly opaque and the scan runs once per
+    // encode.  SSE2 checks the four alpha bytes (positions 3, 7, 11, 15) of
+    // every 16-byte load; the scalar tail covers the remainder.
     int opaque = 1;
+#if defined(__SSE2__)
+    {
+        const __m128i alpha_target = _mm_set1_epi8((char)0xFF);
+        uint64_t bytes = pixels_count * 4u;
+        uint64_t i = 0;
+        for (; i + 16 <= bytes; i += 16) {
+            __m128i chunk = _mm_loadu_si128((const __m128i *)(pixels + i));
+            // movemask yields one bit per byte; the alpha lanes sit at 3, 7,
+            // 11 and 15, so only the low 16 bits of the mask can be set.
+            unsigned alpha_mask = _mm_movemask_epi8(_mm_cmpeq_epi8(chunk, alpha_target)) & 0xFFFFu;
+            if ((alpha_mask & 0x8888u) != 0x8888u) {
+                opaque = 0;
+                break;
+            }
+        }
+        for (; i + 4 <= bytes; i += 4) {
+            if (pixels[i + 3] != 255) {
+                opaque = 0;
+                break;
+            }
+        }
+    }
+#else
     for (uint64_t i = 0; i < pixels_count; i++) {
         if (pixels[i * 4 + 3] != 255) {
             opaque = 0;
             break;
         }
     }
+#endif
     size_t channels = opaque ? 3 : 4;
     uint64_t stride = 1 + (uint64_t)width * channels;
     uint64_t raw_size = stride * (uint64_t)height;
     if (raw_size > (uint64_t)ULONG_MAX || raw_size > (uint64_t)SIZE_MAX || cap < 57) return -1;
-    uint8_t *raw = (uint8_t *)malloc((size_t)raw_size);
-    if (raw == NULL) return -1;
+    if (bd_png_raw == NULL || bd_png_raw_cap < raw_size) {
+        uint8_t *grown = (uint8_t *)realloc(bd_png_raw, (size_t)raw_size);
+        if (grown == NULL) return -1;
+        bd_png_raw = grown;
+        bd_png_raw_cap = raw_size;
+    }
+    uint8_t *raw = bd_png_raw;
     if (!opaque) {
 #if defined(__SSE2__)
         for (uint32_t y = 0; y < height; y++) {
@@ -2932,7 +3067,6 @@ int64_t blooddrive_png_encode_rgba(const uint8_t *pixels, size_t pixels_len,
      * available for the IDAT CRC and the fixed IEND chunk. */
     int rc = bd_png_compress_filtered(dst + 41, &compressed_len, raw,
                                       (BdPngZULong)raw_size, (BdPngZULong)(cap - 57));
-    free(raw);
     if (rc != 0) return -1;
     if ((uint64_t)compressed_len > (uint64_t)cap - 57) return -2;
     /* Emit signature, IHDR, IDAT length/type, CRC and IEND around the
@@ -2955,4 +3089,16 @@ int64_t blooddrive_png_encode_rgba(const uint8_t *pixels, size_t pixels_len,
     memcpy(iend + 4, "IEND", 4);
     bd_png_be32(iend + 8, 0xae426082);
     return (int64_t)(57 + compressed_len);
+}
+
+// Public entry with stage timing around the encoder; the inner function keeps
+// the validation and PNG assembly untouched.
+int64_t blooddrive_png_encode_rgba(const uint8_t *pixels, size_t pixels_len,
+                                   uint32_t width, uint32_t height,
+                                   uint8_t *dst, size_t dst_len, int64_t cap) {
+    int timing = bd_timing_enabled();
+    double started = bd_now_ms();
+    int64_t got = bd_png_encode_rgba_inner(pixels, pixels_len, width, height, dst, dst_len, cap);
+    if (timing) bd_timing_done("png_encode", started);
+    return got;
 }

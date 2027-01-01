@@ -452,32 +452,41 @@ pub fn tool_catalog() -> Vec<mcp.Tool> fails { McpError } {
 /// Captures the desktop and returns it as base64 PNG image content. Blocked
 /// regions are masked and private apps' frames are fully masked before the
 /// image is returned (defect 9: the same capture policy as sessions).
-pub fn capture_screen(full_desktop: bool, cfg: blooddrive.config.AppConfig) -> mcp.Tool.Result needs { blooddrive.desktop.Backend, blooddrive.desktop.AtspiButtonOps } fails { McpError } {
+pub fn capture_screen(full_desktop: bool, cfg: blooddrive.config.AppConfig) -> mcp.Tool.Result needs { blooddrive.desktop.Backend, blooddrive.desktop.AtspiButtonOps, std.sys.Clock, std.sys.Stdio, std.sys.Env } fails { McpError } {
     capture_screen_formatted(full_desktop, cfg, .None, .None)?
 }
 
-pub fn capture_screen_formatted(full_desktop: bool, cfg: blooddrive.config.AppConfig, image_format: Option<str>, jpeg_quality: Option<u32>) -> mcp.Tool.Result needs { blooddrive.desktop.Backend, blooddrive.desktop.AtspiButtonOps } fails { McpError } {
+pub fn capture_screen_formatted(full_desktop: bool, cfg: blooddrive.config.AppConfig, image_format: Option<str>, jpeg_quality: Option<u32>) -> mcp.Tool.Result needs { blooddrive.desktop.Backend, blooddrive.desktop.AtspiButtonOps, std.sys.Clock, std.sys.Stdio, std.sys.Env } fails { McpError } {
+    // BLOODDRIVE_TIMING stage evidence: the gate harness captures these
+    // stderr lines per phase. Unset keeps the capture path allocation-free.
+    let timing_var = std.sys.Env.var("BLOODDRIVE_TIMING") ?? ""
+    let timing = timing_var.len() > 0 && timing_var != "0"
+    let t_start = std.sys.Clock.now()
     let req = blooddrive.desktop.CaptureRequest { monitor_id: cfg.control.monitor_id.clone(), max_size: .None, full_desktop }
     let monitors = blooddrive.desktop.Backend.monitors() catch { e => fail McpError.Backend { detail: desktop_detail(e) } }
     let bounds = mcp_capture_bounds(req, monitors)?
     let frame = blooddrive.desktop.Backend.capture(bounds) catch { e => fail McpError.Backend { detail: desktop_detail(e) } }
-    let snapshot_supported = blooddrive.desktop.AtspiButtonOps.observation_snapshot_available()
-    let snapshot: Option<blooddrive.desktop.SemanticTree> = if snapshot_supported {
-        blooddrive.desktop.AtspiButtonOps.observation_snapshot()
-    } else {
-        .None
-    }
-    let window: Option<blooddrive.desktop.WindowInfo> = if snapshot_supported {
-        match snapshot {
-            .Some(tree) => observation_window_from_tree(tree),
-            .None => .None,
-        }
-    } else {
-        blooddrive.desktop.Backend.foreground_window() catch { e => fail McpError.Backend { detail: desktop_detail(e) } }
-    }
+    let t_capture = std.sys.Clock.now()
+    // Screen capture only needs the focused-window identity for policy.  Use
+    // the cheap foreground walk rather than the full observation snapshot;
+    // semantic callers opt into that broader traversal explicitly.
+    let window: Option<blooddrive.desktop.WindowInfo> = blooddrive.desktop.Backend.foreground_window() catch { e => fail McpError.Backend { detail: desktop_detail(e) } }
+    let t_foreground = std.sys.Clock.now()
     let masked = blooddrive.policy.apply_capture_policy(cfg, frame, bounds, .Some(display_for(cfg, monitors)), window)
+    let t_policy = std.sys.Clock.now()
     let (encoded, mime_type) = encode_observation_image(move masked, .None, image_format, jpeg_quality)?
+    let t_encode = std.sys.Clock.now()
     let b64 = std.enc.base64_str(encoded.view_of(), std.enc.Base64.Standard)
+    let t_done = std.sys.Clock.now()
+    if timing {
+        let capture_us = (t_capture - t_start) / 1000
+        let foreground_us = (t_foreground - t_capture) / 1000
+        let policy_us = (t_policy - t_foreground) / 1000
+        let encode_us = (t_encode - t_policy) / 1000
+        let base64_us = (t_done - t_encode) / 1000
+        let total_us = (t_done - t_start) / 1000
+        std.sys.Stdio.eprintln("[timing] screen_capture capture_us=${capture_us} foreground_us=${foreground_us} policy_us=${policy_us} encode_us=${encode_us} base64_us=${base64_us} total_us=${total_us}")
+    }
     mcp.Tool.Result { content: [.Image { data_base64: b64, mime_type }] }
 }
 
@@ -3401,10 +3410,33 @@ priv fn normalize_modern_request_line(line: [u8]) -> Vec<u8> {
     std.bytes.of_str(std.json.Value.encode(doc))
 }
 
-priv fn modern_request(call: mcp.Tool.Call) -> bool {
-    let .Some(raw) = call.meta.raw.clone() else { return false }
-    let doc = std.json.Value.parse(raw.as_str().to_owned()) catch { std.json.Bad { .. } => return false }
-    (json_member(doc, MCP_META_PROTOCOL_VERSION).and_then({ move value => json_text(value) }) ?? "") == MCP_MODERN_VERSION
+/// One envelope pass for a tools/call: `_meta` is parsed at most once
+/// (protocol detection plus the optional state_handle) and `arguments_raw`
+/// at most once (handle extraction plus the stripped call handed to the
+/// tool).  Non-modern callers skip both parses and keep the legacy path.
+priv fn prepare_modern_call(call: mcp.Tool.Call) -> (bool, Option<str>, mcp.Tool.Call) fails { McpError } {
+    // A missing or unparseable `_meta` is not modern; the Null sentinel keeps
+    // both member scans total without a second parse of the same text.
+    let meta_doc = match call.meta.raw.clone() {
+        .Some(raw) => std.json.Value.parse(raw.as_str().to_owned()) catch { std.json.Bad { .. } => std.json.Value.Null },
+        .None => std.json.Value.Null,
+    }
+    let modern = (json_member(meta_doc.clone(), MCP_META_PROTOCOL_VERSION).and_then({ move value => json_text(value) }) ?? "") == MCP_MODERN_VERSION
+    if !modern {
+        return (false, .None, call.clone())
+    }
+    let args = std.json.Value.parse(call.arguments_raw.clone()) catch { e => fail McpError.BadArguments { detail: e.format() } }
+    let from_args = json_member(args.clone(), "state_handle").and_then({ move value => json_text(value) })
+    let from_meta = json_member(meta_doc, "state_handle").and_then({ move value => json_text(value) })
+    if from_args is .Some(_) && from_meta is .Some(_) {
+        fail McpError.BadArguments { detail: "Supply state_handle only once" }
+    }
+    let handle = if from_args is .Some(_) { from_args } else { from_meta }
+    if handle is .Some(value) && !valid_state_handle(value) {
+        fail McpError.BadArguments { detail: "Invalid state_handle" }
+    }
+    let clean = mcp.Tool.Call { arguments_raw: std.json.Value.encode(json_object_set(args, "state_handle", .Null)), ..call.clone() }
+    (true, handle, clean)
 }
 
 priv fn valid_state_handle(handle: str) -> bool {
@@ -3413,30 +3445,6 @@ priv fn valid_state_handle(handle: str) -> bool {
         if ch < 48u32 || ch > 57u32 { return false }
     }
     true
-}
-
-priv fn request_state_handle(call: mcp.Tool.Call) -> Option<str> fails { McpError } {
-    let args = std.json.Value.parse(call.arguments_raw.clone()) catch { e => fail McpError.BadArguments { detail: e.format() } }
-    let from_args = json_member(args, "state_handle").and_then({ move value => json_text(value) })
-    let from_meta: Option<str> = .None
-    if call.meta.raw is .Some(raw) {
-        let doc = std.json.Value.parse(raw.as_str().to_owned()) catch { e => fail McpError.BadArguments { detail: e.format() } }
-        from_meta = json_member(doc, "state_handle").and_then({ move value => json_text(value) })
-    }
-    if from_args is .Some(_) && from_meta is .Some(_) {
-        fail McpError.BadArguments { detail: "Supply state_handle only once" }
-    }
-    let handle = if from_args is .Some(_) { from_args } else { from_meta }
-    if handle is .Some(value) && !valid_state_handle(value) {
-        fail McpError.BadArguments { detail: "Invalid state_handle" }
-    }
-    handle
-}
-
-priv fn strip_call_state_handle(call: mcp.Tool.Call) -> mcp.Tool.Call {
-    let doc = std.json.Value.parse(call.arguments_raw.clone()) catch { std.json.Bad { .. } => return call.clone() }
-    let args = json_object_set(doc, "state_handle", .Null)
-    mcp.Tool.Call { arguments_raw: std.json.Value.encode(args), ..call.clone() }
 }
 
 priv fn inject_call_state_handle(call: mcp.Tool.Call, handle: str) -> mcp.Tool.Call {
@@ -3483,13 +3491,12 @@ priv fn attach_invocation_metadata(move result: mcp.Tool.Result, tool_name: str)
 /// become `isError` results; only schema/argument problems and backend
 /// refusals raise `McpError`. The server state (observation ledger and delivery
 /// correlation, annotation buffer) threads through the upstream-compatible tools.
-pub fn handle_tool_call(call: mcp.Tool.Call, cfg: blooddrive.config.AppConfig, mut state: ServerState) -> mcp.Tool.Result needs { blooddrive.desktop.Backend, blooddrive.desktop.AtspiButtonOps, blooddrive.overlay.Hud, std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Unix, std.sys.Net, blooddrive.engine.ConfirmGate } fails { McpError } {
-    if !modern_request(call.clone()) {
-        return handle_tool_call_legacy(call, cfg, mut state)?
+pub fn handle_tool_call(call: mcp.Tool.Call, cfg: blooddrive.config.AppConfig, mut state: ServerState) -> mcp.Tool.Result needs { blooddrive.desktop.Backend, blooddrive.desktop.AtspiButtonOps, blooddrive.overlay.Hud, std.sys.Process, std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Unix, std.sys.Net, blooddrive.engine.ConfirmGate } fails { McpError } {
+    let (modern, requested, clean) = prepare_modern_call(call)?
+    if !modern {
+        return handle_tool_call_legacy(clean, cfg, mut state)?
     }
-    let name = call.name.clone()
-    let requested = request_state_handle(call.clone())?
-    let clean = strip_call_state_handle(call)
+    let name = clean.name.clone()
     if name == "desktop_observe" && requested is .None {
         let (handle, scoped) = allocate_client_scope(mut state.clone())?
         let scoped_call = inject_call_state_handle(clean, handle.clone())
@@ -3507,13 +3514,13 @@ pub fn handle_tool_call(call: mcp.Tool.Call, cfg: blooddrive.config.AppConfig, m
     attach_call_state_handle(move result, handle)
 }
 
-pub fn handle_tool_call_legacy(call: mcp.Tool.Call, cfg: blooddrive.config.AppConfig, mut state: ServerState) -> mcp.Tool.Result needs { blooddrive.desktop.Backend, blooddrive.desktop.AtspiButtonOps, blooddrive.overlay.Hud, std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Unix, std.sys.Net, blooddrive.engine.ConfirmGate } fails { McpError } {
+pub fn handle_tool_call_legacy(call: mcp.Tool.Call, cfg: blooddrive.config.AppConfig, mut state: ServerState) -> mcp.Tool.Result needs { blooddrive.desktop.Backend, blooddrive.desktop.AtspiButtonOps, blooddrive.overlay.Hud, std.sys.Process, std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Unix, std.sys.Net, blooddrive.engine.ConfirmGate } fails { McpError } {
     let tool_name = call.name.clone()
     let result = handle_tool_call_legacy_inner(call, cfg, mut state)?
     attach_invocation_metadata(move result, tool_name)
 }
 
-priv fn handle_tool_call_legacy_inner(call: mcp.Tool.Call, cfg: blooddrive.config.AppConfig, mut state: ServerState) -> mcp.Tool.Result needs { blooddrive.desktop.Backend, blooddrive.desktop.AtspiButtonOps, blooddrive.overlay.Hud, std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Unix, std.sys.Net, blooddrive.engine.ConfirmGate } fails { McpError } {
+priv fn handle_tool_call_legacy_inner(call: mcp.Tool.Call, cfg: blooddrive.config.AppConfig, mut state: ServerState) -> mcp.Tool.Result needs { blooddrive.desktop.Backend, blooddrive.desktop.AtspiButtonOps, blooddrive.overlay.Hud, std.sys.Process, std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Unix, std.sys.Net, blooddrive.engine.ConfirmGate } fails { McpError } {
     let name = call.name.clone()
     let flat_mutation = name == "click" || name == "move_cursor" || name == "type_text" || name == "press_key" || name == "scroll" || name == "open_url"
     if flat_mutation && mcp_control_refusal() is .Some(reason) {

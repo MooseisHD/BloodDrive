@@ -51,10 +51,17 @@ shareable extern service WaylandSys {
     fn blooddrive_wl_error(mut dst: [u8]) -> i64 = "blooddrive_wl_error";
     /// Capture one output (name None = first) into tightly packed RGBA8.
     fn blooddrive_wl_capture_output(name: Option<std.ffi.CStr>, mut dst: [u8]) -> i64 = "blooddrive_wl_capture_output";
+    /// Batched capture: one connection, every screencopy frame in flight at
+    /// once, converted and blitted straight into the RGBA canvas. `records`
+    /// are "name\x1fx\x1fy\x1f" triples with canvas-relative positions.
+    fn blooddrive_wl_capture_canvas(records: std.ffi.CStr, mut dst: [u8], canvas_w: u32, canvas_h: u32) -> i64 = "blooddrive_wl_capture_canvas";
     /// XWayland EWMH _NET_ACTIVE_WINDOW window id (0 when none).
     fn blooddrive_wl_foreground() -> u64 = "blooddrive_wl_foreground";
     /// _NET_WM_NAME / WM_NAME of a window as NUL-terminated UTF-8.
     fn blooddrive_wl_window_title(win: u64, mut dst: [u8]) -> i64 = "blooddrive_wl_window_title";
+    /// EWMH active window id (0 when none) and its title from a single X
+    /// connection; the foreground fallback avoids opening the display twice.
+    fn blooddrive_wl_active_window_title(mut win: u64, mut dst: [u8]) -> i64 = "blooddrive_wl_active_window_title";
     /// Capture one KMS output at the requested native RGBA geometry.
     fn blooddrive_wl_capture_kms(name: Option<std.ffi.CStr>, mut dst: [u8], width: u32, height: u32) -> i64 = "blooddrive_wl_capture_kms";
     /// Capture the primary Linux fbdev output at the requested RGBA geometry.
@@ -1538,7 +1545,10 @@ priv fn shm_monitors() -> Vec<MonitorInfo> needs { WaylandSys } fails { DesktopE
 }
 
 /// Shm capture path: one zwlr_screencopy frame per hit monitor, composed
-/// onto one canvas (upstream `compose_outputs` + `copy_monitor`).
+/// onto one canvas (upstream `compose_outputs` + `copy_monitor`). The C side
+/// captures every frame through ONE connection and ONE frame cycle, converting
+/// BGRA->RGBA and blitting straight into the canvas (no per-monitor buffers
+/// or Blood-side compositing copies).
 priv fn capture_shm(bounds: Rect) -> Frame needs { WaylandSys, std.mem.Arena } fails { DesktopError } {
     let mons = shm_monitors()?
     let hits = Vec.new<MonitorInfo>()
@@ -1549,19 +1559,23 @@ priv fn capture_shm(bounds: Rect) -> Frame needs { WaylandSys, std.mem.Arena } f
     if hits.len() == 0 {
         fail DesktopError.Backend { detail: "capture bounds are outside every monitor" }
     }
-    let canvas = Vec.filled<u8>(bounds.width.to_u64() * 4 * bounds.height.to_u64(), 0)
+    // Pack "name\x1fx\x1fy\x1f" triples with canvas-relative positions.
+    let records = std.bytes.Bytes.new()
     for i in 0..hits.len() {
         let .Some(m) = hits.get_cloned(i) else { continue }
-        let w = m.bounds.width
-        let h = m.bounds.height
-        let buf = Vec.filled<u8>(w.to_u64() * 4 * h.to_u64(), 0)
-        let mid = m.id.clone()
-        let cname = std.ffi.CStr.from_str(mid) catch { _ => fail DesktopError.InvalidInput { detail: "monitor id is not valid UTF-8 for a C string" } }
-        let n = WaylandSys.blooddrive_wl_capture_output(.Some(cname), mut buf)
-        if n < 0 {
-            fail DesktopError.Backend { detail: wayland_error_text() }
-        }
-        copy_region(mut canvas, bounds.width, buf, w, m.bounds.x - bounds.x, m.bounds.y - bounds.y)
+        records.push_str(m.id.clone())
+        records.push_byte(0x1f)
+        records.push_i64((m.bounds.x - bounds.x).to_i64())
+        records.push_byte(0x1f)
+        records.push_i64((m.bounds.y - bounds.y).to_i64())
+        records.push_byte(0x1f)
+    }
+    let rec = records.to_str() ?? ""
+    let cname = std.ffi.CStr.from_str(rec) catch { _ => fail DesktopError.InvalidInput { detail: "monitor records are not valid UTF-8 for a C string" } }
+    let canvas = Vec.filled<u8>(bounds.width.to_u64() * 4 * bounds.height.to_u64(), 0)
+    let n = WaylandSys.blooddrive_wl_capture_canvas(cname, mut canvas, bounds.width, bounds.height)
+    if n < 0 {
+        fail DesktopError.Backend { detail: wayland_error_text() }
     }
     Frame { bounds, pixels: canvas }
 }
@@ -1641,10 +1655,70 @@ priv fn capture_portal(bounds: Rect) -> Frame needs { PortalSys, WaylandSys, std
                     _ => ?,
                 }
                 if layouts.len() > 0 {
-                    // Capture one logical monitor rectangle at a time, then
-                    // resample it to the physical monitor and clip into the
-                    // requested physical region.  This preserves negative
-                    // origins and mixed per-monitor scale factors.
+                    // Full-canvas capture strategy: acquire the complete
+                    // authorized logical canvas once, then extract, resample
+                    // and compose each monitor's region in memory.  This
+                    // replaces the per-monitor capture_region loop, whose
+                    // first call misses the persistent-reader cache and falls
+                    // back to a one-shot GStreamer child that can time out.
+                    let cw = if info.canvas_w > 0 { info.canvas_w } else { info.width }
+                    let ch = if info.canvas_h > 0 { info.canvas_h } else { info.height }
+                    if cw > 0 && ch > 0 {
+                        let canvas = Vec.filled<u8>(cw.to_u64() * 4 * ch.to_u64(), 0)
+                        let got = PortalSys.blooddrive_portal_capture(mut canvas, cw.to_i64(), ch.to_i64())
+                        if got > 0 {
+                            // Canvas origin = min over monitor logical positions.
+                            let origin_x: i32 = 0
+                            let origin_y: i32 = 0
+                            let have_origin = false
+                            for i in 0..layouts.len() {
+                                let .Some(layout) = layouts.get_view(i) else { continue }
+                                if !have_origin {
+                                    origin_x = layout.logical.x
+                                    origin_y = layout.logical.y
+                                    have_origin = true
+                                } else {
+                                    if layout.logical.x < origin_x { origin_x = layout.logical.x }
+                                    if layout.logical.y < origin_y { origin_y = layout.logical.y }
+                                }
+                            }
+                            if have_origin {
+                                let pixels = Vec.new<u8>()
+                                let captured_monitors: u64 = 0
+                                for i in 0..layouts.len() {
+                                    let .Some(layout) = layouts.get_cloned(i) else { continue }
+                                    let m = layout.info.clone()
+                                    let logical_bounds = layout.logical
+                                    if !rect_overlaps(m.bounds, bounds) { continue }
+                                    let src_x = logical_bounds.x - origin_x
+                                    let src_y = logical_bounds.y - origin_y
+                                    if src_x < 0 || src_y < 0 ||
+                                        src_x + logical_bounds.width.to_i32() > cw.to_i32() ||
+                                        src_y + logical_bounds.height.to_i32() > ch.to_i32() {
+                                        continue
+                                    }
+                                    let logical = Vec.filled<u8>(logical_bounds.width.to_u64() * 4 * logical_bounds.height.to_u64(), 0)
+                                    for row in 0..logical_bounds.height {
+                                        let src_off = ((src_y + row.to_i32()).to_u64() * cw.to_u64() + src_x.to_u64()) * 4
+                                        let dst_off = row.to_u64() * logical_bounds.width.to_u64() * 4
+                                        std.Vec.copy_from_slice(mut logical, dst_off, canvas.view_of(), src_off, logical_bounds.width.to_u64() * 4)
+                                    }
+                                    if captured_monitors == 0 {
+                                        pixels = Vec.filled<u8>(bounds.width.to_u64() * 4 * bounds.height.to_u64(), 0)
+                                    }
+                                    copy_portal_region_native(mut pixels, bounds, logical, logical_bounds, m.bounds)
+                                    captured_monitors += 1
+                                }
+                                if captured_monitors > 0 {
+                                    return Frame { bounds, pixels }
+                                }
+                            }
+                        }
+                    }
+                    // Fallback: capture one logical monitor rectangle at a
+                    // time, then resample it to the physical monitor and clip
+                    // into the requested physical region.  This preserves
+                    // negative origins and mixed per-monitor scale factors.
                     let pixels = Vec.new<u8>()
                     let requested: i64 = 0
                     for i in 0..layouts.len() {
@@ -1664,8 +1738,10 @@ priv fn capture_portal(bounds: Rect) -> Frame needs { PortalSys, WaylandSys, std
                         let got = PortalSys.blooddrive_portal_capture_region(mut logical, logical_bounds.width.to_i64(), logical_bounds.height.to_i64(), logical_bounds.x.to_i64(), logical_bounds.y.to_i64())
                         if got == 0 { continue }
                         if got < 0 {
+                            // Recoverable frame acquisition failure: the C
+                            // layer preserves the authorized session, so do
+                            // not close it here either.
                             let detail = portal_error_text()
-                            portal_close_quiet()
                             fail DesktopError.Backend { detail: "ScreenCast portal capture failed for monitor '$mid': $detail" }
                         }
                         if requested == 1 && m.bounds == bounds &&
@@ -1679,7 +1755,6 @@ priv fn capture_portal(bounds: Rect) -> Frame needs { PortalSys, WaylandSys, std
                         captured_monitors += 1
                     }
                     if captured_monitors == 0 {
-                        portal_close_quiet()
                         fail DesktopError.Backend { detail: "capture bounds are outside every shared portal monitor" }
                     }
                     return Frame { bounds, pixels }
@@ -2064,10 +2139,12 @@ pub layer Wayland: Backend needs { WaylandSys, WaylandX11Sys, PortalSys, std.sys
         // AT-SPI sees native Wayland windows and supplies semantics/extents;
         // EWMH is only a fallback for XWayland windows.
         if atspi_foreground_window() is .Some(w) { return .Some(w) }
-        let win = WaylandSys.blooddrive_wl_foreground()
-        if win == 0 { return .None }
+        // One X connection yields both the active window and its title; the
+        // previous fallback opened the display twice.
+        let win: u64 = 0
         let buf = Vec.filled<u8>(512, 0)
-        let n = WaylandSys.blooddrive_wl_window_title(win, mut buf)
+        let n = WaylandSys.blooddrive_wl_active_window_title(mut win, mut buf)
+        if win == 0 { return .None }
         let title: str = if n > 0 { std.text.from_utf8(buf.slice(0, n.to_u64())) ?? "" } else { "" }
         .Some(WindowInfo { id: std.text.show(win), title: title, app: .None, bounds: .None })
     }
