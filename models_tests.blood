@@ -54,6 +54,29 @@ priv fn test_cfg(providers: Vec<(str, blooddrive.config.ProviderConfig)>, routes
     }
 }
 
+priv fn json_string_field(value: std.json.Value, key: str) -> Option<str> {
+    match value.get_view(key) {
+        .Some(field) => field.as_str(),
+        .None => .None,
+    }
+}
+
+priv fn json_nested_string_field(value: std.json.Value, outer: str, inner: str) -> Option<str> {
+    let .Some(field) = value.get_view(outer) else { return .None }
+    match field.get_view(inner) {
+        .Some(nested) => nested.as_str(),
+        .None => .None,
+    }
+}
+
+priv fn json_nested_number_field(value: std.json.Value, outer: str, inner: str) -> Option<f64> {
+    let .Some(field) = value.get_view(outer) else { return .None }
+    match field.get_view(inner) {
+        .Some(nested) => nested.as_f64(),
+        .None => .None,
+    }
+}
+
 /// A basalt-style `/v1/models` body with the meta fields the live Basalt
 /// server sends (plus extra fields a strict decoder might choke on).
 priv fn basalt_models_json() -> str {
@@ -156,6 +179,71 @@ pub layer FlakyRecover(move fail_status: u16, move fail_times: u64, move body: s
             out.push(Result.Ok(http.ClientResponse { status: status, headers: http.ClientHeaders.new(), body: bytes, method: req.method, url: req.url.clone() }))
         }
         out
+    }
+}
+
+@derive(std.Eq)
+priv struct IncrementalClientState {
+    priv calls: u64,
+    priv cap: http.BodyMintCap,
+    priv body: Vec<u8>,
+    priv first_len: u64,
+    priv cursor: u64,
+    priv early_delivery: bool,
+}
+
+/// A two-chunk client that yields after chunk one. Chunk two records whether
+/// the caller has already received delta one, proving incremental delivery.
+pub layer IncrementalReadClient(
+    move state: std.sync.Shared<std.sync.Mutex<IncrementalClientState>>,
+    move seen: std.sync.Shared<std.sync.Mutex<Vec<str>>>,
+): http.Client needs { std.tasks.Tasks } {
+    fn open(req: http.ClientRequest) -> http.OpenedResponse fails { http.ClientError } {
+        let _ = req
+        let (status, handle) = std.sync.Shared.with_mutex<IncrementalClientState, (u16, http.BodyHandle)>(state, |mut s: IncrementalClientState| {
+            s.calls = s.calls + 1
+            s.cursor = 0
+            (200u16, http.BodyHandle.mint(s.cap, 0u32, s.calls.to_u32()))
+        })
+        http.OpenedResponse.new(status, http.ClientHeaders.new(), handle)
+    }
+
+    fn read_body(mut handle: http.BodyHandle, max_bytes: u64) -> http.ClientBodyChunk fails { http.ClientError } {
+        let _ = handle
+        let (data, done, first) = std.sync.Shared.with_mutex<IncrementalClientState, (Vec<u8>, bool, bool)>(state, |mut s: IncrementalClientState| {
+            if s.cursor > 0 {
+                for _ in 0..1000 {
+                    let count = std.sync.Shared.with_mutex<Vec<str>, u64>(seen, |mut deltas: Vec<str>| deltas.len())
+                    if count > 0 {
+                        s.early_delivery = true
+                        break
+                    }
+                    std.tasks.sleep(std.time.millis(1)) catch { e => { let _ = dbg(e) } }
+                }
+            }
+            let start = s.cursor
+            let wanted = if s.cursor == 0 { s.first_len } else { s.body.len() - start }
+            let room = std.num.min<u64>(max_bytes, wanted)
+            s.cursor = start + room
+            let data: Vec<u8> = Vec.new()
+            for i in start..(start + room) {
+                data.push(s.body[i])
+            }
+            (data, s.cursor >= s.body.len(), s.cursor == room)
+        })
+        if first {
+            std.tasks.sleep(std.time.millis(1)) catch { e => { let _ = dbg(e) } }
+        }
+        http.ClientBodyChunk { data: data, done: done }
+    }
+
+    fn close_body(move handle: http.BodyHandle) fails { http.ClientError } {
+        let _ = http.BodyHandle.unpack(http.next_client_issuer(), move handle)
+    }
+
+    fn execute_all(reqs: [http.ClientRequest], max_in_flight: u64) -> Vec<Result<http.ClientResponse, http.ClientError>> {
+        let _ = (reqs, max_in_flight)
+        Vec.new()
     }
 }
 
@@ -754,6 +842,80 @@ test "fnv1a64 hashes stably and distinguishes strings" {
     assert fnv1a64("Qwen4-35B-A3B Heretic") != fnv1a64("Qwen4-35B-A3B Heretic ")
 }
 
+pub layer RecordingToolExecutor: ToolExecutor {
+    fn execute(call: ToolCall) -> ToolResponse fails { ModelError } {
+        ToolResponse { call_id: call.id.clone(), output: tool_arguments(call)? }
+    }
+}
+
+test "tool calls decode execute and map structured responses" {
+    provide { http.Client.Stub(.empty()), std.tasks.Tasks.Deterministic, RecordingToolExecutor } {
+        http.ClientStubCtrl.on_post("/v1/chat/completions", 200, "{\"choices\":[{\"message\":{\"content\":null,\"tool_calls\":[{\"id\":\"call-1\",\"type\":\"function\",\"function\":{\"name\":\"inspect\",\"arguments\":{\"x\":1}}}]}}]}")
+        let p = test_basalt_provider()
+        let reply = brain_chat(p, test_stream_messages())?
+        assert reply.tool_calls.len() == 1 && reply.tool_calls[0].id == "call-1" && reply.tool_calls[0].name == "inspect"
+        let responses = execute_tool_calls(reply.tool_calls)?
+        assert responses.len() == 1 && responses[0].call_id == "call-1"
+        assert responses[0].output.get_view("x") is .Some
+        let chat = tool_response_chat(responses[0].clone())
+        assert chat.contains("\"role\":\"tool\"") && chat.contains("call-1") && chat.contains("\"x\":1")
+        assert tool_response_ollama(responses[0].clone(), "inspect").contains("tool_name")
+        assert tool_response_responses(responses[0].clone()).contains("function_call_output")
+        assert tool_response_anthropic(responses[0].clone()).contains("tool_result")
+        assert tool_response_gemini(responses[0].clone(), "inspect").contains("functionResponse")
+        let invalid = try {
+            let _ = tool_arguments(ToolCall { id: "bad".clone(), name: "inspect".clone(), arguments: "not-json".clone() })?
+            "ok"
+        } catch {
+            ModelError.BadResponse { .. } => "invalid",
+            e => std.text.show(e),
+        }
+        assert invalid == "invalid"
+    }
+}
+
+test "streaming tool call fragments assemble before execution" {
+    provide { http.Client.Stub(.empty()), std.tasks.Tasks.Deterministic, RecordingToolExecutor } {
+        let sse = "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call-1\",\"function\":{\"name\":\"ins\",\"arguments\":\"{\\\"x\\\":\"}}]}}]}\n\ndata: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"name\":\"pect\",\"arguments\":\"1}\"}}]}}]}\n\n"
+        http.ClientStubCtrl.on_post("/v1/chat/completions", 200, sse)
+        let reply = brain_chat_stream(test_basalt_provider(), test_stream_messages(), |_delta: str| -> bool { true })?
+        assert reply.tool_calls.len() == 1 && reply.tool_calls[0].name == "inspect"
+        let responses = execute_tool_calls(reply.tool_calls)?
+        assert responses[0].output.get_view("x") is .Some
+    }
+}
+
+test "Responses and Anthropic and Gemini decode tool calls" {
+    provide { http.Client.Stub(.empty()), std.tasks.Tasks.Deterministic } {
+        http.ClientStubCtrl.on_post("/v1/responses", 200, "{\"output\":[{\"type\":\"function_call\",\"call_id\":\"fc1\",\"name\":\"inspect\",\"arguments\":{\"x\":1}}],\"status\":\"completed\"}")
+        let responses = test_adapter_provider("openai-responses", "https://api.example.com/v1/responses", "gpt-4o")
+        let reply = brain_chat(responses, test_stream_messages())?
+        assert reply.tool_calls.len() == 1 && reply.tool_calls[0].id == "fc1" && reply.tool_calls[0].name == "inspect"
+        http.ClientStubCtrl.on_post("/v1/messages", 200, "{\"content\":[{\"type\":\"tool_use\",\"id\":\"ta1\",\"name\":\"inspect\",\"input\":{\"x\":1}}],\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}")
+        let anthropic = test_adapter_provider("anthropic", "https://api.example.com/v1/messages", "claude-test")
+        let reply = brain_chat(anthropic, test_stream_messages())?
+        assert reply.tool_calls.len() == 1 && reply.tool_calls[0].id == "ta1" && reply.tool_calls[0].name == "inspect"
+        http.ClientStubCtrl.on_post("/v1beta/models/gemini-test:generateContent", 200, "{\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"functionCall\":{\"name\":\"inspect\",\"args\":{\"x\":1}}}]}}]}")
+        let gemini = test_adapter_provider("gemini-http", "https://generativelanguage.googleapis.com", "gemini-test")
+        let reply = brain_chat(gemini, test_stream_messages())?
+        assert reply.tool_calls.len() == 1 && reply.tool_calls[0].name == "inspect"
+    }
+}
+
+test "Responses and Anthropic streaming tool arguments assemble" {
+    provide { http.Client.Stub(.empty()), std.tasks.Tasks.Deterministic } {
+        let responses_sse = "data: {\"type\":\"response.function_call_arguments.delta\",\"output_index\":0,\"delta\":\"{\\\"x\\\":\"}\n\ndata: {\"type\":\"response.function_call_arguments.delta\",\"output_index\":0,\"delta\":\"1}\"}\n\ndata: {\"type\":\"response.function_call_arguments.done\",\"output_index\":0,\"item\":{\"type\":\"function_call\",\"call_id\":\"fc1\",\"name\":\"inspect\",\"arguments\":{\"x\":1}}}\n\n"
+        http.ClientStubCtrl.on_post("/v1/responses", 200, responses_sse)
+        let responses = test_adapter_provider("openai-responses", "https://api.example.com/v1/responses", "gpt-4o")
+        let reply = brain_chat_stream(responses, test_stream_messages(), |_delta: str| -> bool { true })?
+        assert reply.tool_calls.len() == 1 && reply.tool_calls[0].name == "inspect"
+        http.ClientStubCtrl.on_post("/v1/messages", 200, "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"ta1\",\"name\":\"inspect\",\"input\":{}}}\n\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"input_json_delta\",\"input\":\"{\\\"x\\\":\"}}\n\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"input_json_delta\",\"input\":\"1}\"}}\n\n")
+        let anthropic = test_adapter_provider("anthropic", "https://api.example.com/v1/messages", "claude-test")
+        let reply = brain_chat_stream(anthropic, test_stream_messages(), |_delta: str| -> bool { true })?
+        assert reply.tool_calls.len() == 1 && reply.tool_calls[0].id == "ta1" && reply.tool_calls[0].name == "inspect"
+    }
+}
+
 // --- Streaming (SSE) ---
 
 test "brain_chat_stream parses SSE deltas and final-chunk usage" {
@@ -800,6 +962,34 @@ test "brain_chat_stream honors an early on_delta stop" {
         })?
         assert seen.len() == 2
         assert reply.text == "onetwo"
+    }
+}
+
+test "brain_chat_stream delivers delta one before reading delta two" {
+    let first = "data: {\"choices\":[{\"delta\":{\"content\":\"one\"}}]}\n\n"
+    let sse = "data: {\"choices\":[{\"delta\":{\"content\":\"one\"}}]}\n\ndata: {\"choices\":[{\"delta\":{\"content\":\"two\"}}]}\n\n"
+    let state: std.sync.Shared<std.sync.Mutex<IncrementalClientState>> = std.sync.Shared.new_mutex(IncrementalClientState {
+        calls: 0,
+        cap: http.next_client_issuer(),
+        body: std.bytes.of_str(sse),
+        first_len: first.len(),
+        cursor: 0,
+        early_delivery: false,
+    })
+    let seen: std.sync.Shared<std.sync.Mutex<Vec<str>>> = std.sync.Shared.new_mutex(Vec.new())
+    defer std.sync.Shared.release_mutex(move state)
+    defer std.sync.Shared.release_mutex(move seen)
+    provide { IncrementalReadClient(std.sync.Shared.share(state), std.sync.Shared.share(seen)), std.tasks.PoolTasks } {
+        let p = test_basalt_provider()
+        let reply = brain_chat_stream(p, test_stream_messages(), |delta: str| -> bool {
+            std.sync.Shared.with_mutex<Vec<str>, ()>(seen, |mut deltas: Vec<str>| deltas.push(delta.clone()))
+            true
+        })?
+        assert reply.text == "onetwo"
+        let early = std.sync.Shared.with_mutex<IncrementalClientState, bool>(state, |mut s: IncrementalClientState| s.early_delivery)
+        assert early
+        let count = std.sync.Shared.with_mutex<Vec<str>, u64>(seen, |mut deltas: Vec<str>| deltas.len())
+        assert count == 2
     }
 }
 
@@ -1019,6 +1209,13 @@ priv fn test_adapter_provider(kind: str, endpoint: str, model: str) -> ResolvedP
     }
 }
 
+priv fn test_config_provider(kind: str, model: str, key_env: Option<str>) -> blooddrive.config.ProviderConfig {
+    blooddrive.config.ProviderConfig {
+        kind: kind.clone(), endpoint: .None, model: .Some(model.clone()), api_key_env: key_env.clone(),
+        credential_name: .None, thinking: .None, timeout_secs: .None, vision_max_edge: .None,
+    }
+}
+
 /// A four-by-two RGBA fixture used to prove request-time resizing.
 priv fn test_vision_frame() -> blooddrive.desktop.Frame {
     blooddrive.desktop.Frame {
@@ -1175,6 +1372,1271 @@ test "usage meter tracks priced and unpriced replies" {
     assert estimate_cost_usd(unknown, 1, 0, 1) is .None
 }
 
+test "additional provider kinds resolve reference endpoints and credentials" {
+    provide { std.sys.Env.Test, std.sys.MemFs } {
+        std.sys.Env.Test.set("DSK_TEST_KEY", "sk-test-123")
+        let custom_provider = test_config_provider("custom", "custom-model", .Some("DSK_TEST_KEY"))
+        custom_provider.endpoint = .Some("https://custom.example/v1".clone())
+        let cfg = test_cfg(
+            [
+                ("cerebras", test_config_provider("cerebras", "cerebras-model", .Some("DSK_TEST_KEY"))),
+                ("vllm", test_config_provider("vllm", "local-model", .None)),
+                ("sglang", test_config_provider("sglang", "local-model", .None)),
+                ("seppia", test_config_provider("seppia", "local-model", .None)),
+                ("strata", test_config_provider("strata", "strata-s1", .None)),
+                ("custom", custom_provider),
+                ("decisions", test_config_provider("openai-decisions", "gpt-4o", .Some("DSK_TEST_KEY"))),
+                ("transcribe", test_config_provider("openai-transcribe", "whisper-1", .Some("DSK_TEST_KEY"))),
+                ("grounding", test_config_provider("openai-grounding", "gpt-4o", .Some("DSK_TEST_KEY"))),
+            ],
+            test_routes("cerebras"),
+        )
+        let expected = [
+            ("cerebras", "https://api.cerebras.ai/v1/chat/completions"),
+            ("vllm", "http://127.0.0.1:8000/v1/chat/completions"),
+            ("sglang", "http://127.0.0.1:30000/v1/chat/completions"),
+            ("seppia", "http://127.0.0.1:8080/v1/chat/completions"),
+            ("strata", "http://127.0.0.1:8080/v1/chat/completions"),
+            ("custom", "https://custom.example/v1/chat/completions"),
+            ("decisions", "https://api.openai.com/v1/decisions"),
+            ("transcribe", "https://api.openai.com/v1/audio/transcriptions"),
+            ("grounding", "https://api.openai.com/v1/chat/completions"),
+        ]
+        for (name, endpoint) in expected {
+            let route = blooddrive.config.RoleRoute { provider: name.clone(), model: .None }
+            let p = resolve_role("brain", route, cfg, .None)?
+            assert p.endpoint == .Some(endpoint.clone())
+            if name == "cerebras" || name == "custom" || name == "decisions" || name == "transcribe" || name == "grounding" {
+                assert p.api_key == .Some("sk-test-123")
+            } else {
+                assert p.api_key is .None
+            }
+        }
+        let optional_provider = test_config_provider("vllm", "", .None)
+        optional_provider.model = .None
+        let optional_cfg = test_cfg([("optional", optional_provider)], test_routes("optional"))
+        let optional = resolve_role("brain", optional_cfg.routing.brain, optional_cfg, .None)?
+        assert optional.model == "" && optional.endpoint == .Some("http://127.0.0.1:8000/v1/chat/completions".clone())
+        let missing_custom = test_config_provider("custom", "custom-model", .Some("DSK_TEST_KEY"))
+        let missing_cfg = test_cfg([("missing", missing_custom)], test_routes("missing"))
+        let missing = try {
+            let _ = resolve_role("brain", missing_cfg.routing.brain, missing_cfg, .None)?
+            "ok"
+        } catch {
+            ModelError.Unsupported { .. } => "unsupported",
+            e => std.text.show(e),
+        }
+        assert missing == "unsupported"
+    }
+}
+
+test "extended provider config round-trips and resolves every field" {
+    provide { std.sys.Env.Test, std.sys.MemFs } {
+        std.sys.Env.Test.set("DSK_TEST_KEY", "sk-test-123")
+        let source = r#"[providers.extended]
+kind = "openai-realtime"
+endpoint = "https://api.example.com/v1"
+model = "gpt-realtime"
+api_key_env = "DSK_TEST_KEY"
+transcription_language = "en"
+region = "singapore"
+workspace_id = "workspace-1"
+supports_store_false = false
+tools = false
+strict_confirmed_playback = true
+reasoning_effort = "high"
+temperature = 0.4
+top_p = 0.7
+max_tokens = 2048
+voice = "Puck"
+context_window = 32768
+duplex = true
+vision_detail = "high"
+future_field = "keep"
+
+[providers.extended.http_headers]
+x-project = "active"
+x-tenant = "blue"
+
+[providers.extended.cache]
+prompt_cache_key = "cache-key"
+anthropic_breakpoint = true
+gemini_prefix = true
+cache_prompt = false
+id_slot = 3
+keep_alive = "5m"
+
+[providers.extended.lifecycle]
+install_snapshot = true
+drain = true
+frame_delivery = true
+pointing = true
+
+[providers.budget]
+kind = "basalt"
+model = "budget-model"
+thinking_budget = 1024
+
+[routing]
+brain = { provider = "extended" }
+"#
+        let cfg = blooddrive.config.decode_config(toml.parse(source)?)?
+        cfg.source.text = .Some(source.clone())
+        let canonical = blooddrive.config.canonical_config_text(cfg.clone())?
+        assert canonical.contains("future_field") && canonical.contains("context_window")
+        assert canonical.contains("prompt_cache_key") && canonical.contains("install_snapshot")
+        assert canonical.contains("workspace_id") && canonical.contains("vision_detail")
+        let p = resolve_role("brain", blooddrive.config.RoleRoute { provider: "extended".clone(), model: .None }, cfg.clone(), .None)?
+        assert p.http_headers.len() == 2 && p.transcription_language == .Some("en".clone())
+        assert p.r#region == .Some("singapore".clone()) && p.workspace_id == .Some("workspace-1".clone())
+        assert p.supports_store_false == .Some(false) && p.store == .Some(true)
+        assert p.tools_enabled == .Some(false) && p.strict_confirmed_playback
+        assert p.thinking_budget is .None && p.reasoning_effort == .Some("high".clone())
+        assert p.temperature == .Some(0.4) && p.top_p == .Some(0.7) && p.max_tokens == .Some(2048) && p.voice == .Some("Puck".clone())
+        assert p.context_window == .Some(32768) && p.duplex == .Some(true) && p.vision_detail == .Some("high".clone())
+        let .Some(lifecycle) = p.lifecycle.clone() else { assert false; return }
+        assert lifecycle.install_snapshot && lifecycle.drain && lifecycle.frame_delivery && lifecycle.pointing
+        let .Some(cache) = p.cache.clone() else { assert false; return }
+        assert cache.prompt_cache_key == .Some("cache-key".clone()) && cache.anthropic_breakpoint == .Some(true)
+        assert cache.gemini_prefix == .Some(true) && cache.cache_prompt == .Some(false)
+        assert cache.id_slot == .Some(3) && cache.keep_alive == .Some("5m".clone())
+        let budget = resolve_role("brain", blooddrive.config.RoleRoute { provider: "budget".clone(), model: .None }, cfg.clone(), .None)?
+        assert budget.thinking_budget == .Some(1024)
+        let encoded = blooddrive.config.encode_config(cfg)
+        let again = blooddrive.config.decode_config(toml.parse(encoded)?)?
+        let roundtrip = resolve_role("brain", blooddrive.config.RoleRoute { provider: "extended".clone(), model: .None }, again, .None)?
+        assert roundtrip.context_window == .Some(32768) && roundtrip.max_tokens == .Some(2048) && roundtrip.cache is .Some
+        assert roundtrip.http_headers.len() == 2 && roundtrip.r#region == .Some("singapore".clone())
+    }
+}
+
+test "max_tokens resolves and per-call options override without losing the default" {
+    provide { std.sys.Env.Test, std.sys.MemFs } {
+        let provider = test_config_provider("basalt", "model", .None)
+        provider.max_tokens = .Some(1024)
+        let cfg = test_cfg([("work", provider)], test_routes("work"))
+        let p = resolve_role("brain", cfg.routing.brain, cfg, .None)?
+        assert p.max_tokens == .Some(1024)
+        let opts = chat_options_new()
+        opts.max_tokens = .Some(2048)
+        let controlled = provider_with_chat_options(p, opts)
+        assert controlled.max_tokens == .Some(2048)
+        let partial = chat_options_new()
+        let preserved = provider_with_chat_options(controlled, partial)
+        assert preserved.max_tokens == .Some(2048)
+    }
+}
+
+test "chat options overlay preserves extended config and emits headers cache and context" {
+    provide { http.Client.Stub(.empty()), std.tasks.Tasks.Deterministic } {
+        let p = test_basalt_provider()
+        p.http_headers = Vec.new<blooddrive.config.HttpHeader>()
+        p.http_headers.push(blooddrive.config.HttpHeader { name: "x-project".clone(), value: "active".clone() })
+        p.context_window = .Some(32768)
+        p.top_p = .Some(0.7)
+        p.reasoning_effort = .Some("low".clone())
+        p.transcription_language = .Some("fr".clone())
+        p.tools_enabled = .Some(true)
+        p.cache = .Some(blooddrive.config.ProviderCacheConfig {
+            prompt_cache_key: .Some("cache-key".clone()), id_slot: .Some(3), cache_prompt: .Some(false), keep_alive: .Some("5m".clone()),
+        })
+        let opts = chat_options_new()
+        opts.temperature = .Some(0.9)
+        opts.tools = Vec.new<ToolDefinition>()
+        opts.tools.push(ToolDefinition { name: "inspect".clone(), parameters: std.json.Value.parse("{\"type\":\"object\"}")? })
+        let controlled = provider_with_chat_options(p, opts)
+        assert controlled.top_p == .Some(0.7) && controlled.context_window == .Some(32768)
+        assert controlled.reasoning_effort == .Some("low".clone()) && controlled.transcription_language == .Some("fr".clone())
+        http.ClientStubCtrl.on_get("/v1/models", 200, basalt_models_json())
+        let caps = probe_caps(controlled.clone())
+        assert caps.tools && caps.context_tokens == 32768
+        let req = chat_request(controlled.clone(), test_stream_messages())?
+        let reqs = http.ClientStubCtrl.requests()
+        assert reqs[reqs.len() - 1].headers.get("x-project") == .Some("active".clone())
+        let body_text = match req.body {
+            http.ClientBody.Json { data: d } => d,
+            _ => "",
+        }
+        let wire = std.json.decode<WireRequest>(body_text)?
+        assert wire.id_slot == .Some(3) && wire.cache_prompt == .Some(false)
+        assert wire.prompt_cache_key == .Some("cache-key".clone())
+        assert wire.temperature == .Some(0.9) && wire.top_p == .Some(0.7)
+        assert wire.reasoning_effort == .Some("low".clone()) && wire.tools is .Some
+        controlled.tools_enabled = .Some(false)
+        let disabled = chat_request(controlled, test_stream_messages())?
+        let disabled_body = match disabled.body {
+            http.ClientBody.Json { data: d } => d,
+            _ => "",
+        }
+        let disabled_wire = std.json.decode<WireRequest>(disabled_body)?
+        assert disabled_wire.tools is .None && !probe_caps(controlled).tools
+    }
+}
+
+test "unset cache options stay out of legacy request bodies" {
+    let req = chat_request(test_basalt_provider(), test_stream_messages())?
+    let body = match req.body {
+        http.ClientBody.Json { data: d } => d,
+        _ => "",
+    }
+    assert !body.contains("id_slot") && !body.contains("cache_prompt") && !body.contains("keep_alive")
+}
+
+test "protocol options cover responses ollama and realtime routes" {
+    provide { http.Client.Stub(.empty()), std.tasks.Tasks.Deterministic } {
+        let responses = test_adapter_provider("openai-responses", "https://api.example.com/v1/responses", "gpt-4o")
+        responses.supports_store_false = .Some(false)
+        responses.reasoning_effort = .Some("high".clone())
+        responses.cache = .Some(blooddrive.config.ProviderCacheConfig { prompt_cache_key: .Some("cache-key".clone()), id_slot: .Some(3) })
+        let req = responses_request(responses, test_stream_messages(), false)?
+        let body_text = match req.body {
+            http.ClientBody.Json { data: d } => d,
+            _ => "",
+        }
+        let wire = std.json.decode<WireResponsesRequest>(body_text)?
+        assert wire.store && wire.id_slot == .Some(3) && wire.cache_prompt == .Some(true)
+        assert wire.prompt_cache_key == .Some("cache-key".clone())
+        let .Some(reasoning) = wire.reasoning.clone() else { assert false; return }
+        assert reasoning.effort == "high"
+
+        let ollama = test_ollama_provider("http://localhost:11434")
+        ollama.reasoning_effort = .Some("high".clone())
+        ollama.enable_thinking = .Some(true)
+        ollama.cache = .Some(blooddrive.config.ProviderCacheConfig { keep_alive: .Some("5m".clone()) })
+        let req = ollama_request(ollama, test_stream_messages(), false)?
+        let body_text = match req.body {
+            http.ClientBody.Json { data: d } => d,
+            _ => "",
+        }
+        let wire = std.json.decode<WireOllamaRequest>(body_text)?
+        assert wire.keep_alive == .Some("5m".clone())
+        let .Some(think) = wire.think.clone() else { assert false; return }
+        assert think.as_str() == .Some("high".clone())
+
+        let vllm = test_adapter_provider("vllm-omni-realtime", "ws://127.0.0.1:8000/v1/realtime", "omni")
+        vllm.duplex = .Some(true)
+        let route = realtime_route(vllm)?
+        assert route.contains("duplex=1") && route.contains("autostart=0") && route.contains("model=omni")
+        let realtime = test_adapter_provider("openai-realtime", "wss://api.openai.com/v1/realtime", "gpt-realtime")
+        realtime.cache = .Some(blooddrive.config.ProviderCacheConfig { prompt_cache_key: .Some("cache-key".clone()), id_slot: .Some(3) })
+        let events = realtime_encode_events(realtime, test_stream_messages())?
+        assert events[0].contains("cache-key") && events[0].contains("id_slot") && events[0].contains("cache_prompt")
+    }
+}
+
+test "dashscope region and workspace resolve realtime endpoints" {
+    provide { std.sys.Env.Test, std.sys.MemFs } {
+        std.sys.Env.Test.set("DSK_TEST_KEY", "sk-test-123")
+        let workspace = test_config_provider("qwen", "qwen3.8-omni", .Some("DSK_TEST_KEY"))
+        workspace.r#region = .Some("singapore".clone())
+        workspace.workspace_id = .Some("workspace-1".clone())
+        let cfg = test_cfg([("workspace", workspace)], test_routes("workspace"))
+        let p = resolve_role("brain", cfg.routing.brain, cfg, .None)?
+        assert p.endpoint == .Some("wss://workspace-1.ap-southeast-1.maas.aliyuncs.com/v1/realtime".clone())
+        assert realtime_route(p)? == "wss://workspace-1.ap-southeast-1.maas.aliyuncs.com/v1/realtime?model=qwen3.8-omni"
+        let legacy = test_config_provider("qwen", "qwen-old", .Some("DSK_TEST_KEY"))
+        let legacy_cfg = test_cfg([("legacy", legacy)], test_routes("legacy"))
+        let old = resolve_role("brain", legacy_cfg.routing.brain, legacy_cfg, .None)?
+        assert old.endpoint == .Some("wss://dashscope.aliyuncs.com/v1/realtime".clone())
+        assert realtime_route(old)? == "wss://dashscope.aliyuncs.com/v1/realtime?model=qwen-old"
+        let missing = test_config_provider("qwen", "qwen3.8-omni", .Some("DSK_TEST_KEY"))
+        let missing_cfg = test_cfg([("missing", missing)], test_routes("missing"))
+        let error = try {
+            let _ = resolve_role("brain", missing_cfg.routing.brain, missing_cfg, .None)?
+            "ok"
+        } catch {
+            ModelError.Unsupported { .. } => "unsupported",
+            e => std.text.show(e),
+        }
+        assert error == "unsupported"
+    }
+}
+
+test "chat options map tools and generation controls without ProviderConfig edits" {
+    provide { http.Client.Stub(.empty()), std.tasks.Tasks.Deterministic } {
+        let schema = std.json.Value.parse("{\"type\":\"object\",\"properties\":{\"x\":{\"type\":\"number\"}}}")?
+        let opts = chat_options_new()
+        opts.tools = Vec.new<ToolDefinition>()
+        opts.tools.push(ToolDefinition { name: "inspect".clone(), description: .Some("Inspect the screen".clone()), parameters: schema })
+        opts.temperature = .Some(0.25)
+        opts.top_p = .Some(0.8)
+        opts.max_tokens = .Some(123)
+        opts.reasoning_effort = .Some("high".clone())
+        opts.enable_thinking = .Some(false)
+        let p = provider_with_chat_options(test_basalt_provider(), opts)
+        http.ClientStubCtrl.on_get("/v1/models", 200, basalt_models_json())
+        let caps = probe_caps(p.clone())
+        assert caps.tools
+        let req = chat_request(p, test_stream_messages())?
+        let reqs = http.ClientStubCtrl.requests()
+        let _ = reqs
+        // Build the request directly as well; no HTTP client is needed for the
+        // wire-shape assertion.
+        let body_text = match req.body {
+            http.ClientBody.Json { data: d } => d,
+            _ => "",
+        }
+        let wire = std.json.decode<WireRequest>(body_text)?
+        assert wire.max_tokens == .Some(123)
+        assert wire.temperature == .Some(0.25) && wire.top_p == .Some(0.8)
+        assert wire.reasoning_effort == .Some("high".clone())
+        assert wire.chat_template_kwargs is .Some
+        let .Some(tools) = wire.tools else { assert false; return }
+        assert tools.len() == 1 && tools[0].function.name == "inspect"
+        assert tools[0].function.parameters.is_object()
+    }
+}
+
+test "OpenAI transcription uploads WAV and decodes final text" {
+    provide { http.Client.Stub(.empty()), std.tasks.Tasks.Deterministic } {
+        http.ClientStubCtrl.on_post("/v1/audio/transcriptions", 200, "{\"text\":\"hello transcript\",\"language\":\"en\"}")
+        let p = test_adapter_provider("openai-transcribe", "https://api.example.com/v1/audio/transcriptions", "whisper-1")
+        let result = transcribe_audio(p, std.bytes.of_str("RIFF"), .Some("en"))?
+        assert result.text == "hello transcript" && result.language == .Some("en".clone())
+        let reqs = http.ClientStubCtrl.requests()
+        let body = match reqs[0].body {
+            http.ClientBody.Bytes { data: d } => d,
+            _ => Vec.new<u8>(),
+        }
+        let text = std.text.from_utf8_slice(body.view_of())?
+        assert text.contains("whisper-1") && text.contains("name=\"language\"") && text.contains("RIFF")
+    }
+}
+
+test "OpenAI decisions encode questions and validate named answers" {
+    let questions = Vec.new<DecisionQuestion>()
+    questions.push(DecisionQuestion { name: "review".clone(), instructions: "Review it".clone(), kind: .Predicate })
+    let pick = DecisionQuestion {
+        name: "pick".clone(), instructions: "Pick one".clone(), kind: .Choice,
+        choices: Vec.new<DecisionChoice>(),
+    }
+    pick.choices.push(DecisionChoice { value: "a".clone(), description: "Left".clone() })
+    questions.push(pick)
+    let encoded = openai_decisions_encode("gpt-4o", "state", [], questions)?
+    assert encoded.contains("\"questions\"") && encoded.contains("predicate") && encoded.contains("choice")
+    let answers = openai_decisions_decode_answers("{\"answers\":[{\"name\":\"review\",\"type\":\"predicate\",\"probability\":0.75},{\"name\":\"pick\",\"type\":\"choice\",\"choice\":\"a\",\"confidence\":0.9}]}")?
+    assert answers.len() == 2 && answers[0].probability == .Some(0.75) && answers[1].choice == .Some("a".clone())
+    let duplicate = try {
+        let _ = openai_decisions_decode_answers("{\"answers\":[{\"name\":\"review\",\"type\":\"predicate\",\"probability\":0.5},{\"name\":\"review\",\"type\":\"predicate\",\"probability\":0.6}]}")?
+        "ok"
+    } catch {
+        ModelError.BadResponse { .. } => "invalid",
+        e => std.text.show(e),
+    }
+    assert duplicate == "invalid"
+}
+
+test "decision HTTP adapter posts to the dedicated route" {
+    provide { http.Client.Stub(.empty()), std.tasks.Tasks.Deterministic } {
+        http.ClientStubCtrl.on_post("/v1/decisions", 200, "{\"answers\":[{\"name\":\"review\",\"type\":\"predicate\",\"probability\":0.8}]}")
+        let p = test_adapter_provider("openai-decisions", "https://api.example.com/v1/decisions", "gpt-4o")
+        let questions = Vec.new<DecisionQuestion>()
+        questions.push(DecisionQuestion { name: "review".clone(), instructions: "Review".clone(), kind: .Predicate })
+        let answers = decide_questions(p, "state", [], questions)?
+        assert answers.len() == 1 && answers[0].probability == .Some(0.8)
+        assert http.ClientStubCtrl.request_count() == 1
+    }
+}
+
+test "Gemini decisions encode named questions and validate answers object" {
+    let questions = Vec.new<DecisionQuestion>()
+    questions.push(DecisionQuestion { name: "review".clone(), instructions: "Review".clone(), kind: .Predicate })
+    let pick = DecisionQuestion { name: "pick".clone(), instructions: "Pick".clone(), kind: .Choice, choices: Vec.new<DecisionChoice>() }
+    pick.choices.push(DecisionChoice { value: "a".clone(), description: "Left".clone() })
+    questions.push(pick)
+    let score = DecisionQuestion { name: "confidence".clone(), instructions: "Score".clone(), kind: .Score, levels: Vec.new<str>() }
+    score.levels.push("no".clone())
+    score.levels.push("yes".clone())
+    questions.push(score)
+    let images = Vec.new<str>()
+    images.push("data:image/png;base64,AQID".clone())
+    let encoded = gemini_decisions_encode("gemini-test", "state", images, questions.clone())?
+    assert encoded.contains("\"questions\"") && encoded.contains("noul") && encoded.contains("criteria")
+    assert encoded.contains("\"data\":\"AQID\"") && !encoded.contains("data:image/png;base64,AQID")
+    let answers = gemini_decisions_decode_answers("{\"answers\":{\"review\":{\"type\":\"noul\",\"noul\":0.7},\"pick\":{\"type\":\"choice\",\"choice\":\"a\",\"confidence\":0.9},\"confidence\":{\"type\":\"score\",\"score\":0.4}}}", questions)?
+    assert answers.len() == 3 && answers[0].probability == .Some(0.7) && answers[1].choice == .Some("a".clone()) && answers[2].probability == .Some(0.4)
+}
+
+test "Gemini decisions HTTP adapter uses x-goog auth and dedicated route" {
+    provide { http.Client.Stub(.empty()), std.tasks.Tasks.Deterministic } {
+        http.ClientStubCtrl.on_post("/v1beta/decisions", 200, "{\"answers\":{\"review\":{\"type\":\"noul\",\"noul\":0.8}}}")
+        let p = test_adapter_provider("gemini-decisions", "https://generativelanguage.googleapis.com/v1beta/decisions", "gemini-test")
+        p.api_key = .Some("gemini-key".clone())
+        let questions = Vec.new<DecisionQuestion>()
+        questions.push(DecisionQuestion { name: "review".clone(), instructions: "Review".clone(), kind: .Predicate })
+        let answers = decide_questions(p, "state", [], questions)?
+        assert answers.len() == 1 && answers[0].probability == .Some(0.8)
+        let reqs = http.ClientStubCtrl.requests()
+        assert reqs[0].headers.get("x-goog-api-key") == .Some("gemini-key".clone())
+    }
+}
+
+priv fn realtime_test_server_inner(listener: std.os.Fd, deadline: u64) -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls }
+    fails { std.sys.IoError, tls.Error, std.io.TooLong, std.Malformed }
+{
+    let accepted: std.os.Fd = std.sys.Net.accept(listener)?
+    let sock: http.Socket = http.Socket.from_fd(move accepted)?
+    defer sock.close_before(deadline)
+    let client_key: str = ""
+    let authorized: bool = false
+    let public_header: bool = false
+    let target: str = ""
+    loop {
+        let .Some(line) = sock.read_line_str(4096u64, deadline)? else { return "eof before upgrade head" }
+        if line.len() == 0u64 { break }
+        let lower = std.text.ascii_lower_str(line.clone())
+        if lower.starts_with("get ") {
+            target = line.clone()
+        } else if lower.starts_with("sec-websocket-key: ") {
+            client_key = line[19u64..line.len()].clone()
+        } else if lower.contains("authorization: bearer secret") {
+            authorized = true
+        } else if lower.contains("x-project: active") {
+            public_header = true
+        }
+    }
+    if client_key.len() == 0u64 || !authorized || !public_header {
+        return "missing websocket key, bearer credential or public header"
+    }
+    if !target.contains("/v1/realtime") || !target.contains("model=gpt-realtime") {
+        return "wrong realtime target: $target"
+    }
+    let accept: str = http.websocket_accept_key(client_key)
+    let frames = [
+        "{\"type\":\"response.output_text.delta\",\"delta\":\"hello\"}",
+        "{\"type\":\"response.output_audio.delta\",\"delta\":\"AQID\"}",
+        "{\"type\":\"response.done\",\"response\":{\"status\":\"completed\",\"output\":[{\"type\":\"function_call\",\"id\":\"item\",\"call_id\":\"c1\",\"name\":\"inspect\",\"arguments\":\"{\\\"x\\\":1}\"}]}}",
+    ]
+    let exact: std.bytes.Bytes = std.bytes.Bytes.new()
+    exact.push_str("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ")
+    exact.push_str(accept)
+    exact.push_str("\r\n\r\n")
+    for frame in frames {
+        http.ws_encode_frame_into(mut exact, true, http.WS_OPCODE_TEXT, frame, Option.None)
+    }
+    sock.write_all(exact.view_of(), deadline)?
+    let rx: std.bytes.Bytes = std.bytes.Bytes.new()
+    let text_frames: u64 = 0
+    loop {
+        let chunk: std.bytes.Bytes = std.bytes.Bytes.new()
+        let n: u64 = sock.read(mut chunk, 4096u64, deadline)?
+        if n == 0u64 { break }
+        rx.push_bytes(chunk.view_of())
+        loop {
+            let decoded: http.WsDecoded = http.ws_decode_frame(rx.view_of(), 65536u64)
+            match move decoded {
+                http.WsDecoded.Incomplete => break,
+                http.WsDecoded.Malformed | http.WsDecoded.TooLarge { .. } => return "bad client frame",
+                http.WsDecoded.Frame { frame, consumed } => {
+                    rx.consume(consumed)
+                    if !frame.masked { return "unmasked client frame" }
+                    if frame.opcode == http.WS_OPCODE_TEXT {
+                        text_frames = text_frames + 1
+                    } else if frame.opcode == http.WS_OPCODE_CLOSE {
+                        let out: std.bytes.Bytes = http.ws_encode_frame(true, http.WS_OPCODE_CLOSE, frame.payload.view_of(), Option.None)
+                        sock.write_all(out.view_of(), deadline)?
+                        if text_frames == 3u64 { return "" }
+                        return "wrong outbound frame count: ${text_frames}"
+                    }
+                },
+            }
+        }
+    }
+    "client closed without close frame"
+}
+
+priv fn realtime_test_server(listener: std.os.Fd, deadline: u64) -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls }
+{
+    try { realtime_test_server_inner(listener, deadline)? } catch {
+        std.sys.IoError { kind, path } => {
+            let msg: str = "server io error: "
+            let io: std.sys.IoError = std.sys.IoError { kind, path }
+            io.show(mut msg)
+            msg
+        },
+        std.io.TooLong { .. } => "server header line too long",
+        std.Malformed { .. } => "server malformed header",
+        tls.Error.Cert { .. }
+            | tls.Error.Alert { .. }
+            | tls.Error.Protocol { .. }
+            | tls.Error.Truncated { .. }
+            | tls.Error.Io { .. }
+            | tls.Error.Disabled => "server tls error",
+    }
+}
+
+test "realtime session uses a real WebSocket transport and reports unavailable variants" {
+    provide {
+        std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live,
+        http.Client.Stub(.empty()), std.sys.TlsRoots.Empty, http.LiteralLookup, tls.Unaudited, std.tasks.Tasks = std.tasks.PoolTasks,
+    } {
+        let unavailable_provider = test_adapter_provider("sglang-omni-realtime", "ws://127.0.0.1:30000/v1/realtime", "omni")
+        let unavailable = try {
+            realtime_session(unavailable_provider, [], |_event: RealtimeEvent| -> bool { true })?
+        } catch {
+            e => {
+                let _ = dbg(e)
+                RealtimeSessionResult { status: .Unavailable, text: "", audio_pcm16: Vec.new(), detail: "transport error".clone() }
+            }
+        }
+        assert unavailable.status is .Unavailable
+        assert unavailable.detail.contains("capabilities preflight")
+
+        let listener: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 4i32 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let port: u16 = std.sys.Net.local_port(listener)?
+        let deadline: u64 = http.read_deadline(std.sys.Clock.now(), 5000u64)
+        let seen: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
+        let (client_error, server_error): (str, str) = scope {
+            let server: std.tasks.Task<str, std.tasks.NoError> = fork { realtime_test_server(listener, deadline) }
+            let client_error: str = try {
+                let p = test_adapter_provider("openai-realtime", "ws://127.0.0.1:${port}/v1", "gpt-realtime")
+                p.api_key = .Some("secret".clone())
+                p.http_headers = Vec.new<blooddrive.config.HttpHeader>()
+                p.http_headers.push(blooddrive.config.HttpHeader { name: "x-project".clone(), value: "active".clone() })
+                let messages = Vec.new<BrainMessage>()
+                messages.push(BrainMessage { role: "system", content: [BrainContent.Text { text: "speak".clone() }] })
+                messages.push(BrainMessage { role: "user", content: [BrainContent.Text { text: "hello".clone() }] })
+                let result = realtime_session(p, messages, |_event: RealtimeEvent| -> bool {
+                    let _ = seen.fetch_add(1u64, std.sync.Ordering.SeqCst)
+                    true
+                })?
+                assert result.status is .Completed
+                assert result.text == "hello"
+                assert result.audio_pcm16 == [1u8, 2u8, 3u8]
+                assert result.tool_calls.len() == 1 && result.tool_calls[0].name == "inspect"
+                ""
+            } catch {
+                e => std.text.show(e),
+            }
+            let server_error: str = std.tasks.Task.join_ok<str>(move server)
+            (client_error, server_error)
+        }
+        assert client_error == "" && server_error == ""
+        assert seen.load(std.sync.Ordering.SeqCst) == 3u64
+    }
+}
+
+priv fn aggregate_test_server_inner(listener: std.os.Fd, deadline: u64) -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls }
+    fails { std.sys.IoError, tls.Error, std.io.TooLong, std.Malformed, std.json.Bad, std.NotFound }
+{
+    let accepted: std.os.Fd = std.sys.Net.accept(listener)?
+    let sock: http.Socket = http.Socket.from_fd(move accepted)?
+    defer sock.close_before(deadline)
+    let client_key: str = ""
+    loop {
+        let .Some(line) = sock.read_line_str(4096u64, deadline)? else { return "eof before upgrade" }
+        if line.len() == 0u64 { break }
+        if line.starts_with("Sec-WebSocket-Key: ") {
+            client_key = line[19u64..line.len()].clone()
+        }
+    }
+    if client_key.len() == 0u64 { return "missing websocket key" }
+    let accept: str = http.websocket_accept_key(client_key)
+    let response: std.bytes.Bytes = std.bytes.Bytes.new()
+    response.push_str("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ")
+    response.push_str(accept)
+    response.push_str("\r\n\r\n")
+    sock.write_all(response.view_of(), deadline)?
+    let rx: std.bytes.Bytes = std.bytes.Bytes.new()
+    let completed: u64 = 0
+    loop {
+        let chunk: std.bytes.Bytes = std.bytes.Bytes.new()
+        let n: u64 = sock.read(mut chunk, 4096u64, deadline)?
+        if n == 0u64 { break }
+        rx.push_bytes(chunk.view_of())
+        loop {
+            let decoded: http.WsDecoded = http.ws_decode_frame(rx.view_of(), 65536u64)
+            match move decoded {
+                http.WsDecoded.Incomplete => break,
+                http.WsDecoded.Malformed | http.WsDecoded.TooLarge { .. } => return "bad client frame",
+                http.WsDecoded.Frame { frame, consumed } => {
+                    rx.consume(consumed)
+                    if frame.opcode == http.WS_OPCODE_CLOSE {
+                        let out: std.bytes.Bytes = http.ws_encode_frame(true, http.WS_OPCODE_CLOSE, frame.payload.view_of(), Option.None)
+                        sock.write_all(out.view_of(), deadline)?
+                        if completed == 5u64 { return "" }
+                        return "wrong aggregate request count: ${completed}"
+                    }
+                    if frame.opcode != http.WS_OPCODE_TEXT { continue }
+                    let text = std.text.from_utf8_slice(frame.payload.view_of())?
+                    let root = std.json.Value.parse(text)?
+                    let input = root.get("input")?
+                    let kind = match input.get_view("type") {
+                        .Some(value) => value.as_str() ?? "",
+                        .None => "",
+                    }
+                    let event: WireAggregateEvent = if kind == "install_snapshot" {
+                        WireAggregateEvent { type: .Some("installed".clone()), epoch: .Some(WireAggregateEpoch { connection_id: 1, prompt_epoch: "1".clone() }), context_revision: .Some("7".clone()) }
+                    } else if kind == "drain" {
+                        WireAggregateEvent { type: .Some("drained".clone()), epoch: .Some(WireAggregateEpoch { connection_id: 1, prompt_epoch: "1".clone() }) }
+                    } else if kind == "observation" || kind == "pointing" {
+                        let delivery = input.get("delivery")?
+                        let wire_delivery = std.json.decode<WireAggregateDelivery>(std.json.encode(delivery))?
+                        WireAggregateEvent { type: .Some("frame_delivery".clone()), delivery: .Some(wire_delivery) }
+                    } else {
+                        WireAggregateEvent { type: .Some("finished".clone()) }
+                    }
+                    let out: std.bytes.Bytes = http.ws_encode_frame(true, http.WS_OPCODE_TEXT, std.json.encode(event), Option.None)
+                    sock.write_all(out.view_of(), deadline)?
+                    completed = completed + 1
+                },
+            }
+        }
+    }
+    "client closed without close frame"
+}
+
+priv fn aggregate_test_server(listener: std.os.Fd, deadline: u64) -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls }
+{
+    try { aggregate_test_server_inner(listener, deadline)? } catch {
+        std.sys.IoError { kind, path } => {
+            let msg: str = "aggregate server io error: "
+            let io: std.sys.IoError = std.sys.IoError { kind, path }
+            io.show(mut msg)
+            msg
+        },
+        std.io.TooLong { .. } => "aggregate header too long",
+        std.Malformed { .. } => "aggregate malformed header",
+        std.json.Bad { .. } => "aggregate bad JSON",
+        std.NotFound { .. } => "aggregate missing JSON field",
+        tls.Error.Cert { .. } | tls.Error.Alert { .. } | tls.Error.Protocol { .. } | tls.Error.Truncated { .. } | tls.Error.Io { .. } | tls.Error.Disabled => "aggregate TLS error",
+    }
+}
+
+test "aggregate session negotiates lifecycle over WebSocket" {
+    provide {
+        std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live,
+        http.Client.Stub(.empty()), std.sys.TlsRoots.Empty, http.LiteralLookup, tls.Unaudited, std.tasks.Tasks = std.tasks.PoolTasks,
+    } {
+        let listener: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 4i32 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let port: u16 = std.sys.Net.local_port(listener)?
+        let deadline: u64 = http.read_deadline(std.sys.Clock.now(), 5000u64)
+        let (client_error, server_error): (str, str) = scope {
+            let server: std.tasks.Task<str, std.tasks.NoError> = fork { aggregate_test_server(listener, deadline) }
+            let client_error: str = try {
+                let p = test_adapter_provider("aggregate", "ws://127.0.0.1:${port}/v1", "aggregate-model")
+                p.api_key = .Some("secret".clone())
+                let lifecycle = blooddrive.config.ProviderLifecycle { install_snapshot: true, drain: true, frame_delivery: true, pointing: true }
+                let state = aggregate_lifecycle_new(.Some(lifecycle))
+                let epoch = AggregateEpoch { connection_id: 1, prompt_epoch: 1 }
+                let inputs = Vec.new<AggregateInput>()
+                inputs.push(AggregateInput.InstallSnapshot { epoch: epoch, context_revision: 7, execution_mode: "standard".clone(), reference_prefix: "prefix".clone(), live: std.json.Value.parse("{}")? })
+                inputs.push(AggregateInput.Drain { epoch: epoch })
+                inputs.push(AggregateInput.Observation {
+                    scene_revision: 3,
+                    observation: std.json.Value.parse("{\"image\":\"abc\"}")?,
+                    delivery: AggregateDelivery { stream_generation: 4, sequence: 1, surface_id: "surface".clone(), observation_id: 9, view: "clean".clone() },
+                })
+                inputs.push(AggregateInput.Pointing {
+                    scene_revision: 4,
+                    observation: std.json.Value.parse("{\"image\":\"def\"}")?,
+                    delivery: AggregateDelivery { stream_generation: 4, sequence: 2, surface_id: "surface".clone(), observation_id: 9, view: "decorated".clone() },
+                    point: blooddrive.desktop.NormPoint { x: 0.25, y: 0.75 },
+                })
+                inputs.push(AggregateInput.End)
+                let result = aggregate_session(p, "session".clone(), 4, mut state, inputs, |_event: AggregateEvent| -> bool { true })?
+                assert result.status is .Completed && result.events.len() == 5
+                ""
+            } catch {
+                ModelError.NoProvider { .. } | ModelError.MissingCredential { .. } | ModelError.Http { .. } | ModelError.BadResponse { .. } | ModelError.Timeout { .. } | ModelError.Unsupported { .. } => "aggregate client error",
+                std.json.Bad { .. } => "aggregate JSON error",
+            }
+            let server_error: str = std.tasks.Task.join_ok<str>(move server)
+            (client_error, server_error)
+        }
+        assert client_error == "" && server_error == ""
+    }
+}
+
+test "aggregate lifecycle negotiates install drain frame and pointing" {
+    let lifecycle = blooddrive.config.ProviderLifecycle { install_snapshot: true, drain: true, frame_delivery: true, pointing: true }
+    let state = aggregate_lifecycle_new(.Some(lifecycle))
+    let live = std.json.Value.parse("{\"objective\":\"test\"}")?
+    let install = aggregate_install(mut state, 7, "standard".clone(), "prefix".clone(), live)?
+    assert state.pending == .Some("install_snapshot".clone())
+    let encoded = aggregate_encode_input(install)
+    let document = std.json.Value.parse(encoded)?
+    assert json_string_field(document.clone(), "type") == .Some("install_snapshot".clone())
+    assert json_nested_string_field(document.clone(), "epoch", "prompt_epoch") == .Some("1".clone())
+    let epoch = AggregateEpoch { connection_id: 1, prompt_epoch: 1 }
+    state = aggregate_ack_state(move state, AggregateEvent.Installed { epoch: epoch, context_revision: 7 })?
+    let status = aggregate_lifecycle_status(state)
+    assert status is .Ready && state.epoch == .Some(epoch) && state.last_epoch == .Some(epoch)
+    let drain = aggregate_drain(mut state, epoch)?
+    assert state.pending == .Some("drain".clone())
+    let _ = aggregate_encode_input(drain)
+    state = aggregate_ack_state(move state, AggregateEvent.Drained { epoch: epoch })?
+    let status = aggregate_lifecycle_status(state)
+    assert status is .PendingInstall && state.epoch is .None && state.last_epoch == .Some(epoch)
+    let replacement = aggregate_install(mut state, 8, "standard".clone(), "prefix".clone(), std.json.Value.parse("{}")?)?
+    let document = std.json.Value.parse(aggregate_encode_input(replacement))?
+    assert json_nested_string_field(document.clone(), "epoch", "prompt_epoch") == .Some("2".clone())
+    let epoch2 = AggregateEpoch { connection_id: 1, prompt_epoch: 2 }
+    state = aggregate_ack_state(move state, AggregateEvent.Installed { epoch: epoch2, context_revision: 8 })?
+    let delivery = AggregateDelivery { stream_generation: 4, sequence: 0, surface_id: "surface".clone(), observation_id: 9, view: "clean".clone() }
+    let observation = aggregate_observe(mut state, 3, std.json.Value.parse("{\"image\":\"abc\"}")?, delivery.clone(), .None)?
+    assert state.pending == .Some("frame_delivery".clone()) && state.sequence == 1
+    let _ = aggregate_encode_input(observation)
+    let delivered = AggregateDelivery { stream_generation: 4, sequence: 1, surface_id: "surface".clone(), observation_id: 9, view: "clean".clone() }
+    state = aggregate_ack_state(move state, AggregateEvent.FrameDelivery { delivery: delivered.clone() })?
+    assert state.pending is .None
+    let pointing = aggregate_observe(mut state, 4, std.json.Value.parse("{\"image\":\"def\"}")?, delivery, .Some(blooddrive.desktop.NormPoint { x: 0.25, y: 0.75 }))?
+    let document = std.json.Value.parse(aggregate_encode_input(pointing))?
+    assert json_string_field(document.clone(), "type") == .Some("pointing".clone()) && json_nested_number_field(document.clone(), "point", "x") == .Some(0.25)
+    state = aggregate_ack_state(move state, AggregateEvent.FrameDelivery { delivery: AggregateDelivery { stream_generation: 4, sequence: 2, surface_id: "surface".clone(), observation_id: 9, view: "decorated".clone() } })?
+    let unsupported = try {
+        state = aggregate_ack_state(move state, AggregateEvent.Unsupported { operation: "pointing".clone() })?
+        "ok"
+    } catch {
+        ModelError.Unsupported { .. } => "unsupported",
+        e => std.text.show(e),
+    }
+    assert unsupported == "unsupported"
+}
+
+priv fn gemini_live_test_server_inner(listener: std.os.Fd, deadline: u64, resumed: bool) -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls }
+    fails { std.sys.IoError, tls.Error, std.io.TooLong, std.Malformed, std.json.Bad }
+{
+    let accepted: std.os.Fd = std.sys.Net.accept(listener)?
+    let sock: http.Socket = http.Socket.from_fd(move accepted)?
+    defer sock.close_before(deadline)
+    let client_key: str = ""
+    loop {
+        let .Some(line) = sock.read_line_str(4096u64, deadline)? else { return "eof before upgrade" }
+        if line.len() == 0u64 { break }
+        if line.starts_with("Sec-WebSocket-Key: ") { client_key = line[19u64..line.len()].clone() }
+    }
+    if client_key.len() == 0u64 { return "missing websocket key" }
+    let response: std.bytes.Bytes = std.bytes.Bytes.new()
+    response.push_str("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ")
+    response.push_str(http.websocket_accept_key(client_key))
+    response.push_str("\r\n\r\n")
+    sock.write_all(response.view_of(), deadline)?
+    let rx: std.bytes.Bytes = std.bytes.Bytes.new()
+    let setup_seen: bool = false
+    let input_end_seen: bool = false
+    loop {
+        let chunk: std.bytes.Bytes = std.bytes.Bytes.new()
+        let n: u64 = sock.read(mut chunk, 4096u64, deadline)?
+        if n == 0u64 { break }
+        rx.push_bytes(chunk.view_of())
+        loop {
+            let decoded: http.WsDecoded = http.ws_decode_frame(rx.view_of(), 65536u64)
+            match move decoded {
+                http.WsDecoded.Incomplete => break,
+                http.WsDecoded.Malformed | http.WsDecoded.TooLarge { .. } => return "bad client frame",
+                http.WsDecoded.Frame { frame, consumed } => {
+                    rx.consume(consumed)
+                    if frame.opcode == http.WS_OPCODE_CLOSE {
+                        let out: std.bytes.Bytes = http.ws_encode_frame(true, http.WS_OPCODE_CLOSE, frame.payload.view_of(), Option.None)
+                        sock.write_all(out.view_of(), deadline)?
+                        if setup_seen && input_end_seen { return "" }
+                        return "incomplete Gemini Live exchange"
+                    }
+                    if frame.opcode != http.WS_OPCODE_TEXT { continue }
+                    let text = std.text.from_utf8_slice(frame.payload.view_of())?
+                    if !setup_seen {
+                        if !text.contains("setup") || !text.contains("Puck") || !text.contains("systemInstruction") {
+                            return "invalid Gemini Live setup"
+                        }
+                        setup_seen = true
+                        let ack = if resumed { "{\"session.resumed\":{}}" } else { "{\"setupComplete\":{}}" }
+                        let out: std.bytes.Bytes = http.ws_encode_frame(true, http.WS_OPCODE_TEXT, ack, Option.None)
+                        sock.write_all(out.view_of(), deadline)?
+                        continue
+                    }
+                    let root = std.json.Value.parse(text)?
+                    if json_value_field(root, "realtimeInput") is .Some(realtime_input) && json_bool_field(realtime_input, "audioStreamEnd") == .Some(true) {
+                        input_end_seen = true
+                        let tool = "{\"toolCall\":{\"functionCalls\":[{\"id\":\"c1\",\"name\":\"inspect\",\"args\":{\"x\":1}}]}}"
+                        let out: std.bytes.Bytes = http.ws_encode_frame(true, http.WS_OPCODE_TEXT, tool, Option.None)
+                        sock.write_all(out.view_of(), deadline)?
+                        let draft = "{\"serverContent\":{\"modelTurn\":{\"parts\":[{\"text\":\"draft\"}]}}}"
+                        let out: std.bytes.Bytes = http.ws_encode_frame(true, http.WS_OPCODE_TEXT, draft, Option.None)
+                        sock.write_all(out.view_of(), deadline)?
+                        let content = "{\"serverContent\":{\"modelTurn\":{\"parts\":[{\"text\":\"duplicate\"},{\"inlineData\":{\"mimeType\":\"audio/pcm;rate=24000\",\"data\":\"AQID\"}}]},\"outputTranscription\":{\"text\":\"spoken\"},\"turnComplete\":true}}"
+                        let out: std.bytes.Bytes = http.ws_encode_frame(true, http.WS_OPCODE_TEXT, content, Option.None)
+                        sock.write_all(out.view_of(), deadline)?
+                    }
+                },
+            }
+        }
+    }
+    "client closed without close frame"
+}
+
+priv fn gemini_live_test_server(listener: std.os.Fd, deadline: u64, resumed: bool) -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls }
+{
+    try { gemini_live_test_server_inner(listener, deadline, resumed)? } catch {
+        std.sys.IoError { kind, path } => {
+            let msg: str = "Gemini Live server io error: "
+            let io: std.sys.IoError = std.sys.IoError { kind, path }
+            io.show(mut msg)
+            msg
+        },
+        std.io.TooLong { .. } => "Gemini Live header too long",
+        std.Malformed { .. } => "Gemini Live malformed header",
+        std.json.Bad { .. } => "Gemini Live bad JSON",
+        tls.Error.Cert { .. } | tls.Error.Alert { .. } | tls.Error.Protocol { .. } | tls.Error.Truncated { .. } | tls.Error.Io { .. } | tls.Error.Disabled => "Gemini Live TLS error",
+    }
+}
+
+test "Gemini Live session completes setup and realtime exchange" {
+    provide {
+        std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live,
+        http.Client.Stub(.empty()), std.sys.TlsRoots.Empty, http.LiteralLookup, tls.Unaudited, std.tasks.Tasks = std.tasks.PoolTasks,
+    } {
+        let listener: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 4i32 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let port: u16 = std.sys.Net.local_port(listener)?
+        let deadline: u64 = http.read_deadline(std.sys.Clock.now(), 5000u64)
+        let (client_error, server_error): (str, str) = scope {
+            let server: std.tasks.Task<str, std.tasks.NoError> = fork { gemini_live_test_server(listener, deadline, false) }
+            let client_error: str = try {
+                let p = test_adapter_provider("gemini-live", "ws://127.0.0.1:${port}/v1/realtime", "gemini-4-live")
+                p.api_key = .Some("secret".clone())
+                p.voice = .Some("Puck".clone())
+                p.cache = .Some(blooddrive.config.ProviderCacheConfig { gemini_prefix: .Some(true) })
+                let messages = Vec.new<BrainMessage>()
+                messages.push(BrainMessage { role: "system", content: [BrainContent.Text { text: "speak".clone() }] })
+                messages.push(BrainMessage { role: "user", content: [BrainContent.Text { text: "hello".clone() }] })
+                let result = realtime_session(p, messages, |_event: RealtimeEvent| -> bool { true })?
+                assert result.status is .Completed && result.text == "spoken" && result.audio_pcm16 == [1u8, 2u8, 3u8]
+                assert result.tool_calls.len() == 1 && result.tool_calls[0].name == "inspect"
+                ""
+            } catch {
+                ModelError.NoProvider { .. } | ModelError.MissingCredential { .. } | ModelError.Http { .. } | ModelError.BadResponse { .. } | ModelError.Timeout { .. } | ModelError.Unsupported { .. } => "Gemini Live client error",
+            }
+            let server_error: str = std.tasks.Task.join_ok<str>(move server)
+            (client_error, server_error)
+        }
+        assert client_error == "" && server_error == ""
+    }
+}
+
+test "Gemini Live accepts session.resumed setup acknowledgement" {
+    provide {
+        std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live,
+        http.Client.Stub(.empty()), std.sys.TlsRoots.Empty, http.LiteralLookup, tls.Unaudited, std.tasks.Tasks = std.tasks.PoolTasks,
+    } {
+        let listener: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 4i32 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let port: u16 = std.sys.Net.local_port(listener)?
+        let deadline: u64 = http.read_deadline(std.sys.Clock.now(), 5000u64)
+        let (client_error, server_error): (str, str) = scope {
+            let server: std.tasks.Task<str, std.tasks.NoError> = fork { gemini_live_test_server(listener, deadline, true) }
+            let client_error: str = try {
+                let p = test_adapter_provider("gemini-live", "ws://127.0.0.1:${port}/v1/realtime", "gemini-4-live")
+                p.api_key = .Some("secret".clone())
+                p.voice = .Some("Puck".clone())
+                p.cache = .Some(blooddrive.config.ProviderCacheConfig { gemini_prefix: .Some(true) })
+                let messages = Vec.new<BrainMessage>()
+                messages.push(BrainMessage { role: "system", content: [BrainContent.Text { text: "speak".clone() }] })
+                messages.push(BrainMessage { role: "user", content: [BrainContent.Text { text: "hello".clone() }] })
+                let result = realtime_session(p, messages, |_event: RealtimeEvent| -> bool { true })?
+                assert result.status is .Completed && result.text == "spoken" && result.audio_pcm16 == [1u8, 2u8, 3u8]
+                assert result.tool_calls.len() == 1 && result.tool_calls[0].name == "inspect"
+                ""
+            } catch {
+                e => std.text.show(e),
+            }
+            let server_error: str = std.tasks.Task.join_ok<str>(move server)
+            (client_error, server_error)
+        }
+        assert client_error == "" && server_error == ""
+    }
+}
+
+test "Gemini Live setup negotiates voice prefix tools and generation controls" {
+    let p = test_adapter_provider("gemini-live", "wss://generativelanguage.googleapis.com", "gemini-4-live")
+    p.voice = .Some("Puck".clone())
+    p.vision_detail = .Some("low".clone())
+    p.thinking_budget = .Some(1024)
+    p.temperature = .Some(0.2)
+    p.top_p = .Some(0.8)
+    p.tools_enabled = .Some(true)
+    p.tools = Vec.new<ToolDefinition>()
+    p.tools.push(ToolDefinition { name: "inspect".clone(), parameters: std.json.Value.parse("{\"type\":\"object\"}")? })
+    p.cache = .Some(blooddrive.config.ProviderCacheConfig { gemini_prefix: .Some(true) })
+    let messages = Vec.new<BrainMessage>()
+    messages.push(BrainMessage { role: "system", content: [BrainContent.Text { text: "speak clearly".clone() }] })
+    let setup = gemini_live_setup(p.clone(), messages.clone(), false)?
+    let root = std.json.Value.parse(setup)?
+    let .Some(setup) = json_value_field(root, "setup") else { assert false; return }
+    assert json_text_field(setup.clone(), "model") == .Some("models/gemini-4-live".clone())
+    let .Some(generation) = json_value_field(setup.clone(), "generationConfig") else { assert false; return }
+    assert json_text_field(generation.clone(), "mediaResolution") == .Some("MEDIA_RESOLUTION_LOW".clone())
+    assert json_value_field(generation.clone(), "temperature") is .Some
+    let .Some(speech) = json_value_field(generation, "speechConfig") else { assert false; return }
+    let .Some(voice) = json_value_field(speech, "voiceConfig") else { assert false; return }
+    let .Some(prebuilt) = json_value_field(voice, "prebuiltVoiceConfig") else { assert false; return }
+    assert json_text_field(prebuilt, "voiceName") == .Some("Puck".clone())
+    assert json_value_field(setup.clone(), "inputAudioTranscription") is .Some
+    assert json_value_field(setup.clone(), "outputAudioTranscription") is .Some
+    let .Some(system) = json_value_field(setup.clone(), "systemInstruction") else { assert false; return }
+    assert json_value_field(system, "parts") is .Some
+    let .Some(tools) = json_value_field(setup.clone(), "tools") else { assert false; return }
+    let declaration = tools.at(0)?
+    assert json_value_field(declaration, "functionDeclarations") is .Some
+    let resumed = gemini_live_setup(p.clone(), messages.clone(), true)?
+    assert !resumed.contains("systemInstruction")
+    p.cache = .None
+    let repeated = gemini_live_setup(p, messages, true)?
+    assert repeated.contains("systemInstruction")
+}
+
+test "Gemini Live decodes transcript audio tools and completion" {
+    let events = gemini_live_decode_event("{\"serverContent\":{\"modelTurn\":{\"parts\":[{\"text\":\"draft\"},{\"inlineData\":{\"mimeType\":\"audio/pcm;rate=24000\",\"data\":\"AQID\"}}]},\"outputTranscription\":{\"text\":\"spoken\"},\"turnComplete\":true},\"toolCall\":{\"functionCalls\":[{\"id\":\"c1\",\"name\":\"inspect\",\"args\":{\"x\":1}}]}}")?
+    let text = ""
+    let audio = 0u64
+    let calls = 0u64
+    let done = false
+    for event in events {
+        match event {
+            .Text { text: delta } => text.push(delta),
+            .AudioPcm16 { bytes } => {
+                audio = audio + bytes.len()
+                assert bytes == [1u8, 2u8, 3u8]
+            },
+            .ToolCall { .. } => calls = calls + 1,
+            .Done { status } => done = status == "completed",
+            _ => { () },
+        }
+    }
+    assert text == "spoken" && audio == 3 && calls == 1 && done
+}
+
+priv fn vllm_test_server_inner(listener: std.os.Fd, deadline: u64, duplex: bool) -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls }
+    fails { std.sys.IoError, tls.Error, std.io.TooLong, std.Malformed }
+{
+    let accepted: std.os.Fd = std.sys.Net.accept(listener)?
+    let sock: http.Socket = http.Socket.from_fd(move accepted)?
+    defer sock.close_before(deadline)
+    let client_key: str = ""
+    let target: str = ""
+    loop {
+        let .Some(line) = sock.read_line_str(4096u64, deadline)? else { return "eof before upgrade" }
+        if line.len() == 0u64 { break }
+        let lower = std.text.ascii_lower_str(line.clone())
+        if lower.starts_with("get ") { target = line.clone() }
+        if line.starts_with("Sec-WebSocket-Key: ") { client_key = line[19u64..line.len()].clone() }
+    }
+    let route_ok = if duplex {
+        target.contains("duplex=1") && target.contains("autostart=0")
+    } else {
+        target.contains("duplex=0") && !target.contains("autostart=0")
+    }
+    if client_key.len() == 0u64 || !route_ok {
+        return "missing vLLM realtime route"
+    }
+    let response: std.bytes.Bytes = std.bytes.Bytes.new()
+    response.push_str("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ")
+    response.push_str(http.websocket_accept_key(client_key))
+    response.push_str("\r\n\r\n")
+    sock.write_all(response.view_of(), deadline)?
+    let created = "{\"type\":\"session.created\",\"session\":{\"id\":\"v1\",\"state\":\"open\",\"turn_detection\":null,\"epoch\":3,\"capabilities\":{\"supports_input_append\":true,\"supports_session_resume\":true}},\"resume_token\":\"token\",\"attachment_generation\":4,\"server_event_seq\":9}"
+    let out: std.bytes.Bytes = http.ws_encode_frame(true, http.WS_OPCODE_TEXT, created, Option.None)
+    sock.write_all(out.view_of(), deadline)?
+    let rx: std.bytes.Bytes = std.bytes.Bytes.new()
+    let update_seen: bool = false
+    let response_create_seen: bool = false
+    let events_sent: bool = false
+    loop {
+        let chunk: std.bytes.Bytes = std.bytes.Bytes.new()
+        let n: u64 = sock.read(mut chunk, 4096u64, deadline)?
+        if n == 0u64 { break }
+        rx.push_bytes(chunk.view_of())
+        loop {
+            let decoded: http.WsDecoded = http.ws_decode_frame(rx.view_of(), 65536u64)
+            match move decoded {
+                http.WsDecoded.Incomplete => break,
+                http.WsDecoded.Malformed | http.WsDecoded.TooLarge { .. } => return "bad client frame",
+                http.WsDecoded.Frame { frame, consumed } => {
+                    rx.consume(consumed)
+                    if frame.opcode == http.WS_OPCODE_CLOSE {
+                        let out: std.bytes.Bytes = http.ws_encode_frame(true, http.WS_OPCODE_CLOSE, frame.payload.view_of(), Option.None)
+                        sock.write_all(out.view_of(), deadline)?
+                        if update_seen && response_create_seen && events_sent { return "" }
+                        return "incomplete vLLM exchange"
+                    }
+                    if frame.opcode != http.WS_OPCODE_TEXT { continue }
+                    let text = std.text.from_utf8_slice(frame.payload.view_of())?
+                    if !update_seen {
+                        if duplex {
+                            if !text.contains("modalities") || !text.contains("pcm16") || !text.contains("ack_only") || !text.contains("turn_detection\":null") || !text.contains("\"rate\":16000") {
+                                return "invalid vLLM duplex update"
+                            }
+                        } else {
+                            if !text.contains("session.update") || !text.contains("create_response\":false") || !text.contains("\"rate\":24000") {
+                                return "invalid vLLM turn-based update"
+                            }
+                            let updated = "{\"type\":\"session.updated\",\"session\":{\"id\":\"v1\",\"audio\":{\"input\":{\"format\":{\"type\":\"audio/pcm\",\"rate\":24000},\"turn_detection\":{\"type\":\"server_vad\",\"create_response\":false,\"interrupt_response\":false}},\"output\":{\"format\":{\"type\":\"audio/pcm\",\"rate\":24000}}}}}"
+                            let out: std.bytes.Bytes = http.ws_encode_frame(true, http.WS_OPCODE_TEXT, updated, Option.None)
+                            sock.write_all(out.view_of(), deadline)?
+                        }
+                        update_seen = true
+                        continue
+                    }
+                    if text.contains("response.create") { response_create_seen = true }
+                },
+            }
+        }
+        if response_create_seen && !events_sent {
+            if duplex {
+                let stale = "{\"type\":\"response.output_audio.delta\",\"epoch\":2,\"server_event_seq\":9,\"delta\":\"not base64\"}"
+                let out: std.bytes.Bytes = http.ws_encode_frame(true, http.WS_OPCODE_TEXT, stale, Option.None)
+                sock.write_all(out.view_of(), deadline)?
+            }
+            let delta = "{\"type\":\"response.output_text.delta\",\"delta\":\"hello\"}"
+            let out: std.bytes.Bytes = http.ws_encode_frame(true, http.WS_OPCODE_TEXT, delta, Option.None)
+            sock.write_all(out.view_of(), deadline)?
+            let audio = "{\"type\":\"response.output_audio.delta\",\"delta\":\"AQID\"}"
+            let out: std.bytes.Bytes = http.ws_encode_frame(true, http.WS_OPCODE_TEXT, audio, Option.None)
+            sock.write_all(out.view_of(), deadline)?
+            let call = "{\"type\":\"response.output_item.done\",\"item\":{\"type\":\"function_call\",\"id\":\"item\",\"call_id\":\"c1\",\"name\":\"inspect\",\"arguments\":\"{}\"}}"
+            let out: std.bytes.Bytes = http.ws_encode_frame(true, http.WS_OPCODE_TEXT, call, Option.None)
+            sock.write_all(out.view_of(), deadline)?
+            let withdrawn = "{\"type\":\"duplex.function_call.settled\",\"event\":{\"state\":\"cancelled\",\"call_id\":\"c1\"}}"
+            let out: std.bytes.Bytes = http.ws_encode_frame(true, http.WS_OPCODE_TEXT, withdrawn, Option.None)
+            sock.write_all(out.view_of(), deadline)?
+            let late = "{\"type\":\"response.function_call_arguments.done\",\"name\":\"inspect\",\"call_id\":\"c1\",\"arguments\":\"{}\"}"
+            let out: std.bytes.Bytes = http.ws_encode_frame(true, http.WS_OPCODE_TEXT, late, Option.None)
+            sock.write_all(out.view_of(), deadline)?
+            let done = "{\"type\":\"response.done\",\"response\":{\"status\":\"completed\"}}"
+            let out: std.bytes.Bytes = http.ws_encode_frame(true, http.WS_OPCODE_TEXT, done, Option.None)
+            sock.write_all(out.view_of(), deadline)?
+            events_sent = true
+        }
+    }
+    "client closed without close frame"
+}
+
+priv fn vllm_test_server(listener: std.os.Fd, deadline: u64, duplex: bool) -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls }
+{
+    try { vllm_test_server_inner(listener, deadline, duplex)? } catch {
+        std.sys.IoError { kind, path } => {
+            let msg: str = "vLLM server io error: "
+            let io: std.sys.IoError = std.sys.IoError { kind, path }
+            io.show(mut msg)
+            msg
+        },
+        std.io.TooLong { .. } => "vLLM header too long",
+        std.Malformed { .. } => "vLLM malformed header",
+        tls.Error.Cert { .. } | tls.Error.Alert { .. } | tls.Error.Protocol { .. } | tls.Error.Truncated { .. } | tls.Error.Io { .. } | tls.Error.Disabled => "vLLM TLS error",
+    }
+}
+
+test "vLLM Omni negotiates duplex session and resume ticket" {
+    provide {
+        http.Client.Stub(.empty()), std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live,
+        std.sys.TlsRoots.Empty, http.LiteralLookup, tls.Unaudited, std.tasks.Tasks = std.tasks.PoolTasks,
+    } {
+        let listener: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 4i32 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let port: u16 = std.sys.Net.local_port(listener)?
+        let deadline: u64 = http.read_deadline(std.sys.Clock.now(), 5000u64)
+        let (client_error, server_error): (str, str) = scope {
+            let server: std.tasks.Task<str, std.tasks.NoError> = fork { vllm_test_server(listener, deadline, true) }
+            let client_error: str = try {
+                let p = test_adapter_provider("vllm-omni-realtime", "ws://127.0.0.1:${port}/v1/realtime", "omni")
+                p.api_key = .Some("secret".clone())
+                p.duplex = .Some(true)
+                let messages = Vec.new<BrainMessage>()
+                messages.push(BrainMessage { role: "system", content: [BrainContent.Text { text: "speak".clone() }] })
+                messages.push(BrainMessage { role: "user", content: [BrainContent.Text { text: "hello".clone() }] })
+                let result = realtime_session(p, messages, |_event: RealtimeEvent| -> bool { true })?
+                assert result.status is .Completed && result.text == "hello" && result.audio_pcm16 == [1u8, 2u8, 3u8]
+                assert result.tool_calls.len() == 0
+                let .Some(resume) = result.resume else { assert false; return }
+                assert resume.session_id == "v1" && resume.resume_token == "token" && resume.epoch == 3 && resume.attachment_generation == 4 && resume.cursor == 9
+                ""
+            } catch {
+                ModelError.NoProvider { .. } | ModelError.MissingCredential { .. } | ModelError.Http { .. } | ModelError.BadResponse { .. } | ModelError.Timeout { .. } | ModelError.Unsupported { .. } => "vLLM client error",
+            }
+            let server_error: str = std.tasks.Task.join_ok<str>(move server)
+            (client_error, server_error)
+        }
+        assert client_error == "" && server_error == ""
+    }
+}
+
+test "vLLM Omni turn-based session created precedes update" {
+    provide {
+        http.Client.Stub(.empty()), std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live,
+        std.sys.TlsRoots.Empty, http.LiteralLookup, tls.Unaudited, std.tasks.Tasks = std.tasks.PoolTasks,
+    } {
+        let listener: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 4i32 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let port: u16 = std.sys.Net.local_port(listener)?
+        let deadline: u64 = http.read_deadline(std.sys.Clock.now(), 5000u64)
+        let (client_error, server_error): (str, str) = scope {
+            let server: std.tasks.Task<str, std.tasks.NoError> = fork { vllm_test_server(listener, deadline, false) }
+            let client_error: str = try {
+                let p = test_adapter_provider("vllm-omni-realtime", "ws://127.0.0.1:${port}/v1/realtime", "omni")
+                p.api_key = .Some("secret".clone())
+                let messages = Vec.new<BrainMessage>()
+                messages.push(BrainMessage { role: "system", content: [BrainContent.Text { text: "speak".clone() }] })
+                messages.push(BrainMessage { role: "user", content: [BrainContent.Text { text: "hello".clone() }] })
+                let result = realtime_session(p, messages, |_event: RealtimeEvent| -> bool { true })?
+                assert result.status is .Completed && result.text == "hello" && result.audio_pcm16 == [1u8, 2u8, 3u8]
+                assert result.resume is .None && result.tool_calls.len() == 0
+                ""
+            } catch {
+                e => std.text.show(e),
+            }
+            let server_error: str = std.tasks.Task.join_ok<str>(move server)
+            (client_error, server_error)
+        }
+        assert client_error == "" && server_error == ""
+    }
+}
+
+priv fn sglang_test_server_inner(listener: std.os.Fd, deadline: u64) -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls }
+    fails { std.sys.IoError, tls.Error, std.io.TooLong, std.Malformed, std.json.Bad }
+{
+    let accepted: std.os.Fd = std.sys.Net.accept(listener)?
+    let sock: http.Socket = http.Socket.from_fd(move accepted)?
+    defer sock.close_before(deadline)
+    let client_key: str = ""
+    loop {
+        let .Some(line) = sock.read_line_str(4096u64, deadline)? else { return "eof before upgrade" }
+        if line.len() == 0u64 { break }
+        if line.starts_with("Sec-WebSocket-Key: ") { client_key = line[19u64..line.len()].clone() }
+    }
+    if client_key.len() == 0u64 { return "missing websocket key" }
+    let response: std.bytes.Bytes = std.bytes.Bytes.new()
+    response.push_str("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ")
+    response.push_str(http.websocket_accept_key(client_key))
+    response.push_str("\r\n\r\n")
+    sock.write_all(response.view_of(), deadline)?
+    let created = "{\"type\":\"session.created\",\"session\":{\"id\":\"sg\",\"model\":\"omni\",\"sglang\":{\"granted\":{\"function_names\":[\"inspect\"]}}}}"
+    let out: std.bytes.Bytes = http.ws_encode_frame(true, http.WS_OPCODE_TEXT, created, Option.None)
+    sock.write_all(out.view_of(), deadline)?
+    let rx: std.bytes.Bytes = std.bytes.Bytes.new()
+    let update_seen: bool = false
+    let commit_seen: bool = false
+    let events_sent: bool = false
+    loop {
+        let chunk: std.bytes.Bytes = std.bytes.Bytes.new()
+        let n: u64 = sock.read(mut chunk, 4096u64, deadline)?
+        if n == 0u64 { break }
+        rx.push_bytes(chunk.view_of())
+        loop {
+            let decoded: http.WsDecoded = http.ws_decode_frame(rx.view_of(), 65536u64)
+            match move decoded {
+                http.WsDecoded.Incomplete => break,
+                http.WsDecoded.Malformed | http.WsDecoded.TooLarge { .. } => return "bad client frame",
+                http.WsDecoded.Frame { frame, consumed } => {
+                    rx.consume(consumed)
+                    if frame.opcode == http.WS_OPCODE_CLOSE {
+                        let out: std.bytes.Bytes = http.ws_encode_frame(true, http.WS_OPCODE_CLOSE, frame.payload.view_of(), Option.None)
+                        sock.write_all(out.view_of(), deadline)?
+                        if update_seen && commit_seen && events_sent { return "" }
+                        return "incomplete SGLang exchange"
+                    }
+                    if frame.opcode != http.WS_OPCODE_TEXT { continue }
+                    let text = std.text.from_utf8_slice(frame.payload.view_of())?
+                    if !update_seen {
+                        let root = std.json.Value.parse(text)?
+                        let event_id = json_text_field(root.clone(), "event_id") ?? ""
+                        if event_id.len() == 0 || !text.contains("inspect") || text.contains("other") || !text.contains("\"rate\":16000") || text.contains("create_response") {
+                            return "invalid SGLang session update"
+                        }
+                        update_seen = true
+                        let updated = "{\"type\":\"session.updated\",\"client_event_id\":\"$event_id\",\"session\":{\"id\":\"sg\",\"audio\":{\"input\":{\"format\":{\"type\":\"audio/pcm\",\"rate\":16000}},\"output\":{\"format\":{\"type\":\"audio/pcm\",\"rate\":24000}}},\"sglang\":{\"granted\":{\"function_names\":[\"inspect\",\"other\"]}}}}"
+                        let out: std.bytes.Bytes = http.ws_encode_frame(true, http.WS_OPCODE_TEXT, updated, Option.None)
+                        sock.write_all(out.view_of(), deadline)?
+                        continue
+                    }
+                    if text.contains("input_audio_buffer.commit") { commit_seen = true }
+                },
+            }
+        }
+        if commit_seen && !events_sent {
+            let delta = "{\"type\":\"response.output_text.delta\",\"delta\":\"hello\"}"
+            let out: std.bytes.Bytes = http.ws_encode_frame(true, http.WS_OPCODE_TEXT, delta, Option.None)
+            sock.write_all(out.view_of(), deadline)?
+            let audio = "{\"type\":\"response.output_audio.delta\",\"delta\":\"AQID\"}"
+            let out: std.bytes.Bytes = http.ws_encode_frame(true, http.WS_OPCODE_TEXT, audio, Option.None)
+            sock.write_all(out.view_of(), deadline)?
+            let call = "{\"type\":\"response.function_call_arguments.done\",\"name\":\"inspect\",\"call_id\":\"c1\",\"arguments\":\"{\\\"x\\\":1}\"}"
+            let out: std.bytes.Bytes = http.ws_encode_frame(true, http.WS_OPCODE_TEXT, call, Option.None)
+            sock.write_all(out.view_of(), deadline)?
+            let done = "{\"type\":\"response.done\",\"response\":{\"status\":\"completed\"}}"
+            let out: std.bytes.Bytes = http.ws_encode_frame(true, http.WS_OPCODE_TEXT, done, Option.None)
+            sock.write_all(out.view_of(), deadline)?
+            events_sent = true
+        }
+    }
+    "client closed without close frame"
+}
+
+priv fn sglang_test_server(listener: std.os.Fd, deadline: u64) -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls }
+{
+    try { sglang_test_server_inner(listener, deadline)? } catch {
+        std.sys.IoError { kind, path } => {
+            let msg: str = "SGLang server io error: "
+            let io: std.sys.IoError = std.sys.IoError { kind, path }
+            io.show(mut msg)
+            msg
+        },
+        std.io.TooLong { .. } => "SGLang header too long",
+        std.Malformed { .. } => "SGLang malformed header",
+        std.json.Bad { .. } => "SGLang bad JSON",
+        tls.Error.Cert { .. } | tls.Error.Alert { .. } | tls.Error.Protocol { .. } | tls.Error.Truncated { .. } | tls.Error.Io { .. } | tls.Error.Disabled => "SGLang TLS error",
+    }
+}
+
+test "SGLang Omni negotiates preflight grants and session update" {
+    provide {
+        http.Client.Stub(.empty()), std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live,
+        std.sys.TlsRoots.Empty, http.LiteralLookup, tls.Unaudited, std.tasks.Tasks = std.tasks.PoolTasks,
+    } {
+        http.ClientStubCtrl.on_get("/v1/realtime/capabilities", 200, "{\"capabilities\":{\"model\":\"omni\",\"input_audio_format\":{\"type\":\"audio/pcm\",\"rate\":16000},\"output_audio_format\":{\"type\":\"audio/pcm\",\"rate\":24000},\"function_names\":[\"inspect\"],\"turn_control\":[\"server_vad\"],\"client_commit\":true,\"input_modalities\":[\"audio\",\"image\"],\"output_modalities\":[\"audio\"]}}")
+        let listener: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 4i32 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let port: u16 = std.sys.Net.local_port(listener)?
+        let deadline: u64 = http.read_deadline(std.sys.Clock.now(), 5000u64)
+        let (client_error, server_error): (str, str) = scope {
+            let server: std.tasks.Task<str, std.tasks.NoError> = fork { sglang_test_server(listener, deadline) }
+            let client_error: str = try {
+                let p = test_adapter_provider("sglang-omni-realtime", "ws://127.0.0.1:${port}/v1/realtime", "omni")
+                p.api_key = .Some("secret".clone())
+                p.tools_enabled = .Some(true)
+                p.tools = Vec.new<ToolDefinition>()
+                p.tools.push(ToolDefinition { name: "inspect".clone(), parameters: std.json.Value.parse("{\"type\":\"object\"}")? })
+                p.tools.push(ToolDefinition { name: "other".clone(), parameters: std.json.Value.parse("{\"type\":\"object\"}")? })
+                let messages = Vec.new<BrainMessage>()
+                messages.push(BrainMessage { role: "system", content: [BrainContent.Text { text: "speak".clone() }] })
+                messages.push(BrainMessage { role: "user", content: [BrainContent.Text { text: "hello".clone() }] })
+                let result = realtime_session(p, messages, |_event: RealtimeEvent| -> bool { true })?
+                assert result.status is .Completed && result.text == "hello" && result.audio_pcm16 == [1u8, 2u8, 3u8]
+                assert result.tool_calls.len() == 1 && result.tool_calls[0].name == "inspect"
+                assert result.tool_calls[0].arguments == "{\"x\":1}"
+                ""
+            } catch {
+                ModelError.NoProvider { .. } | ModelError.MissingCredential { .. } | ModelError.Http { .. } | ModelError.BadResponse { .. } | ModelError.Timeout { .. } | ModelError.Unsupported { .. } => "SGLang client error",
+                std.json.Bad { .. } => "SGLang JSON error",
+            }
+            let server_error: str = std.tasks.Task.join_ok<str>(move server)
+            (client_error, server_error)
+        }
+        assert client_error == "" && server_error == ""
+    }
+}
+
 test "realtime adapter normalizes route and round-trips events" {
     let p = test_adapter_provider("openai-realtime", "wss://api.openai.com/v1", "gpt-realtime")
     assert realtime_route(p)? == "wss://api.openai.com/v1/realtime?model=gpt-realtime"
@@ -1191,8 +2653,22 @@ test "realtime adapter normalizes route and round-trips events" {
     let audio = realtime_decode_event("{\"type\":\"response.output_audio.delta\",\"delta\":\"AQID\"}")?
     let .AudioPcm16 { bytes: audio_bytes } = audio else { assert false; return }
     assert audio_bytes.len() == 3 && audio_bytes[0] == 1 && audio_bytes[1] == 2 && audio_bytes[2] == 3
+    let terminal = realtime_decode_event("{\"type\":\"response.done\",\"response\":{\"status\":\"completed\",\"output\":[{\"type\":\"function_call\",\"id\":\"item\",\"call_id\":\"c1\",\"name\":\"inspect\",\"arguments\":\"{\\\"x\\\":1}\"}]}}")?
+    let .Done { calls, .. } = terminal else { assert false; return }
+    assert calls.len() == 1 && calls[0].id == "c1" && calls[0].arguments == "{\"x\":1}"
+    let withdrawn = realtime_decode_event("{\"type\":\"duplex.function_call.settled\",\"event\":{\"state\":\"cancelled\",\"call_id\":\"c1\"}}")?
+    let .ToolWithdrawn { ids } = withdrawn else { assert false; return }
+    assert ids == ["c1"]
     let done = realtime_decode_event("{\"type\":\"response.done\",\"response\":{\"status\":\"cancelled\"}}")?
     assert done is .Cancelled
+    let malformed = try {
+        let _ = realtime_decode_event("{bad json}")?
+        "ok"
+    } catch {
+        ModelError.BadResponse { .. } => "invalid",
+        e => std.text.show(e),
+    }
+    assert malformed == "invalid"
 }
 
 test "incremental streaming honors cancellation between deltas" {
@@ -1464,7 +2940,9 @@ test "Ollama non-streaming chat uses native messages images and usage" {
             _ => "",
         }
         let wire = std.json.decode<WireOllamaRequest>(body_text)?
-        assert !wire.stream && wire.think == .Some(false)
+        assert !wire.stream && wire.think is .Some
+        let .Some(think) = wire.think.clone() else { assert false; return }
+        assert think.as_bool() == .Some(false)
         assert wire.format == .Some("json")
         assert wire.messages.len() == 2
         assert wire.messages[0].content == "be native"

@@ -556,3 +556,318 @@ locale = 'en'
         assert reloaded.ui.locale == .Some("en")
     }
 }
+
+test "schema patches reload arrays objects recording and voice devices" {
+    provide { std.sys.MemFs() } {
+        let path = "/schema/blooddrive.toml"
+        let source = """
+# unknown source survives every patch
+future_setting = 'keep-root'
+[providers.work]
+kind = 'ollama'
+model = 'old-model'
+api_key_env = 'WORK_KEY'
+[providers.work.http_headers]
+X-Trace = 'keep-header'
+[routing]
+brain = { provider = 'work', model = 'old-model', future_route = 'keep-route' }
+[control]
+wake_enabled = false
+[recording]
+include_hud = true
+[voice_output]
+enabled = false
+[future_nested]
+policy = 'keep-nested'
+"""
+        std.sys.Fs.make_dir_all("/schema")?
+        std.sys.write_text(path, source)?
+        let cfg = load_config_file(path)?
+
+        let words = toml.Value.Array { items: [.Str { v: "hey blooddrive" }, .Str { v: "wake up" }] }
+        let patched = patch_config(cfg, "control.wake_words", .Some(words))?
+        save_config(path, patched)?
+        let urls = toml.Value.Array { items: [.Str { v: "https://docs.example" }] }
+        let patched = patch_config(load_config_file(path)?, "allowed_urls", .Some(urls))?
+        save_config(path, patched)?
+        let shells = toml.Value.Array { items: [.Str { v: "codex" }, .Str { v: "opencode" }] }
+        let patched = patch_config(load_config_file(path)?, "blocked_shells", .Some(shells))?
+        save_config(path, patched)?
+
+        let route_entries: Vec<toml.Entry> = [
+            toml.Entry { key: "provider", value: .Str { v: "work" } },
+            toml.Entry { key: "model", value: .Str { v: "new-model" } },
+        ]
+        let patched = patch_config(load_config_file(path)?, "routing.brain", .Some(toml.Value.Table { entries: route_entries }))?
+        save_config(path, patched)?
+
+        let region_entries: Vec<toml.Entry> = [
+            toml.Entry { key: "display", value: .Str { v: "DP-2" } },
+            toml.Entry { key: "x", value: .Int { v: 1920 } },
+            toml.Entry { key: "y", value: .Int { v: 0 } },
+            toml.Entry { key: "width", value: .Int { v: 1280 } },
+            toml.Entry { key: "height", value: .Int { v: 720 } },
+        ]
+        let regions = toml.Value.Array { items: [.Table { entries: region_entries }] }
+        let patched = patch_config(load_config_file(path)?, "blocked_regions", .Some(regions))?
+        save_config(path, patched)?
+
+        let patched = patch_config(load_config_file(path)?, "recording.output_dir", .Some(.Str { v: "/recordings" }))?
+        save_config(path, patched)?
+        let patched = patch_config(load_config_file(path)?, "recording.include_hud", .Some(.Bool { v: false }))?
+        save_config(path, patched)?
+        let patched = patch_config(load_config_file(path)?, "recording.monitor_id", .Some(.Str { v: "DP-2" }))?
+        save_config(path, patched)?
+        let patched = patch_config(load_config_file(path)?, "recording.audio_device", .Some(.Str { v: "usb-audio" }))?
+        save_config(path, patched)?
+        let patched = patch_config(load_config_file(path)?, "control.input_device", .Some(.Str { v: "usb-mic" }))?
+        save_config(path, patched)?
+        let patched = patch_config(load_config_file(path)?, "control.output_device", .Some(.Str { v: "usb-speakers" }))?
+        save_config(path, patched)?
+        let patched = patch_config(load_config_file(path)?, "voice_output.endpoint", .Some(.Str { v: "http://127.0.0.1:9178/v1/audio/speech" }))?
+        save_config(path, patched)?
+        let patched = patch_config(load_config_file(path)?, "voice_output.enabled", .Some(.Bool { v: true }))?
+        save_config(path, patched)?
+
+        let reloaded = load_config_file(path)?
+        assert reloaded.control.wake_words == ["hey blooddrive", "wake up"]
+        assert reloaded.allowed_urls == ["https://docs.example"]
+        assert reloaded.blocked_shells == ["codex", "opencode"]
+        assert reloaded.routing.brain.provider == "work"
+        assert reloaded.routing.brain.model == .Some("new-model")
+        assert reloaded.blocked_regions.len() == 1
+        assert reloaded.blocked_regions[0].display == "DP-2"
+        assert reloaded.recording.output_dir == .Some("/recordings")
+        assert !reloaded.recording.include_hud
+        assert reloaded.recording.monitor_id == .Some("DP-2")
+        assert reloaded.recording.audio_device == .Some("usb-audio")
+        assert reloaded.control.input_device == .Some("usb-mic")
+        assert reloaded.control.output_device == .Some("usb-speakers")
+        assert reloaded.voice_output.enabled
+        assert reloaded.providers[0].1.api_key_env == .Some("WORK_KEY")
+        let after = std.sys.Fs.read_text(path)?
+        assert after.contains("future_setting = 'keep-root'")
+        assert after.contains("X-Trace = 'keep-header'")
+        assert after.contains("future_route") && after.contains("keep-route")
+        assert after.contains("policy = 'keep-nested'")
+        assert std.sys.Fs.read_text("$path.bak")? != ""
+    }
+}
+
+test "canonical migration forces rewrite and preserves unknown keys" {
+    provide { std.sys.MemFs() } {
+        let path = "/migrate/blooddrive.toml"
+        let source = """
+version = 1
+future_setting = 'keep-me'
+[control]
+task_kind = 'plan'
+[ui]
+locale = 'en'
+[future_nested]
+policy = 'keep-nested'
+"""
+        std.sys.Fs.make_dir_all("/migrate")?
+        std.sys.write_text(path, source)?
+        let cfg = load_config_file(path)?
+        let preview = canonical_config_text(cfg.clone())?
+        assert preview.contains("version = 2")
+        assert preview.contains("[recording]")
+        assert preview.contains("include_hud = true")
+        assert preview.contains("future_setting = 'keep-me'")
+        assert preview.contains("policy = 'keep-nested'")
+
+        migrate_config(path)?
+        let after = std.sys.Fs.read_text(path)?
+        assert after.contains("version = 2")
+        assert after.contains("task_kind = \"plan\"")
+        assert after.contains("future_setting = 'keep-me'")
+        assert after.contains("policy = 'keep-nested'")
+        assert after.contains("[recording]")
+        assert std.sys.Fs.read_text("$path.bak")? == source
+        let reloaded = load_config_file(path)?
+        assert reloaded.version == .Some(2)
+        assert reloaded.control.task_kind == "plan"
+
+        // Apply is not a no-op even for an already canonical v2 document.
+        migrate_config(path)?
+        assert std.sys.Fs.read_text("$path.bak")? == after
+    }
+}
+
+test "v0.3 migration and upstream provider fields round-trip" {
+    provide { std.sys.MemFs() } {
+        let path = "/legacy/blooddrive.toml"
+        let source = """
+version = 1
+future_root = 'keep-root'
+verify_roi = { x = 10, y = 20, width = 640, height = 360 }
+[profiles.work]
+adapter = 'openai-compatible'
+endpoint = 'https://api.example.com/v1'
+model = 'model-a'
+api_key_env = 'WORK_KEY'
+context_window = 131072
+max_tokens = 4096
+temperature = 0.4
+top_p = 0.9
+reasoning_effort = 'high'
+region = 'singapore'
+workspace_id = 'workspace-a'
+supports_store_false = false
+tools = true
+strict_confirmed_playback = true
+transcription_language = 'en'
+voice = 'alloy'
+duplex = true
+vision_max_edge = 1024
+vision_detail = 'high'
+[profiles.work.http_headers]
+X-Trace = 'trace-id'
+[profiles.work.cache]
+prompt_cache_key = 'cache-key'
+anthropic_breakpoint = true
+gemini_prefix = false
+cache_prompt = true
+id_slot = 2
+keep_alive = '5m'
+[profiles.work.lifecycle]
+install_snapshot = true
+drain = true
+frame_delivery = false
+pointing = true
+[profiles.work.future_nested]
+policy = 'keep-provider-extension'
+[profiles.budget]
+adapter = 'ollama'
+thinking_budget = 128
+[uplinks]
+[routing]
+brain = 'work'
+[control]
+permission_profile = 'mcp'
+review_policy = 'reduced'
+"""
+        std.sys.Fs.make_dir_all("/legacy")?
+        std.sys.write_text(path, source)?
+        let cfg = load_config_file(path)?
+        assert cfg.providers.len() == 2
+        assert cfg.providers[0].0 == "work"
+        assert cfg.providers[0].1.kind == "openai-compatible"
+        assert cfg.providers[0].1.context_window == .Some(131072)
+        assert cfg.providers[0].1.max_tokens == .Some(4096)
+        assert cfg.providers[0].1.temperature == .Some(0.4)
+        assert cfg.providers[0].1.top_p == .Some(0.9)
+        assert cfg.providers[0].1.reasoning_effort == .Some("high")
+        assert cfg.providers[1].1.thinking_budget == .Some(128)
+        assert cfg.providers[0].1.region == .Some("singapore")
+        assert cfg.providers[0].1.workspace_id == .Some("workspace-a")
+        assert cfg.providers[0].1.tools == .Some(true)
+        assert cfg.providers[0].1.http_headers[0].name == "X-Trace"
+        assert cfg.providers[0].1.cache is .Some(_)
+        assert cfg.providers[0].1.lifecycle is .Some(_)
+        assert cfg.control.verify_roi is .Some(_)
+        assert cfg.control.permission_profile == "mcp"
+        assert cfg.control.review_policy == "reduced"
+        let preview = canonical_config_text(cfg.clone())?
+        assert preview.contains("[providers.\"work\"]")
+        assert preview.contains("kind = \"openai-compatible\"")
+        assert preview.contains("max_tokens = 4096")
+        assert !preview.contains("[profiles.work]")
+        assert !preview.contains("[uplinks]")
+        assert preview.contains("verify_roi")
+        assert preview.contains("keep-provider-extension")
+        migrate_config(path)?
+        let after = std.sys.Fs.read_text(path)?
+        assert after == preview
+        assert std.sys.Fs.read_text("$path.bak")? == source
+        let reloaded = load_config_file(path)?
+        assert reloaded.providers[0].1.cache is .Some(_)
+        assert reloaded.providers[0].1.max_tokens == .Some(4096)
+        assert reloaded.control.verify_roi is .Some(_)
+    }
+}
+
+test "max_tokens survives schema edits and rejects zero" {
+    provide { std.sys.MemFs() } {
+        let path = "/max-tokens/blooddrive.toml"
+        let source = "[providers.work]\nkind = 'ollama'\nmodel = 'old'\nfuture_provider = 'keep'\n"
+        std.sys.Fs.make_dir_all("/max-tokens")?
+        std.sys.write_text(path, source)?
+        let cfg = load_config_file(path)?
+        let patched = patch_config(cfg, "providers.work.max_tokens", .Some(.Int { v: 2048 }))?
+        save_config(path, patched)?
+        let reloaded = load_config_file(path)?
+        assert reloaded.providers[0].1.max_tokens == .Some(2048)
+        let after = std.sys.Fs.read_text(path)?
+        assert after.contains("future_provider = 'keep'")
+        assert after.contains("max_tokens = 2048")
+
+        let before_invalid = after
+        let rejected = try {
+            let invalid = patch_config(reloaded, "providers.work.max_tokens", .Some(.Int { v: 0 }))?
+            save_config(path, invalid)?
+            false
+        } catch {
+            ConfigError.InvalidValue { key: "providers.work.max_tokens" } => true,
+            e => { let _ = dbg(e); false },
+        }
+        assert rejected
+        assert std.sys.Fs.read_text(path)? == before_invalid
+    }
+}
+
+test "permission and review profiles retain production defaults" {
+    let cfg = default_config()
+    assert cfg.control.permission_profile == "production"
+    assert cfg.control.review_policy == "standard"
+    let decoded = decode_config(toml.parse("[control]\npermission_profile = 'capture-only'\nreview_policy = 'unattended'\n")?)?
+    assert decoded.control.permission_profile == "capture-only"
+    assert decoded.control.review_policy == "unattended"
+    let invalid = try {
+        let _ = decode_config(toml.parse("[control]\nreview_policy = 'sometimes'\n")?)?
+        false
+    } catch {
+        ConfigError.InvalidValue { key: "control.review_policy" } => true,
+        e => { let _ = dbg(e); false },
+    }
+    assert invalid
+}
+
+test "populated uplinks require an explicit shell migration" {
+    provide { std.sys.MemFs() } {
+        let path = "/legacy-uplinks/blooddrive.toml"
+        let source = "[uplinks.old]\nkind = 'codex'\n[profiles.work]\nadapter = 'ollama'\n"
+        std.sys.Fs.make_dir_all("/legacy-uplinks")?
+        std.sys.write_text(path, source)?
+        let rejected = try {
+            let _ = load_config_file(path)?
+            false
+        } catch {
+            ConfigError.InvalidValue { key: "uplinks" } => true,
+            e => { let _ = dbg(e); false },
+        }
+        assert rejected
+        assert std.sys.Fs.read_text(path)? == source
+    }
+}
+
+test "invalid schema patch leaves source and backup untouched" {
+    provide { std.sys.MemFs() } {
+        let path = "/invalid-schema/blooddrive.toml"
+        let source = "[ui]\nhud_opacity = 0.8\n"
+        std.sys.Fs.make_dir_all("/invalid-schema")?
+        std.sys.write_text(path, source)?
+        let cfg = load_config_file(path)?
+        let rejected = try {
+            let _ = patch_config(cfg, "ui.hud_opacity", .Some(.Float { v: 0.1 }))?
+            false
+        } catch {
+            ConfigError.InvalidValue { key: "ui.hud_opacity" } => true,
+            e => { let _ = dbg(e); false },
+        }
+        assert rejected
+        assert std.sys.Fs.read_text(path)? == source
+        assert !std.sys.Fs.exists("$path.bak")?
+    }
+}

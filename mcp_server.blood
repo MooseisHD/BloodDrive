@@ -46,6 +46,47 @@ fn mcp_detail(e: McpError) -> str {
     }
 }
 
+/// Native semantic host operations used by `semantic_action`. The production
+/// layer delegates to desktop_wayland; the fake layer is service-independent so
+/// deterministic MCP tests do not need the native Wayland FFI.
+pub service McpAtspiHost default McpAtspiHost.Native {
+    fn launch_app(target: str) -> blooddrive.desktop.AtspiHostOutcome;
+    fn focus_window(element_token: str) -> blooddrive.desktop.AtspiHostOutcome;
+    fn clipboard_paste(element_token: str, text: str) -> blooddrive.desktop.AtspiHostOutcome;
+    fn native_error() -> str;
+}
+
+pub layer McpAtspiHost.Native: McpAtspiHost needs { blooddrive.desktop.AtspiButtonOps, blooddrive.desktop.WaylandSys } {
+    fn launch_app(target: str) -> blooddrive.desktop.AtspiHostOutcome {
+        blooddrive.desktop.launch_app(target)
+    }
+    fn focus_window(element_token: str) -> blooddrive.desktop.AtspiHostOutcome {
+        blooddrive.desktop.focus_window(element_token)
+    }
+    fn clipboard_paste(element_token: str, text: str) -> blooddrive.desktop.AtspiHostOutcome {
+        blooddrive.desktop.clipboard_paste(element_token, text)
+    }
+    fn native_error() -> str {
+        blooddrive.desktop.atspi_native_error()
+    }
+}
+
+pub layer McpAtspiHost.Fake: McpAtspiHost {
+    fn launch_app(target: str) -> blooddrive.desktop.AtspiHostOutcome {
+        let _ = target
+        .Unavailable
+    }
+    fn focus_window(element_token: str) -> blooddrive.desktop.AtspiHostOutcome {
+        let _ = element_token
+        .Unavailable
+    }
+    fn clipboard_paste(element_token: str, text: str) -> blooddrive.desktop.AtspiHostOutcome {
+        let _ = (element_token.clone(), text.clone())
+        .Unavailable
+    }
+    fn native_error() -> str { "" }
+}
+
 // --- Tool argument shapes (decoded from `tools/call` arguments) ---
 
 /// `screen_capture` arguments.
@@ -145,6 +186,70 @@ pub struct SemanticButtonsJson {
     buttons: Vec<ButtonTargetJson>,
 }
 
+@derive(std.Json)
+pub struct SemanticActionJson {
+    index: u64,
+    name: str,
+    localized_name: str,
+}
+
+/// JSON-safe accessibility node retained with the exact observation that was
+/// delivered to the client. Editable values and images are never included.
+@derive(std.Json)
+pub struct SemanticNodeJson {
+    id: str,
+    app: str,
+    role: str,
+    name: str,
+    description: str,
+    depth: u64,
+    active: bool,
+    focused: bool,
+    showing: bool,
+    visible: bool,
+    bounds: Option<BoundsJson> = .None,
+    pid: u64 = 0,
+    window: str = "",
+    element_token: str = "",
+    press_index: u64 = 0,
+    parent_id: str = "",
+    entry_evidence: str = "",
+    protected: bool = false,
+    editable: bool = false,
+    actions: Vec<SemanticActionJson> = [],
+}
+
+@derive(std.Json)
+pub struct SemanticTreeJson {
+    backend: str,
+    mode: str,
+    truncated: bool,
+    nodes: Vec<SemanticNodeJson>,
+    elapsed_ns: u64 = 0,
+    deadline_ns: u64 = 0,
+    timed_out: bool = false,
+    truncation_reason: str = "",
+}
+
+@derive(std.Json)
+pub struct SemanticQueryJson {
+    status: str,
+    query: Option<str> = .None,
+    node: Option<u64> = .None,
+    truncated: bool,
+    ambiguous: bool,
+    nodes: Vec<SemanticNodeJson>,
+}
+
+/// Request-scoped traversal ceilings. Zero is a real, fail-closed budget.
+@derive(Copy, std.Json)
+pub struct SemanticBudgets {
+    nodes: u64,
+    depth: u64,
+    utf8_bytes: u64,
+    deadline_ns: u64,
+}
+
 /// The focused-window JSON shape returned by `get_active_window`.
 @derive(Copy, std.Eq, std.Json)
 pub struct BoundsJson {
@@ -195,6 +300,176 @@ priv fn button_target_to_json(target: blooddrive.desktop.DesktopButtonTarget) ->
         element_token: target.element_token.clone(),
         press_index: target.press_index,
     }
+}
+
+priv fn semantic_node_json(node: blooddrive.desktop.SemanticNode) -> SemanticNodeJson {
+    let actions = Vec.new<SemanticActionJson>()
+    for action in node.actions.clone() {
+        actions.push(SemanticActionJson { index: action.index, name: action.name.clone(), localized_name: action.localized_name.clone() })
+    }
+    SemanticNodeJson {
+        id: node.id.clone(), app: node.app.clone(), role: node.role.clone(),
+        name: node.name.clone(), description: node.description.clone(), depth: node.depth,
+        active: node.active, focused: node.focused, showing: node.showing, visible: node.visible,
+        bounds: node.bounds.map({ move bounds => bounds_json(bounds) }), pid: node.pid,
+        window: node.window.clone(), element_token: node.element_token.clone(), press_index: node.press_index,
+        parent_id: node.parent_id.clone(), entry_evidence: node.entry_evidence.clone(),
+        protected: node.protected, editable: node.editable, actions,
+    }
+}
+
+priv fn semantic_node_from_json(node: SemanticNodeJson) -> blooddrive.desktop.SemanticNode {
+    let actions = Vec.new<blooddrive.desktop.SemanticAction>()
+    for action in node.actions.clone() {
+        actions.push(blooddrive.desktop.SemanticAction { index: action.index, name: action.name.clone(), localized_name: action.localized_name.clone() })
+    }
+    blooddrive.desktop.SemanticNode {
+        id: node.id.clone(), app: node.app.clone(), role: node.role.clone(), name: node.name.clone(),
+        description: node.description.clone(), depth: node.depth, active: node.active, focused: node.focused,
+        showing: node.showing, visible: node.visible,
+        bounds: node.bounds.map({ move bounds => blooddrive.desktop.Rect { x: bounds.x, y: bounds.y, width: bounds.width, height: bounds.height } }),
+        pid: node.pid, window: node.window.clone(), element_token: node.element_token.clone(), press_index: node.press_index,
+        parent_id: node.parent_id.clone(), actions, entry_evidence: node.entry_evidence.clone(),
+        protected: node.protected, editable: node.editable,
+    }
+}
+
+priv fn semantic_tree_json(tree: blooddrive.desktop.SemanticTree) -> SemanticTreeJson {
+    let nodes = Vec.new<SemanticNodeJson>()
+    for i in 0..tree.nodes.len() {
+        let .Some(node) = tree.nodes.get_view(i) else { continue }
+        nodes.push(semantic_node_json(blooddrive.desktop.SemanticNode.owned(node)))
+    }
+    SemanticTreeJson {
+        backend: tree.backend.clone(), mode: tree.mode.clone(), truncated: tree.truncated, nodes,
+        elapsed_ns: tree.elapsed_ns, deadline_ns: tree.deadline_ns, timed_out: tree.timed_out,
+        truncation_reason: tree.truncation_reason.clone(),
+    }
+}
+
+priv fn semantic_tree_from_json(raw: str) -> Option<blooddrive.desktop.SemanticTree> {
+    let decoded = std.json.decode<SemanticTreeJson>(raw) catch { std.json.Bad { .. } => return .None }
+    let nodes = Vec.new<blooddrive.desktop.SemanticNode>()
+    for node in decoded.nodes {
+        nodes.push(semantic_node_from_json(node))
+    }
+    .Some(blooddrive.desktop.SemanticTree {
+        backend: decoded.backend, mode: decoded.mode, truncated: decoded.truncated, nodes,
+        elapsed_ns: decoded.elapsed_ns, deadline_ns: decoded.deadline_ns, timed_out: decoded.timed_out,
+        truncation_reason: decoded.truncation_reason,
+    })
+}
+
+priv fn semantic_node_text(node: blooddrive.desktop.SemanticNode) -> str {
+    "${node.app} ${node.window} ${node.role} ${node.name} ${node.description}"
+}
+
+priv fn semantic_query(tree: blooddrive.desktop.SemanticTree, query: Option<str>, node_index: Option<u64>) -> SemanticQueryJson {
+    if node_index is .Some(index) {
+        if index >= tree.nodes.len() {
+            return SemanticQueryJson { status: "stale", query: .None, node: .Some(index), truncated: tree.truncated, ambiguous: false, nodes: [] }
+        }
+        let .Some(node) = tree.nodes.get_view(index) else {
+            return SemanticQueryJson { status: "stale", query: .None, node: .Some(index), truncated: true, ambiguous: false, nodes: [] }
+        }
+        let json = semantic_node_json(blooddrive.desktop.SemanticNode.owned(node))
+        return SemanticQueryJson { status: if tree.truncated { "incomplete" } else { "ready" }, query: .None, node: .Some(index), truncated: tree.truncated, ambiguous: false, nodes: [json] }
+    }
+    let wanted = std.text.ascii_lower_str(query.clone() ?? "")
+    let matches = Vec.new<SemanticNodeJson>()
+    for i in 0..tree.nodes.len() {
+        let .Some(node) = tree.nodes.get_view(i) else { continue }
+        let owned = blooddrive.desktop.SemanticNode.owned(node)
+        let haystack = std.text.ascii_lower_str(semantic_node_text(owned.clone()))
+        if wanted.len() == 0 || haystack.contains(wanted) {
+            matches.push(semantic_node_json(owned))
+            if matches.len() >= 12 { break }
+        }
+    }
+    let ambiguous = matches.len() > 1
+    SemanticQueryJson {
+        status: if tree.truncated { "incomplete" } else if ambiguous { "ambiguous" } else if matches.len() == 0 { "not_found" } else { "ready" },
+        query: query.clone(), node: .None, truncated: tree.truncated || matches.len() >= 12, ambiguous, nodes: matches,
+    }
+}
+
+priv fn semantic_unique_node(tree: blooddrive.desktop.SemanticTree, query: Option<str>, node_index: Option<u64>) -> Option<blooddrive.desktop.SemanticNode> {
+    if tree.truncated { return .None }
+    let result = semantic_query(tree.clone(), query, node_index)
+    if result.status != "ready" || result.nodes.len() != 1 { return .None }
+    .Some(semantic_node_from_json(result.nodes[0].clone()))
+}
+
+priv fn semantic_focused_window(tree: blooddrive.desktop.SemanticTree) -> Option<blooddrive.desktop.SemanticNode> {
+    if tree.truncated { return .None }
+    let selected: Option<blooddrive.desktop.SemanticNode> = .None
+    let matches: u64 = 0
+    for i in 0..tree.nodes.len() {
+        let .Some(node) = tree.nodes.get_view(i) else { continue }
+        let owned = blooddrive.desktop.SemanticNode.owned(node)
+        let window = owned.role == "frame" || owned.role == "window" || owned.role == "dialog" || owned.role == "alert"
+        if window && (owned.focused || owned.active) && owned.element_token.len() > 0 {
+            matches = matches + 1
+            selected = .Some(owned)
+        }
+    }
+    if matches == 1 { selected } else { .None }
+}
+
+priv fn semantic_editable_node(tree: blooddrive.desktop.SemanticTree, node_index: Option<u64>) -> Result<blooddrive.desktop.SemanticNode, str> {
+    if tree.truncated { return .Err { error: "editable semantic tree is incomplete" } }
+    if node_index is .Some(index) {
+        if index >= tree.nodes.len() { return .Err { error: "editable node index is stale" } }
+        let .Some(node) = tree.nodes.get_view(index) else { return .Err { error: "editable node index is stale" } }
+        let owned = blooddrive.desktop.SemanticNode.owned(node)
+        if !owned.editable || owned.protected || owned.element_token.len() == 0 {
+            return .Err { error: "selected node is not an editable, unprotected AT-SPI node" }
+        }
+        return .Ok { value: owned }
+    }
+    let selected: Option<blooddrive.desktop.SemanticNode> = .None
+    let editable_count: u64 = 0
+    let focused_count: u64 = 0
+    for i in 0..tree.nodes.len() {
+        let .Some(node) = tree.nodes.get_view(i) else { continue }
+        let owned = blooddrive.desktop.SemanticNode.owned(node)
+        if !owned.editable || owned.protected || owned.element_token.len() == 0 { continue }
+        editable_count = editable_count + 1
+        if owned.focused {
+            focused_count = focused_count + 1
+            selected = .Some(owned.clone())
+        } else if editable_count == 1 {
+            selected = .Some(owned.clone())
+        }
+    }
+    if focused_count == 1 {
+        let .Some(node) = selected else { return .Err { error: "focused editable node disappeared" } }
+        return .Ok { value: node }
+    }
+    if focused_count > 1 { return .Err { error: "multiple focused editable nodes are ambiguous" } }
+    if editable_count == 1 {
+        let .Some(node) = selected else { return .Err { error: "editable node disappeared" } }
+        return .Ok { value: node }
+    }
+    if editable_count == 0 { return .Err { error: "no editable AT-SPI node is available" } }
+    .Err { error: "multiple editable nodes require an exact node index" }
+}
+
+priv fn observation_semantic_tree(source: ActionObservation) -> Option<blooddrive.desktop.SemanticTree> {
+    let .Some(meta) = source.delivered else { return .None }
+    semantic_tree_from_json(meta.semantic_tree ?? "")
+}
+
+priv fn semantic_node_point(node: blooddrive.desktop.SemanticNode, source_bounds: blooddrive.desktop.Rect) -> Option<blooddrive.desktop.NormPoint> {
+    let .Some(bounds) = node.bounds else { return .None }
+    if bounds.width == 0 || bounds.height == 0 || source_bounds.width == 0 || source_bounds.height == 0 { return .None }
+    let x = bounds.x.to_f64() + bounds.width.to_f64() / 2.0
+    let y = bounds.y.to_f64() + bounds.height.to_f64() / 2.0
+    let point = blooddrive.desktop.NormPoint {
+        x: (x - source_bounds.x.to_f64()) / source_bounds.width.to_f64(),
+        y: (y - source_bounds.y.to_f64()) / source_bounds.height.to_f64(),
+    }
+    if blooddrive.desktop.norm_point_valid(point) { .Some(point) } else { .None }
 }
 
 /// The display name regions are matched against: the configured monitor,
@@ -321,7 +596,7 @@ fn parse_act_schema(raw: str) -> mcp.Schema fails { McpError } {
     let properties = json_object_put(properties, "action", object_schema.clone())
     let properties = json_object_put(properties, "update", object_schema.clone())
     let properties = json_object_put(properties, "workflow", object_schema)
-    let coordinates = std.json.Value.parse("{\"type\":\"string\",\"enum\":[\"source_normalized\"]}") catch { e => fail McpError.BadArguments { detail: e.format() } }
+    let coordinates = std.json.Value.parse("{\"anyOf\":[{\"type\":\"string\",\"enum\":[\"source_normalized\"]},{\"type\":\"object\",\"required\":[\"view_normalized\"],\"properties\":{\"view_normalized\":{\"type\":\"integer\",\"minimum\":1}},\"additionalProperties\":false}]}") catch { e => fail McpError.BadArguments { detail: e.format() } }
     let post_action = std.json.Value.parse("{\"type\":\"string\",\"enum\":[\"automatic\",\"client_managed\"]}") catch { e => fail McpError.BadArguments { detail: e.format() } }
     let properties = json_object_put(properties, "coordinates", coordinates)
     let properties = json_object_put(properties, "post_action", post_action)
@@ -342,17 +617,17 @@ pub fn tool_catalog() -> Vec<mcp.Tool> fails { McpError } {
         mcp.Tool.new(
             "desktop_observe",
             "Observe the desktop: a policy-masked PNG or JPEG capture plus honest metadata (observation_id, source bounds, viewport, request correlation, monitor, foreground app, pointer, and stable AT-SPI button bindings with honest discovery status). Optional monitor_id, full_desktop, max_size, normalized ROI crop, image_format and jpeg_quality. include_image=false performs metadata-only observation without capturing pixels; semantic tree traversal is opt-in with include_semantics=true for both image and metadata calls. Observations enter the same freshness ledger.",
-            parse_schema("{\"type\":\"object\",\"properties\":{\"monitor_id\":{\"type\":\"string\"},\"include_image\":{\"type\":\"boolean\"},\"include_semantics\":{\"type\":\"boolean\"},\"image_format\":{\"type\":\"string\",\"enum\":[\"png\",\"jpeg\"]},\"jpeg_quality\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":100},\"full_desktop\":{\"type\":\"boolean\"},\"max_size\":{\"type\":\"integer\",\"minimum\":1},\"request_id\":{\"type\":\"string\"},\"roi\":{\"type\":\"object\",\"properties\":{\"x\":{\"type\":\"number\",\"minimum\":0,\"maximum\":1},\"y\":{\"type\":\"number\",\"minimum\":0,\"maximum\":1},\"width\":{\"type\":\"number\",\"minimum\":0,\"maximum\":1},\"height\":{\"type\":\"number\",\"minimum\":0,\"maximum\":1}},\"additionalProperties\":false}},\"additionalProperties\":false}")?
+            parse_schema("{\"type\":\"object\",\"properties\":{\"monitor_id\":{\"type\":\"string\"},\"include_image\":{\"type\":\"boolean\"},\"include_semantics\":{\"type\":\"boolean\"},\"image_format\":{\"type\":\"string\",\"enum\":[\"png\",\"jpeg\"]},\"jpeg_quality\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":100},\"full_desktop\":{\"type\":\"boolean\"},\"max_size\":{\"type\":\"integer\",\"minimum\":1},\"request_id\":{\"type\":\"string\"},\"since_observation_id\":{\"type\":\"integer\",\"minimum\":0},\"semantic_nodes\":{\"type\":\"integer\",\"minimum\":0},\"semantic_depth\":{\"type\":\"integer\",\"minimum\":0},\"semantic_utf8_bytes\":{\"type\":\"integer\",\"minimum\":0},\"semantic_deadline_ns\":{\"type\":\"integer\",\"minimum\":0},\"roi\":{\"type\":\"object\",\"properties\":{\"x\":{\"type\":\"number\",\"minimum\":0,\"maximum\":1},\"y\":{\"type\":\"number\",\"minimum\":0,\"maximum\":1},\"width\":{\"type\":\"number\",\"minimum\":0,\"maximum\":1},\"height\":{\"type\":\"number\",\"minimum\":0,\"maximum\":1}},\"additionalProperties\":false}},\"additionalProperties\":false}")?
         ),
         mcp.Tool.new(
             "desktop_act",
             "Perform one guarded desktop action against the delivered observation (observation_id/source_observation_id, or its request_id correlation). Point actions carry normalized x/y (0..1) in the observation source bounds, not the cropped viewport; key carries a keys array; drag carries from/to points; hold/release carry a mouse button; `button`/`press_button` carries a stable six-field AT-SPI target. The receipt echoes command_id/request_id and source observation identity (idempotency); return_observation adds a ledgered post-action capture.",
-            parse_act_schema("{\"type\":\"object\",\"required\":[\"type\"],\"properties\":{\"type\":{\"type\":\"string\",\"enum\":[\"text\",\"key\",\"click\",\"move\",\"drag\",\"scroll\",\"wait\",\"hold\",\"release\",\"release_all\",\"annotate\",\"begin_turn\",\"finish\",\"button\",\"press_button\"]},\"target\":{\"type\":\"object\",\"required\":[\"application\",\"pid\",\"label\",\"window\",\"element_token\",\"press_index\"],\"properties\":{\"application\":{\"type\":\"string\",\"minLength\":1},\"pid\":{\"type\":\"integer\",\"minimum\":1},\"label\":{\"type\":\"string\"},\"window\":{\"type\":\"string\"},\"element_token\":{\"type\":\"string\",\"minLength\":1},\"press_index\":{\"type\":\"integer\",\"minimum\":0}},\"additionalProperties\":false},\"application\":{\"type\":\"string\"},\"pid\":{\"type\":\"integer\",\"minimum\":1},\"label\":{\"type\":\"string\"},\"window\":{\"type\":\"string\"},\"element_token\":{\"type\":\"string\"},\"press_index\":{\"type\":\"integer\",\"minimum\":0},\"text\":{\"type\":\"string\"},\"keys\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"x\":{\"type\":\"number\",\"minimum\":0,\"maximum\":1},\"y\":{\"type\":\"number\",\"minimum\":0,\"maximum\":1},\"button\":{\"type\":\"string\",\"enum\":[\"left\",\"right\",\"middle\"]},\"count\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":3},\"delta\":{\"type\":\"integer\"},\"secs\":{\"type\":\"number\",\"minimum\":0,\"maximum\":60},\"from\":{\"type\":\"object\",\"properties\":{\"x\":{\"type\":\"number\",\"minimum\":0,\"maximum\":1},\"y\":{\"type\":\"number\",\"minimum\":0,\"maximum\":1}},\"additionalProperties\":false},\"to\":{\"type\":\"object\",\"properties\":{\"x\":{\"type\":\"number\",\"minimum\":0,\"maximum\":1},\"y\":{\"type\":\"number\",\"minimum\":0,\"maximum\":1}},\"additionalProperties\":false},\"shapes\":{\"type\":\"array\",\"items\":{\"type\":\"object\",\"required\":[\"kind\"],\"properties\":{\"kind\":{\"type\":\"string\",\"enum\":[\"circle\",\"box\",\"normalized_rect\",\"arrow\",\"label\"]},\"x\":{\"type\":\"number\"},\"y\":{\"type\":\"number\"},\"width\":{\"type\":\"number\"},\"height\":{\"type\":\"number\"},\"x2\":{\"type\":\"number\"},\"y2\":{\"type\":\"number\"},\"label\":{\"type\":\"string\"},\"color\":{\"type\":\"string\"},\"radius\":{\"type\":\"number\",\"exclusiveMinimum\":0},\"radius_px\":{\"type\":\"number\",\"exclusiveMinimum\":0}},\"additionalProperties\":false}},\"command_id\":{\"type\":\"string\"},\"request_id\":{\"type\":\"string\",\"pattern\":\"^[0-9]+$\"},\"observation_id\":{\"type\":\"integer\",\"minimum\":0},\"source_observation_id\":{\"type\":\"integer\",\"minimum\":0},\"topology_revision\":{\"type\":\"integer\",\"minimum\":0},\"return_observation\":{\"type\":\"boolean\"}},\"additionalProperties\":false}")?,
+            parse_act_schema("{\"type\":\"object\",\"required\":[\"type\"],\"properties\":{\"type\":{\"type\":\"string\",\"enum\":[\"text\",\"key\",\"click\",\"move\",\"drag\",\"scroll\",\"wait\",\"hold\",\"release\",\"release_all\",\"annotate\",\"begin_turn\",\"finish\",\"button\",\"press_button\",\"inspect\",\"semantic_action\"]},\"target\":{\"type\":\"object\",\"properties\":{\"application\":{\"type\":\"string\",\"minLength\":1},\"pid\":{\"type\":\"integer\",\"minimum\":1},\"label\":{\"type\":\"string\"},\"window\":{\"type\":\"string\"},\"element_token\":{\"type\":\"string\",\"minLength\":1},\"press_index\":{\"type\":\"integer\",\"minimum\":0},\"query\":{\"type\":\"string\"},\"node\":{\"type\":\"integer\",\"minimum\":0}},\"additionalProperties\":false},\"application\":{\"type\":\"string\"},\"pid\":{\"type\":\"integer\",\"minimum\":1},\"label\":{\"type\":\"string\"},\"window\":{\"type\":\"string\"},\"element_token\":{\"type\":\"string\"},\"press_index\":{\"type\":\"integer\",\"minimum\":0},\"text\":{\"type\":\"string\"},\"query\":{\"type\":\"string\"},\"node\":{\"type\":\"integer\",\"minimum\":0},\"keys\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"x\":{\"type\":\"number\",\"minimum\":0,\"maximum\":1},\"y\":{\"type\":\"number\",\"minimum\":0,\"maximum\":1},\"button\":{\"type\":\"string\",\"enum\":[\"left\",\"right\",\"middle\"]},\"count\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":3},\"delta\":{\"type\":\"integer\"},\"secs\":{\"type\":\"number\",\"minimum\":0,\"maximum\":60},\"duration_ms\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":65535},\"modifier\":{\"type\":\"string\"},\"step\":{\"type\":\"object\"},\"turn_id\":{\"type\":\"integer\",\"minimum\":0},\"semantic_intent\":{\"type\":\"string\"},\"semantic_target\":{\"type\":\"string\"},\"semantic_expected_effect\":{\"type\":\"string\"},\"from\":{\"type\":\"object\",\"properties\":{\"x\":{\"type\":\"number\",\"minimum\":0,\"maximum\":1},\"y\":{\"type\":\"number\",\"minimum\":0,\"maximum\":1}},\"additionalProperties\":false},\"to\":{\"type\":\"object\",\"properties\":{\"x\":{\"type\":\"number\",\"minimum\":0,\"maximum\":1},\"y\":{\"type\":\"number\",\"minimum\":0,\"maximum\":1}},\"additionalProperties\":false},\"shapes\":{\"type\":\"array\",\"items\":{\"type\":\"object\",\"properties\":{\"kind\":{\"type\":\"string\",\"enum\":[\"circle\",\"box\",\"normalized_rect\",\"arrow\",\"label\"]},\"box\":{\"type\":\"object\"},\"normalized_rect\":{\"type\":\"object\"},\"x\":{\"type\":\"number\"},\"y\":{\"type\":\"number\"},\"width\":{\"type\":\"number\"},\"height\":{\"type\":\"number\"},\"x2\":{\"type\":\"number\"},\"y2\":{\"type\":\"number\"},\"label\":{\"type\":\"string\"},\"color\":{\"type\":\"string\"},\"radius\":{\"type\":\"number\",\"exclusiveMinimum\":0},\"radius_px\":{\"type\":\"number\",\"exclusiveMinimum\":0}},\"additionalProperties\":false}},\"command_id\":{\"type\":\"string\"},\"request_id\":{\"type\":\"string\",\"pattern\":\"^[0-9]+$\"},\"observation_id\":{\"type\":\"integer\",\"minimum\":0},\"source_observation_id\":{\"type\":\"integer\",\"minimum\":0},\"topology_revision\":{\"type\":\"integer\",\"minimum\":0},\"base_revision\":{\"type\":\"integer\",\"minimum\":0},\"lifecycle\":{\"type\":\"string\",\"enum\":[\"until_cleared\",\"clear_on_hover\"]},\"return_observation\":{\"type\":\"boolean\"}},\"additionalProperties\":false}")?,
         ),
         mcp.Tool.new(
             "overlay_annotate",
             "Publish annotation shapes through overlay.Hud.update on the native second canvas (circle, box, normalized_rect, arrow, label); an absent or empty shape list clears them. Optional observation_id/source_observation_id, request_id and topology_revision retain the normalized source frame. No desktop input is injected.",
-            parse_schema("{\"type\":\"object\",\"properties\":{\"shapes\":{\"type\":\"array\",\"items\":{\"type\":\"object\",\"required\":[\"kind\"],\"properties\":{\"kind\":{\"type\":\"string\",\"enum\":[\"circle\",\"box\",\"normalized_rect\",\"arrow\",\"label\"]},\"x\":{\"type\":\"number\"},\"y\":{\"type\":\"number\"},\"width\":{\"type\":\"number\"},\"height\":{\"type\":\"number\"},\"x2\":{\"type\":\"number\"},\"y2\":{\"type\":\"number\"},\"label\":{\"type\":\"string\"},\"color\":{\"type\":\"string\"},\"radius\":{\"type\":\"number\",\"exclusiveMinimum\":0},\"radius_px\":{\"type\":\"number\",\"exclusiveMinimum\":0}},\"additionalProperties\":false}},\"request_id\":{\"type\":\"string\",\"pattern\":\"^[0-9]+$\"},\"observation_id\":{\"type\":\"integer\",\"minimum\":0},\"source_observation_id\":{\"type\":\"integer\",\"minimum\":0},\"topology_revision\":{\"type\":\"integer\",\"minimum\":0}},\"additionalProperties\":false}")?
+            parse_schema("{\"type\":\"object\",\"properties\":{\"shapes\":{\"type\":\"array\",\"items\":{\"type\":\"object\",\"properties\":{\"kind\":{\"type\":\"string\",\"enum\":[\"circle\",\"box\",\"normalized_rect\",\"arrow\",\"label\"]},\"box\":{\"type\":\"object\"},\"normalized_rect\":{\"type\":\"object\"},\"x\":{\"type\":\"number\"},\"y\":{\"type\":\"number\"},\"width\":{\"type\":\"number\"},\"height\":{\"type\":\"number\"},\"x2\":{\"type\":\"number\"},\"y2\":{\"type\":\"number\"},\"label\":{\"type\":\"string\"},\"color\":{\"type\":\"string\"},\"radius\":{\"type\":\"number\",\"exclusiveMinimum\":0},\"radius_px\":{\"type\":\"number\",\"exclusiveMinimum\":0}},\"additionalProperties\":false}},\"request_id\":{\"type\":\"string\",\"pattern\":\"^[0-9]+$\"},\"observation_id\":{\"type\":\"integer\",\"minimum\":0},\"source_observation_id\":{\"type\":\"integer\",\"minimum\":0},\"topology_revision\":{\"type\":\"integer\",\"minimum\":0},\"base_revision\":{\"type\":\"integer\",\"minimum\":0},\"lifecycle\":{\"type\":\"string\",\"enum\":[\"until_cleared\",\"clear_on_hover\"]}},\"additionalProperties\":false}")?
         ),
         mcp.Tool.new(
             "session_status",
@@ -361,8 +636,8 @@ pub fn tool_catalog() -> Vec<mcp.Tool> fails { McpError } {
         ),
         mcp.Tool.new(
             "session_resume",
-            "Resume a paused session: write the resume control command (the session applies it at the next poll boundary; it cannot clear a pause, stop or edit by itself).",
-            parse_schema("{\"type\":\"object\",\"properties\":{},\"additionalProperties\":false}")?,
+            "Check local resume state without clearing pause, stop, edit or review. Optional review_id cancels that exact pending remote review session.",
+            parse_schema("{\"type\":\"object\",\"properties\":{\"review_id\":{\"type\":\"string\"}},\"additionalProperties\":false}")?,
         ),
         mcp.Tool.new(
             "session_stop",
@@ -502,6 +777,9 @@ priv fn apply_mcp_primitive_at(p: blooddrive.desktop.Primitive, cfg: blooddrive.
     if valid is .Err { error: refusal } {
         return .Err { error: blooddrive.engine.refusal_to_str(refusal) }
     }
+    if mcp_class_refusal_now_with_config(cfg, blooddrive.engine.class_of_prim(p.clone())) is .Some(refusal) {
+        return .Err { error: blooddrive.engine.refusal_to_str(refusal) }
+    }
     let execution_fd = match blooddrive.engine.acquire_execution_lock() {
         .Ok { value: fd } => fd,
         .Err { error: refusal } => return .Err { error: blooddrive.engine.refusal_to_str(refusal) },
@@ -511,7 +789,7 @@ priv fn apply_mcp_primitive_at(p: blooddrive.desktop.Primitive, cfg: blooddrive.
     // Capture the complete proposed action and target before asking for approval.
     let target_window = blooddrive.desktop.Backend.foreground_window() catch { e => fail McpError.Backend { detail: desktop_detail(e) } }
     let target_identity = std.text.show(target_window)
-    let needs_approval = blooddrive.engine.prim_is_destructive(p)
+    let needs_approval = blooddrive.engine.review_policy_requires_confirmation(cfg.control.review_policy, p.clone(), cfg.control.confirm_destructive ?? true)
     let initial_rules = blooddrive.policy.policy_rules_from_config(cfg)
     if blooddrive.engine.check_task_action(blooddrive.control.TaskKind.Run, p, initial_rules, target_window.clone(), bounds, .Some(display.clone())) is .Some(refusal) {
         return .Err { error: "refused: ${blooddrive.engine.refusal_to_str(refusal)}" }
@@ -539,7 +817,14 @@ priv fn apply_mcp_primitive_at(p: blooddrive.desktop.Primitive, cfg: blooddrive.
         return .Err { error: "refused: target window changed during approval" }
     }
     if source is .Some(observed) {
-        let .Some(approval_now_ns) = now_ns else { return .Err { error: "refused: observation timestamp unavailable during approval" } }
+        // Confirmation is a transaction boundary: never reuse the preflight
+        // timestamp after the user has had time to approve the action.
+        let approval_now_ns = if needs_approval {
+            std.perf.now_ns()
+        } else {
+            let .Some(timestamp) = now_ns else { return .Err { error: "refused: observation timestamp unavailable during approval" } }
+            timestamp
+        }
         let verdict = blooddrive.engine.ObservationLedger.check(state.observations, observed.entry.id, approval_now_ns)
         if verdict is .Stale || verdict is .Unknown {
             return .Err { error: "refused: observation changed or expired during approval" }
@@ -578,6 +863,63 @@ priv fn apply_mcp_primitive_at(p: blooddrive.desktop.Primitive, cfg: blooddrive.
     }
 }
 
+/// Key groups remain physically down until their exact scoped release. The
+/// guard is identical to ordinary primitives; only dispatch is split into
+/// press and later release edges.
+priv fn apply_mcp_key_hold_at(keys: Vec<str>, cfg: blooddrive.config.AppConfig, bounds: blooddrive.desktop.Rect, display: str, mut state: ServerState, source: Option<ActionObservation>, now_ns: Option<u64>) -> Result<(), str> needs { blooddrive.desktop.Backend, std.sys.Fs, std.sys.Env, blooddrive.engine.ConfirmGate } fails { McpError } {
+    let proposed = blooddrive.desktop.Primitive.Key { chord: keys.clone() }
+    if mcp_control_refusal() is .Some(reason) { return .Err { error: reason } }
+    if cfg.control.task_kind != "run" { return .Err { error: "refused: desktop mutations require Run mode" } }
+    let valid = blooddrive.engine.validate_primitive_at(proposed.clone(), bounds)
+    if valid is .Err { error: refusal } { return .Err { error: blooddrive.engine.refusal_to_str(refusal) } }
+    if mcp_class_refusal_now_with_config(cfg, blooddrive.engine.class_of_prim(proposed.clone())) is .Some(refusal) {
+        return .Err { error: blooddrive.engine.refusal_to_str(refusal) }
+    }
+    let execution_fd = match blooddrive.engine.acquire_execution_lock() {
+        .Ok { value: fd } => fd,
+        .Err { error: refusal } => return .Err { error: blooddrive.engine.refusal_to_str(refusal) },
+    }
+    defer blooddrive.engine.release_execution_lock(execution_fd)
+    let target_window = blooddrive.desktop.Backend.foreground_window() catch { e => fail McpError.Backend { detail: desktop_detail(e) } }
+    let target_identity = std.text.show(target_window)
+    let needs_approval = blooddrive.engine.review_policy_requires_confirmation(cfg.control.review_policy, proposed.clone(), cfg.control.confirm_destructive ?? true)
+    let initial_rules = blooddrive.policy.policy_rules_from_config(cfg)
+    if blooddrive.engine.check_task_action(blooddrive.control.TaskKind.Run, proposed.clone(), initial_rules, target_window.clone(), bounds, .Some(display.clone())) is .Some(refusal) {
+        return .Err { error: "refused: ${blooddrive.engine.refusal_to_str(refusal)}" }
+    }
+    if needs_approval && !blooddrive.engine.ConfirmGate.confirm("Confirm holding desktop keys ${std.text.show(proposed)}") {
+        return .Err { error: "refused: local operator confirmation declined" }
+    }
+    if mcp_control_refusal() is .Some(reason) { return .Err { error: reason } }
+    let current_window = blooddrive.desktop.Backend.foreground_window() catch { e => fail McpError.Backend { detail: desktop_detail(e) } }
+    if std.text.show(current_window) != target_identity { return .Err { error: "refused: target window changed during approval" } }
+    if source is .Some(observed) {
+        let approval_now_ns = if needs_approval { std.perf.now_ns() } else {
+            let .Some(timestamp) = now_ns else { return .Err { error: "refused: observation timestamp unavailable during approval" } }
+            timestamp
+        }
+        let verdict = blooddrive.engine.ObservationLedger.check(state.observations, observed.entry.id, approval_now_ns)
+        if verdict is .Stale || verdict is .Unknown { return .Err { error: "refused: observation changed or expired during approval" } }
+    }
+    let rules = blooddrive.policy.policy_rules_from_config(cfg)
+    if blooddrive.engine.check_task_action(blooddrive.control.TaskKind.Run, proposed, rules, current_window, bounds, .Some(display.clone())) is .Some(refusal) {
+        return .Err { error: "refused: ${blooddrive.engine.refusal_to_str(refusal)}" }
+    }
+    let pressed = Vec.new<str>()
+    for key in keys.clone() {
+        blooddrive.desktop.Backend.key(key.clone(), true) catch {
+            e => {
+                for prior in pressed.view_of() { blooddrive.desktop.Backend.key(prior, false) catch {
+                    e => { let _ = dbg(e); () }
+                } }
+                fail McpError.Backend { detail: desktop_detail(e) }
+            }
+        }
+        pressed.push(key.clone())
+    }
+    .Ok { value: () }
+}
+
 priv fn apply_mcp_primitive(p: blooddrive.desktop.Primitive, cfg: blooddrive.config.AppConfig) -> Result<(), str> needs { blooddrive.desktop.Backend, std.sys.Fs, std.sys.Env, blooddrive.engine.ConfirmGate } fails { McpError } {
     let monitors = blooddrive.desktop.Backend.monitors() catch { e => fail McpError.Backend { detail: desktop_detail(e) } }
     let bounds = mcp_capture_bounds(blooddrive.desktop.CaptureRequest { monitor_id: cfg.control.monitor_id.clone(), max_size: .None, full_desktop: false }, monitors)?
@@ -587,6 +929,13 @@ priv fn apply_mcp_primitive(p: blooddrive.desktop.Primitive, cfg: blooddrive.con
 
 priv fn mcp_action_error_at(p: blooddrive.desktop.Primitive, cfg: blooddrive.config.AppConfig, bounds: blooddrive.desktop.Rect, display: str, mut state: ServerState, source: Option<ActionObservation>, now_ns: u64) -> Option<str> needs { blooddrive.desktop.Backend, std.sys.Fs, std.sys.Env, blooddrive.engine.ConfirmGate } fails { McpError } {
     match apply_mcp_primitive_at(p, cfg, bounds, display, mut state, source, .Some(now_ns))? {
+        .Ok { .. } => .None,
+        .Err { error } => .Some(error),
+    }
+}
+
+priv fn mcp_key_hold_error_at(keys: Vec<str>, cfg: blooddrive.config.AppConfig, bounds: blooddrive.desktop.Rect, display: str, mut state: ServerState, source: Option<ActionObservation>, now_ns: u64) -> Option<str> needs { blooddrive.desktop.Backend, std.sys.Fs, std.sys.Env, blooddrive.engine.ConfirmGate } fails { McpError } {
+    match apply_mcp_key_hold_at(keys, cfg, bounds, display, mut state, source, .Some(now_ns))? {
         .Ok { .. } => .None,
         .Err { error } => .Some(error),
     }
@@ -748,6 +1097,28 @@ priv struct StoredCommand {
     receipt: ActReceipt,
     image_base64: str,
     image_mime: str,
+    completed_at_ns: u64 = 0,
+    ttl_ns: u64 = 900_000_000_000u64,
+}
+
+@derive(std.Json)
+priv struct ScopedHold {
+    step: StepRefJson,
+    keys: Vec<str>,
+    button: Option<str> = .None,
+    expires_ns: u64,
+    window_id: str = "",
+    semantic_token: str = "",
+    source_observation_id: u64 = 0,
+}
+
+@derive(std.Json)
+priv struct ReviewSession {
+    review_id: str,
+    command_id: Option<str>,
+    status: str,
+    expires_ns: u64,
+    origin: ProposalOriginJson,
 }
 
 /// Per-session observation ledger, the exact metadata delivered to the client,
@@ -760,6 +1131,9 @@ pub struct ClientServerState {
     annotations: Vec<AnnotateShapeArgs> = Vec.new<AnnotateShapeArgs>(),
     annotation_layer: blooddrive.overlay.AnnotationLayer = blooddrive.overlay.annotation_layer_new(),
     completed_commands: Vec<StoredCommand> = Vec.new<StoredCommand>(),
+    active_holds: Vec<ScopedHold> = [],
+    annotation_owner: str = "session",
+    annotation_lifecycle: str = "until_cleared",
 }
 
 pub struct ServerState {
@@ -773,8 +1147,21 @@ pub struct ServerState {
     completed_commands: Vec<StoredCommand> = Vec.new<StoredCommand>(),
     client_scopes: Vec<ClientServerState> = Vec.new<ClientServerState>(),
     next_client_id: u64 = 1,
+    active_holds: Vec<ScopedHold> = [],
+    annotation_owner: str = "session",
+    annotation_lifecycle: str = "until_cleared",
+    reviews: Vec<ReviewSession> = [],
+    next_proposal_id: u64 = 1,
+    next_turn_id: u64 = 1,
+    next_review_id: u64 = 1,
     /// Set only on a scoped copy; never persisted as client identity.
     active_client: Option<str> = .None,
+    /// Output reservations for the current synchronous call.
+    queued_results: u64 = 0,
+    base64_charged: u64 = 0,
+    pending_base64: u64 = 0,
+    pending_base64_queue: Vec<u64> = [],
+    active_waits: u64 = 0,
 }
 
 priv fn new_client_scope(handle: str) -> ClientServerState {
@@ -796,6 +1183,9 @@ priv fn scoped_server_state(state: ServerState, handle: str) -> Option<ServerSta
         annotations: scope.annotations.clone(),
         annotation_layer: scope.annotation_layer.clone(),
         completed_commands: scope.completed_commands.clone(),
+        active_holds: scope.active_holds.clone(),
+        annotation_owner: scope.annotation_owner.clone(),
+        annotation_lifecycle: scope.annotation_lifecycle.clone(),
         active_client: .Some(handle.clone()),
         ..state.clone()
     })
@@ -814,7 +1204,19 @@ priv fn commit_scoped_server_state(mut state: ServerState, handle: str, scoped: 
             state.client_scopes[i].annotations = scoped.annotations.clone()
             state.client_scopes[i].annotation_layer = scoped.annotation_layer.clone()
             state.client_scopes[i].completed_commands = scoped.completed_commands.clone()
+            state.client_scopes[i].active_holds = scoped.active_holds.clone()
+            state.client_scopes[i].annotation_owner = scoped.annotation_owner.clone()
+            state.client_scopes[i].annotation_lifecycle = scoped.annotation_lifecycle.clone()
         }
+        state.queued_results = scoped.queued_results
+        state.base64_charged = scoped.base64_charged
+        state.pending_base64 = scoped.pending_base64
+        state.pending_base64_queue = scoped.pending_base64_queue.clone()
+        state.active_waits = scoped.active_waits
+        state.reviews = scoped.reviews.clone()
+        state.next_proposal_id = scoped.next_proposal_id
+        state.next_turn_id = scoped.next_turn_id
+        state.next_review_id = scoped.next_review_id
     }
 }
 
@@ -835,12 +1237,19 @@ priv fn allocate_client_scope(mut state: ServerState) -> (str, ServerState) fail
 /// against `ObservationMeta.source_bounds`, never against this cropped view.
 @derive(std.Json)
 pub struct ViewportMeta {
+    /// Client-scoped identity of this exact cropped/resized delivery.
+    view_id: u64 = 0,
     bounds: BoundsJson,
     width: u32,
     height: u32,
     roi: Option<ObserveRoi>,
     max_size: Option<u32>,
     include_image: bool,
+    image_format: str = "png",
+    jpeg_quality: Option<u32> = .None,
+    /// Hash of the cropped source raster before delivery scaling.
+    frame_hash: u64 = 0,
+    frame_sha256: str = "",
 }
 
 /// Honest observation metadata for `desktop_observe`. `bounds` and
@@ -851,6 +1260,8 @@ pub struct ViewportMeta {
 pub struct ObservationMeta {
     observation_id: u64,
     captured_at_ns: u64,
+    /// `captured` returns an image when requested; `unchanged` omits it.
+    status: str = "captured",
     bounds: BoundsJson,
     source_bounds: BoundsJson,
     viewport: ViewportMeta,
@@ -862,6 +1273,9 @@ pub struct ObservationMeta {
     pointer_x: Option<i32>,
     pointer_y: Option<i32>,
     semantic: Option<str>,
+    /// Bounded full-tree JSON used by text/node query and node targets. The
+    /// button-only `semantic` field remains a compatibility projection.
+    semantic_tree: Option<str> = .None,
     /// Legacy u64 fingerprint and full SHA-256 of the masked source raster.
     frame_hash: u64 = 0,
     frame_sha256: str = "",
@@ -894,6 +1308,11 @@ pub struct ObserveArgs {
     roi: Option<ObserveRoi> = .None,
     request_id: Option<str> = .None,
     state_handle: Option<str> = .None,
+    since_observation_id: Option<u64> = .None,
+    semantic_nodes: Option<u64> = .None,
+    semantic_depth: Option<u64> = .None,
+    semantic_utf8_bytes: Option<u64> = .None,
+    semantic_deadline_ns: Option<u64> = .None,
 }
 
 /// A normalized point in an `desktop_act` argument.
@@ -903,10 +1322,39 @@ pub struct ActPoint {
     y: Option<f64> = .None,
 }
 
+@derive(Copy, std.Json)
+pub struct WirePoint {
+    x: f64,
+    y: f64,
+}
+
+@derive(Copy, std.Json)
+pub struct WireRect {
+    x: f64,
+    y: f64,
+    width: f64,
+    height: f64,
+}
+
+@derive(Copy, std.Json)
+pub struct WireBox {
+    bounds: WireRect,
+}
+
+@derive(Copy, std.Json)
+pub struct WireNormalizedRect {
+    top_left: WirePoint,
+    bottom_right: WirePoint,
+}
+
 /// One overlay annotation shape (the `overlay.blood` seam renders them).
+/// Both the legacy flat form and DeskDive's direct `box`/`normalized_rect`
+/// wire forms decode into this type.
 @derive(std.Json)
 pub struct AnnotateShapeArgs {
-    kind: str,
+    kind: str = "",
+    box: Option<WireBox> = .None,
+    normalized_rect: Option<WireNormalizedRect> = .None,
     x: Option<f64> = .None,
     y: Option<f64> = .None,
     width: Option<f64> = .None,
@@ -921,6 +1369,22 @@ pub struct AnnotateShapeArgs {
     radius_px: Option<f64> = .None,
 }
 
+/// Exact asynchronous proposal identity used by scoped hold release.
+@derive(std.Json)
+pub struct ProposalOriginJson {
+    session_id: str,
+    generation_id: u64,
+    epoch: u64,
+    turn_id: u64,
+}
+
+@derive(std.Json)
+pub struct StepRefJson {
+    origin: ProposalOriginJson,
+    proposal_id: u64,
+    step_index: u64,
+}
+
 /// `overlay_annotate` arguments: the shape list (absent or empty clears).
 /// Observation and topology fields bind normalized shapes to the exact source
 /// capture instead of a later HUD monitor or cropped viewport.
@@ -931,6 +1395,9 @@ pub struct AnnotateArgs {
     observation_id: Option<u64> = .None,
     source_observation_id: Option<u64> = .None,
     topology_revision: Option<u64> = .None,
+    base_revision: Option<u64> = .None,
+    /// `until_cleared` (default) or `clear_on_hover`.
+    lifecycle: Option<str> = .None,
 }
 
 /// Upstream `workflow_v1` payload. Steps remain JSON values until normalized
@@ -973,16 +1440,38 @@ pub struct ActArgs {
     observation_id: Option<u64> = .None,
     source_observation_id: Option<u64> = .None,
     topology_revision: Option<u64> = .None,
+    base_revision: Option<u64> = .None,
+    lifecycle: Option<str> = .None,
     return_observation: Option<bool> = .None,
     action: Option<std.json.Value> = .None,
     update: Option<std.json.Value> = .None,
     workflow: Option<WorkflowArgs> = .None,
-    coordinates: Option<str> = .None,
+    coordinates: Option<std.json.Value> = .None,
     post_action: Option<str> = .None,
     /// Internal sequence grounding switch. Checkpoints and an unrequested final
     /// image do not become the next implicit delivered observation.
     deliver_observation: Option<bool> = .None,
     state_handle: Option<str> = .None,
+    /// Semantic target selectors from action.query/action.node.
+    target_query: Option<str> = .None,
+    target_node: Option<u64> = .None,
+    from_query: Option<str> = .None,
+    from_node: Option<u64> = .None,
+    to_query: Option<str> = .None,
+    to_node: Option<u64> = .None,
+    query: Option<str> = .None,
+    node: Option<u64> = .None,
+    duration_ms: Option<u64> = .None,
+    modifier: Option<str> = .None,
+    step: Option<StepRefJson> = .None,
+    turn_id: Option<u64> = .None,
+    semantic_intent: Option<str> = .None,
+    semantic_target: Option<str> = .None,
+    semantic_expected_effect: Option<str> = .None,
+    /// Internal proposal identity assigned by the workflow runner.
+    origin: Option<ProposalOriginJson> = .None,
+    proposal_id: Option<u64> = .None,
+    step_index: Option<u64> = .None,
 }
 
 /// `session_status` arguments (`wait_ms` is capped at 10000 upstream).
@@ -998,6 +1487,11 @@ pub struct StatusArgs {
 @derive(std.Json)
 pub struct StopArgs {
     command_id: Option<str> = .None,
+}
+
+@derive(std.Json)
+pub struct ResumeArgs {
+    review_id: Option<str> = .None,
 }
 
 /// The session state file shape (mirrors main.blood's RunState).
@@ -1069,12 +1563,18 @@ pub struct ActReceipt {
     /// Pending local review explanation, when confirmation is required.
     review: Option<ReviewReceiptJson> = .None,
     review_progress: Option<ReviewProgressJson> = .None,
+    /// Exact origin for a scoped hold or workflow step.
+    step: Option<StepRefJson> = .None,
+    hold_expires_ns: u64 = 0,
     /// Post-action capture failure is independent of whether input landed.
     observation_error: Option<str> = .None,
     retryable: bool = false,
     status: str = "executed",
     outcome: Option<WorkflowOutcomeJson> = .None,
     post_action: str = "automatic",
+    /// Native semantic host outcome and diagnostic detail.
+    host_outcome: Option<str> = .None,
+    native_error: Option<str> = .None,
 }
 
 /// `overlay_annotate` result: the published shapes plus their source-observation
@@ -1087,6 +1587,34 @@ pub struct AnnotateReceipt {
     topology_revision: Option<u64> = .None,
     source_bounds: Option<BoundsJson> = .None,
     viewport: Option<ViewportMeta> = .None,
+    owner: str = "session",
+    client: Option<str> = .None,
+    lifecycle: str = "until_cleared",
+    base_revision: u64 = 0,
+}
+
+@derive(std.Json)
+pub struct PermissionStatusJson {
+    profile: str,
+    owner: str,
+    expires_ns: u64,
+    allowed_classes: Vec<str>,
+    expired: bool,
+}
+
+@derive(std.Json)
+pub struct HostOperationsJson {
+    profile: str,
+    observe: bool,
+    semantic_only: bool,
+    crop: bool,
+    annotate: bool,
+    act: bool,
+    release: bool,
+    wait: bool,
+    get_result: bool,
+    workflow_v1: bool,
+    desktop_post_v1: bool,
 }
 
 /// `session_status` result.
@@ -1096,6 +1624,9 @@ pub struct SessionStatusJson {
     turns: u64,
     summary: str,
     pending_control: Option<str>,
+    pending_reviews: Vec<ReviewSession> = [],
+    permission: Option<PermissionStatusJson> = .None,
+    operations: Option<HostOperationsJson> = .None,
 }
 
 /// Machine-readable result lookup refusal/timeout envelope.
@@ -1154,6 +1685,61 @@ priv fn stored_command_result(stored: StoredCommand, replayed: bool) -> mcp.Tool
     }
 }
 
+priv const MCP_MAX_QUEUED_RESULTS: u64 = 32
+priv const MCP_MAX_QUEUED_BASE64: u64 = 33_554_432
+priv const MCP_MAX_COMPLETED_COMMANDS: u64 = 64
+
+priv fn result_base64_bytes(result: mcp.Tool.Result) -> u64 {
+    let bytes: u64 = 0
+    for item in result.content.view_of() {
+        if item is .Image { data_base64: data, .. } { bytes = bytes.saturating_add(data.len()) }
+    }
+    bytes
+}
+
+/// Charges every delivered image, including checkpoints and replays, against
+/// one transport-wide aggregate rather than one allowance per client scope.
+priv fn charge_result_budget(mut state: ServerState, move result: mcp.Tool.Result) -> mcp.Tool.Result {
+    let bytes = result_base64_bytes(result.clone())
+    if state.queued_results >= MCP_MAX_QUEUED_RESULTS {
+        return mcp.Tool.Result.error("Connection busy: 32 result slots are queued")
+    }
+    if bytes > MCP_MAX_QUEUED_BASE64 || state.base64_charged.saturating_add(bytes) > MCP_MAX_QUEUED_BASE64 {
+        return mcp.Tool.Result.error("Image exceeds the 32 MiB aggregate base64 output budget")
+    }
+    state.queued_results = state.queued_results + 1
+    if bytes > 0 {
+        state.base64_charged = state.base64_charged.saturating_add(bytes)
+        state.pending_base64 = state.pending_base64.saturating_add(bytes)
+    }
+    // Keep one charge slot per result, including zero-byte text results, so
+    // FIFO release remains correct when images and text are interleaved.
+    state.pending_base64_queue.push(bytes)
+    result
+}
+
+priv fn release_result_budget(mut state: ServerState) {
+    let charge = if state.pending_base64_queue.len() > 0 {
+        state.pending_base64_queue[0]
+    } else if state.queued_results > 0 {
+        state.pending_base64 / state.queued_results
+    } else {
+        state.pending_base64
+    }
+    if state.pending_base64_queue.len() > 0 {
+        let remaining = Vec.new<u64>()
+        for i in 1..state.pending_base64_queue.len() { remaining.push(state.pending_base64_queue[i]) }
+        state.pending_base64_queue = remaining
+    }
+    state.base64_charged = state.base64_charged.saturating_sub(charge)
+    state.pending_base64 = state.pending_base64.saturating_sub(charge)
+    if state.queued_results > 0 { state.queued_results = state.queued_results - 1 }
+    if state.queued_results == 0 {
+        state.pending_base64 = 0
+        state.pending_base64_queue = []
+    }
+}
+
 /// Clamps a normalized fraction into [0, 1].
 priv fn clamp01(v: f64) -> f64 {
     if v < 0.0 { 0.0 } else if v > 1.0 { 1.0 } else { v }
@@ -1162,6 +1748,46 @@ priv fn clamp01(v: f64) -> f64 {
 /// A normalized point from optional act coordinates (default center).
 priv fn act_point(x: Option<f64>, y: Option<f64>) -> blooddrive.desktop.NormPoint {
     blooddrive.desktop.NormPoint { x: x ?? 0.5, y: y ?? 0.5 }
+}
+
+priv fn coordinate_view_id(coordinates: Option<std.json.Value>) -> Option<u64> {
+    let .Some(value) = coordinates else { return .None }
+    if value is .Str { value: text } {
+        if text == "source_normalized" { return .None }
+        return .None
+    }
+    let .Some(id) = json_member(value, "view_normalized") else { return .None }
+    let parsed = json_u64(id) ?? return .None
+    if parsed == 0 { .None } else { .Some(parsed) }
+}
+
+priv fn resolve_coordinate_point(point: blooddrive.desktop.NormPoint, coordinates: Option<std.json.Value>, source: ActionObservation) -> Result<blooddrive.desktop.NormPoint, str> {
+    let .Some(view_id) = coordinate_view_id(coordinates) else { return .Ok { value: point } }
+    let .Some(meta) = source.delivered else { return .Err { error: "view_normalized requires the delivered viewport" } }
+    if meta.viewport.view_id != view_id || !meta.viewport.include_image {
+        return .Err { error: "stale_context: view_normalized does not identify the delivered viewport" }
+    }
+    let view = meta.viewport.bounds
+    let source_bounds = meta.source_bounds
+    if view.width == 0 || view.height == 0 || source_bounds.width == 0 || source_bounds.height == 0 {
+        return .Err { error: "view_normalized viewport has empty geometry" }
+    }
+    if (meta.viewport.width == 1 && view.width > 1) || (meta.viewport.height == 1 && view.height > 1) {
+        return .Err { error: "view_normalized target collapsed during resize" }
+    }
+    // Resize changes only presentation. The crop's absolute source extent is
+    // authoritative, so normalized delivery coordinates map directly back to
+    // the original desktop rather than to the full-source rectangle.
+    let source_x = view.x.to_f64() + point.x * view.width.to_f64()
+    let source_y = view.y.to_f64() + point.y * view.height.to_f64()
+    let resolved = blooddrive.desktop.NormPoint {
+        x: (source_x - source_bounds.x.to_f64()) / source_bounds.width.to_f64(),
+        y: (source_y - source_bounds.y.to_f64()) / source_bounds.height.to_f64(),
+    }
+    if !blooddrive.desktop.norm_point_valid(resolved) {
+        return .Err { error: "view_normalized point resolves outside the source observation" }
+    }
+    .Ok { value: resolved }
 }
 
 /// Crops an RGBA8 frame to a normalized ROI; the returned frame keeps
@@ -1234,6 +1860,15 @@ priv fn mcp_control_refusal() -> Option<str> needs { std.sys.Env, std.sys.Fs, bl
         .Some(blooddrive.policy.ControlCommand.Pause) => .Some("refused: session is paused; local resume required"),
         .Some(_) | .None => .None,
     }
+    if refusal is .None {
+        if blooddrive.telemetry.runtime_dir() is .Some(directory) {
+            let path = "$directory/run/session.json"
+            let text = std.sys.Fs.read_text(path) catch { std.sys.IoError { .. } | std.Malformed { .. } => return refusal }
+            let current = std.json.decode<StateFile>(text) catch { std.json.Bad { .. } => StateFile { status: "".clone(), started_ns: 0, turns: 0, summary: "".clone(), pid: .None } }
+            if current.status == "editing" { refusal = .Some("refused: session is editing; local review required") }
+            if current.status == "reviewing" { refusal = .Some("refused: session is reviewing; local decision required") }
+        }
+    }
     if refusal is .Some(_) {
         blooddrive.desktop.Backend.release_all_inputs() catch { e => { let _ = dbg(e); () } }
     }
@@ -1277,6 +1912,29 @@ priv fn record_delivered_observation(mut state: ServerState, meta: ObservationMe
     state.delivered_observations = kept
 }
 
+priv fn clear_annotations_for_hover(mut state: ServerState, new_source_id: u64) needs { blooddrive.overlay.Hud, blooddrive.desktop.Backend } fails { McpError } {
+    if state.annotation_lifecycle != "clear_on_hover" || state.annotations.len() == 0 { return }
+    if state.annotation_layer.source_observation == .Some(new_source_id) { return }
+    let pointer = blooddrive.desktop.Backend.pointer() catch {
+        blooddrive.desktop.DesktopError.Unavailable { .. } | blooddrive.desktop.DesktopError.StaleObservation { .. } |
+        blooddrive.desktop.DesktopError.InvalidInput { .. } | blooddrive.desktop.DesktopError.Cancelled |
+        blooddrive.desktop.DesktopError.Backend { .. } => .None
+    }
+    let native_cursor: Option<(i32, i32)> = match pointer {
+        .Some(position) => .Some((position.x, position.y)),
+        .None => .None,
+    }
+    let topology = state.annotation_layer.topology_revision ?? 0
+    let cleared = blooddrive.overlay.annotation_hover_clear(state.annotation_layer.clone(), native_cursor, topology)
+    if cleared.annotations.len() == state.annotation_layer.annotations.len() { return }
+    let preview = blooddrive.overlay.plan_preview_from_actions_at([], state.annotation_layer.bounds)
+    blooddrive.overlay.Hud.update(preview, cleared.clone()) catch {
+        e => fail McpError.Backend { detail: "cannot clear hover annotations: ${std.text.show(e)}" }
+    }
+    state.annotations = []
+    state.annotation_layer = cleared
+}
+
 priv fn delivered_observation(state: ServerState, observation_id: u64) -> Option<ObservationMeta> {
     for meta in state.delivered_observations.view_of() {
         if meta.observation_id == observation_id { return .Some(meta.clone()) }
@@ -1306,6 +1964,86 @@ priv fn correlated_delivered_observation(state: ServerState, request_id: str) ->
         }
     }
     found
+}
+
+priv fn default_semantic_budgets() -> SemanticBudgets {
+    SemanticBudgets { nodes: 512, depth: 32, utf8_bytes: 65_536, deadline_ns: 100_000_000 }
+}
+
+priv fn semantic_budgets(args: ObserveArgs) -> SemanticBudgets {
+    let defaults = default_semantic_budgets()
+    SemanticBudgets {
+        nodes: args.semantic_nodes ?? defaults.nodes,
+        depth: args.semantic_depth ?? defaults.depth,
+        utf8_bytes: args.semantic_utf8_bytes ?? defaults.utf8_bytes,
+        deadline_ns: args.semantic_deadline_ns ?? defaults.deadline_ns,
+    }
+}
+
+/// Clips at a UTF-8 code-point boundary; never returns a partial code point.
+priv fn semantic_utf8_prefix(text: str, limit: u64) -> str {
+    if text.len() <= limit { return text.clone() }
+    let end = limit
+    while end > 0 {
+        let candidate = std.bytes.of_str(text[0..end].clone())
+        let prefix = std.text.from_utf8_slice(candidate.view_of()) catch {
+            std.Malformed { .. } => {
+                end = end - 1
+                continue
+            }
+        }
+        if prefix.len() > 0 { return prefix }
+        end = end - 1
+    }
+    ""
+}
+
+priv fn semantic_tree_result(tree: blooddrive.desktop.SemanticTree, nodes: Vec<blooddrive.desktop.SemanticNode>, truncated: bool, reason: str) -> blooddrive.desktop.SemanticTree {
+    blooddrive.desktop.SemanticTree {
+        backend: tree.backend.clone(), mode: tree.mode.clone(), truncated, nodes: nodes.clone(),
+        elapsed_ns: tree.elapsed_ns, deadline_ns: tree.deadline_ns,
+        timed_out: tree.timed_out || reason == "deadline",
+        truncation_reason: if reason.len() > 0 { reason } else { tree.truncation_reason.clone() },
+    }
+}
+
+/// Revalidates a native flat tree at the MCP boundary. Earlier nodes are kept;
+/// node/depth/UTF-8/deadline exhaustion is always reflected in `truncated`.
+priv fn budget_semantic_tree(tree: blooddrive.desktop.SemanticTree, budgets: SemanticBudgets, started_ns: u64, now_ns: u64) -> blooddrive.desktop.SemanticTree {
+    let nodes = Vec.new<blooddrive.desktop.SemanticNode>()
+    let truncated = tree.truncated
+    let remaining = budgets.utf8_bytes
+    for i in 0..tree.nodes.len() {
+        let .Some(original) = tree.nodes.get_view(i) else { continue }
+        let node_identity = blooddrive.desktop.SemanticNode.owned(original)
+        if nodes.len() >= budgets.nodes || node_depth_exceeded(node_identity.clone(), budgets.depth) || now_ns.saturating_sub(started_ns) >= budgets.deadline_ns || remaining == 0 {
+            let reason = if now_ns.saturating_sub(started_ns) >= budgets.deadline_ns {
+                "deadline".clone()
+            } else if nodes.len() >= budgets.nodes {
+                "nodes".clone()
+            } else if node_depth_exceeded(node_identity.clone(), budgets.depth) {
+                "depth".clone()
+            } else {
+                "utf8".clone()
+            }
+            return semantic_tree_result(tree, nodes, true, reason)
+        }
+        let node = node_identity
+        let role = semantic_utf8_prefix(node.role.clone(), remaining)
+        if role.len() != node.role.len() { truncated = true }
+        remaining = remaining.saturating_sub(role.len())
+        node.role = role.clone()
+        let name = semantic_utf8_prefix(node.name.clone(), remaining)
+        if name.len() != node.name.len() { truncated = true }
+        remaining = remaining.saturating_sub(name.len())
+        node.name = name
+        nodes.push(node)
+    }
+    semantic_tree_result(tree, nodes, truncated, "")
+}
+
+priv fn node_depth_exceeded(node: blooddrive.desktop.SemanticNode, maximum: u64) -> bool {
+    node.depth > maximum
 }
 
 /// Discovers complete native push-button bindings through the mockable AT-SPI
@@ -1372,18 +2110,26 @@ priv fn make_observation_meta(
     let source_json = bounds_json(source_bounds)
     let frame_hash = blooddrive.engine.ObservationEntry.frame_hash(entry.clone())
     let frame_sha256 = blooddrive.engine.ObservationEntry.frame_sha256(entry.clone())
+    let delivered_hash: u64 = 14_695_981_039_346_656_037u64
+    for byte in observed.pixels.view_of() {
+        delivered_hash = (delivered_hash ^ byte.to_u64()).wrapping_mul(1_099_511_628_211u64)
+    }
+    let delivered_sha256 = std.enc.hex_str(std.crypto.sha256(observed.pixels.view_of()))
     ObservationMeta {
         observation_id: entry.id,
         captured_at_ns: blooddrive.engine.ObservationEntry.captured_at_ns(entry),
         bounds: source_json,
         source_bounds: source_json,
         viewport: ViewportMeta {
+            view_id: entry.id,
             bounds: bounds_json(observed_bounds),
             width: viewport_width,
             height: viewport_height,
             roi: roi,
             max_size: max_size,
             include_image: include_image,
+            frame_hash: delivered_hash,
+            frame_sha256: delivered_sha256,
         },
         request_id: request_id.clone(),
         width: observed_bounds.width,
@@ -1430,11 +2176,25 @@ priv fn encode_observation_image(move frame: blooddrive.desktop.Frame, max_edge:
     fail McpError.BadArguments { detail: "image_format must be 'png' or 'jpeg'" }
 }
 
+priv fn unchanged_delivered_image(previous: Option<ObservationMeta>, candidate: ObservationMeta, args: ObserveArgs) -> bool {
+    if args.since_observation_id is .None || !include_image_arg(args.clone()) { return false }
+    let .Some(old) = previous else { return false }
+    if old.observation_id != (args.since_observation_id ?? 0) || !old.viewport.include_image || !candidate.viewport.include_image { return false }
+    if old.viewport.frame_hash != candidate.viewport.frame_hash || old.viewport.frame_sha256 != candidate.viewport.frame_sha256 { return false }
+    if old.viewport.max_size != candidate.viewport.max_size { return false }
+    if std.json.encode(old.viewport.roi) != std.json.encode(candidate.viewport.roi) { return false }
+    old.viewport.image_format == candidate.viewport.image_format && old.viewport.jpeg_quality == candidate.viewport.jpeg_quality
+}
+
+priv fn include_image_arg(args: ObserveArgs) -> bool {
+    args.include_image ?? true
+}
+
 /// desktop_observe at an explicit monotonic instant. Image mode captures and
 /// policy-masks a fresh source frame. Metadata-only mode performs the semantic
 /// and foreground walks without capturing pixels, then ledgers an empty-raster
 /// observation with the same bounds, focus, TTL and correlation contract.
-pub fn observe_desktop_at(args: ObserveArgs, cfg: blooddrive.config.AppConfig, mut state: ServerState, now_ns: u64) -> mcp.Tool.Result needs { blooddrive.desktop.Backend, blooddrive.desktop.AtspiButtonOps } fails { McpError } {
+pub fn observe_desktop_at(args: ObserveArgs, cfg: blooddrive.config.AppConfig, mut state: ServerState, now_ns: u64) -> mcp.Tool.Result needs { blooddrive.desktop.Backend, blooddrive.desktop.AtspiButtonOps, blooddrive.overlay.Hud } fails { McpError } {
     let monitors = blooddrive.desktop.Backend.monitors() catch { e => fail McpError.Backend { detail: desktop_detail(e) } }
     let topology_revision = blooddrive.desktop.monitor_topology_revision(monitors.clone())
     let monitor_id: Option<str> = match args.monitor_id { .Some(m) => .Some(m.clone()), .None => cfg.control.monitor_id.clone() }
@@ -1445,15 +2205,25 @@ pub fn observe_desktop_at(args: ObserveArgs, cfg: blooddrive.config.AppConfig, m
     if !include_image && (args.image_format is .Some(_) || args.jpeg_quality is .Some(_)) {
         fail McpError.BadArguments { detail: "image_format and jpeg_quality require include_image=true" }
     }
+    if !include_image && args.since_observation_id is .Some(_) {
+        fail McpError.BadArguments { detail: "since_observation_id requires include_image=true" }
+    }
+    let previous = latest_delivered_observation(state.clone())
+    if args.since_observation_id is .Some(id) {
+        if previous is .None || previous.clone().map({ move meta => meta.observation_id }) != .Some(id) {
+            fail McpError.BadArguments { detail: "stale_context: since_observation_id is not this client's latest observation" }
+        }
+    }
     let captured: Option<blooddrive.desktop.Frame> = if include_image {
         .Some(blooddrive.desktop.Backend.capture(bounds) catch { e => fail McpError.Backend { detail: desktop_detail(e) } })
     } else {
         .None
     }
     let include_semantics = args.include_semantics ?? false
+    let budgets = semantic_budgets(args.clone())
     let snapshot_supported = include_semantics && blooddrive.desktop.AtspiButtonOps.observation_snapshot_available()
     let snapshot: Option<blooddrive.desktop.SemanticTree> = if snapshot_supported {
-        blooddrive.desktop.AtspiButtonOps.observation_snapshot()
+        blooddrive.desktop.AtspiButtonOps.observation_snapshot_budget(budgets.nodes, budgets.depth, budgets.utf8_bytes, budgets.deadline_ns)
     } else {
         .None
     }
@@ -1465,14 +2235,23 @@ pub fn observe_desktop_at(args: ObserveArgs, cfg: blooddrive.config.AppConfig, m
     } else {
         blooddrive.desktop.Backend.foreground_window() catch { e => fail McpError.Backend { detail: desktop_detail(e) } }
     }
-    let semantic = match snapshot {
-        .Some(tree) => semantic_button_metadata_from_tree(cfg, tree),
+    let (semantic, semantic_tree): (str, Option<blooddrive.desktop.SemanticTree>) = match snapshot {
+        .Some(tree) => {
+            let bounded = budget_semantic_tree(tree, budgets, now_ns, now_ns)
+            (semantic_button_metadata_from_tree(cfg, bounded.clone()), .Some(bounded))
+        },
         .None => if snapshot_supported {
-            std.json.encode(SemanticButtonsJson { status: "unavailable", truncated: false, buttons: [] })
+            (std.json.encode(SemanticButtonsJson { status: "unavailable", truncated: false, buttons: [] }), .None)
         } else if !include_semantics {
-            std.json.encode(SemanticButtonsJson { status: "metadata-only", truncated: false, buttons: [] })
+            (std.json.encode(SemanticButtonsJson { status: "metadata-only", truncated: false, buttons: [] }), .None)
         } else {
-            semantic_button_metadata(cfg)
+            match blooddrive.desktop.AtspiButtonOps.buttons() {
+                .Some(tree) => {
+                    let bounded = budget_semantic_tree(tree, budgets, now_ns, now_ns)
+                    (semantic_button_metadata_from_tree(cfg, bounded.clone()), .Some(bounded))
+                },
+                .None => (std.json.encode(SemanticButtonsJson { status: "unavailable", truncated: false, buttons: [] }), .None),
+            }
         },
     }
     let display = observation_display(cfg, monitors, monitor_id)
@@ -1499,15 +2278,23 @@ pub fn observe_desktop_at(args: ObserveArgs, cfg: blooddrive.config.AppConfig, m
         entry
     }
     let meta = make_observation_meta(entry, source_bounds, observed, display, window, cfg, semantic, args.request_id, args.roi, args.max_size, include_image)
-    let encoded: (Vec<u8>, str) = if include_image {
+    meta.viewport.image_format = std.text.ascii_lower_str(args.image_format.clone() ?? "png")
+    meta.viewport.jpeg_quality = args.jpeg_quality
+    if semantic_tree is .Some(tree) {
+        meta.semantic_tree = .Some(std.json.encode(semantic_tree_json(tree)))
+    }
+    let unchanged = unchanged_delivered_image(previous, meta.clone(), args.clone())
+    if unchanged { meta.status = "unchanged".clone() }
+    let encoded: (Vec<u8>, str) = if include_image && !unchanged {
         encode_observation_image(move observed, args.max_size, args.image_format.clone(), args.jpeg_quality)?
     } else {
         (Vec.new<u8>(), "")
     }
     meta.state_handle = args.state_handle.clone()
+    clear_annotations_for_hover(mut state, meta.observation_id)?
     record_delivered_observation(mut state, meta.clone(), now_ns)
     let meta_json = std.json.encode(meta)
-    if include_image {
+    if include_image && !unchanged {
         let b64 = std.enc.base64_str(encoded.0.view_of(), std.enc.Base64.Standard)
         mcp.Tool.Result { content: [.Image { data_base64: b64, mime_type: encoded.1 }, .Text { text: meta_json }] }
     } else {
@@ -1518,7 +2305,7 @@ pub fn observe_desktop_at(args: ObserveArgs, cfg: blooddrive.config.AppConfig, m
 /// desktop_observe: one ledgered, policy-masked observation with source and
 /// viewport metadata. The production wrapper uses the monotonic clock; tests
 /// use `observe_desktop_at` for deterministic TTL boundaries.
-pub fn observe_desktop(args: ObserveArgs, cfg: blooddrive.config.AppConfig, mut state: ServerState) -> mcp.Tool.Result needs { blooddrive.desktop.Backend, blooddrive.desktop.AtspiButtonOps } fails { McpError } {
+pub fn observe_desktop(args: ObserveArgs, cfg: blooddrive.config.AppConfig, mut state: ServerState) -> mcp.Tool.Result needs { blooddrive.desktop.Backend, blooddrive.desktop.AtspiButtonOps, blooddrive.overlay.Hud } fails { McpError } {
     observe_desktop_at(args, cfg, mut state, std.perf.now_ns())?
 }
 
@@ -1539,7 +2326,28 @@ priv fn one_action_payload(action: std.json.Value) -> (str, std.json.Value) fail
     }
 }
 
+priv fn action_target_selectors(target: std.json.Value, args: ActArgs) -> ActArgs fails { McpError } {
+    let normalized = args.clone()
+    let query = json_member(target.clone(), "query").and_then({ move value => json_text(value) })
+    let node = json_member(target.clone(), "node").and_then({ move value => json_u64(value) })
+    if json_member(target.clone(), "query") is .Some(_) && query is .None {
+        fail McpError.BadArguments { detail: "target.query must be text" }
+    }
+    if json_member(target, "node") is .Some(_) && node is .None {
+        fail McpError.BadArguments { detail: "target.node must be a nonnegative integer" }
+    }
+    if query is .Some(_) && node is .Some(_) {
+        fail McpError.BadArguments { detail: "target accepts exactly one of query or node" }
+    }
+    normalized.target_query = query
+    normalized.target_node = node
+    normalized
+}
+
 priv fn action_point(target: std.json.Value) -> blooddrive.desktop.NormPoint fails { McpError } {
+    if json_member(target.clone(), "query") is .Some(_) || json_member(target.clone(), "node") is .Some(_) {
+        return blooddrive.desktop.NormPoint { x: 0.5, y: 0.5 }
+    }
     let point = json_member(target.clone(), "point") ?? target
     let x = json_member(point.clone(), "x") ?? fail McpError.BadArguments { detail: "target.point.x is required" }
     let y = json_member(point.clone(), "y") ?? fail McpError.BadArguments { detail: "target.point.y is required" }
@@ -1577,6 +2385,21 @@ priv fn action_button(payload: std.json.Value) -> str {
     json_member(payload.clone(), "button").and_then({ move value => json_text(value) }) ?? "left"
 }
 
+priv fn action_hold_keys(payload: std.json.Value) -> Vec<str> {
+    let .Some(keys) = json_member(payload.clone(), "keys") else { return Vec.new<str>() }
+    let .Some(items) = json_member(keys.clone(), "keys") else { return Vec.new<str>() }
+    if !(items is .List { .. }) { return Vec.new<str>() }
+    if items is .List { items: values } {
+        let chord = Vec.new<str>()
+        for i in 0..values.len() {
+            let .Some(key) = json_text(values.get(i).clone()) else { continue }
+            chord.push(key)
+        }
+        return chord
+    }
+    Vec.new<str>()
+}
+
 priv fn act_args_from_action(action: std.json.Value) -> ActArgs fails { McpError } {
     let (kind, payload) = one_action_payload(action)?
     let args = ActArgs { type: .Some(kind.clone()) }
@@ -1594,6 +2417,7 @@ priv fn act_args_from_action(action: std.json.Value) -> ActArgs fails { McpError
         },
         "click" => {
             let target = json_member(payload.clone(), "target") ?? fail McpError.BadArguments { detail: "click requires target" }
+            args = action_target_selectors(target.clone(), args)?
             let p = action_point(target)?
             args.x = .Some(p.x)
             args.y = .Some(p.y)
@@ -1603,7 +2427,8 @@ priv fn act_args_from_action(action: std.json.Value) -> ActArgs fails { McpError
             }
         },
         "move" => {
-            let target = json_member(payload, "target") ?? fail McpError.BadArguments { detail: "move requires target" }
+            let target = json_member(payload.clone(), "target") ?? fail McpError.BadArguments { detail: "move requires target" }
+            args = action_target_selectors(target.clone(), args)?
             let p = action_point(target)?
             args.x = .Some(p.x)
             args.y = .Some(p.y)
@@ -1611,12 +2436,23 @@ priv fn act_args_from_action(action: std.json.Value) -> ActArgs fails { McpError
         "drag" => {
             let from = json_member(payload.clone(), "from") ?? fail McpError.BadArguments { detail: "drag requires from" }
             let to = json_member(payload.clone(), "to") ?? fail McpError.BadArguments { detail: "drag requires to" }
+            args = action_target_selectors(from.clone(), args)?
+            args.from_query = args.target_query.clone()
+            args.from_node = args.target_node
+            args.target_query = .None
+            args.target_node = .None
+            args = action_target_selectors(to.clone(), args)?
+            args.to_query = args.target_query.clone()
+            args.to_node = args.target_node
+            args.target_query = .None
+            args.target_node = .None
             args.from = .Some(action_act_point(from)?)
             args.to = .Some(action_act_point(to)?)
             args.button = .Some(action_button(payload))
         },
         "scroll" => {
             let target = json_member(payload.clone(), "target") ?? fail McpError.BadArguments { detail: "scroll requires target" }
+            args = action_target_selectors(target.clone(), args)?
             let p = action_point(target)?
             args.x = .Some(p.x)
             args.y = .Some(p.y)
@@ -1634,15 +2470,29 @@ priv fn act_args_from_action(action: std.json.Value) -> ActArgs fails { McpError
             }
             args.secs = .Some(secs)
         },
-        "hold" | "release" => {
-            let button_payload = if kind == "hold" {
-                json_member(payload.clone(), "inputs").and_then({ move inputs => json_member(inputs, "button") }) ?? payload
-            } else {
-                payload
-            }
-            args.button = .Some(action_button(button_payload))
+        "hold" => {
+            let inputs = json_member(payload.clone(), "inputs") ?? payload
+            let button_payload = json_member(inputs.clone(), "button") ?? inputs
+            args.button = .Some(action_button(button_payload.clone()))
+            args.keys = .Some(action_hold_keys(button_payload))
+            let keys_payload = json_member(inputs.clone(), "keys") ?? inputs
+            args.modifier = json_member(keys_payload, "modifier").and_then({ move value => json_text(value) })
+            let duration = json_member(payload, "duration_ms") ?? fail McpError.BadArguments { detail: "hold requires duration_ms" }
+            let millis = json_u64(duration) ?? fail McpError.BadArguments { detail: "hold.duration_ms must be a positive integer" }
+            if millis == 0 || millis > 65_535 { fail McpError.BadArguments { detail: "hold.duration_ms must be in 1..=65535" } }
+            args.duration_ms = .Some(millis)
         },
-        "begin_turn" | "finish" | "release_all" => {
+        "release" | "release_all" => {
+            let .Some(raw_step) = json_member(payload, "step") else {
+                fail McpError.BadArguments { detail: "$kind requires the exact step identity" }
+            }
+            let step = std.json.decode<StepRefJson>(std.json.Value.encode(raw_step)) catch {
+                e => fail McpError.BadArguments { detail: "invalid scoped release step: ${e.format()}" }
+            }
+            args.step = .Some(step)
+        },
+        "begin_turn" | "finish" => {
+            args.turn_id = json_member(payload.clone(), "turn_id").and_then({ move value => json_u64(value) })
             // Lifecycle payloads retain their existing guarded behavior.
         },
         "button" | "press_button" => {
@@ -1652,7 +2502,13 @@ priv fn act_args_from_action(action: std.json.Value) -> ActArgs fails { McpError
             args.type = .Some("button")
             args.target = .Some(target)
         },
-        "inspect" => fail McpError.BadArguments { detail: "inspect is observation-only and is not an actuating action" },
+        "inspect" => {
+            args.type = .Some("inspect")
+            let target = json_member(payload.clone(), "target") ?? payload
+            args = action_target_selectors(target.clone(), args)?
+            args.query = args.target_query.clone()
+            args.node = args.target_node
+        },
         other => fail McpError.BadArguments { detail: "unsupported action '$other'" },
     }
     args
@@ -1670,7 +2526,12 @@ priv fn inherit_act_context(source: ActArgs, outer: ActArgs) -> ActArgs {
     inner.coordinates = outer.coordinates.clone()
     inner.post_action = outer.post_action.clone()
     inner.state_handle = outer.state_handle.clone()
+    inner.origin = outer.origin.clone()
+    inner.proposal_id = outer.proposal_id
+    inner.step_index = outer.step_index
+    inner.turn_id = outer.turn_id
     inner
+
 }
 
 priv enum NormalizedAct {
@@ -1689,8 +2550,14 @@ priv fn validate_post_action(args: ActArgs) fails { McpError } {
             fail McpError.BadArguments { detail: "client_managed post_action is limited to point move, click and scroll" }
         }
     }
-    if args.coordinates is .Some(space) && space != "source_normalized" {
-        fail McpError.BadArguments { detail: "only source_normalized coordinates are supported" }
+    if args.coordinates is .Some(space) {
+        if space is .Str { value: text } {
+            if text != "source_normalized" { fail McpError.BadArguments { detail: "coordinates must be source_normalized or {view_normalized: view_id}" } }
+        } else if space is .Object { .. } {
+            if coordinate_view_id(.Some(space.clone())) is .None { fail McpError.BadArguments { detail: "coordinates.view_normalized must be a positive integer" } }
+        } else {
+            fail McpError.BadArguments { detail: "coordinates must be source_normalized or {view_normalized: view_id}" }
+        }
     }
 }
 
@@ -1739,7 +2606,21 @@ priv fn normalize_act(args: ActArgs) -> NormalizedAct fails { McpError } {
         fail McpError.BadArguments { detail: "update.block must be an array" }
     }
     if kind == "semantic_action" {
-        fail McpError.BadArguments { detail: "semantic_action queries require an exact stable AT-SPI target" }
+        let .Some(intent) = json_member(payload.clone(), "intent").and_then({ move value => json_text(value) }) else {
+            fail McpError.BadArguments { detail: "semantic_action.intent is required" }
+        }
+        let .Some(target) = json_member(payload.clone(), "target").and_then({ move value => json_text(value) }) else {
+            fail McpError.BadArguments { detail: "semantic_action.target is required" }
+        }
+        let .Some(effect) = json_member(payload.clone(), "expected_effect").and_then({ move value => json_text(value) }) else {
+            fail McpError.BadArguments { detail: "semantic_action.expected_effect is required" }
+        }
+        let inner = ActArgs {
+            type: .Some("semantic_action"), semantic_intent: .Some(intent), semantic_target: .Some(target),
+            semantic_expected_effect: .Some(effect),
+            ..inherit_act_context(ActArgs { type: .None }, args.clone())
+        }
+        return NormalizedAct.Single { args: inner }
     }
     fail McpError.BadArguments { detail: "update requires ready, block or semantic_action" }
 }
@@ -1748,6 +2629,141 @@ priv fn action_command_id(args: ActArgs) -> Option<str> {
     match args.command_id.clone() {
         .Some(id) => .Some(id),
         .None => args.request_id.clone(),
+    }
+}
+
+priv fn current_proposal_origin(state: ServerState, turn_id: u64) -> ProposalOriginJson {
+    ProposalOriginJson { session_id: "mcp".clone(), generation_id: 1, epoch: 1, turn_id }
+}
+
+priv fn prune_reviews(mut state: ServerState, now_ns: u64) -> ServerState {
+    let kept = Vec.new<ReviewSession>()
+    let reviews: Vec<ReviewSession> = state.reviews.clone()
+    for review in reviews {
+        if review.status == "reviewing" && now_ns >= review.expires_ns { continue }
+        kept.push(review.clone())
+    }
+    state.reviews = kept
+    state.clone()
+}
+
+priv fn activate_review(mut state: ServerState, receipt: ReviewReceiptJson, command_id: Option<str>, now_ns: u64) -> ServerState {
+    let next_review = state.next_review_id
+    let review_id = if receipt.review_id.len() > 0 { receipt.review_id.clone() } else { std.text.show(next_review) }
+    let found = false
+    let reviews: Vec<ReviewSession> = state.reviews.clone()
+    for review in reviews {
+        if review.review_id == review_id && review.status == "reviewing" { found = true }
+    }
+    if !found {
+        state.next_review_id = state.next_review_id + 1
+        let origin = current_proposal_origin(state.clone(), state.next_turn_id.saturating_sub(1))
+        state.reviews.push(ReviewSession { review_id, command_id: command_id.clone(), status: "reviewing".clone(), expires_ns: now_ns.saturating_add(60_000_000_000), origin })
+    }
+    state.clone()
+}
+
+priv fn pending_review_refusal(state: ServerState) -> Option<str> {
+    for review in state.reviews.view_of() {
+        if review.status == "reviewing" { return .Some("refused: a review is pending; cancel it or use the local operator") }
+    }
+    .None
+}
+
+priv fn same_step(a: StepRefJson, b: StepRefJson) -> bool {
+    a.proposal_id == b.proposal_id && a.step_index == b.step_index &&
+        a.origin.session_id == b.origin.session_id && a.origin.generation_id == b.origin.generation_id &&
+        a.origin.epoch == b.origin.epoch && a.origin.turn_id == b.origin.turn_id
+}
+
+priv fn record_scoped_hold(mut state: ServerState, move hold: ScopedHold) -> ServerState {
+    state.active_holds.push(move hold)
+    state.clone()
+}
+
+priv fn release_inputs(keys: Vec<str>, button: Option<str>) needs { blooddrive.desktop.Backend } fails { McpError } {
+    for key in keys { blooddrive.desktop.Backend.key(key, false) catch { e => fail McpError.Backend { detail: desktop_detail(e) } } }
+    if button is .Some(name) {
+        let .Some(parsed) = parse_mouse_button(name) else { fail McpError.BadArguments { detail: "held button is invalid" } }
+        blooddrive.desktop.Backend.button(parsed, false) catch { e => fail McpError.Backend { detail: desktop_detail(e) } }
+    }
+}
+
+priv fn current_mcp_window_id() -> Option<str> needs { blooddrive.desktop.Backend } {
+    let window = blooddrive.desktop.Backend.foreground_window() catch {
+        blooddrive.desktop.DesktopError.Unavailable { .. } | blooddrive.desktop.DesktopError.StaleObservation { .. } |
+        blooddrive.desktop.DesktopError.InvalidInput { .. } | blooddrive.desktop.DesktopError.Cancelled |
+        blooddrive.desktop.DesktopError.Backend { .. } => .None
+    }
+    window.map({ move current => current.id })
+}
+
+priv fn semantic_token_is_unique(token: str) -> bool needs { blooddrive.desktop.AtspiButtonOps } {
+    if token.len() == 0 { return true }
+    let budgets = default_semantic_budgets()
+    let snapshot: Option<blooddrive.desktop.SemanticTree> = match blooddrive.desktop.AtspiButtonOps.observation_snapshot_budget(budgets.nodes, budgets.depth, budgets.utf8_bytes, budgets.deadline_ns) {
+        .Some(tree) => .Some(tree),
+        .None => blooddrive.desktop.AtspiButtonOps.buttons(),
+    }
+    let .Some(tree) = snapshot else { return false }
+    if tree.truncated { return false }
+    let matches: u64 = 0
+    for i in 0..tree.nodes.len() {
+        let .Some(node) = tree.nodes.get_view(i) else { continue }
+        if node.element_token == token { matches = matches + 1 }
+    }
+    matches == 1
+}
+
+priv fn hold_identity_matches(hold: ScopedHold, state: ServerState, now_ns: u64) -> bool needs { blooddrive.desktop.Backend, blooddrive.desktop.AtspiButtonOps } {
+    if hold.source_observation_id != 0 {
+        let .Some(_) = blooddrive.engine.ObservationLedger.entry(state.observations, hold.source_observation_id) else { return false }
+        if blooddrive.engine.ObservationLedger.check(state.observations, hold.source_observation_id, now_ns) != .Fresh { return false }
+        let expected_topology = blooddrive.engine.ObservationLedger.topology_revision(state.observations, hold.source_observation_id) ?? 0
+        if expected_topology != 0 && blooddrive.desktop.backend_topology_revision() != expected_topology { return false }
+    }
+    if hold.window_id.len() > 0 && current_mcp_window_id() != .Some(hold.window_id.clone()) { return false }
+    semantic_token_is_unique(hold.semantic_token.clone())
+}
+
+/// Expires holds only at MCP boundaries; a duration never strands a pressed
+/// input when the next observation/action/release arrives.
+priv fn expire_scoped_holds(mut state: ServerState, now_ns: u64) -> ServerState needs { blooddrive.desktop.Backend, blooddrive.desktop.AtspiButtonOps } fails { McpError } {
+    let kept = Vec.new<ScopedHold>()
+    let holds: Vec<ScopedHold> = state.active_holds.clone()
+    for hold in holds {
+        if now_ns >= hold.expires_ns || !hold_identity_matches(hold.clone(), state, now_ns) {
+            release_inputs(hold.keys.clone(), hold.button.clone())?
+        } else {
+            kept.push(hold.clone())
+        }
+    }
+    state.active_holds = kept
+    state.clone()
+}
+
+priv fn release_scoped_hold(mut state: ServerState, wanted: StepRefJson) -> Result<(), str> needs { blooddrive.desktop.Backend, blooddrive.desktop.AtspiButtonOps } fails { McpError } {
+    let found = false
+    let identity_lost = false
+    let release_now_ns = std.perf.now_ns()
+    let kept = Vec.new<ScopedHold>()
+    let holds: Vec<ScopedHold> = state.active_holds.clone()
+    for hold in holds {
+        if same_step(hold.step.clone(), wanted) {
+            if !hold_identity_matches(hold.clone(), state, release_now_ns) { identity_lost = true }
+            release_inputs(hold.keys.clone(), hold.button.clone())?
+            found = true
+        } else {
+            kept.push(hold.clone())
+        }
+    }
+    state.active_holds = kept
+    if identity_lost {
+        .Err { error: "stale_context: hold window or semantic identity changed during release" }
+    } else if found {
+        .Ok { value: () }
+    } else {
+        .Err { error: "stale_context: release step does not match an active scoped hold" }
     }
 }
 
@@ -1923,7 +2939,20 @@ priv fn resolve_action_observation(args: ActArgs, cfg: blooddrive.config.AppConf
     }
     let ttl_ns = knobs.observation_ttl_ns
     let entry = issue_captured_at(mut state.observations, masked, ttl_ns, topology_revision, now_ns, window.clone()) catch { e => fail McpError.Backend { detail: desktop_detail(e) } }
-    let meta = make_observation_meta(entry, bounds, masked, display, window, cfg, semantic_button_metadata(cfg), args.request_id, .None, .None, false)
+    let implicit_budgets = default_semantic_budgets()
+    let snapshot: Option<blooddrive.desktop.SemanticTree> = match blooddrive.desktop.AtspiButtonOps.observation_snapshot_budget(implicit_budgets.nodes, implicit_budgets.depth, implicit_budgets.utf8_bytes, implicit_budgets.deadline_ns) {
+        .Some(tree) => .Some(tree),
+        .None => blooddrive.desktop.AtspiButtonOps.buttons(),
+    }
+    let (implicit_semantic, implicit_tree): (str, Option<blooddrive.desktop.SemanticTree>) = match snapshot {
+        .Some(tree) => {
+            let bounded = budget_semantic_tree(tree, default_semantic_budgets(), now_ns, now_ns)
+            (semantic_button_metadata_from_tree(cfg, bounded.clone()), .Some(bounded))
+        },
+        .None => (std.json.encode(SemanticButtonsJson { status: "unavailable", truncated: false, buttons: [] }), .None),
+    }
+    let meta = make_observation_meta(entry, bounds, masked, display, window, cfg, implicit_semantic, args.request_id, .None, .None, false)
+    if implicit_tree is .Some(tree) { meta.semantic_tree = .Some(std.json.encode(semantic_tree_json(tree))) }
     meta.state_handle = args.state_handle.clone()
     record_delivered_observation(mut state, meta.clone(), now_ns)
     let checked = fresh_action_observation(state, entry.id, now_ns, knobs.focus_policy)
@@ -1994,10 +3023,33 @@ fn annotation_circle_radius(shape: AnnotateShapeArgs) -> i32 fails { McpError } 
 /// Converts one flat wire shape into an immutable source-bound Annotation.
 /// Circle/arrow/label points and normalized_rect corners use source-normalized
  /// coordinates; box uses absolute physical pixels like the upstream contract.
+priv fn normalize_annotation_shape(move shape: AnnotateShapeArgs) -> AnnotateShapeArgs fails { McpError } {
+    if shape.box is .Some(wire) {
+        let bounds = wire.bounds
+        shape.kind = "box".clone()
+        shape.x = .Some(bounds.x)
+        shape.y = .Some(bounds.y)
+        shape.width = .Some(bounds.width)
+        shape.height = .Some(bounds.height)
+        shape.box = .None
+    }
+    if shape.normalized_rect is .Some(wire) {
+        shape.kind = "normalized_rect".clone()
+        shape.x = .Some(wire.top_left.x)
+        shape.y = .Some(wire.top_left.y)
+        shape.x2 = .Some(wire.bottom_right.x)
+        shape.y2 = .Some(wire.bottom_right.y)
+        shape.normalized_rect = .None
+    }
+    if shape.kind.len() == 0 { fail McpError.BadArguments { detail: "annotation shape requires kind, box or normalized_rect" } }
+    shape
+}
+
 fn annotation_add_shape(
     move layer: blooddrive.overlay.AnnotationLayer,
-    shape: AnnotateShapeArgs,
+    move input_shape: AnnotateShapeArgs,
 ) -> blooddrive.overlay.AnnotationLayer fails { McpError } {
+    let shape = normalize_annotation_shape(move input_shape)?
     let kind = shape.kind.clone()
     let default_color = match kind.clone() {
         "circle" => 0xFF3DD6D2,
@@ -2068,8 +3120,41 @@ fn annotation_add_shape(
     }
 }
 
-/// Publishes a complete replacement layer. Empty and absent shape lists both
-/// clear through the same `Hud.update` edge, retaining source/topology identity.
+priv fn rebase_annotation_shape(move input_shape: AnnotateShapeArgs, old_bounds: blooddrive.desktop.Rect, new_bounds: blooddrive.desktop.Rect) -> AnnotateShapeArgs fails { McpError } {
+    let shape = normalize_annotation_shape(move input_shape)?
+    if shape.kind == "box" || old_bounds == new_bounds { return shape }
+    let kind = shape.kind.clone()
+    if kind == "normalized_rect" {
+        let a = annotation_point(shape.x, shape.y, old_bounds, kind.clone())?
+        let b = annotation_point(shape.x2, shape.y2, old_bounds, kind.clone())?
+        let na = blooddrive.desktop.norm_from_pixel(a.0, a.1, new_bounds)
+        let nb = blooddrive.desktop.norm_from_pixel(b.0, b.1, new_bounds)
+        shape.x = .Some(na.x); shape.y = .Some(na.y); shape.x2 = .Some(nb.x); shape.y2 = .Some(nb.y)
+    } else if kind == "arrow" {
+        let a = annotation_point(shape.x, shape.y, old_bounds, kind.clone())?
+        let b = annotation_point(shape.x2, shape.y2, old_bounds, kind.clone())?
+        let na = blooddrive.desktop.norm_from_pixel(a.0, a.1, new_bounds)
+        let nb = blooddrive.desktop.norm_from_pixel(b.0, b.1, new_bounds)
+        shape.x = .Some(na.x); shape.y = .Some(na.y); shape.x2 = .Some(nb.x); shape.y2 = .Some(nb.y)
+    } else {
+        let a = annotation_point(shape.x, shape.y, old_bounds, kind)?
+        let na = blooddrive.desktop.norm_from_pixel(a.0, a.1, new_bounds)
+        shape.x = .Some(na.x); shape.y = .Some(na.y)
+    }
+    shape
+}
+
+priv fn annotation_domain_owner(state: ServerState) -> blooddrive.overlay.AnnotationOwner {
+    if state.active_client is .Some(handle) {
+        let id = std.num.parse_u64(handle) catch { std.Malformed { .. } | std.Overflow { .. } => 0 }
+        .Client { client: blooddrive.host.ClientId { id } }
+    } else {
+        .Session
+    }
+}
+
+/// Publishes appended shapes. Empty and absent shape lists both clear through
+/// the same `Hud.update` edge, retaining source/topology identity.
 /// No desktop input primitive is constructed or dispatched on this path.
 fn publish_annotations(
     args: AnnotateArgs,
@@ -2085,10 +3170,14 @@ fn publish_annotations(
     } else { .None }
 
     let old_source = state.annotation_layer.source_observation
+    let previous_shapes = state.annotations.clone()
+    let previous_bounds = state.annotation_layer.bounds
+    let previous_layer = state.annotation_layer.clone()
     let source_id: Option<u64> = old_source
     let source_bounds = state.annotation_layer.bounds
     let source_viewport: Option<ViewportMeta> = .None
     let selected_source = false
+    let source_topology: u64 = 0
 
     if explicit is .Some(id) {
         if correlated is .Some(meta) && meta.observation_id != id {
@@ -2097,7 +3186,8 @@ fn publish_annotations(
         let entry = blooddrive.engine.ObservationLedger.entry(state.observations, id) ??
             fail McpError.BadArguments { detail: "stale annotation observation $id" }
         source_id = .Some(id)
-        source_bounds = blooddrive.engine.ObservationEntry.bounds(entry)
+        source_bounds = blooddrive.engine.ObservationEntry.bounds(entry.clone())
+        source_topology = entry.topology_revision
         source_viewport = delivered_observation(state, id).map({ move meta => meta.viewport })
         selected_source = true
     } else if correlated is .Some(meta) {
@@ -2105,19 +3195,24 @@ fn publish_annotations(
         let entry = blooddrive.engine.ObservationLedger.entry(state.observations, id) ??
             fail McpError.BadArguments { detail: "stale annotation observation $id" }
         source_id = .Some(id)
-        source_bounds = blooddrive.engine.ObservationEntry.bounds(entry)
+        source_bounds = blooddrive.engine.ObservationEntry.bounds(entry.clone())
+        source_topology = entry.topology_revision
         source_viewport = .Some(meta.viewport)
         selected_source = true
     } else if old_source is .Some(id) {
-        // Replacement and clear calls need not repeat the original observation
+        // Append and clear calls need not repeat the original observation
         // identity. Its original bounds remain authoritative across repaints.
+        let entry = blooddrive.engine.ObservationLedger.entry(state.observations, id) ??
+            fail McpError.BadArguments { detail: "stale annotation observation $id" }
+        source_topology = entry.topology_revision
         source_viewport = delivered_observation(state, id).map({ move meta => meta.viewport })
     } else if latest_delivered_observation(state) is .Some(meta) {
         let id = meta.observation_id
         let entry = blooddrive.engine.ObservationLedger.entry(state.observations, id) ??
             fail McpError.BadArguments { detail: "stale annotation observation $id" }
         source_id = .Some(id)
-        source_bounds = blooddrive.engine.ObservationEntry.bounds(entry)
+        source_bounds = blooddrive.engine.ObservationEntry.bounds(entry.clone())
+        source_topology = entry.topology_revision
         source_viewport = .Some(meta.viewport)
         selected_source = true
     } else {
@@ -2125,43 +3220,85 @@ fn publish_annotations(
     }
 
     let same_source = source_id == old_source
+    if args.base_revision is .Some(revision) {
+        if revision != source_topology || (previous_layer.base_revision is .Some(_) && !blooddrive.overlay.annotation_revision_matches(previous_layer.clone(), revision)) {
+            fail McpError.BadArguments { detail: "stale_context: base_revision does not match the annotation source topology" }
+        }
+    }
     let retained_topology: Option<u64> = if !selected_source || same_source { state.annotation_layer.topology_revision } else { .None }
     let topology: Option<u64> = match args.topology_revision {
+        // Legacy callers may assert their own topology revision. The newer
+        // base_revision field above is the strict source-topology check.
         .Some(revision) => .Some(revision),
-        .None => retained_topology,
+        .None => if source_topology != 0 { .Some(source_topology) } else { retained_topology },
     }
     let shapes = args.shapes.clone() ?? Vec.new<AnnotateShapeArgs>()
     let clearing = shapes.len() == 0
+    let desired_owner = state.active_client.clone() ?? state.annotation_owner.clone()
+    let domain_owner = annotation_domain_owner(state.clone())
+    if desired_owner != state.annotation_owner && previous_shapes.len() > 0 {
+        fail McpError.BadArguments { detail: "annotation canvas is owned by another client" }
+    }
+    if previous_shapes.len() > 0 && !blooddrive.overlay.annotation_owner_matches(previous_layer.clone(), domain_owner) {
+        fail McpError.BadArguments { detail: "annotation canvas is owned by another client" }
+    }
+    let lifecycle = args.lifecycle.clone() ?? state.annotation_lifecycle.clone()
+    if lifecycle != "until_cleared" && lifecycle != "clear_on_hover" {
+        fail McpError.BadArguments { detail: "annotation lifecycle must be until_cleared or clear_on_hover" }
+    }
+    state.annotation_owner = desired_owner.clone()
+    state.annotation_lifecycle = lifecycle.clone()
+    let combined = Vec.new<AnnotateShapeArgs>()
     let layer = if clearing {
-        let cleared = blooddrive.overlay.annotation_clear(state.annotation_layer)
-        blooddrive.overlay.annotation_layer_bind(cleared, source_bounds, source_id, topology)
-    } else {
-        let next = blooddrive.overlay.annotation_layer_at_source(source_bounds, source_id, topology)
-        let result = next
+        let cleared = blooddrive.overlay.annotation_clear_for_owner(previous_layer.clone(), domain_owner)
+        blooddrive.overlay.annotation_layer_bind_revision(cleared, source_bounds, source_id, topology, if source_topology != 0 { .Some(source_topology) } else { topology })
+    } else if same_source {
+        for shape in previous_shapes.clone() { combined.push(shape.clone()) }
+        let result = previous_layer.clone()
         for shape in shapes.clone() {
-            result = annotation_add_shape(result, shape)?
+            combined.push(shape.clone())
+            result = annotation_add_shape(result, shape.clone())?
+        }
+        result
+    } else {
+        for shape in previous_shapes.clone() {
+            combined.push(rebase_annotation_shape(shape.clone(), previous_bounds, source_bounds)?)
+        }
+        for shape in shapes.clone() { combined.push(shape.clone()) }
+        let next = blooddrive.overlay.annotation_layer_at_source(source_bounds, source_id, topology)
+        next.next_id = previous_layer.next_id
+        let result = next
+        for shape in combined.clone() {
+            result = annotation_add_shape(result, shape.clone())?
         }
         result
     }
+    let layer = blooddrive.overlay.annotation_layer_with_owner(layer, domain_owner)
+    let layer = blooddrive.overlay.annotation_layer_with_lifecycle(layer, if lifecycle == "clear_on_hover" { .ClearOnHover } else { .UntilCleared })
+    let layer = blooddrive.overlay.annotation_layer_bind_revision(layer, source_bounds, source_id, topology, if source_topology != 0 { .Some(source_topology) } else { topology })
     let preview = blooddrive.overlay.plan_preview_from_actions_at([], source_bounds)
     blooddrive.overlay.Hud.update(preview, layer) catch {
         e => fail McpError.Backend { detail: "cannot publish overlay annotations: ${std.text.show(e)}" }
     }
 
     // Commit the receipt buffer only after the HUD accepts the same layer.
-    state.annotations = shapes.clone()
+    state.annotations = combined.clone()
     state.annotation_layer = layer
     AnnotateReceipt {
-        annotations: shapes,
+        annotations: combined,
         note: if clearing {
             "Annotation canvas cleared through overlay.Hud.update; no desktop input injected."
         } else {
-            "Shapes published to the native HUD second canvas; no desktop input injected."
+            "Shapes published and appended to the native HUD second canvas; no desktop input injected."
         },
         source_observation_id: source_id ?? 0,
         topology_revision: topology,
         source_bounds: .Some(bounds_json(source_bounds)),
         viewport: source_viewport,
+        owner: desired_owner,
+        client: state.active_client.clone(),
+        lifecycle,
+        base_revision: source_topology,
     }
 }
 
@@ -2220,6 +3357,48 @@ priv fn semantic_preflight(outcome: blooddrive.desktop.AtspiPressOutcome) -> str
     }
 }
 
+priv fn host_outcome_name(outcome: blooddrive.desktop.AtspiHostOutcome) -> str {
+    match outcome {
+        .Launched => "launched", .Focused => "focused", .Pasted => "pasted",
+        .Stale => "stale", .Ambiguous => "ambiguous", .Incomplete => "incomplete",
+        .Unavailable => "unavailable", .InvalidTarget => "invalid_target",
+        .NotFound => "not_found", .Failed => "failed",
+    }
+}
+
+priv fn host_outcome_preflight(outcome: blooddrive.desktop.AtspiHostOutcome) -> str {
+    match outcome {
+        .Stale => "stale", .Ambiguous => "ambiguous", .Incomplete => "incomplete",
+        .Unavailable => "unavailable", .Failed => "failed",
+        .Launched | .Focused | .Pasted | .InvalidTarget | .NotFound => "fresh",
+    }
+}
+
+priv fn host_outcome_success(outcome: blooddrive.desktop.AtspiHostOutcome) -> bool {
+    outcome is .Launched || outcome is .Focused || outcome is .Pasted
+}
+
+priv fn host_action_receipt(args: ActArgs, act: str, source: Option<ActionObservation>, outcome: blooddrive.desktop.AtspiHostOutcome, expected: str) -> ActReceipt needs { McpAtspiHost } {
+    let name = host_outcome_name(outcome)
+    let native_error = McpAtspiHost.native_error()
+    let success = host_outcome_success(outcome)
+    let receipt = action_failure(args, act, source, "")
+    receipt.ok = success
+    receipt.refused = !success
+    receipt.status = if success { "executed".clone() } else { "failed".clone() }
+    receipt.preflight = .Some(host_outcome_preflight(outcome))
+    receipt.host_outcome = .Some(name.clone())
+    receipt.native_error = if native_error.len() == 0 { .None } else { .Some(native_error.clone()) }
+    if success {
+        receipt.detail = .Some("${name}; ${expected}")
+    } else if native_error.len() > 0 {
+        receipt.detail = .Some("${name}: ${native_error}")
+    } else {
+        receipt.detail = .Some(name)
+    }
+    receipt
+}
+
 priv fn semantic_point_in_bounds(x: i64, y: i64, bounds: blooddrive.desktop.Rect) -> bool {
     x >= bounds.x.to_i64() && y >= bounds.y.to_i64() &&
         x < bounds.x.to_i64() + bounds.width.to_i64() &&
@@ -2229,6 +3408,9 @@ priv fn semantic_point_in_bounds(x: i64, y: i64, bounds: blooddrive.desktop.Rect
 /// Rechecks the exact stable binding, checks its observed app/region policy,
 /// acquires the shared execution lock, and only then asks AT-SPI to press.
 priv fn press_semantic_button(args: ActArgs, cfg: blooddrive.config.AppConfig, bounds: blooddrive.desktop.Rect, display: str) -> Result<blooddrive.desktop.AtspiPressOutcome, SemanticPressFailure> needs { blooddrive.desktop.Backend, blooddrive.desktop.AtspiButtonOps, std.sys.Fs, std.sys.Env } fails { McpError } {
+    if mcp_class_refusal_now_with_config(cfg, blooddrive.engine.ActionClass.Mouse) is .Some(refusal) {
+        return semantic_failure(.Failed, blooddrive.engine.refusal_to_str(refusal))
+    }
     let .Some(target) = button_target_from_args(args) else {
         return semantic_failure(.Incomplete, "button requires application, pid, label, window, element_token and press_index")
     }
@@ -2319,7 +3501,20 @@ priv fn capture_post_action_at(
     let ttl_ns = blooddrive.engine.knobs_from_config(cfg.control).observation_ttl_ns
     let post_captured_at_ns = if post_now_ns == 0 { std.perf.now_ns() } else { post_now_ns }
     let post_entry = issue_captured_at(mut state.observations, post_masked.clone(), ttl_ns, blooddrive.desktop.backend_topology_revision(), post_captured_at_ns, post_window.clone()) catch { e => fail McpError.Backend { detail: desktop_detail(e) } }
-    let post_meta = make_observation_meta(post_entry.clone(), action_bounds, post_masked, display, post_window, cfg, semantic_button_metadata(cfg), args.request_id, .None, .None, true)
+    let post_budgets = default_semantic_budgets()
+    let post_snapshot: Option<blooddrive.desktop.SemanticTree> = match blooddrive.desktop.AtspiButtonOps.observation_snapshot_budget(post_budgets.nodes, post_budgets.depth, post_budgets.utf8_bytes, post_budgets.deadline_ns) {
+        .Some(tree) => .Some(tree),
+        .None => blooddrive.desktop.AtspiButtonOps.buttons(),
+    }
+    let (post_semantic, post_tree): (str, Option<blooddrive.desktop.SemanticTree>) = match post_snapshot {
+        .Some(tree) => {
+            let bounded = budget_semantic_tree(tree, default_semantic_budgets(), post_captured_at_ns, post_captured_at_ns)
+            (semantic_button_metadata_from_tree(cfg, bounded.clone()), .Some(bounded))
+        },
+        .None => (std.json.encode(SemanticButtonsJson { status: "unavailable", truncated: false, buttons: [] }), .None),
+    }
+    let post_meta = make_observation_meta(post_entry.clone(), action_bounds, post_masked, display, post_window, cfg, post_semantic, args.request_id, .None, .None, true)
+    if post_tree is .Some(tree) { post_meta.semantic_tree = .Some(std.json.encode(semantic_tree_json(tree))) }
     let post_png = encode_observation_png(move post_masked, .None) catch { e => fail McpError.Backend { detail: std.text.show(e) } }
     post_meta.state_handle = args.state_handle.clone()
     post_meta.implicit = args.deliver_observation ?? true
@@ -2329,33 +3524,146 @@ priv fn capture_post_action_at(
 
 /// Executes one desktop action without idempotency handling. The public
 /// `act_desktop` wrapper adds replay and structured-refusal behavior.
-fn act_desktop_once_at(args: ActArgs, cfg: blooddrive.config.AppConfig, mut state: ServerState, now_ns: u64, post_now_ns: u64) -> mcp.Tool.Result needs { blooddrive.desktop.Backend, blooddrive.desktop.AtspiButtonOps, blooddrive.overlay.Hud, std.sys.Clock, std.sys.Fs, std.sys.Env, blooddrive.engine.ConfirmGate } fails { McpError } {
+fn act_desktop_once_at(mut args: ActArgs, cfg: blooddrive.config.AppConfig, mut state: ServerState, now_ns: u64, post_now_ns: u64) -> mcp.Tool.Result needs { blooddrive.desktop.Backend, blooddrive.desktop.AtspiButtonOps, McpAtspiHost, blooddrive.overlay.Hud, std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Process, blooddrive.engine.ConfirmGate } fails { McpError } {
     let act = match args.type {
         .Some(s) => s.clone(),
         .None => return mcp.Tool.Result.error("desktop_act requires a 'type'"),
     }
-    let guarded = act != "annotate" && act != "begin_turn" && act != "finish" && act != "release_all"
+    let guarded = act != "begin_turn" && act != "finish" && act != "release_all" && act != "inspect"
     if guarded && mcp_control_refusal() is .Some(reason) {
         return receipt_result(ActReceipt { ok: false, action: act.clone(), command_id: action_command_id(args), request_id: args.request_id.clone(), detail: .Some(reason), refused: true }, true)
+    }
+    state = expire_scoped_holds(mut state, now_ns)?
+    state = prune_reviews(mut state, now_ns)
+    if act != "release" && act != "release_all" && act != "inspect" {
+        if pending_review_refusal(state.clone()) is .Some(reason) {
+            return receipt_result(ActReceipt { ok: false, action: act.clone(), command_id: action_command_id(args.clone()), request_id: args.request_id.clone(), detail: .Some(reason), refused: true }, true)
+        }
     }
     let monitors = blooddrive.desktop.Backend.monitors() catch { e => fail McpError.Backend { detail: desktop_detail(e) } }
     let topology_revision = blooddrive.desktop.monitor_topology_revision(monitors.clone())
     let bounds = mcp_capture_bounds(blooddrive.desktop.CaptureRequest { monitor_id: cfg.control.monitor_id.clone(), max_size: .None, full_desktop: false }, monitors)?
     let display = display_for(cfg, monitors)
     let command_id = action_command_id(args)
-    let observation_action = act == "text" || act == "key" || act == "click" || act == "move" || act == "drag" || act == "scroll" || act == "hold" || act == "release" || act == "button" || act == "press_button"
-    if (observation_action || act == "wait") && cfg.control.task_kind != "run" {
+    if (act == "release" || act == "release_all") && args.step is .Some(_) {
+        if mcp_control_refusal() is .Some(reason) {
+            return receipt_result(ActReceipt { ok: false, action: act.clone(), command_id: command_id.clone(), request_id: args.request_id.clone(), detail: .Some(reason), refused: true }, true)
+        }
+        let wanted = args.step.clone() ?? fail McpError.BadArguments { detail: "release requires step" }
+        match release_scoped_hold(mut state, wanted.clone())? {
+            .Ok { .. } => {
+                let receipt = ActReceipt { ok: true, action: act.clone(), command_id: command_id.clone(), request_id: args.request_id.clone(), detail: .Some("scoped hold released"), step: .Some(wanted) }
+                return receipt_result(receipt, false)
+            },
+            .Err { error: refusal } => return receipt_result(ActReceipt { ok: false, action: act.clone(), command_id: command_id.clone(), request_id: args.request_id.clone(), detail: .Some(refusal), refused: true, step: .Some(wanted) }, true),
+        }
+    }
+    let semantic_intent = std.text.ascii_lower_str(args.semantic_intent.clone() ?? "")
+    let observation_action = act == "text" || act == "key" || act == "click" || act == "move" || act == "drag" || act == "scroll" || act == "hold" || act == "release" || act == "button" || act == "press_button" || act == "inspect" || (act == "semantic_action" && (semantic_intent == "focus_window" || semantic_intent == "clipboard_paste"))
+    if (observation_action && act != "inspect" || act == "wait" || act == "semantic_action") && cfg.control.task_kind != "run" {
         return receipt_result(ActReceipt { ok: false, action: act.clone(), command_id: command_id.clone(), request_id: args.request_id.clone(), detail: .Some("refused: desktop mutations require Run mode"), refused: true }, true)
     }
     let source: Option<ActionObservation> = .None
     let action_bounds = bounds
+    let receipt_step: Option<StepRefJson> = .None
+    let hold_expires_ns: u64 = 0
     if observation_action {
-        match resolve_action_observation(args, cfg, bounds, topology_revision, display, mut state, now_ns)? {
+        match resolve_action_observation(args.clone(), cfg, bounds, topology_revision, display, mut state, now_ns)? {
             .Ok { value: observed } => {
                 action_bounds = observed.entry.bounds
                 source = .Some(observed)
             },
             .Err { error: refusal } => return receipt_result(refusal, true),
+        }
+    }
+    // Resolve inspect and semantic node targets against the exact tree stored
+    // with the delivered observation. Partial trees are inspectable but never
+    // silently promoted into an actuating target.
+    if act == "inspect" {
+        let query = if args.query is .Some(_) { args.query.clone() } else { args.target_query.clone() }
+        let node = if args.node is .Some(_) { args.node } else { args.target_node }
+        let tree: Option<blooddrive.desktop.SemanticTree> = match source.clone() {
+            .Some(observed) => observation_semantic_tree(observed),
+            .None => .None,
+        }
+        let .Some(tree) = tree else {
+            return receipt_result(ActReceipt { ok: false, action: act.clone(), command_id: command_id.clone(), request_id: args.request_id.clone(), detail: .Some("semantic tree unavailable for this observation"), refused: true }, true)
+        }
+        let query_result = semantic_query(tree, query, node)
+        let receipt = ActReceipt { ok: true, action: act.clone(), command_id: command_id.clone(), request_id: args.request_id.clone(), detail: .Some(std.json.encode(query_result)) }
+        return receipt_result(receipt, false)
+    }
+    let semantic_target_resolved = false
+    let semantic_window_token: Option<str> = .None
+    if source.clone() is .Some(observed) && (args.target_query is .Some(_) || args.target_node is .Some(_)) {
+        semantic_target_resolved = true
+        let tree = observation_semantic_tree(observed.clone())
+        let .Some(tree) = tree else {
+            return receipt_result(action_failure(args.clone(), act.clone(), source.clone(), "semantic tree unavailable for node target"), true)
+        }
+        let query = args.target_query.clone()
+        let node_index = args.target_node
+        let .Some(node) = semantic_unique_node(tree, query, node_index) else {
+            return receipt_result(action_failure(args.clone(), act.clone(), source.clone(), "semantic target is ambiguous, missing, or incomplete"), true)
+        }
+        semantic_window_token = .Some(node.element_token.clone())
+        let .Some(point) = semantic_node_point(node.clone(), action_bounds) else {
+            return receipt_result(action_failure(args.clone(), act.clone(), source.clone(), "semantic target has no usable bounds"), true)
+        }
+        args.x = .Some(point.x)
+        args.y = .Some(point.y)
+        if act == "button" || act == "press_button" {
+            let .Some(target) = blooddrive.desktop.atspi_target_from_node(node) else {
+                return receipt_result(action_failure(args.clone(), act.clone(), source.clone(), "semantic target is not a stable AT-SPI button"), true)
+            }
+            args.target = .Some(button_target_to_json(target))
+        }
+    }
+    if act == "drag" && (args.from_query is .Some(_) || args.from_node is .Some(_) || args.to_query is .Some(_) || args.to_node is .Some(_)) {
+        semantic_target_resolved = true
+        if source.clone() is .Some(observed) {
+            let tree = observation_semantic_tree(observed.clone())
+            let .Some(tree) = tree else {
+                return receipt_result(action_failure(args.clone(), act.clone(), source.clone(), "semantic tree unavailable for drag target"), true)
+            }
+            if args.from_query is .Some(_) || args.from_node is .Some(_) {
+                let .Some(node) = semantic_unique_node(tree.clone(), args.from_query.clone(), args.from_node) else {
+                    return receipt_result(action_failure(args.clone(), act.clone(), source.clone(), "drag from-target is ambiguous, missing, or incomplete"), true)
+                }
+                semantic_window_token = .Some(node.element_token.clone())
+                let .Some(point) = semantic_node_point(node, action_bounds) else {
+                    return receipt_result(action_failure(args.clone(), act.clone(), source.clone(), "drag from-target has no usable bounds"), true)
+                }
+                args.from = .Some(ActPoint { x: .Some(point.x), y: .Some(point.y) })
+            }
+            if args.to_query is .Some(_) || args.to_node is .Some(_) {
+                let .Some(node) = semantic_unique_node(tree, args.to_query.clone(), args.to_node) else {
+                    return receipt_result(action_failure(args.clone(), act.clone(), source.clone(), "drag to-target is ambiguous, missing, or incomplete"), true)
+                }
+                let .Some(point) = semantic_node_point(node, action_bounds) else {
+                    return receipt_result(action_failure(args.clone(), act.clone(), source.clone(), "drag to-target has no usable bounds"), true)
+                }
+                args.to = .Some(ActPoint { x: .Some(point.x), y: .Some(point.y) })
+            }
+        }
+    }
+    if source.clone() is .Some(observed) && !semantic_target_resolved {
+        let resolved_x = resolve_coordinate_point(act_point(args.x, args.y), args.coordinates.clone(), observed.clone())
+        match resolved_x {
+            .Ok { value: point } => { args.x = .Some(point.x); args.y = .Some(point.y) },
+            .Err { error: refusal } => return receipt_result(action_failure(args.clone(), act.clone(), source.clone(), refusal), true),
+        }
+        if args.from is .Some(_) || args.to is .Some(_) {
+            let from = match args.from.clone() { .Some(fp) => act_point(fp.x, fp.y), .None => act_point(.None, .None) }
+            let to = match args.to.clone() { .Some(tp) => act_point(tp.x, tp.y), .None => act_point(.None, .None) }
+            match resolve_coordinate_point(from, args.coordinates.clone(), observed.clone()) {
+                .Ok { value: point } => args.from = .Some(ActPoint { x: .Some(point.x), y: .Some(point.y) }),
+                .Err { error: refusal } => return receipt_result(action_failure(args.clone(), act.clone(), source.clone(), refusal), true),
+            }
+            match resolve_coordinate_point(to, args.coordinates.clone(), observed.clone()) {
+                .Ok { value: point } => args.to = .Some(ActPoint { x: .Some(point.x), y: .Some(point.y) }),
+                .Err { error: refusal } => return receipt_result(action_failure(args.clone(), act.clone(), source.clone(), refusal), true),
+            }
         }
     }
     match act {
@@ -2428,16 +3736,64 @@ fn act_desktop_once_at(args: ActArgs, cfg: blooddrive.config.AppConfig, mut stat
             }
         }
         "hold" => {
-            let button = match args.button {
-                .None => blooddrive.desktop.MouseButton.Left,
-                .Some(b) => match parse_mouse_button(b) {
-                    .Some(mb) => mb,
-                    .None => return mcp.Tool.Result.error("button must be left, right or middle"),
+            let keys = args.keys.clone() ?? Vec.new<str>()
+            if args.modifier is .Some(modifier) {
+                let normalized = match modifier.clone() {
+                    "control" | "ctrl" => "ctrl".clone(),
+                    "shift" => "shift".clone(),
+                    "alt" => "alt".clone(),
+                    "meta" | "super" | "win" => "meta".clone(),
+                    other => other,
+                }
+                if !keys.contains(normalized) { keys.push(normalized) }
+            }
+            let duration_ms = std.num.min<u64>(args.duration_ms ?? 1000, 65_535)
+            if keys.len() > 0 {
+                if keys.len() > 3 { return mcp.Tool.Result.error("hold key group accepts at most two keys plus one modifier") }
+                if mcp_key_hold_error_at(keys.clone(), cfg, action_bounds, display, mut state, source.clone(), now_ns)? is .Some(refused) {
+                    return receipt_result(action_failure(args, act, source, refused), true)
+                }
+            } else {
+                let button = match args.button {
+                    .None => blooddrive.desktop.MouseButton.Left,
+                    .Some(b) => match parse_mouse_button(b) {
+                        .Some(mb) => mb,
+                        .None => return mcp.Tool.Result.error("button must be left, right or middle"),
+                    },
+                }
+                if mcp_action_error_at(blooddrive.desktop.Primitive.Press { button: button }, cfg, action_bounds, display, mut state, source.clone(), now_ns)? is .Some(refused) {
+                    return receipt_result(action_failure(args, act, source, refused), true)
+                }
+            }
+            let turn_id = if args.turn_id is .Some(_) { args.turn_id ?? 0 } else { state.next_turn_id.saturating_sub(1) }
+            let origin = current_proposal_origin(state.clone(), turn_id)
+            let proposal_id = state.next_proposal_id
+            state.next_proposal_id = state.next_proposal_id + 1
+            let step = StepRefJson { origin, proposal_id, step_index: args.step_index ?? 0 }
+            let expires_ns = now_ns.saturating_add(duration_ms.saturating_mul(1_000_000))
+            let held_keys = if keys.len() > 0 { keys } else { Vec.new<str>() }
+            let held_button: Option<str> = if held_keys.len() == 0 { .Some(args.button.clone() ?? "left".clone()) } else { .None }
+            let window_id = match source.clone() {
+                .Some(observed) => match blooddrive.engine.ObservationLedger.expected_window(state.observations, observed.entry.id) {
+                    .Some(window) => window.id,
+                    .None => current_mcp_window_id() ?? "".clone(),
                 },
+                .None => current_mcp_window_id() ?? "".clone(),
             }
-            if mcp_action_error_at(blooddrive.desktop.Primitive.Press { button: button }, cfg, action_bounds, display, mut state, source.clone(), now_ns)? is .Some(refused) {
-                return receipt_result(action_failure(args, act, source, refused), true)
+            let semantic_token = if semantic_window_token is .Some(_) {
+                semantic_window_token.clone() ?? "".clone()
+            } else if args.target is .Some(binding) {
+                binding.element_token.clone()
+            } else {
+                "".clone()
             }
+            let source_observation_id = match source.clone() { .Some(observed) => observed.entry.id, .None => 0 }
+            state = record_scoped_hold(mut state, ScopedHold {
+                step: step.clone(), keys: held_keys, button: held_button, expires_ns,
+                window_id, semantic_token, source_observation_id,
+            })
+            receipt_step = .Some(step)
+            hold_expires_ns = expires_ns
         }
         "release" => {
             let button = match args.button {
@@ -2468,16 +3824,77 @@ fn act_desktop_once_at(args: ActArgs, cfg: blooddrive.config.AppConfig, mut stat
                 return receipt_result(refusal, true)
             }
         }
+        "semantic_action" => {
+            let intent = std.text.ascii_lower_str(semantic_intent.clone())
+            let target_text = args.semantic_target.clone() ?? ""
+            let expected = args.semantic_expected_effect.clone() ?? ""
+            if intent == "open_url" {
+                let opened = open_url(target_text, cfg)
+                if mcp.Tool.Result.is_error(opened) {
+                    return receipt_result(ActReceipt { ok: false, action: act.clone(), command_id: command_id.clone(), request_id: args.request_id.clone(), detail: .Some(result_error_text(opened)), refused: true }, true)
+                }
+                let receipt = ActReceipt { ok: true, action: act.clone(), command_id: command_id.clone(), request_id: args.request_id.clone(), detail: .Some("opened URL; ${expected}") }
+                return receipt_result(receipt, false)
+            }
+            if intent == "launch_app" {
+                if target_text.trim().len() == 0 {
+                    let receipt = host_action_receipt(args.clone(), act.clone(), source.clone(), .InvalidTarget, expected)
+                    return receipt_result(receipt, true)
+                }
+                let outcome = McpAtspiHost.launch_app(target_text)
+                let receipt = host_action_receipt(args.clone(), act.clone(), source.clone(), outcome, expected)
+                return receipt_result(receipt, !host_outcome_success(outcome))
+            }
+            if intent == "focus_window" {
+                let tree: Option<blooddrive.desktop.SemanticTree> = match source.clone() { .Some(observed) => observation_semantic_tree(observed), .None => .None }
+                let .Some(tree) = tree else {
+                    let receipt = host_action_receipt(args.clone(), act.clone(), source.clone(), .Unavailable, expected)
+                    return receipt_result(receipt, true)
+                }
+                let selected = if target_text.len() == 0 { semantic_focused_window(tree.clone()) } else { semantic_unique_node(tree.clone(), .Some(target_text), .None) }
+                let .Some(node) = selected else {
+                    let receipt = host_action_receipt(args.clone(), act.clone(), source.clone(), .NotFound, expected)
+                    return receipt_result(receipt, true)
+                }
+                let outcome = McpAtspiHost.focus_window(node.element_token)
+                let receipt = host_action_receipt(args.clone(), act.clone(), source.clone(), outcome, expected)
+                return receipt_result(receipt, !host_outcome_success(outcome))
+            }
+            if intent == "clipboard_paste" {
+                let tree: Option<blooddrive.desktop.SemanticTree> = match source.clone() { .Some(observed) => observation_semantic_tree(observed), .None => .None }
+                let .Some(tree) = tree else {
+                    let receipt = host_action_receipt(args.clone(), act.clone(), source.clone(), .Unavailable, expected)
+                    return receipt_result(receipt, true)
+                }
+                let editable = semantic_editable_node(tree, args.node)
+                let .Ok { value: node } = editable else {
+                    let .Err { error: detail } = editable else { return receipt_result(action_failure(args.clone(), act.clone(), source.clone(), "editable node selection failed"), true) }
+                    return receipt_result(action_failure(args.clone(), act.clone(), source.clone(), detail), true)
+                }
+                // `semantic_target` is the literal Unicode payload. The node
+                // identity always comes from the selected editable AT-SPI node.
+                let outcome = McpAtspiHost.clipboard_paste(node.element_token, target_text)
+                let receipt = host_action_receipt(args.clone(), act.clone(), source.clone(), outcome, expected)
+                return receipt_result(receipt, !host_outcome_success(outcome))
+            }
+            return receipt_result(ActReceipt { ok: false, action: act.clone(), command_id: command_id.clone(), request_id: args.request_id.clone(), detail: .Some("semantic intent '${intent}' is unavailable in the native host; supported: open_url, launch_app, focus_window, clipboard_paste"), refused: true }, true)
+        }
         "release_all" => {
             blooddrive.desktop.Backend.release_all_inputs() catch { e => fail McpError.Backend { detail: desktop_detail(e) } }
+            state.active_holds = []
         }
         "annotate" => {
+            if mcp_class_refusal_now_with_config(cfg, blooddrive.engine.ActionClass.Overlay) is .Some(refusal) {
+                return receipt_result(ActReceipt { ok: false, action: act.clone(), command_id: command_id.clone(), request_id: args.request_id.clone(), detail: .Some(blooddrive.engine.refusal_to_str(refusal)), refused: true }, true)
+            }
             let annotation_args = AnnotateArgs {
                 shapes: args.shapes.clone(),
                 request_id: args.request_id.clone(),
                 observation_id: args.observation_id,
                 source_observation_id: args.source_observation_id,
                 topology_revision: args.topology_revision,
+                base_revision: args.base_revision,
+                lifecycle: args.lifecycle.clone(),
             }
             let published = publish_annotations(annotation_args, mut state, bounds)?
             let detail = std.json.encode(published.clone())
@@ -2495,10 +3912,12 @@ fn act_desktop_once_at(args: ActArgs, cfg: blooddrive.config.AppConfig, mut stat
             return receipt_result(receipt, false)
         }
         "begin_turn" => {
-            // Lifecycle seam: the resident daemon (phase 7) owns turn state;
-            // standalone the receipt is the honest report.
+            let turn_id = if args.turn_id is .Some(_) { args.turn_id ?? state.next_turn_id } else { state.next_turn_id }
+            state.next_turn_id = std.num.max<u64>(state.next_turn_id + 1, turn_id + 1)
         }
         "finish" => {
+            blooddrive.desktop.Backend.release_all_inputs() catch { e => fail McpError.Backend { detail: desktop_detail(e) } }
+            state.active_holds = []
             if blooddrive.telemetry.runtime_dir() is .Some(d) {
                 let path = "$d/run/session.json"
                 let text = std.json.encode(StateFile { status: "completed", started_ns: std.perf.now_ns(), turns: 0, summary: "finished via MCP", pid: .None })
@@ -2507,7 +3926,7 @@ fn act_desktop_once_at(args: ActArgs, cfg: blooddrive.config.AppConfig, mut stat
         }
         other => return mcp.Tool.Result.error("unknown act type '$other'; use text, key, click, move, drag, scroll, wait, hold, release, release_all, annotate, begin_turn, finish, button or press_button"),
     }
-    let receipt = ActReceipt { ok: true, action: act.clone(), command_id: command_id.clone(), request_id: args.request_id.clone(), detail: .None, post_action: args.post_action.clone() ?? "automatic" }
+    let receipt = ActReceipt { ok: true, action: act.clone(), command_id: command_id.clone(), request_id: args.request_id.clone(), detail: .None, post_action: args.post_action.clone() ?? "automatic", step: receipt_step, hold_expires_ns }
     if source is .Some(observed) {
         receipt.observation_id = observed.entry.id
         receipt.source_observation_id = observed.entry.id
@@ -2569,7 +3988,7 @@ priv fn decode_step_result(result: mcp.Tool.Result) -> DecodedStepResult fails {
             image = .Some(WorkflowImage { data_base64: data.clone(), mime_type: mime.clone() })
         }
         if item is .Text { text: text } {
-            let decoded = std.json.decode<ActReceipt>(text.clone()) catch { e => { let _ = dbg(e); continue } }
+            let decoded = std.json.decode<ActReceipt>(text.clone()) catch { std.json.Bad { .. } => continue }
             receipt = .Some(decoded)
         }
     }
@@ -2711,7 +4130,7 @@ priv fn run_workflow(
     mut state: ServerState,
     now_ns: u64,
     post_now_ns: u64,
-) -> WorkflowRun needs { blooddrive.desktop.Backend, blooddrive.desktop.AtspiButtonOps, blooddrive.overlay.Hud, std.sys.Clock, std.sys.Fs, std.sys.Env, blooddrive.engine.ConfirmGate } fails { McpError } {
+) -> WorkflowRun needs { blooddrive.desktop.Backend, blooddrive.desktop.AtspiButtonOps, McpAtspiHost, blooddrive.overlay.Hud, std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Process, blooddrive.engine.ConfirmGate } fails { McpError } {
     if !valid_workflow_request_id(base.request_id.clone()) {
         return workflow_error_run(base, action, "workflow requires a decimal request_id")
     }
@@ -2771,6 +4190,7 @@ priv fn run_workflow(
     for step in converted {
         let ordinal = index + 1
         let step_args = inherit_act_context(step, base)
+        step_args.step_index = .Some(index)
         step_args.command_id = .Some("${request_id}:step:${ordinal}")
         step_args.observation_id = .Some(previous_post_id)
         step_args.source_observation_id = .Some(previous_post_id)
@@ -2782,7 +4202,7 @@ priv fn run_workflow(
         step_args.deliver_observation = .Some(false)
         let waiting = step_args.type is .Some("wait")
         step_args.return_observation = .Some(!waiting)
-        let result = act_desktop_impl(step_args, cfg, mut state, now_ns, post_now_ns)?
+        let result = act_desktop_impl(mut step_args, cfg, mut state, now_ns, post_now_ns)?
         let decoded = decode_step_result(result)?
         if decoded.receipt.refused || !decoded.receipt.ok {
             let receipt = sequence_receipt(base.clone(), action.clone(), index, planned, ordered_checkpoints.clone(), false)
@@ -2828,6 +4248,8 @@ priv fn run_workflow(
         receipt.preflight = last.preflight.clone()
         receipt.warning = last.warning.clone()
         receipt.review = last.review.clone()
+        receipt.step = last.step.clone()
+        receipt.hold_expires_ns = last.hold_expires_ns
     }
     let final_image: Option<WorkflowImage> = .None
     if base.return_observation ?? false {
@@ -2852,7 +4274,7 @@ priv fn run_workflow(
                 delivered_image = .Some(WorkflowImage { data_base64: data.clone(), mime_type: mime.clone() })
             }
             if item is .Text { text: text } {
-                let meta = std.json.decode<ObservationMeta>(text.clone()) catch { e => { let _ = dbg(e); continue } }
+                let meta = std.json.decode<ObservationMeta>(text.clone()) catch { std.json.Bad { .. } => continue }
                 final_meta = .Some(meta)
             }
         }
@@ -2871,16 +4293,24 @@ priv fn run_workflow(
 }
 
 priv fn act_workflow_at(
-    base: ActArgs,
+    mut base: ActArgs,
     workflow: WorkflowArgs,
     action: str,
     cfg: blooddrive.config.AppConfig,
     mut state: ServerState,
     now_ns: u64,
     post_now_ns: u64,
-) -> mcp.Tool.Result needs { blooddrive.desktop.Backend, blooddrive.desktop.AtspiButtonOps, blooddrive.overlay.Hud, std.sys.Clock, std.sys.Fs, std.sys.Env, blooddrive.engine.ConfirmGate } fails { McpError } {
-    let command_id = action_command_id(base.clone())
+) -> mcp.Tool.Result needs { blooddrive.desktop.Backend, blooddrive.desktop.AtspiButtonOps, McpAtspiHost, blooddrive.overlay.Hud, std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Process, blooddrive.engine.ConfirmGate } fails { McpError } {
+    maintain_completed_commands(mut state, now_ns)
+    // Fingerprint the caller's wire request before assigning internal proposal
+    // identity; retries must compare the same original payload.
     let fingerprint = std.json.encode(base.clone())
+    if base.origin is .None { base.origin = .Some(current_proposal_origin(state.clone(), state.next_turn_id.saturating_sub(1))) }
+    if base.proposal_id is .None {
+        base.proposal_id = .Some(state.next_proposal_id)
+        state.next_proposal_id = state.next_proposal_id + 1
+    }
+    let command_id = action_command_id(base.clone())
     if command_id is .Some(id) {
         for previous in state.completed_commands.view_of() {
             if previous.id == id {
@@ -2909,6 +4339,7 @@ priv fn act_workflow_at(
             image_mime,
         })
     }
+    maintain_completed_commands(mut state, now_ns)
     run.result
 }
 
@@ -2916,12 +4347,13 @@ priv fn act_workflow_at(
 /// idempotent. Successful tokens replay their original receipt; reusing a token
 /// for a different action is refused. Every validation/policy error is returned
 /// as a structured `ActReceipt` with `refused: true` and MCP `isError` set.
-priv fn act_desktop_flat_at(args: ActArgs, cfg: blooddrive.config.AppConfig, mut state: ServerState, now_ns: u64, post_now_ns: u64, fingerprint: str) -> mcp.Tool.Result needs { blooddrive.desktop.Backend, blooddrive.desktop.AtspiButtonOps, blooddrive.overlay.Hud, std.sys.Clock, std.sys.Fs, std.sys.Env, blooddrive.engine.ConfirmGate } fails { McpError } {
+priv fn act_desktop_flat_at(mut args: ActArgs, cfg: blooddrive.config.AppConfig, mut state: ServerState, now_ns: u64, post_now_ns: u64, fingerprint: str) -> mcp.Tool.Result needs { blooddrive.desktop.Backend, blooddrive.desktop.AtspiButtonOps, McpAtspiHost, blooddrive.overlay.Hud, std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Process, blooddrive.engine.ConfirmGate } fails { McpError } {
     let action = args.type.clone() ?? ""
     let command_id: Option<str> = match args.command_id.clone() {
         .Some(id) => .Some(id),
         .None => args.request_id.clone(),
     }
+    maintain_completed_commands(mut state, now_ns)
     if command_id is .Some(id) && action.len() > 0 {
         for previous in state.completed_commands.view_of() {
             if previous.id == id {
@@ -2948,7 +4380,17 @@ priv fn act_desktop_flat_at(args: ActArgs, cfg: blooddrive.config.AppConfig, mut
             }
         }
     }
-    let result = act_desktop_once_at(args, cfg, mut state, now_ns, post_now_ns)?
+    let result = act_desktop_once_at(mut args, cfg, mut state, now_ns, post_now_ns)?
+    for item in result.content.view_of() {
+        if item is .Text { text: text } {
+            let decoded = std.json.decode<ActReceipt>(text.clone()) catch { std.json.Bad { .. } => continue }
+            if decoded.status == "reviewing" {
+                if decoded.review is .Some(review) {
+                    state = activate_review(mut state, review, action_command_id(args), now_ns)
+                }
+            }
+        }
+    }
     if mcp.Tool.Result.is_error(result) {
         // Resolution and policy refusals already carry source correlation and
         // preflight metadata; do not discard it while adding the fallback.
@@ -2975,7 +4417,7 @@ priv fn act_desktop_flat_at(args: ActArgs, cfg: blooddrive.config.AppConfig, mut
                 stored_image_mime = mime.clone()
             }
             if item is .Text { text: text } {
-                let decoded = std.json.decode<ActReceipt>(text.clone()) catch { e => { let _ = dbg(e); continue } }
+                let decoded = std.json.decode<ActReceipt>(text.clone()) catch { std.json.Bad { .. } => continue }
                 if decoded.ok {
                     state.completed_commands.push(StoredCommand {
                         id: id.clone(),
@@ -2988,7 +4430,22 @@ priv fn act_desktop_flat_at(args: ActArgs, cfg: blooddrive.config.AppConfig, mut
             }
         }
     }
+    maintain_completed_commands(mut state, now_ns)
     result
+}
+
+priv fn maintain_completed_commands(mut state: ServerState, now_ns: u64) {
+    let kept = Vec.new<StoredCommand>()
+    for command in state.completed_commands.clone() {
+        let command = command
+        if command.completed_at_ns == 0 { command.completed_at_ns = now_ns }
+        let ttl_ns = if command.ttl_ns == 0 { 900_000_000_000u64 } else { command.ttl_ns }
+        if now_ns >= command.completed_at_ns && now_ns - command.completed_at_ns >= ttl_ns { continue }
+        kept.push(command.clone())
+    }
+    let first = if kept.len() > MCP_MAX_COMPLETED_COMMANDS { kept.len() - MCP_MAX_COMPLETED_COMMANDS } else { 0 }
+    state.completed_commands = Vec.new<StoredCommand>()
+    for i in first..kept.len() { state.completed_commands.push(kept[i].clone()) }
 }
 
 priv fn update_stored_command(mut state: ServerState, command: StoredCommand) {
@@ -3048,7 +4505,7 @@ priv fn retry_post_action_capture(
 /// Accepts the legacy flat form and the upstream action/update/workflow union.
 /// The original union JSON is the idempotency fingerprint, so equivalent flat
 /// and union calls cannot accidentally replay one another's receipt.
-priv fn act_desktop_impl(args: ActArgs, cfg: blooddrive.config.AppConfig, mut state: ServerState, now_ns: u64, post_now_ns: u64) -> mcp.Tool.Result needs { blooddrive.desktop.Backend, blooddrive.desktop.AtspiButtonOps, blooddrive.overlay.Hud, std.sys.Clock, std.sys.Fs, std.sys.Env, blooddrive.engine.ConfirmGate } fails { McpError } {
+priv fn act_desktop_impl(mut args: ActArgs, cfg: blooddrive.config.AppConfig, mut state: ServerState, now_ns: u64, post_now_ns: u64) -> mcp.Tool.Result needs { blooddrive.desktop.Backend, blooddrive.desktop.AtspiButtonOps, McpAtspiHost, blooddrive.overlay.Hud, std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Process, blooddrive.engine.ConfirmGate } fails { McpError } {
     let fingerprint = std.json.encode(args.clone())
     let normalized_attempt: Result<NormalizedAct, McpError> = try {
         .Ok { value: normalize_act(args.clone())? }
@@ -3070,21 +4527,21 @@ priv fn act_desktop_impl(args: ActArgs, cfg: blooddrive.config.AppConfig, mut st
         },
     }
     match normalized {
-        .Single { args: flat } => act_desktop_flat_at(flat, cfg, mut state, now_ns, post_now_ns, fingerprint)?,
-        .Sequence { args: base, workflow, action } => act_workflow_at(base, workflow, action, cfg, mut state, now_ns, post_now_ns)?,
+        .Single { args: flat } => act_desktop_flat_at(mut flat, cfg, mut state, now_ns, post_now_ns, fingerprint)?,
+        .Sequence { args: base, workflow, action } => act_workflow_at(mut base, workflow, action, cfg, mut state, now_ns, post_now_ns)?,
     }
 }
 
 /// Explicit-time entry point used by deterministic freshness tests. Both the
 /// action preflight and its post-capture use the same supplied instant.
-pub fn act_desktop_at(args: ActArgs, cfg: blooddrive.config.AppConfig, mut state: ServerState, now_ns: u64) -> mcp.Tool.Result needs { blooddrive.desktop.Backend, blooddrive.desktop.AtspiButtonOps, blooddrive.overlay.Hud, std.sys.Clock, std.sys.Fs, std.sys.Env, blooddrive.engine.ConfirmGate } fails { McpError } {
-    act_desktop_impl(args, cfg, mut state, now_ns, now_ns)?
+pub fn act_desktop_at(args: ActArgs, cfg: blooddrive.config.AppConfig, mut state: ServerState, now_ns: u64) -> mcp.Tool.Result needs { blooddrive.desktop.Backend, blooddrive.desktop.AtspiButtonOps, McpAtspiHost, blooddrive.overlay.Hud, std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Process, blooddrive.engine.ConfirmGate } fails { McpError } {
+    act_desktop_impl(mut args.clone(), cfg, mut state, now_ns, now_ns)?
 }
 
 /// Production `desktop_act` wrapper. The explicit-time form is public for
 /// deterministic freshness tests; existing callers retain this exact API.
-pub fn act_desktop(args: ActArgs, cfg: blooddrive.config.AppConfig, mut state: ServerState) -> mcp.Tool.Result needs { blooddrive.desktop.Backend, blooddrive.desktop.AtspiButtonOps, blooddrive.overlay.Hud, std.sys.Clock, std.sys.Fs, std.sys.Env, blooddrive.engine.ConfirmGate } fails { McpError } {
-    act_desktop_impl(args, cfg, mut state, std.perf.now_ns(), 0)?
+pub fn act_desktop(args: ActArgs, cfg: blooddrive.config.AppConfig, mut state: ServerState) -> mcp.Tool.Result needs { blooddrive.desktop.Backend, blooddrive.desktop.AtspiButtonOps, McpAtspiHost, blooddrive.overlay.Hud, std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Process, blooddrive.engine.ConfirmGate } fails { McpError } {
+    act_desktop_impl(mut args.clone(), cfg, mut state, std.perf.now_ns(), 0)?
 }
 
 /// overlay_annotate: publish (or clear, when the shape list is absent/empty)
@@ -3094,7 +4551,12 @@ pub fn annotate_overlay_with_config(
     args: AnnotateArgs,
     cfg: blooddrive.config.AppConfig,
     mut state: ServerState,
-) -> mcp.Tool.Result needs { blooddrive.desktop.Backend, blooddrive.overlay.Hud } fails { } {
+) -> mcp.Tool.Result needs { blooddrive.desktop.Backend, blooddrive.overlay.Hud, std.sys.Env, std.sys.Fs } fails { } {
+    if mcp_control_refusal() is .Some(reason) { return mcp.Tool.Result.error(reason) }
+    if pending_review_refusal(state.clone()) is .Some(reason) { return mcp.Tool.Result.error(reason) }
+    if mcp_class_refusal_now_with_config(cfg, blooddrive.engine.ActionClass.Overlay) is .Some(refusal) {
+        return mcp.Tool.Result.error(blooddrive.engine.refusal_to_str(refusal))
+    }
     let monitors = blooddrive.desktop.Backend.monitors() catch {
         e => return mcp.Tool.Result.error(desktop_detail(e))
     }
@@ -3116,7 +4578,7 @@ pub fn annotate_overlay_with_config(
 
 /// Compatibility wrapper for direct callers. Production dispatch uses the
 /// config-aware form above so the selected monitor remains the fallback source.
-pub fn annotate_overlay(args: AnnotateArgs, mut state: ServerState) -> mcp.Tool.Result needs { blooddrive.desktop.Backend, blooddrive.overlay.Hud } fails { } {
+pub fn annotate_overlay(args: AnnotateArgs, mut state: ServerState) -> mcp.Tool.Result needs { blooddrive.desktop.Backend, blooddrive.overlay.Hud, std.sys.Env, std.sys.Fs } fails { } {
     annotate_overlay_with_config(args, blooddrive.config.default_config(), mut state)
 }
 
@@ -3124,7 +4586,7 @@ pub fn annotate_overlay(args: AnnotateArgs, mut state: ServerState) -> mcp.Tool.
 /// server executes calls synchronously, so a missing ID remains pending until
 /// the bounded wait expires; completed IDs are returned with their original
 /// content and structured receipt.
-priv fn lookup_command_result(args: StatusArgs, state: ServerState) -> mcp.Tool.Result needs { std.sys.Clock } {
+priv fn lookup_command_result_inner(args: StatusArgs, state: ServerState) -> mcp.Tool.Result needs { std.sys.Clock } {
     let .Some(id) = args.get_result.clone() else {
         return mcp.Tool.Result.error("get_result requires a request ID")
     }
@@ -3156,12 +4618,94 @@ priv fn lookup_command_result(args: StatusArgs, state: ServerState) -> mcp.Tool.
     }
 }
 
+priv fn lookup_command_result(args: StatusArgs, mut state: ServerState) -> mcp.Tool.Result needs { std.sys.Clock } {
+    maintain_completed_commands(mut state, std.perf.now_ns())
+    if state.active_waits >= 4 {
+        return mcp.Tool.Result.error("Connection busy: four result waits are already active")
+    }
+    state.active_waits = state.active_waits + 1
+    let result = lookup_command_result_inner(args, state.clone())
+    state.active_waits = state.active_waits.saturating_sub(1)
+    result
+}
+
+priv fn selected_permission_status_with_config(cfg: blooddrive.config.AppConfig) -> blooddrive.engine.PermissionStatus needs { std.sys.Env } {
+    let profile = blooddrive.engine.permission_profile_from_settings(cfg.control.permission_profile, std.sys.Env.var("BLOODDRIVE_PERMISSION_PROFILE"))
+    let owner = std.sys.Env.var("BLOODDRIVE_SHELL_CLIENT_ID") ?? "mcp".clone()
+    let now = std.perf.now_ns()
+    let ttl = blooddrive.engine.knobs_from_config(cfg.control).claim_ttl_ns
+    blooddrive.engine.permission_status_at(profile, owner, now.saturating_add(ttl), now)
+}
+
+priv fn selected_permission_status() -> blooddrive.engine.PermissionStatus needs { std.sys.Env } {
+    selected_permission_status_with_config(blooddrive.config.default_config())
+}
+
+priv fn action_class_name(class: blooddrive.engine.ActionClass) -> str {
+    match class {
+        .Mouse => "mouse", .Keyboard => "keyboard", .Text => "text", .Capture => "capture",
+        .Audio => "audio", .Overlay => "overlay", .Record => "record",
+    }
+}
+
+priv fn permission_profile_name(profile: blooddrive.engine.PermissionProfile) -> str {
+    match profile {
+        .Production => "production".clone(), .Mcp => "mcp".clone(),
+        .CaptureOnly => "capture-only".clone(), .Unknown => "unknown".clone(),
+    }
+}
+
+priv fn permission_status_json_with_config(cfg: blooddrive.config.AppConfig) -> PermissionStatusJson needs { std.sys.Env } {
+    let status = selected_permission_status_with_config(cfg)
+    let allowed = Vec.new<str>()
+    for class in blooddrive.engine.PermissionStatus.allowed_classes(status.clone()) { allowed.push(action_class_name(class)) }
+    PermissionStatusJson {
+        profile: permission_profile_name(status.profile), owner: status.owner.clone(),
+        expires_ns: status.expires_ns, allowed_classes: allowed, expired: status.expired,
+    }
+}
+
+priv fn permission_status_json() -> PermissionStatusJson needs { std.sys.Env } {
+    permission_status_json_with_config(blooddrive.config.default_config())
+}
+
+priv fn negotiated_host_operations_with_config(cfg: blooddrive.config.AppConfig) -> HostOperationsJson needs { std.sys.Env } {
+    let status = selected_permission_status_with_config(cfg)
+    let allowed = blooddrive.engine.PermissionStatus.allowed_classes(status)
+    let act = allowed.contains(blooddrive.engine.ActionClass.Mouse) || allowed.contains(blooddrive.engine.ActionClass.Keyboard) || allowed.contains(blooddrive.engine.ActionClass.Text)
+    let observe = allowed.contains(blooddrive.engine.ActionClass.Capture)
+    let annotate = allowed.contains(blooddrive.engine.ActionClass.Overlay)
+    HostOperationsJson {
+        profile: permission_profile_name(status.profile), observe, semantic_only: observe,
+        crop: observe, annotate, act, release: act, wait: true, get_result: true,
+        workflow_v1: act, desktop_post_v1: act,
+    }
+}
+
+priv fn negotiated_host_operations() -> HostOperationsJson needs { std.sys.Env } {
+    negotiated_host_operations_with_config(blooddrive.config.default_config())
+}
+
+priv fn mcp_class_refusal(class: blooddrive.engine.ActionClass) -> Option<blooddrive.engine.Refusal> needs { std.sys.Env } {
+    blooddrive.engine.permission_status_refusal(selected_permission_status(), class)
+}
+
+priv fn mcp_class_refusal_now_with_config(cfg: blooddrive.config.AppConfig, class: blooddrive.engine.ActionClass) -> Option<blooddrive.engine.Refusal> needs { std.sys.Env } {
+    let profile = blooddrive.engine.permission_profile_from_settings(cfg.control.permission_profile, std.sys.Env.var("BLOODDRIVE_PERMISSION_PROFILE"))
+    if blooddrive.engine.permission_profile_classes(profile).contains(class) { .None } else { .Some(blooddrive.engine.Refusal.NoPermission { class }) }
+}
+
+priv fn mcp_class_refusal_now(class: blooddrive.engine.ActionClass) -> Option<blooddrive.engine.Refusal> needs { std.sys.Env } {
+    mcp_class_refusal_now_with_config(blooddrive.config.default_config(), class)
+}
+
 /// session_status: the live session state (optionally waiting up to 10 s for
 /// a non-running status) plus any pending control command. `get_result` reads
 /// the persistent command registry instead of the session-state file.
-pub fn session_status_tool(args: StatusArgs, mut state: ServerState) -> mcp.Tool.Result needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { McpError } {
+pub fn session_status_tool_with_config(args: StatusArgs, cfg: blooddrive.config.AppConfig, mut state: ServerState) -> mcp.Tool.Result needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { McpError } {
+    state = prune_reviews(mut state, std.perf.now_ns())
     if args.get_result is .Some(_) {
-        return lookup_command_result(args, state)
+        return lookup_command_result(args, mut state)
     }
     if args.take_command ?? false {
         let .Some(id) = args.request_id.clone() else {
@@ -3206,23 +4750,46 @@ pub fn session_status_tool(args: StatusArgs, mut state: ServerState) -> mcp.Tool
         .Some(s) => (s.status.clone(), s.turns, s.summary.clone()),
         .None => ("none", 0u64, ""),
     }
-    mcp.Tool.Result.text(std.json.encode(SessionStatusJson { status: st_text, turns: turns, summary: summary, pending_control: pending }))
+    mcp.Tool.Result.text(std.json.encode(SessionStatusJson { status: st_text, turns: turns, summary: summary, pending_control: pending, pending_reviews: state.reviews.clone(), permission: .Some(permission_status_json_with_config(cfg)), operations: .Some(negotiated_host_operations_with_config(cfg)) }))
+}
+
+/// Compatibility wrapper using production defaults. The dispatch path calls
+/// the config-aware form so file and environment settings are both honored.
+pub fn session_status_tool(args: StatusArgs, mut state: ServerState) -> mcp.Tool.Result needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { McpError } {
+    session_status_tool_with_config(args, blooddrive.config.default_config(), mut state)?
 }
 
 /// session_resume: read-only resume check. A remote MCP client cannot clear a
 /// physical pause, stop, edit or review; only the local operator can do that.
-pub fn session_resume_tool() -> mcp.Tool.Result needs { std.sys.Env, std.sys.Fs } fails { McpError } {
+pub fn session_resume_tool_with_state(args: ResumeArgs, mut state: ServerState) -> mcp.Tool.Result needs { std.sys.Env, std.sys.Fs } fails { McpError } {
+    state = prune_reviews(mut state, std.perf.now_ns())
+    if args.review_id is .Some(id) {
+        let found = false
+        for i in 0..state.reviews.len() {
+            if state.reviews[i].review_id == id && state.reviews[i].status == "reviewing" {
+                state.reviews[i].status = "cancelled".clone()
+                found = true
+            }
+        }
+        if !found {
+            return receipt_result(ActReceipt { ok: false, action: "review_cancel", command_id: .None, detail: .Some("review is missing or already settled"), refused: true }, true)
+        }
+        return receipt_result(ActReceipt { ok: true, action: "review_cancel", command_id: .None, detail: .Some("review ${id} cancelled") }, false)
+    }
+    if pending_review_refusal(state.clone()) is .Some(reason) {
+        return receipt_result(ActReceipt { ok: false, action: "resume", command_id: .None, detail: .Some(reason), refused: true }, true)
+    }
     let dir = blooddrive.telemetry.runtime_dir()
     let state_path = match dir { .Some(d) => "$d/run/session.json", .None => "" }
     let current = read_status_file(state_path)?
     match current {
-        .Some(state) => {
-            if state.status == "paused" || state.status == "stopped" || state.status == "editing" || state.status == "reviewing" {
+        .Some(current_state) => {
+            if current_state.status == "paused" || current_state.status == "stopped" || current_state.status == "editing" || current_state.status == "reviewing" {
                 return receipt_result(ActReceipt {
                     ok: false,
                     action: "resume",
                     command_id: .None,
-                    detail: .Some("session is ${state.status}; resume requires the local operator"),
+                    detail: .Some("session is ${current_state.status}; resume requires the local operator"),
                     refused: true,
                 }, true)
             }
@@ -3232,9 +4799,17 @@ pub fn session_resume_tool() -> mcp.Tool.Result needs { std.sys.Env, std.sys.Fs 
     receipt_result(ActReceipt { ok: true, action: "resume", command_id: .None, detail: .Some("resume state checked; no control command written") }, false)
 }
 
+/// Compatibility read-only resume check. Modern callers use the state-aware
+/// form to cancel one exact pending review.
+pub fn session_resume_tool() -> mcp.Tool.Result needs { std.sys.Env, std.sys.Fs } fails { McpError } {
+    let state = ServerState {}
+    session_resume_tool_with_state(ResumeArgs { review_id: .None }, mut state)?
+}
+
 /// session_stop with an optional idempotency token. Repeating a token returns
 /// the original successful receipt without writing or releasing inputs again.
 pub fn session_stop_tool_with_id(command_id: Option<str>, mut state: ServerState) -> mcp.Tool.Result needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, blooddrive.desktop.Backend } fails { McpError } {
+    maintain_completed_commands(mut state, std.perf.now_ns())
     if command_id is .Some(id) {
         for previous in state.completed_commands.view_of() {
             if previous.id == id {
@@ -3277,6 +4852,7 @@ pub fn session_stop_tool_with_id(command_id: Option<str>, mut state: ServerState
             image_mime: "",
         })
     }
+    maintain_completed_commands(mut state, std.perf.now_ns())
     receipt_result(receipt, false)
 }
 
@@ -3491,7 +5067,7 @@ priv fn attach_invocation_metadata(move result: mcp.Tool.Result, tool_name: str)
 /// become `isError` results; only schema/argument problems and backend
 /// refusals raise `McpError`. The server state (observation ledger and delivery
 /// correlation, annotation buffer) threads through the upstream-compatible tools.
-pub fn handle_tool_call(call: mcp.Tool.Call, cfg: blooddrive.config.AppConfig, mut state: ServerState) -> mcp.Tool.Result needs { blooddrive.desktop.Backend, blooddrive.desktop.AtspiButtonOps, blooddrive.overlay.Hud, std.sys.Process, std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Unix, std.sys.Net, blooddrive.engine.ConfirmGate } fails { McpError } {
+pub fn handle_tool_call(call: mcp.Tool.Call, cfg: blooddrive.config.AppConfig, mut state: ServerState) -> mcp.Tool.Result needs { blooddrive.desktop.Backend, blooddrive.desktop.AtspiButtonOps, McpAtspiHost, blooddrive.overlay.Hud, std.sys.Process, std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Unix, std.sys.Net, blooddrive.engine.ConfirmGate } fails { McpError } {
     let (modern, requested, clean) = prepare_modern_call(call)?
     if !modern {
         return handle_tool_call_legacy(clean, cfg, mut state)?
@@ -3514,14 +5090,28 @@ pub fn handle_tool_call(call: mcp.Tool.Call, cfg: blooddrive.config.AppConfig, m
     attach_call_state_handle(move result, handle)
 }
 
-pub fn handle_tool_call_legacy(call: mcp.Tool.Call, cfg: blooddrive.config.AppConfig, mut state: ServerState) -> mcp.Tool.Result needs { blooddrive.desktop.Backend, blooddrive.desktop.AtspiButtonOps, blooddrive.overlay.Hud, std.sys.Process, std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Unix, std.sys.Net, blooddrive.engine.ConfirmGate } fails { McpError } {
+pub fn handle_tool_call_legacy(call: mcp.Tool.Call, cfg: blooddrive.config.AppConfig, mut state: ServerState) -> mcp.Tool.Result needs { blooddrive.desktop.Backend, blooddrive.desktop.AtspiButtonOps, McpAtspiHost, blooddrive.overlay.Hud, std.sys.Process, std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Unix, std.sys.Net, blooddrive.engine.ConfirmGate } fails { McpError } {
     let tool_name = call.name.clone()
     let result = handle_tool_call_legacy_inner(call, cfg, mut state)?
     attach_invocation_metadata(move result, tool_name)
 }
 
-priv fn handle_tool_call_legacy_inner(call: mcp.Tool.Call, cfg: blooddrive.config.AppConfig, mut state: ServerState) -> mcp.Tool.Result needs { blooddrive.desktop.Backend, blooddrive.desktop.AtspiButtonOps, blooddrive.overlay.Hud, std.sys.Process, std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Unix, std.sys.Net, blooddrive.engine.ConfirmGate } fails { McpError } {
+priv fn handle_tool_call_legacy_uncharged(call: mcp.Tool.Call, cfg: blooddrive.config.AppConfig, mut state: ServerState) -> mcp.Tool.Result needs { blooddrive.desktop.Backend, blooddrive.desktop.AtspiButtonOps, McpAtspiHost, blooddrive.overlay.Hud, std.sys.Process, std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Unix, std.sys.Net, blooddrive.engine.ConfirmGate } fails { McpError } {
     let name = call.name.clone()
+    let required_class: Option<blooddrive.engine.ActionClass> = if name == "desktop_observe" || name == "screen_capture" {
+        .Some(blooddrive.engine.ActionClass.Capture)
+    } else if name == "overlay_annotate" {
+        .Some(blooddrive.engine.ActionClass.Overlay)
+    } else if name == "recording_start" || name == "recording_stop" || name == "recording_status" || name == "recording_history" {
+        .Some(blooddrive.engine.ActionClass.Record)
+    } else {
+        .None
+    }
+    if required_class is .Some(class) {
+        if mcp_class_refusal_now_with_config(cfg, class) is .Some(refusal) {
+            return receipt_result(ActReceipt { ok: false, action: name.clone(), command_id: .None, detail: .Some(blooddrive.engine.refusal_to_str(refusal)), refused: true }, true)
+        }
+    }
     let flat_mutation = name == "click" || name == "move_cursor" || name == "type_text" || name == "press_key" || name == "scroll" || name == "open_url"
     if flat_mutation && mcp_control_refusal() is .Some(reason) {
         return receipt_result(ActReceipt { ok: false, action: name.clone(), command_id: .None, detail: .Some(reason), refused: true }, true)
@@ -3541,9 +5131,12 @@ priv fn handle_tool_call_legacy_inner(call: mcp.Tool.Call, cfg: blooddrive.confi
         }
         "session_status" => {
             let args: StatusArgs = call.decode() catch { bad => fail McpError.BadArguments { detail: bad.format() } }
-            session_status_tool(args, mut state)?
+            session_status_tool_with_config(args, cfg, mut state)?
         }
-        "session_resume" => session_resume_tool()?,
+        "session_resume" => {
+            let args: ResumeArgs = call.decode() catch { bad => fail McpError.BadArguments { detail: bad.format() } }
+            session_resume_tool_with_state(args, mut state)?
+        },
         "session_stop" => {
             let args: StopArgs = call.decode() catch { bad => fail McpError.BadArguments { detail: bad.format() } }
             session_stop_tool_with_id(args.command_id, mut state)?
@@ -3615,6 +5208,11 @@ priv fn handle_tool_call_legacy_inner(call: mcp.Tool.Call, cfg: blooddrive.confi
     }
 }
 
+priv fn handle_tool_call_legacy_inner(call: mcp.Tool.Call, cfg: blooddrive.config.AppConfig, mut state: ServerState) -> mcp.Tool.Result needs { blooddrive.desktop.Backend, blooddrive.desktop.AtspiButtonOps, McpAtspiHost, blooddrive.overlay.Hud, std.sys.Process, std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Unix, std.sys.Net, blooddrive.engine.ConfirmGate } fails { McpError } {
+    let result = handle_tool_call_legacy_uncharged(call, cfg, mut state)?
+    charge_result_budget(mut state, move result)
+}
+
 // --- Config printing ---
 
 /// Prints the lazy OpenCode registration snippet for `binary` as pretty JSON:
@@ -3629,11 +5227,25 @@ pub fn print_server_config(binary: str) -> str {
 
 // --- Server loop ---
 
+priv fn discovery_frame_bytes(raw: [u8], method: Option<str>, cfg: blooddrive.config.AppConfig) -> Vec<u8> needs { std.sys.Env } {
+    let original = copy_input_bytes(raw)
+    if method != .Some("server/discover") && method != .Some("tools/list") { return original }
+    let text = std.text.from_utf8_slice(raw) ?? return original
+    let doc = std.json.Value.parse(text.clone()) catch { std.json.Bad { .. } => return original }
+    let .Some(result) = json_member(doc.clone(), "result") else { return original }
+    let operations = std.json.Value.parse(std.json.encode(negotiated_host_operations_with_config(cfg))) catch { std.json.Bad { .. } => return original }
+    let permission = std.json.Value.parse(std.json.encode(permission_status_json_with_config(cfg))) catch { std.json.Bad { .. } => return original }
+    let result = json_object_put(result, "hostOperations", operations)
+    let result = json_object_put(result, "permissionProfile", permission)
+    let doc = json_object_put(doc, "result", result)
+    std.bytes.of_str(std.json.Value.encode(doc))
+}
+
 /// Feeds one inbound JSON-RPC line into the session and flushes any outbound
 /// frames to stdout. Returns false when the transport broke (broken pipe), so
 /// the caller stops. Tool and handler failures are handled here (an `isError`
 /// result), so this helper is total.
-fn serve_line(mut session: mcp.Session, line: [u8], cfg: blooddrive.config.AppConfig, mut state: ServerState, mut wire: std.bytes.Bytes) -> bool needs { std.sys.Stdio, blooddrive.desktop.Backend, blooddrive.desktop.AtspiButtonOps, blooddrive.overlay.Hud, std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Unix, std.sys.Net, blooddrive.engine.ConfirmGate } {
+fn serve_line(mut session: mcp.Session, line: [u8], cfg: blooddrive.config.AppConfig, mut state: ServerState, mut wire: std.bytes.Bytes) -> bool needs { std.sys.Stdio, blooddrive.desktop.Backend, blooddrive.desktop.AtspiButtonOps, McpAtspiHost, blooddrive.overlay.Hud, std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Unix, std.sys.Net, blooddrive.engine.ConfirmGate } {
     // Each frame is a short transaction: reload the latest durable state,
     // apply the request, and persist before releasing the lock. Initialization
     // and idle periods do not hold the state lock.
@@ -3641,6 +5253,7 @@ fn serve_line(mut session: mcp.Session, line: [u8], cfg: blooddrive.config.AppCo
     defer _state_guard.release()
     state = load_dispatch_server_state() catch { e => { let _ = dbg(e); return false } }
     let normalized = normalize_modern_request_line(line)
+    let request_method = dispatch_request_method(normalized.view_of())
     let event = session.feed(normalized.view_of())
     if event is .Some(ev) {
         match move ev {
@@ -3658,20 +5271,26 @@ fn serve_line(mut session: mcp.Session, line: [u8], cfg: blooddrive.config.AppCo
     let frames = session.take_outbound()
     for ob in frames {
         wire.clear()
-        wire.push_bytes(ob.bytes.view_of())
+        let framed = discovery_frame_bytes(ob.bytes.view_of(), request_method, cfg)
+        wire.push_bytes(framed.view_of())
         wire.push_byte('\n')
         std.sys.Stdio.write_out(wire.view_of()) catch {
-            std.sys.IoError { .. } => return false
+            std.sys.IoError { .. } => {
+                release_result_budget(mut state)
+                return false
+            }
         }
     }
+    release_result_budget(mut state)
+    persist_dispatch_server_state(state) catch { e => { let _ = dbg(e); return false } }
     true
 }
 
-/// Session configuration with the pre-0.0.27 4 MiB transport limit retained.
+/// Session configuration with a bounded 32 MiB base64 payload budget.
 /// Blood 0.0.28 otherwise defaults to 16 MiB.
 priv fn server_session_config() -> mcp.Session.Config {
     mcp.Session.Config {
-        max_message_bytes: 4_194_304,
+        max_message_bytes: 35_651_584,
         instructions: .Some("Call desktop_observe first. Pass the returned state_handle to subsequent tools for this client."),
         ..mcp.Session.Config.new("blooddrive", "0.1.0")
     }
@@ -3695,7 +5314,7 @@ priv fn new_server_session() -> mcp.Session fails { McpError } {
 /// the dependency note). The `headless` flag only matters for the phase-2
 /// HUD; the desktop tools are the same either way, and the backend is
 /// supplied by the caller.
-pub fn run_mcp_server(headless: bool, cfg_path: Option<str>) needs { std.sys.Stdio, blooddrive.desktop.Backend, blooddrive.desktop.AtspiButtonOps, blooddrive.overlay.Hud, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Unix, std.sys.Net, blooddrive.engine.ConfirmGate } fails { McpError } {
+pub fn run_mcp_server(headless: bool, cfg_path: Option<str>) needs { std.sys.Stdio, blooddrive.desktop.Backend, blooddrive.desktop.AtspiButtonOps, McpAtspiHost, blooddrive.overlay.Hud, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Unix, std.sys.Net, blooddrive.engine.ConfirmGate } fails { McpError } {
     let _ = headless
     let cfg = blooddrive.config.load_config(cfg_path) catch { e => fail McpError.Config { detail: std.text.show(e) } }
     let session = new_server_session()?
@@ -3841,6 +5460,9 @@ priv struct DispatchAnnotationLayerJson {
     bounds: BoundsJson,
     source_observation: Option<u64>,
     topology_revision: Option<u64>,
+    owner_client: Option<u64> = .None,
+    lifecycle: str = "until_cleared",
+    base_revision: Option<u64> = .None,
 }
 
 @derive(std.Json)
@@ -3850,6 +5472,9 @@ priv struct DispatchClientServerStateJson {
     annotations: Vec<AnnotateShapeArgs>,
     annotation_layer: DispatchAnnotationLayerJson,
     completed_commands: Vec<StoredCommand>,
+    active_holds: Vec<ScopedHold> = [],
+    annotation_owner: str = "session",
+    annotation_lifecycle: str = "until_cleared",
 }
 
 @derive(std.Json)
@@ -3861,6 +5486,13 @@ priv struct DispatchServerStateJson {
     completed_commands: Vec<StoredCommand>,
     client_scopes: Vec<DispatchClientServerStateJson> = [],
     next_client_id: u64 = 1,
+    active_holds: Vec<ScopedHold> = [],
+    annotation_owner: str = "session",
+    annotation_lifecycle: str = "until_cleared",
+    reviews: Vec<ReviewSession> = [],
+    next_proposal_id: u64 = 1,
+    next_turn_id: u64 = 1,
+    next_review_id: u64 = 1,
 }
 
 priv fn dispatch_rect_json(rect: blooddrive.desktop.Rect) -> BoundsJson {
@@ -3963,12 +5595,19 @@ priv fn dispatch_annotation_layer_json(layer: blooddrive.overlay.AnnotationLayer
             label: annotation.label.clone(),
         })
     }
+    let owner_client: Option<u64> = match layer.owner {
+        .Session => .None,
+        .Client { client } => .Some(client.id),
+    }
     DispatchAnnotationLayerJson {
         annotations,
         next_id: layer.next_id,
         bounds: dispatch_rect_json(layer.bounds),
         source_observation: layer.source_observation,
         topology_revision: layer.topology_revision,
+        owner_client,
+        lifecycle: if layer.lifecycle == .ClearOnHover { "clear_on_hover".clone() } else { "until_cleared".clone() },
+        base_revision: layer.base_revision,
     }
 }
 
@@ -3987,12 +5626,20 @@ priv fn dispatch_annotation_layer_from_json(layer: DispatchAnnotationLayerJson) 
             id: annotation.id, kind, points, color: annotation.color, label: annotation.label.clone(),
         })
     }
+    let owner: blooddrive.overlay.AnnotationOwner = if layer.owner_client is .Some(id) {
+        .Client { client: blooddrive.host.ClientId { id } }
+    } else {
+        .Session
+    }
     blooddrive.overlay.AnnotationLayer {
         annotations,
         next_id: layer.next_id,
         bounds: dispatch_rect_from_json(layer.bounds),
         source_observation: layer.source_observation,
         topology_revision: layer.topology_revision,
+        owner,
+        lifecycle: if layer.lifecycle == "clear_on_hover" { .ClearOnHover } else { .UntilCleared },
+        base_revision: layer.base_revision,
     }
 }
 
@@ -4003,6 +5650,9 @@ priv fn dispatch_client_scope_json(scope: ClientServerState) -> DispatchClientSe
         annotations: scope.annotations.clone(),
         annotation_layer: dispatch_annotation_layer_json(scope.annotation_layer),
         completed_commands: scope.completed_commands.clone(),
+        active_holds: scope.active_holds.clone(),
+        annotation_owner: scope.annotation_owner.clone(),
+        annotation_lifecycle: scope.annotation_lifecycle.clone(),
     }
 }
 
@@ -4013,6 +5663,9 @@ priv fn dispatch_client_scope_from_json(scope: DispatchClientServerStateJson) ->
         annotations: scope.annotations.clone(),
         annotation_layer: dispatch_annotation_layer_from_json(scope.annotation_layer)?,
         completed_commands: scope.completed_commands.clone(),
+        active_holds: scope.active_holds.clone(),
+        annotation_owner: scope.annotation_owner.clone(),
+        annotation_lifecycle: scope.annotation_lifecycle.clone(),
     }
 }
 
@@ -4029,6 +5682,13 @@ priv fn dispatch_server_state_json(state: ServerState) -> DispatchServerStateJso
         completed_commands: state.completed_commands.clone(),
         client_scopes,
         next_client_id: state.next_client_id,
+        active_holds: state.active_holds.clone(),
+        annotation_owner: state.annotation_owner.clone(),
+        annotation_lifecycle: state.annotation_lifecycle.clone(),
+        reviews: state.reviews.clone(),
+        next_proposal_id: state.next_proposal_id,
+        next_turn_id: state.next_turn_id,
+        next_review_id: state.next_review_id,
     }
 }
 
@@ -4045,6 +5705,13 @@ priv fn dispatch_server_state_from_json(state: DispatchServerStateJson) -> Serve
         completed_commands: state.completed_commands.clone(),
         client_scopes,
         next_client_id: state.next_client_id,
+        active_holds: state.active_holds.clone(),
+        annotation_owner: state.annotation_owner.clone(),
+        annotation_lifecycle: state.annotation_lifecycle.clone(),
+        reviews: state.reviews.clone(),
+        next_proposal_id: state.next_proposal_id,
+        next_turn_id: state.next_turn_id,
+        next_review_id: state.next_review_id,
     }
 }
 
@@ -4371,6 +6038,20 @@ priv fn dispatch_flush(mut session: mcp.Session, mut wire: std.bytes.Bytes) -> b
     true
 }
 
+priv fn dispatch_flush_discovery(mut session: mcp.Session, mut wire: std.bytes.Bytes, method: Option<str>, cfg: blooddrive.config.AppConfig) -> bool needs { std.sys.Stdio, std.sys.Env } {
+    let frames = session.take_outbound()
+    for ob in frames {
+        wire.clear()
+        let framed = discovery_frame_bytes(ob.bytes.view_of(), method, cfg)
+        wire.push_bytes(framed.view_of())
+        wire.push_byte('\n')
+        std.sys.Stdio.write_out(wire.view_of()) catch {
+            std.sys.IoError { .. } => return false
+        }
+    }
+    true
+}
+
 /// Executes one call in a fresh full server. The parent session cancels its
 /// pending placeholder before writing the child's raw response, so JSON-RPC
 /// IDs, results and errors survive byte-for-byte and later calls remain valid.
@@ -4433,9 +6114,10 @@ priv fn dispatch_serve_line(
     binary: str,
     headless: bool,
     cfg_path: Option<str>,
+    cfg: blooddrive.config.AppConfig,
     mut deadline_ns: u64,
     mut wire: std.bytes.Bytes,
-) -> bool needs { std.sys.Stdio, McpDispatchRunner } {
+) -> bool needs { std.sys.Stdio, McpDispatchRunner, std.sys.Env } {
     let normalized = normalize_modern_request_line(line)
     let method = dispatch_request_method(normalized.view_of())
     let wanted_id = dispatch_request_id(normalized.view_of())
@@ -4454,13 +6136,17 @@ priv fn dispatch_serve_line(
             _ => (),
         }
     }
-    dispatch_flush(mut session, mut wire)
+    dispatch_flush_discovery(mut session, mut wire, method, cfg)
 }
 
 /// Runs the minimal OpenCode MCP dispatcher until EOF. Catalog-only sessions
 /// never spawn a process. Actual tools/call frames are serialized through one
 /// resident full `blooddrive mcp` server, which is closed and reaped at EOF.
-pub fn run_mcp_dispatch(binary: str, headless: bool, cfg_path: Option<str>) needs { std.sys.Stdio, std.sys.Fs, McpDispatchRunner } fails { McpError } {
+pub fn run_mcp_dispatch(binary: str, headless: bool, cfg_path: Option<str>) needs { std.sys.Stdio, std.sys.Fs, McpDispatchRunner, std.sys.Env } fails { McpError } {
+    let cfg = blooddrive.config.load_config(cfg_path) catch {
+        blooddrive.config.ConfigError.Missing { .. } | blooddrive.config.ConfigError.InvalidValue { .. } |
+        blooddrive.config.ConfigError.Parse { .. } | blooddrive.config.ConfigError.Io { .. } => blooddrive.config.default_config()
+    }
     let last_deadline_ns = std.perf.now_ns()
     let cleanup_done = false
     defer {
@@ -4482,7 +6168,7 @@ pub fn run_mcp_dispatch(binary: str, headless: bool, cfg_path: Option<str>) need
             let n = std.sys.Stdio.read_in(mut read_buf) catch { e => fail McpError.Transport { detail: std.text.show(e) } }
             if n == 0 {
                 if framer.finish_into(mut line_buf) is .Line {
-                    let _ = dispatch_serve_line(mut session, line_buf.view_of(), mut initialize_line, binary, headless, cfg_path, mut last_deadline_ns, mut wire)
+                    let _ = dispatch_serve_line(mut session, line_buf.view_of(), mut initialize_line, binary, headless, cfg_path, cfg, mut last_deadline_ns, mut wire)
                 }
                 break
             }
@@ -4490,7 +6176,7 @@ pub fn run_mcp_dispatch(binary: str, headless: bool, cfg_path: Option<str>) need
         let chunk = read_buf.view_range(0, read_buf.len())
         match framer.feed(chunk, mut line_buf) {
             .Line(consumed) => {
-                let ok = dispatch_serve_line(mut session, line_buf.view_of(), mut initialize_line, binary, headless, cfg_path, mut last_deadline_ns, mut wire)
+                let ok = dispatch_serve_line(mut session, line_buf.view_of(), mut initialize_line, binary, headless, cfg_path, cfg, mut last_deadline_ns, mut wire)
                 read_buf.consume(consumed)
                 if !ok { break }
             }

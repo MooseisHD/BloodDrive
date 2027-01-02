@@ -210,7 +210,7 @@ priv fn claim_of(move r: Result<Claim, Refusal>) -> Claim {
 // --- Ownership ---
 
 test "exclusive ownership: second claim refuses" {
-    provide { blooddrive.desktop.Fake, AutoConfirm, Standard, std.sys.Env.Test, std.sys.MemFs() } {
+    provide { blooddrive.desktop.Fake, AutoConfirm, Standard, std.sys.Env.Test, std.sys.Clock.Test, std.sys.MemFs() } {
         // No grant yet: nothing is permitted.
         assert Engine.permit(ActionClass.Mouse) is .Err { error: Refusal.NoPermission { class: ActionClass.Mouse } }
         let first = Engine.claim("cli")?
@@ -241,7 +241,7 @@ test "exclusive ownership: second claim refuses" {
 
 test "file claim excludes an independent engine instance" {
     let env: std.sys.EnvMap = std.sys.EnvMap.from([("HOME", "/home/engine-claim")])?
-    provide { blooddrive.desktop.Fake, AutoConfirm, std.sys.Env.Fixed(move env), std.sys.MemFs() } {
+    provide { blooddrive.desktop.Fake, AutoConfirm, std.sys.Env.Fixed(move env), std.sys.Clock.Fixed, std.sys.MemFs() } {
         provide { Standard } {
             let first = Engine.claim("cli")?
             assert first is .Ok { .. }
@@ -284,6 +284,88 @@ test "claim expiry helper and grants" {
     assert refusal_for_grant(OwnerGrant { client: "x", session: 1, allowed: all_classes(), expires_ns: 10 }, ActionClass.Mouse, 20) is .Some(Refusal.Expired)
     assert refusal_for_grant(OwnerGrant { client: "x", session: 1, allowed: [ActionClass.Mouse], expires_ns: 10 }, ActionClass.Keyboard, 5) is .Some(Refusal.NoPermission { class: ActionClass.Keyboard })
     assert refusal_for_grant(OwnerGrant { client: "x", session: 1, allowed: all_classes(), expires_ns: 10 }, ActionClass.Mouse, 5) is .None
+}
+
+// --- Production permission profiles ---
+
+test "named permission profiles select classes and fail closed" {
+    assert permission_profile_from_env(.None) is .Production
+    assert permission_profile_from_name("production") is .Production
+    assert permission_profile_from_name(" MCP ") is .Mcp
+    assert permission_profile_from_name("capture-only") is .CaptureOnly
+    assert permission_profile_from_name("capture_only") is .CaptureOnly
+    assert permission_profile_from_name("not-a-profile") is .Unknown
+    assert permission_profile_from_name("") is .Unknown
+    assert permission_profile_classes(PermissionProfile.Production) == all_classes()
+    assert permission_profile_classes(PermissionProfile.Mcp) == [ActionClass.Mouse, ActionClass.Keyboard, ActionClass.Text]
+    assert permission_profile_classes(PermissionProfile.CaptureOnly) == [ActionClass.Capture, ActionClass.Audio, ActionClass.Record]
+    assert permission_profile_classes(PermissionProfile.Unknown).len() == 0
+}
+
+test "permission status carries owner expiry and allowed classes" {
+    let status = permission_status_at(PermissionProfile.Mcp, "mcp-session", 100, 99)
+    assert status.profile is .Mcp
+    assert status.owner == "mcp-session"
+    assert status.expires_ns == 100
+    assert !status.expired
+    assert status.allowed_classes() == [ActionClass.Mouse, ActionClass.Keyboard, ActionClass.Text]
+    assert status.permits(ActionClass.Mouse)
+    assert !status.permits(ActionClass.Capture)
+    assert permission_status_refusal(status.clone(), ActionClass.Keyboard) is .None
+    assert permission_status_refusal(status, ActionClass.Capture) is .Some(Refusal.NoPermission { class: ActionClass.Capture })
+
+    let expired = permission_status_at(PermissionProfile.Production, "cli", 100, 100)
+    assert expired.expired
+    assert !expired.permits(ActionClass.Mouse)
+    assert permission_status_refusal(expired, ActionClass.Mouse) is .Some(Refusal.Expired)
+    let unknown = permission_status_at(PermissionProfile.Unknown, "unknown", 100, 0)
+    assert unknown.allowed_classes().len() == 0
+    assert !unknown.permits(ActionClass.Mouse)
+}
+
+test "Standard selects named profiles and enforces primitive classes" {
+    provide { blooddrive.desktop.Fake, AutoConfirm, std.sys.Env.Test, std.sys.Clock.Test, std.sys.MemFs() } {
+        std.sys.Env.Test.set("HOME", "/home/engine-permission-profiles")
+        std.sys.Env.Test.set("BLOODDRIVE_PERMISSION_PROFILE", "mcp")
+        provide { Standard } {
+            let mcp_claim = claim_of(Engine.claim("mcp")?)
+            assert mcp_claim.token > 0
+            assert Engine.permit(ActionClass.Mouse) is .Ok { .. }
+            assert Engine.permit(ActionClass.Capture) is .Err { error: Refusal.NoPermission { class: ActionClass.Capture } }
+            Engine.release(mcp_claim)?
+
+            std.sys.Env.Test.set("BLOODDRIVE_PERMISSION_PROFILE", "capture-only")
+            let capture_claim = claim_of(Engine.claim("capture")?)
+            assert capture_claim.token > 0
+            assert Engine.permit(ActionClass.Capture) is .Ok { .. }
+            assert Engine.permit(ActionClass.Mouse) is .Err { error: Refusal.NoPermission { class: ActionClass.Mouse } }
+            let move_prim = blooddrive.desktop.Primitive.Move { point: blooddrive.desktop.NormPoint { x: 0.5, y: 0.5 } }
+            let out = Engine.execute([move_prim], blooddrive.desktop.default_headless_rect(), capture_claim)?
+            assert out is .Err { error: Refusal.NoPermission { class: ActionClass.Mouse } }
+            Engine.release(capture_claim)?
+
+            std.sys.Env.Test.set("BLOODDRIVE_PERMISSION_PROFILE", "unknown-profile")
+            let unknown_claim = claim_of(Engine.claim("unknown")?)
+            assert unknown_claim.token > 0
+            assert Engine.permit(ActionClass.Mouse) is .Err { error: Refusal.NoPermission { class: ActionClass.Mouse } }
+            Engine.release(unknown_claim)?
+        }
+    }
+}
+
+test "Standard permit refuses an expired claim" {
+    provide { blooddrive.desktop.Fake, AutoConfirm, std.sys.Env.Test, std.sys.Clock.Test, std.sys.MemFs() } {
+        std.sys.Env.Test.set("HOME", "/home/engine-standard-expiry")
+        std.sys.Env.Test.unset("BLOODDRIVE_PERMISSION_PROFILE")
+        provide { Standard } {
+            let claim = claim_of(Engine.claim("cli")?)
+            assert claim.token > 0
+            assert Engine.permit(ActionClass.Mouse) is .Ok { .. }
+            std.sys.Clock.Test.advance(std.time.millis(1_800_000))
+            assert Engine.permit(ActionClass.Mouse) is .Err { error: Refusal.Expired }
+            Engine.release(claim)?
+        }
+    }
 }
 
 // --- Policy integration ---
@@ -357,7 +439,7 @@ test "hold registry tracks presses and releases" {
 }
 
 test "held inputs released on interruption" {
-    provide { RecordingFake, std.sys.Stdio.Capture, AutoConfirm, Standard, std.sys.Env.Test, std.sys.MemFs() } {
+    provide { RecordingFake, std.sys.Stdio.Capture, AutoConfirm, Standard, std.sys.Env.Test, std.sys.Clock.Test, std.sys.MemFs() } {
         let claim = claim_of(Engine.claim("cli")?)
         let prims: Vec<blooddrive.desktop.Primitive> = [
             blooddrive.desktop.Primitive.Press { button: blooddrive.desktop.MouseButton.Left },
@@ -866,6 +948,44 @@ test "uncertain dispatch is never executed twice" {
     }
 }
 
+test "observation pruning preserves fresh entries and monotonic ids" {
+    let bounds = blooddrive.desktop.default_headless_rect()
+    let ledger = ObservationLedger.new()
+    ledger.issue_at(1, bounds, 50, 100, .None)
+    ledger.issue_at(2, bounds, 100, 100, .None)
+    ledger.issue_at(3, bounds, 200, 100, .None)
+    assert ObservationLedger.next_id(ledger) == 4
+    assert ObservationLedger.generation(ledger) == 1
+
+    // The first entry expires inclusively at 150; the other two stay fresh.
+    assert ledger.prune_expired(150) == 1
+    assert ledger.check(1, 150) is .Unknown
+    assert ledger.entry(1) is .None
+    assert ledger.check(2, 150) is .Fresh
+    assert ledger.check(3, 150) is .Fresh
+    assert ObservationLedger.next_id(ledger) == 4
+    assert ObservationLedger.generation(ledger) == 1
+
+    // Insertion prunes the entry whose TTL ends at 200, without renumbering
+    // the fresh entries or advancing the generation.
+    let fourth = ledger.issue_next_at(bounds, 1_000, 200, .None)
+    assert fourth.id == 4
+    assert ledger.check(2, 200) is .Unknown
+    assert ledger.check(3, 200) is .Fresh
+    assert ledger.check(4, 200) is .Fresh
+    assert ObservationLedger.generation(ledger) == 1
+    assert ObservationLedger.next_id(ledger) == 5
+
+    // Reset retires the generation but never reuses the next observation ID.
+    ledger.reset()
+    assert ObservationLedger.generation(ledger) == 2
+    assert ObservationLedger.next_id(ledger) == 5
+    let fifth = ledger.issue_next_at(bounds, 1_000, 201, .None)
+    assert fifth.id == 5
+    assert ObservationLedger.generation(ledger) == 2
+    assert ObservationLedger.next_id(ledger) == 6
+}
+
 test "observation reset retires generation without reusing ids" {
     let bounds = blooddrive.desktop.default_headless_rect()
     let ledger = ObservationLedger.new()
@@ -892,4 +1012,33 @@ test "captured observations hash the exact rgba bytes at the capture instant" {
     assert ObservationEntry.frame_hash(first) != ObservationEntry.frame_hash(second)
     assert ledger.entry(first.id) is .Some(_)
     assert ledger.entry(second.id) is .Some(_)
+}
+
+test "configured permission and review profiles drive engine policy" {
+    assert permission_profile_from_settings("capture-only", .None) == PermissionProfile.CaptureOnly
+    assert permission_profile_from_settings("capture-only", .Some("production")) == PermissionProfile.Production
+    assert permission_profile_from_settings("unknown", .None) == PermissionProfile.Unknown
+    assert review_policy_from_name("reduced") == ReviewPolicy.Reduced
+    assert review_policy_from_name("unattended") == ReviewPolicy.Unattended
+    assert review_policy_from_name("invalid") == ReviewPolicy.Unknown
+
+    let text = blooddrive.desktop.Primitive.Text { text: "delete".clone() }
+    let key = blooddrive.desktop.Primitive.Key { chord: ["ctrl".clone(), "c".clone()] }
+    let drag = blooddrive.desktop.Primitive.Drag {
+        from: blooddrive.desktop.NormPoint { x: 0.1, y: 0.1 },
+        to: blooddrive.desktop.NormPoint { x: 0.8, y: 0.8 },
+        button: blooddrive.desktop.MouseButton.Left,
+    }
+    assert review_policy_requires_confirmation("standard", text.clone(), true)
+    assert review_policy_requires_confirmation("reduced", text.clone(), true)
+    assert !review_policy_requires_confirmation("unattended", text.clone(), true)
+    assert review_policy_requires_confirmation("standard", key.clone(), true)
+    assert !review_policy_requires_confirmation("reduced", key, true)
+    assert review_policy_requires_confirmation("reduced", drag, true)
+    assert !review_policy_requires_confirmation("standard", text, false)
+
+    let cfg = blooddrive.config.default_config()
+    cfg.control.review_policy = "reduced".clone()
+    let knobs = knobs_from_config(cfg.control)
+    assert knobs.review_policy == ReviewPolicy.Reduced
 }

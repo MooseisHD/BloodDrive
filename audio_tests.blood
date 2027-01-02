@@ -8,6 +8,53 @@ priv fn test_frame(level: f64) -> AudioFrame {
     AudioFrame { samples: Vec.filled<f64>(320, level), sample_rate: 16000 }
 }
 
+/// Device listing/default fixture for the inherited status and reset helpers.
+layer StatusAudio: Audio {
+    fn list_input_devices() -> Vec<DeviceInfo> fails { AudioError } {
+        [DeviceInfo { id: "default", name: "Default microphone" }]
+    }
+    fn list_output_devices() -> Vec<DeviceInfo> fails { AudioError } {
+        [DeviceInfo { id: "default", name: "Default speaker" }, DeviceInfo { id: "hw:2,0", name: "USB speaker" }]
+    }
+    fn capture_ms(fmt: AudioFormat, ms: u64) -> AudioFrame fails { AudioError } {
+        AudioFrame { samples: Vec.filled<f64>(ms * 16, 0.0), sample_rate: 16000 }
+    }
+    fn play(fmt: AudioFormat, frame: AudioFrame) fails { AudioError } {
+        let _ = (fmt, frame.clone())
+    }
+    fn default_input() -> Option<str> fails { AudioError } { .Some("default") }
+}
+
+/// Output fixture which inherits the service's bounded reconnect wrapper.
+layer ReconnectAudio(
+    fail_first: std.sync.Shared<std.sync.Mutex<u64>>,
+    plays: std.sync.Shared<std.sync.Mutex<u64>>,
+): Audio {
+    fn list_input_devices() -> Vec<DeviceInfo> fails { AudioError } { [] }
+    fn list_output_devices() -> Vec<DeviceInfo> fails { AudioError } {
+        [DeviceInfo { id: "speaker", name: "Test speaker" }]
+    }
+    fn capture_ms(fmt: AudioFormat, ms: u64) -> AudioFrame fails { AudioError } {
+        AudioFrame { samples: Vec.filled<f64>(ms * 16, 0.0), sample_rate: 16000 }
+    }
+    fn play(fmt: AudioFormat, frame: AudioFrame) fails { AudioError } {
+        let _ = (fmt, frame.clone())
+        std.sync.Shared.with_mutex<u64, ()>(plays, |mut n: u64| { n = n + 1 })
+        let remaining: u64 = std.sync.Shared.with_mutex<u64, u64>(fail_first, |mut n: u64| {
+            let current = n
+            if n > 0 { n = n - 1 }
+            current
+        })
+        if remaining > 0 {
+            fail AudioError.Unavailable { detail: "speaker disconnected" }
+        }
+    }
+    fn default_input() -> Option<str> fails { AudioError } { .None }
+    fn select_output(device: str) fails { AudioError } {
+        let _ = validate_device_id(device)?
+    }
+}
+
 test "silent layer lists no devices and reports no default input" {
     provide { Silent } {
         let inputs = Audio.list_input_devices()?
@@ -152,6 +199,74 @@ sysdefault:CARD=Sound
     assert devices[2].id == "sysdefault:CARD=Sound"
     assert devices[2].name == "sysdefault:CARD=Sound"
     assert parse_device_listing("").len() == 0
+}
+
+test "pipewire status enumerates source and sink nodes without cross-talk" {
+    let listing = """
+Nodes:
+      ID  Name                                  Client          Type
+       42  alsa_input.usb-Mic                    PipeWire        Audio/Source
+       43  alsa_output.usb-Speaker               PipeWire        Audio/Sink
+       44  alsa_input.usb-Second-Mic             PipeWire        Audio/Source
+"""
+    let inputs = parse_pipewire_listing(listing, true)
+    let outputs = parse_pipewire_listing(listing, false)
+    assert inputs.len() == 2
+    assert inputs[0].id == "alsa_input.usb-Mic"
+    assert inputs[1].id == "alsa_input.usb-Second-Mic"
+    assert outputs.len() == 1
+    assert outputs[0].id == "alsa_output.usb-Speaker"
+    assert outputs[0].name.contains("PipeWire")
+    assert parse_pipewire_listing("not a node row", true).len() == 0
+}
+
+test "pipewire status trees and disconnected fallback stay distinct" {
+    let tree = """
+PipeWire: 1.0
+└─ Nodes:
+   ├─ 42. alsa_input.usb-Mic (Audio/Source)
+   ├─ 43. alsa_output.usb-Speaker (Audio/Sink)
+"""
+    let inputs = parse_pipewire_status_tree(tree, true)
+    let outputs = parse_pipewire_status_tree(tree, false)
+    assert inputs.len() == 1
+    assert inputs[0].id == "alsa_input.usb-Mic"
+    assert outputs.len() == 1
+    assert outputs[0].id == "alsa_output.usb-Speaker"
+    assert parse_pipewire_status_tree("PipeWire: disconnected", true).len() == 0
+}
+
+test "device defaults and status are honest about empty and connected hardware" {
+    assert default_device([]) == .None
+    assert default_device([DeviceInfo { id: "hw:1,0", name: "USB mic" }]) == .Some("hw:1,0")
+    provide { StatusAudio } {
+        assert Audio.default_input()? == .Some("default")
+        assert Audio.default_output()? == .Some("default")
+        Audio.reset_devices()?
+        let status = Audio.device_status()?
+        assert status.inputs.len() == 1
+        assert status.outputs.len() == 2
+        assert status.default_input == .Some("default")
+        assert status.default_output == .Some("default")
+    }
+    provide { Silent } {
+        assert Audio.default_output()? == .None
+        let status = Audio.device_status()?
+        assert status.inputs.len() == 0 && status.outputs.len() == 0
+        assert status.default_input == .None && status.default_output == .None
+    }
+}
+
+test "output device retries a disconnected speaker with a fresh selection" {
+    let failures: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(2)
+    let plays: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(0)
+    defer std.sync.Shared.release_mutex<u64>(move failures)
+    defer std.sync.Shared.release_mutex<u64>(move plays)
+    provide { ReconnectAudio(failures, plays) } {
+        Audio.play_device(default_audio_format(), test_frame(0.1), "speaker")?
+    }
+    let count: u64 = std.sync.Shared.with_mutex<u64, u64>(plays, |mut n: u64| { n })
+    assert count == 3
 }
 
 test "pcm helpers round-trip and fold channels" {

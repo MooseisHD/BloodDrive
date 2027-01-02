@@ -16,9 +16,36 @@ pub enum ConfigError {
 
 // --- Schema ---
 
-/// One named inference provider (`[providers.<name>]`). Phase 1 keeps the
-/// fields the control loop and doctor actually read; the Rust
-/// `ProviderConfig` carries many more speech/cache knobs.
+/// Public, non-secret HTTP metadata. Authentication remains in api_key_env or
+/// credential_name; header names and values are validated at the config boundary.
+@derive(std.Eq, std.Show, std.Json)
+pub struct HttpHeader {
+    name: str,
+    value: str,
+}
+
+/// Provider-side prompt cache controls (`[providers.<name>.cache]`).
+@derive(std.Eq, std.Show, std.Json)
+pub struct ProviderCacheConfig {
+    prompt_cache_key: Option<str> = .None,
+    anthropic_breakpoint: Option<bool> = .None,
+    gemini_prefix: Option<bool> = .None,
+    cache_prompt: Option<bool> = .None,
+    id_slot: Option<i64> = .None,
+    keep_alive: Option<str> = .None,
+}
+
+/// Optional lifecycle capabilities advertised by a provider.
+@derive(std.Eq, std.Show, std.Json)
+pub struct ProviderLifecycle {
+    install_snapshot: bool = false,
+    drain: bool = false,
+    frame_delivery: bool = false,
+    pointing: bool = false,
+}
+
+/// One named inference provider (`[providers.<name>]`). Newer upstream fields
+/// are optional so older programmatic literals and defaults remain valid.
 @derive(std.Eq, std.Show, std.Json)
 pub struct ProviderConfig {
     kind: str,
@@ -36,6 +63,26 @@ pub struct ProviderConfig {
     thinking: Option<bool>,
     timeout_secs: Option<u64>,
     vision_max_edge: Option<u32>,
+    http_headers: Vec<HttpHeader> = [],
+    transcription_language: Option<str> = .None,
+    r#region: Option<str> = .None,
+    workspace_id: Option<str> = .None,
+    supports_store_false: Option<bool> = .None,
+    tools: Option<bool> = .None,
+    strict_confirmed_playback: Option<bool> = .None,
+    lifecycle: Option<ProviderLifecycle> = .None,
+    thinking_budget: Option<i64> = .None,
+    reasoning_effort: Option<str> = .None,
+    temperature: Option<f64> = .None,
+    top_p: Option<f64> = .None,
+    voice: Option<str> = .None,
+    context_window: Option<u32> = .None,
+    /// Optional generation ceiling in tokens. Zero is invalid; absence preserves
+    /// the provider's own default.
+    max_tokens: Option<u64> = .None,
+    duplex: Option<bool> = .None,
+    vision_detail: Option<str> = .None,
+    cache: Option<ProviderCacheConfig> = .None,
 }
 
 /// A role assignment: a bare provider name, or a provider plus a
@@ -57,6 +104,15 @@ pub struct RoleRoutes {
     verify: RoleRoute,
 }
 
+/// Optional verification region retained by v0.3 and current control configs.
+@derive(std.Eq, std.Show, std.Json)
+pub struct VerifyRoi {
+    x: i32 = 0,
+    y: i32 = 0,
+    width: u32 = 0,
+    height: u32 = 0,
+}
+
 /// Desktop control defaults (`[control]`), phase-1 subset.
 @derive(std.Eq, std.Show, std.Json)
 pub struct ControlSettings {
@@ -65,6 +121,11 @@ pub struct ControlSettings {
     max_task_responses: Option<u64>,
     max_task_secs: Option<u64>,
     monitor_id: Option<str>,
+    verify_roi: Option<VerifyRoi> = .None,
+    /// Named engine/MCP permission and review profiles. Strings keep the config
+    /// schema independent of the engine module and default to existing behavior.
+    permission_profile: str = "production",
+    review_policy: str = "standard",
     default_capture_source: str,
     visible_reply_bytes: Option<u64>,
     wake_enabled: bool,
@@ -83,6 +144,10 @@ pub struct ControlSettings {
     stt_engine: str = "local",
     stt_model: Option<str> = .None,
     stt_language: Option<str> = .None,
+    /// Physical input/output device IDs. `.None` selects the current system
+    /// default on every capture/playback so reconnects never retain a stale ID.
+    input_device: Option<str> = .None,
+    output_device: Option<str> = .None,
     tts_engine: str = "local",
     tts_voice: Option<str> = .None,
     tts_speed: Option<f64> = .None,
@@ -133,7 +198,14 @@ pub struct WatchSettings {
 @derive(std.Eq, std.Show)
 pub struct RecordingSettings {
     limits: blooddrive.session.RecordingLimits,
-    audio_path: Option<str>,
+    /// Default recording destination and capture presentation. Per-call start
+    /// options override these values without rewriting the persistent config.
+    output_dir: Option<str> = .None,
+    include_hud: bool = true,
+    monitor_id: Option<str> = .None,
+    audio_path: Option<str> = .None,
+    /// Optional physical audio device used by the recording worker.
+    audio_device: Option<str> = .None,
 }
 
 /// HUD and presentation defaults (`[ui]`), phase-1 subset. The overlay
@@ -164,6 +236,15 @@ pub struct BlockedRegion {
     height: u32,
 }
 
+/// One raw TOML setting patch retained until the locked save. `value: .None`
+/// deletes the key (the TOML representation of `ConfigValue.Null`). Keeping the
+/// patch separate from `AppConfig` lets array/object and extension values use
+/// exactly the same schema path without discarding unknown source keys.
+pub struct ConfigPatch {
+    pub key: str,
+    pub value: Option<toml.Value>,
+}
+
 /// Source text retained by `load_config_file` for a three-way save. The wrapper
 /// is defaulted so existing `AppConfig` literals need no changes. Equality and
 /// display deliberately ignore this persistence-only metadata.
@@ -171,6 +252,7 @@ pub struct ConfigSource {
     pub text: Option<str> = .None,
     pub path: Option<str> = .None,
     pub unknown_keys: Vec<str> = [],
+    pub patch: Option<ConfigPatch> = .None,
 }
 
 impl std.Eq for ConfigSource {
@@ -198,7 +280,11 @@ pub struct AppConfig {
     /// Recording defaults are filled in for older configuration literals.
     recording: RecordingSettings = RecordingSettings {
         limits: blooddrive.session.RecordingLimits {},
+        output_dir: .None,
+        include_hud: true,
+        monitor_id: .None,
         audio_path: .None,
+        audio_device: .None,
     },
     blocked_apps: Vec<str>,
     allowed_apps: Vec<str> = [],
@@ -446,7 +532,11 @@ pub fn default_watch_settings() -> WatchSettings {
 pub fn default_recording_settings() -> RecordingSettings {
     RecordingSettings {
         limits: blooddrive.session.default_recording_limits(),
+        output_dir: .None,
+        include_hud: true,
+        monitor_id: .None,
         audio_path: .None,
+        audio_device: .None,
     }
 }
 
@@ -487,6 +577,59 @@ priv fn opt_action_list(v: toml.Value, key: str, prefix: str) -> Option<Vec<str>
 }
 
 /// Decodes one `[providers.<name>]` table; `prefix` is the error key root.
+priv fn decode_verify_roi(v: toml.Value, prefix: str) -> VerifyRoi fails { ConfigError } {
+    let x = opt_i64(v, "x", prefix)? ?? 0
+    let y = opt_i64(v, "y", prefix)? ?? 0
+    if x < -2147483648i64 || x > 2147483647i64 || y < -2147483648i64 || y > 2147483647i64 {
+        fail ConfigError.InvalidValue { key: "${prefix}.verify_roi", detail: "ROI coordinate is out of range" }
+    }
+    VerifyRoi {
+        x: x.to_i32(),
+        y: y.to_i32(),
+        width: opt_u32(v, "width", prefix)? ?? 0,
+        height: opt_u32(v, "height", prefix)? ?? 0,
+    }
+}
+
+priv fn decode_http_headers(v: toml.Value, prefix: str) -> Vec<HttpHeader> fails { ConfigError } {
+    let table = optional_table(v, "http_headers", prefix)?
+    let .Some(table) = table else { return [] }
+    let .Table(entries) = table else { fail ConfigError.InvalidValue { key: "${prefix}.http_headers", detail: "expected a table" } }
+    let headers: Vec<HttpHeader> = Vec.new<HttpHeader>()
+    for entry in entries {
+        if entry.value is .Str { v: text } {
+            headers.push(HttpHeader { name: entry.key.clone(), value: text.clone() })
+        } else {
+            fail ConfigError.InvalidValue { key: "${prefix}.http_headers.${entry.key}", detail: "expected a string header value" }
+        }
+    }
+    headers
+}
+
+priv fn decode_provider_cache(v: toml.Value, prefix: str) -> Option<ProviderCacheConfig> fails { ConfigError } {
+    let table = optional_table(v, "cache", prefix)?
+    let .Some(table) = table else { return .None }
+    .Some(ProviderCacheConfig {
+        prompt_cache_key: opt_str(table, "prompt_cache_key", "${prefix}.cache")?,
+        anthropic_breakpoint: opt_bool(table, "anthropic_breakpoint", "${prefix}.cache")?,
+        gemini_prefix: opt_bool(table, "gemini_prefix", "${prefix}.cache")?,
+        cache_prompt: opt_bool(table, "cache_prompt", "${prefix}.cache")?,
+        id_slot: opt_i64(table, "id_slot", "${prefix}.cache")?,
+        keep_alive: opt_str(table, "keep_alive", "${prefix}.cache")?,
+    })
+}
+
+priv fn decode_provider_lifecycle(v: toml.Value, prefix: str) -> Option<ProviderLifecycle> fails { ConfigError } {
+    let table = optional_table(v, "lifecycle", prefix)?
+    let .Some(table) = table else { return .None }
+    .Some(ProviderLifecycle {
+        install_snapshot: opt_bool(table, "install_snapshot", "${prefix}.lifecycle")? ?? false,
+        drain: opt_bool(table, "drain", "${prefix}.lifecycle")? ?? false,
+        frame_delivery: opt_bool(table, "frame_delivery", "${prefix}.lifecycle")? ?? false,
+        pointing: opt_bool(table, "pointing", "${prefix}.lifecycle")? ?? false,
+    })
+}
+
 pub fn decode_provider(v: toml.Value, prefix: str) -> ProviderConfig fails { ConfigError } {
     ProviderConfig {
         kind: expect_str(v, "kind", prefix)?,
@@ -499,6 +642,24 @@ pub fn decode_provider(v: toml.Value, prefix: str) -> ProviderConfig fails { Con
         thinking: opt_bool(v, "thinking", prefix)?,
         timeout_secs: opt_u64(v, "timeout_secs", prefix)?,
         vision_max_edge: opt_u32(v, "vision_max_edge", prefix)?,
+        http_headers: decode_http_headers(v, prefix)?,
+        transcription_language: opt_str(v, "transcription_language", prefix)?,
+        r#region: opt_str(v, "region", prefix)?,
+        workspace_id: opt_str(v, "workspace_id", prefix)?,
+        supports_store_false: opt_bool(v, "supports_store_false", prefix)?,
+        tools: opt_bool(v, "tools", prefix)?,
+        strict_confirmed_playback: opt_bool(v, "strict_confirmed_playback", prefix)?,
+        lifecycle: decode_provider_lifecycle(v, prefix)?,
+        thinking_budget: opt_i64(v, "thinking_budget", prefix)?,
+        reasoning_effort: opt_str(v, "reasoning_effort", prefix)?,
+        temperature: opt_f64(v, "temperature", prefix)?,
+        top_p: opt_f64(v, "top_p", prefix)?,
+        voice: opt_str(v, "voice", prefix)?,
+        context_window: opt_u32(v, "context_window", prefix)?,
+        max_tokens: opt_u64(v, "max_tokens", prefix)?,
+        duplex: opt_bool(v, "duplex", prefix)?,
+        vision_detail: opt_str(v, "vision_detail", prefix)?,
+        cache: decode_provider_cache(v, prefix)?,
     }
 }
 
@@ -633,6 +794,42 @@ priv fn validate_config(cfg: AppConfig) fails { ConfigError } {
         if p.vision_max_edge is .Some(0) {
             fail ConfigError.InvalidValue { key: "providers.${name}.vision_max_edge", detail: "vision size must be positive" }
         }
+        if p.context_window is .Some(0) {
+            fail ConfigError.InvalidValue { key: "providers.${name}.context_window", detail: "context window must be positive" }
+        }
+        if p.max_tokens is .Some(0) {
+            fail ConfigError.InvalidValue { key: "providers.${name}.max_tokens", detail: "max tokens must be positive" }
+        }
+        if p.r#region is .Some(region_name) && region_name != "beijing" && region_name != "singapore" {
+            fail ConfigError.InvalidValue { key: "providers.${name}.region", detail: "expected beijing or singapore" }
+        }
+        if p.temperature is .Some(value) && (!value.is_finite() || value < 0.0 || value > 2.0) {
+            fail ConfigError.InvalidValue { key: "providers.${name}.temperature", detail: "expected a finite value from 0 to 2" }
+        }
+        if p.top_p is .Some(value) && (!value.is_finite() || value < 0.0 || value > 1.0) {
+            fail ConfigError.InvalidValue { key: "providers.${name}.top_p", detail: "expected a finite value from 0 to 1" }
+        }
+        if p.reasoning_effort is .Some(_) && p.thinking_budget is .Some(_) {
+            fail ConfigError.InvalidValue { key: "providers.${name}.reasoning_effort", detail: "reasoning_effort and thinking_budget are mutually exclusive" }
+        }
+        if p.vision_detail is .Some(detail) && detail != "auto" && detail != "low" && detail != "high" {
+            fail ConfigError.InvalidValue { key: "providers.${name}.vision_detail", detail: "expected auto, low or high" }
+        }
+        for header in p.http_headers.clone() {
+            let header_name = std.text.ascii_lower_str(header.name.clone())
+            if header.name.trim().is_empty() || header_name == "authorization" || header_name == "cookie" || header_name == "proxy-authorization" || header.value.contains("\n") || header.value.contains("\r") || header.value.contains("\0") {
+                fail ConfigError.InvalidValue { key: "providers.${name}.http_headers", detail: "invalid or reserved public HTTP header" }
+            }
+        }
+    }
+    if cfg.control.verify_roi is .Some(roi) && (roi.width == 0 || roi.height == 0) {
+        fail ConfigError.InvalidValue { key: "control.verify_roi", detail: "verification ROI requires positive dimensions" }
+    }
+    if cfg.control.permission_profile != "production" && cfg.control.permission_profile != "mcp" && cfg.control.permission_profile != "capture-only" && cfg.control.permission_profile != "capture_only" && cfg.control.permission_profile != "unknown" {
+        fail ConfigError.InvalidValue { key: "control.permission_profile", detail: "unknown permission profile" }
+    }
+    if cfg.control.review_policy != "standard" && cfg.control.review_policy != "reduced" && cfg.control.review_policy != "unattended" {
+        fail ConfigError.InvalidValue { key: "control.review_policy", detail: "expected standard, reduced or unattended" }
     }
     if cfg.control.task_kind != "run" && cfg.control.task_kind != "plan" && cfg.control.task_kind != "guide" {
         fail ConfigError.InvalidValue { key: "control.task_kind", detail: "expected run, plan or guide" }
@@ -704,8 +901,23 @@ priv fn validate_config(cfg: AppConfig) fails { ConfigError } {
     if cfg.ui.hud_scale is .Some(s) && (!s.is_finite() || s < 0.5 || s > 3.0) {
         fail ConfigError.InvalidValue { key: "ui.hud_scale", detail: "expected a scale from 0.5 to 3.0" }
     }
+    if cfg.control.input_device is .Some(id) && id.trim().is_empty() {
+        fail ConfigError.InvalidValue { key: "control.input_device", detail: "input device ID must not be empty" }
+    }
+    if cfg.control.output_device is .Some(id) && id.trim().is_empty() {
+        fail ConfigError.InvalidValue { key: "control.output_device", detail: "output device ID must not be empty" }
+    }
+    if cfg.recording.output_dir is .Some(path) && path.trim().is_empty() {
+        fail ConfigError.InvalidValue { key: "recording.output_dir", detail: "output directory must not be empty" }
+    }
+    if cfg.recording.monitor_id is .Some(id) && id.trim().is_empty() {
+        fail ConfigError.InvalidValue { key: "recording.monitor_id", detail: "monitor ID must not be empty" }
+    }
     if cfg.recording.audio_path is .Some(path) && path.trim().is_empty() {
         fail ConfigError.InvalidValue { key: "recording.audio_path", detail: "audio path must not be empty" }
+    }
+    if cfg.recording.audio_device is .Some(id) && id.trim().is_empty() {
+        fail ConfigError.InvalidValue { key: "recording.audio_device", detail: "audio device ID must not be empty" }
     }
     match cfg.watch.scope.clone() {
         blooddrive.watch.WatchScope.Region { monitor_id, bounds } => {
@@ -732,7 +944,7 @@ priv fn validate_config(cfg: AppConfig) fails { ConfigError } {
 }
 
 priv fn known_root_key(key: str) -> bool {
-    for known in ["version", "providers", "routing", "control", "ui", "watch", "blocked_apps", "allowed_apps", "allowed_urls", "blocked_urls", "allowed_shells", "blocked_shells", "private_apps", "blocked_regions", "boundaries", "logging", "aliases", "privacy", "voice_output", "shell", "shells", "recording", "http_headers"] {
+    for known in ["version", "providers", "routing", "control", "ui", "watch", "blocked_apps", "allowed_apps", "allowed_urls", "blocked_urls", "allowed_shells", "blocked_shells", "private_apps", "blocked_regions", "boundaries", "logging", "aliases", "privacy", "voice_output", "shell", "shells", "recording", "http_headers", "profiles", "uplinks", "verify_roi"] {
         if key == known { return true }
     }
     false
@@ -754,9 +966,146 @@ pub fn unknown_keys(cfg: AppConfig) -> Vec<str> {
     cfg.source.unknown_keys.clone()
 }
 
+priv fn rename_toml_entry(entries: Vec<toml.Entry>, old: str, new: str) -> Vec<toml.Entry> {
+    let out: Vec<toml.Entry> = Vec.new<toml.Entry>()
+    for entry in entries {
+        if entry.key == old {
+            out.push(toml.Entry { key: new.clone(), value: entry.value.clone() })
+        } else {
+            out.push(entry.clone())
+        }
+    }
+    out
+}
+
+priv fn remove_toml_entry(entries: Vec<toml.Entry>, key: str) -> Vec<toml.Entry> {
+    let out: Vec<toml.Entry> = Vec.new<toml.Entry>()
+    for entry in entries {
+        if entry.key != key { out.push(entry.clone()) }
+    }
+    out
+}
+
+priv fn put_toml_entry(entries: Vec<toml.Entry>, entry: toml.Entry) -> Vec<toml.Entry> {
+    let out = entries.clone()
+    let found = false
+    for i in 0..out.len() {
+        if out[i].key == entry.key {
+            out[i] = entry.clone()
+            found = true
+        }
+    }
+    if !found { out.push(entry.clone()) }
+    out
+}
+
+priv fn migrate_profile_value(value: toml.Value) -> toml.Value {
+    if value is .Table { entries } {
+        return .Table { entries: rename_toml_entry(entries, "adapter", "kind") }
+    }
+    value.clone()
+}
+
+/// Normalizes the v0.3 document shape before typed decoding. Unknown entries
+/// are retained; populated uplinks require an explicit shell-profile edit rather
+/// than being silently discarded.
+priv fn migrate_legacy_document(doc: toml.Value) -> toml.Value fails { ConfigError } {
+    if !(doc is .Table { .. }) { return doc.clone() }
+    let .Table(entries) = doc.clone() else { return doc.clone() }
+    let entries = entries.clone()
+    if doc.get("providers") is .Some(_) && doc.get("profiles") is .Some(_) {
+        fail ConfigError.InvalidValue { key: "providers", detail: "both profiles and providers are present" }
+    }
+    if doc.get("profiles") is .Some(profile_table) {
+        if !(profile_table is .Table { .. }) {
+            fail ConfigError.InvalidValue { key: "profiles", detail: "expected a table" }
+        }
+        let .Table(profile_entries) = profile_table else { return doc.clone() }
+        let providers: Vec<toml.Entry> = Vec.new<toml.Entry>()
+        for profile in profile_entries {
+            providers.push(toml.Entry { key: profile.key.clone(), value: migrate_profile_value(profile.value.clone()) })
+        }
+        entries = remove_toml_entry(entries, "profiles")
+        entries = put_toml_entry(entries, toml.Entry { key: "providers", value: .Table { entries: providers } })
+    }
+    if doc.get("uplinks") is .Some(uplinks) {
+        if uplinks is .Table { entries: uplink_entries } {
+            if uplink_entries.len() > 0 {
+                fail ConfigError.InvalidValue { key: "uplinks", detail: "migrate populated uplinks to [shell] and [shells.<name>] before loading" }
+            }
+            entries = remove_toml_entry(entries, "uplinks")
+        } else {
+            fail ConfigError.InvalidValue { key: "uplinks", detail: "expected a table" }
+        }
+    }
+    if doc.get("verify_roi") is .Some(roi) {
+        entries = remove_toml_entry(entries, "verify_roi")
+        let control = doc.get_table("control")
+        let control_entries: Vec<toml.Entry> = Vec.new<toml.Entry>()
+        if control is .Some(.Table { entries: existing }) { control_entries = existing.clone() }
+        control_entries = put_toml_entry(control_entries, toml.Entry { key: "verify_roi", value: roi.clone() })
+        entries = put_toml_entry(entries, toml.Entry { key: "control", value: .Table { entries: control_entries } })
+    }
+    .Table { entries }
+}
+
+/// Source-level counterpart used for canonical preview/apply. It edits only the
+/// legacy paths and leaves all other source entries available for the unknown
+/// key overlay.
+priv fn migrate_legacy_source(source: str) -> str fails { ConfigError } {
+    let doc = parse_config_text(source.clone())?
+    let _ = migrate_legacy_document(doc.clone())?
+    let out = source.clone()
+    if doc.get("providers") is .Some(_) && doc.get("profiles") is .Some(_) {
+        fail ConfigError.InvalidValue { key: "providers", detail: "both profiles and providers are present" }
+    }
+    if doc.get("profiles") is .Some(profile_table) {
+        let .Table(profile_entries) = profile_table else {
+            fail ConfigError.InvalidValue { key: "profiles", detail: "expected a table" }
+        }
+        let providers: Vec<toml.Entry> = Vec.new<toml.Entry>()
+        for profile in profile_entries {
+            providers.push(toml.Entry { key: profile.key.clone(), value: migrate_profile_value(profile.value.clone()) })
+        }
+        let out = toml.delete_path_with(out, "profiles", true, .V1_0) catch {
+            e => fail ConfigError.InvalidValue { key: "profiles", detail: std.text.show(e) }
+        }
+        toml.set_value(out, "providers", raw_toml(.Table { entries: providers })) catch {
+            e => fail ConfigError.InvalidValue { key: "providers", detail: std.text.show(e) }
+        }
+    } else {
+        out
+    }
+    let out = if doc.get("uplinks") is .Some(uplinks) {
+        if uplinks is .Table { entries: uplink_entries } {
+            if uplink_entries.len() > 0 {
+                fail ConfigError.InvalidValue { key: "uplinks", detail: "migrate populated uplinks to [shell] and [shells.<name>] before loading" }
+            }
+            toml.delete_path_with(out, "uplinks", true, .V1_0) catch {
+                e => fail ConfigError.InvalidValue { key: "uplinks", detail: std.text.show(e) }
+            }
+        } else {
+            fail ConfigError.InvalidValue { key: "uplinks", detail: "expected a table" }
+        }
+    } else {
+        out
+    }
+    if doc.get("verify_roi") is .Some(roi) {
+        let out = toml.delete_path_with(out, "verify_roi", true, .V1_0) catch {
+            e => fail ConfigError.InvalidValue { key: "verify_roi", detail: std.text.show(e) }
+        }
+        toml.set_value(out, "control.verify_roi", raw_toml(roi.clone())) catch {
+            e => fail ConfigError.InvalidValue { key: "control.verify_roi", detail: std.text.show(e) }
+        }
+    } else {
+        out
+    }
+}
+
 /// Decodes a whole parsed document into an `AppConfig`, applying defaults
 /// for every absent key and rejecting wrong-typed values.
-pub fn decode_config(doc: toml.Value) -> AppConfig fails { ConfigError } {
+pub fn decode_config(source_doc: toml.Value) -> AppConfig fails { ConfigError } {
+    let doc = migrate_legacy_document(source_doc)?
     let cfg = default_config()
     let version = opt_u64(doc, "version", "root")?
     if version is .Some(v) { cfg.version = .Some(v) }
@@ -806,6 +1155,9 @@ pub fn decode_config(doc: toml.Value) -> AppConfig fails { ConfigError } {
         let max_responses = opt_u64(t, "max_task_responses", "control")?
         let max_secs = opt_u64(t, "max_task_secs", "control")?
         let monitor = opt_str(t, "monitor_id", "control")?
+        let verify_roi = optional_table(t, "verify_roi", "control")?
+        let permission_profile = opt_str(t, "permission_profile", "control")?
+        let review_policy = opt_str(t, "review_policy", "control")?
         let reply_bytes = opt_u64(t, "visible_reply_bytes", "control")?
         let wake_enabled = opt_bool(t, "wake_enabled", "control")?
         let wake_words = opt_str_list(t, "wake_words", "control")?
@@ -821,6 +1173,8 @@ pub fn decode_config(doc: toml.Value) -> AppConfig fails { ConfigError } {
         let stt_engine = opt_str(t, "stt_engine", "control")?
         let stt_model = opt_str(t, "stt_model", "control")?
         let stt_language = opt_str(t, "stt_language", "control")?
+        let input_device = opt_str(t, "input_device", "control")?
+        let output_device = opt_str(t, "output_device", "control")?
         let tts_engine = opt_str(t, "tts_engine", "control")?
         let tts_voice = opt_str(t, "tts_voice", "control")?
         let tts_speed = opt_f64(t, "tts_speed", "control")?
@@ -833,6 +1187,9 @@ pub fn decode_config(doc: toml.Value) -> AppConfig fails { ConfigError } {
             max_task_responses: if max_responses is .Some(v) { .Some(v) } else { d.max_task_responses },
             max_task_secs: if max_secs is .Some(v) { .Some(v) } else { d.max_task_secs },
             monitor_id: if monitor is .Some(v) { .Some(v) } else { d.monitor_id },
+            verify_roi: if verify_roi is .Some(table) { .Some(decode_verify_roi(table, "control")?) } else { d.verify_roi },
+            permission_profile: permission_profile ?? d.permission_profile,
+            review_policy: review_policy ?? d.review_policy,
             default_capture_source: capture_source ?? d.default_capture_source,
             visible_reply_bytes: if reply_bytes is .Some(v) { .Some(v) } else { d.visible_reply_bytes },
             wake_enabled: if wake_enabled is .Some(v) { v } else { d.wake_enabled },
@@ -849,6 +1206,8 @@ pub fn decode_config(doc: toml.Value) -> AppConfig fails { ConfigError } {
             stt_engine: stt_engine ?? d.stt_engine,
             stt_model: if stt_model is .Some(v) { .Some(v) } else { d.stt_model },
             stt_language: if stt_language is .Some(v) { .Some(v) } else { d.stt_language },
+            input_device: if input_device is .Some(v) { .Some(v) } else { d.input_device },
+            output_device: if output_device is .Some(v) { .Some(v) } else { d.output_device },
             tts_engine: tts_engine ?? d.tts_engine,
             tts_voice: if tts_voice is .Some(v) { .Some(v) } else { d.tts_voice },
             tts_speed: if tts_speed is .Some(v) { .Some(v) } else { d.tts_speed },
@@ -939,10 +1298,18 @@ pub fn decode_config(doc: toml.Value) -> AppConfig fails { ConfigError } {
         } else {
             d.limits
         }
+        let output_dir = opt_str(t, "output_dir", "recording")?
+        let include_hud = opt_bool(t, "include_hud", "recording")?
+        let monitor_id = opt_str(t, "monitor_id", "recording")?
         let audio_path = opt_str(t, "audio_path", "recording")?
+        let audio_device = opt_str(t, "audio_device", "recording")?
         cfg.recording = RecordingSettings {
             limits,
+            output_dir: if output_dir is .Some(v) { .Some(v) } else { d.output_dir },
+            include_hud: include_hud ?? d.include_hud,
+            monitor_id: if monitor_id is .Some(v) { .Some(v) } else { d.monitor_id },
             audio_path: if audio_path is .Some(v) { .Some(v) } else { d.audio_path },
+            audio_device: if audio_device is .Some(v) { .Some(v) } else { d.audio_device },
         }
     }
 
@@ -1137,6 +1504,18 @@ pub fn encode_config(cfg: AppConfig) -> str {
     let emit_boundary_regions = structured_boundaries && (nested_blocked_regions || (!source_blocked_regions && cfg.blocked_regions.len() > 0))
     let out = std.bytes.Bytes.new()
     out.push_str("version = 2\n")
+    if cfg.allowed_urls.len() > 0 || source_has_key(cfg, "allowed_urls") {
+        out.push_str("allowed_urls = ${encode_string_array(cfg.allowed_urls)}\n")
+    }
+    if cfg.blocked_urls.len() > 0 || source_has_key(cfg, "blocked_urls") {
+        out.push_str("blocked_urls = ${encode_string_array(cfg.blocked_urls)}\n")
+    }
+    if cfg.allowed_shells.len() > 0 || source_has_key(cfg, "allowed_shells") {
+        out.push_str("allowed_shells = ${encode_string_array(cfg.allowed_shells)}\n")
+    }
+    if cfg.blocked_shells.len() > 0 || source_has_key(cfg, "blocked_shells") {
+        out.push_str("blocked_shells = ${encode_string_array(cfg.blocked_shells)}\n")
+    }
     if (!structured_boundaries || source_blocked_apps) && cfg.blocked_apps.len() > 0 {
         out.push_str("\nblocked_apps = [")
         for idx in 0..cfg.blocked_apps.len() {
@@ -1196,6 +1575,40 @@ pub fn encode_config(cfg: AppConfig) -> str {
             if p.thinking is .Some(t) { out.push_str("thinking = $t\n") }
             if p.timeout_secs is .Some(t) { out.push_str("timeout_secs = $t\n") }
             if p.vision_max_edge is .Some(e) { out.push_str("vision_max_edge = $e\n") }
+            if p.transcription_language is .Some(v) { out.push_str("transcription_language = ${toml.format_toml_string(v)}\n") }
+            if p.r#region is .Some(v) { out.push_str("region = ${toml.format_toml_string(v)}\n") }
+            if p.workspace_id is .Some(v) { out.push_str("workspace_id = ${toml.format_toml_string(v)}\n") }
+            if p.supports_store_false is .Some(v) { out.push_str("supports_store_false = $v\n") }
+            if p.tools is .Some(v) { out.push_str("tools = $v\n") }
+            if p.strict_confirmed_playback is .Some(v) { out.push_str("strict_confirmed_playback = $v\n") }
+            if p.thinking_budget is .Some(v) { out.push_str("thinking_budget = $v\n") }
+            if p.reasoning_effort is .Some(v) { out.push_str("reasoning_effort = ${toml.format_toml_string(v)}\n") }
+            if p.temperature is .Some(v) { out.push_str("temperature = $v\n") }
+            if p.top_p is .Some(v) { out.push_str("top_p = $v\n") }
+            if p.voice is .Some(v) { out.push_str("voice = ${toml.format_toml_string(v)}\n") }
+            if p.context_window is .Some(v) { out.push_str("context_window = $v\n") }
+            if p.max_tokens is .Some(v) { out.push_str("max_tokens = $v\n") }
+            if p.duplex is .Some(v) { out.push_str("duplex = $v\n") }
+            if p.vision_detail is .Some(v) { out.push_str("vision_detail = ${toml.format_toml_string(v)}\n") }
+            if p.http_headers.len() > 0 {
+                out.push_str("\n[providers.\"$name\".http_headers]\n")
+                for header in p.http_headers.clone() {
+                    out.push_str("${toml.format_toml_string(header.name)} = ${toml.format_toml_string(header.value)}\n")
+                }
+            }
+            if p.cache is .Some(cache) {
+                out.push_str("\n[providers.\"$name\".cache]\n")
+                if cache.prompt_cache_key is .Some(v) { out.push_str("prompt_cache_key = ${toml.format_toml_string(v)}\n") }
+                if cache.anthropic_breakpoint is .Some(v) { out.push_str("anthropic_breakpoint = $v\n") }
+                if cache.gemini_prefix is .Some(v) { out.push_str("gemini_prefix = $v\n") }
+                if cache.cache_prompt is .Some(v) { out.push_str("cache_prompt = $v\n") }
+                if cache.id_slot is .Some(v) { out.push_str("id_slot = $v\n") }
+                if cache.keep_alive is .Some(v) { out.push_str("keep_alive = ${toml.format_toml_string(v)}\n") }
+            }
+            if p.lifecycle is .Some(lifecycle) {
+                out.push_str("\n[providers.\"$name\".lifecycle]\n")
+                out.push_str("install_snapshot = ${lifecycle.install_snapshot}\ndrain = ${lifecycle.drain}\nframe_delivery = ${lifecycle.frame_delivery}\npointing = ${lifecycle.pointing}\n")
+            }
         }
     }
     out.push_str("\n[routing]\n")
@@ -1220,6 +1633,11 @@ pub fn encode_config(cfg: AppConfig) -> str {
     if cfg.control.max_task_responses is .Some(t) { out.push_str("max_task_responses = $t\n") }
     if cfg.control.max_task_secs is .Some(t) { out.push_str("max_task_secs = $t\n") }
     if cfg.control.monitor_id is .Some(m) { out.push_str("monitor_id = ${toml.format_toml_string(m)}\n") }
+    if cfg.control.verify_roi is .Some(roi) {
+        out.push_str("verify_roi = { x = ${roi.x}, y = ${roi.y}, width = ${roi.width}, height = ${roi.height} }\n")
+    }
+    out.push_str("permission_profile = ${toml.format_toml_string(cfg.control.permission_profile)}\n")
+    out.push_str("review_policy = ${toml.format_toml_string(cfg.control.review_policy)}\n")
     out.push_str("default_capture_source = ${toml.format_toml_string(cfg.control.default_capture_source)}\n")
     if cfg.control.visible_reply_bytes is .Some(b) { out.push_str("visible_reply_bytes = $b\n") }
     out.push_str("wake_enabled = ${cfg.control.wake_enabled}\n")
@@ -1243,6 +1661,8 @@ pub fn encode_config(cfg: AppConfig) -> str {
     out.push_str("stt_engine = ${toml.format_toml_string(cfg.control.stt_engine)}\n")
     if cfg.control.stt_model is .Some(v) { out.push_str("stt_model = ${toml.format_toml_string(v)}\n") }
     if cfg.control.stt_language is .Some(v) { out.push_str("stt_language = ${toml.format_toml_string(v)}\n") }
+    if cfg.control.input_device is .Some(v) { out.push_str("input_device = ${toml.format_toml_string(v)}\n") }
+    if cfg.control.output_device is .Some(v) { out.push_str("output_device = ${toml.format_toml_string(v)}\n") }
     out.push_str("tts_engine = ${toml.format_toml_string(cfg.control.tts_engine)}\n")
     if cfg.control.tts_voice is .Some(v) { out.push_str("tts_voice = ${toml.format_toml_string(v)}\n") }
     if cfg.control.tts_speed is .Some(v) { out.push_str("tts_speed = $v\n") }
@@ -1281,7 +1701,11 @@ pub fn encode_config(cfg: AppConfig) -> str {
     out.push_str("segment_frames = ${cfg.recording.limits.segment_frames}\n")
     out.push_str("segment_bytes = ${cfg.recording.limits.segment_bytes}\n")
     out.push_str("segment_duration_secs = ${cfg.recording.limits.segment_duration_secs}\n")
+    if cfg.recording.output_dir is .Some(path) { out.push_str("output_dir = ${toml.format_toml_string(path)}\n") }
+    out.push_str("include_hud = ${cfg.recording.include_hud}\n")
+    if cfg.recording.monitor_id is .Some(id) { out.push_str("monitor_id = ${toml.format_toml_string(id)}\n") }
     if cfg.recording.audio_path is .Some(path) { out.push_str("audio_path = ${toml.format_toml_string(path)}\n") }
+    if cfg.recording.audio_device is .Some(id) { out.push_str("audio_device = ${toml.format_toml_string(id)}\n") }
     out.push_str("\n[ui]\n")
     if cfg.ui.locale is .Some(l) { out.push_str("locale = ${toml.format_toml_string(l)}\n") }
     if cfg.ui.hud_anchor is .Some(a) { out.push_str("hud_anchor = ${toml.format_toml_string(a)}\n") }
@@ -1328,6 +1752,13 @@ priv fn toml_values_equal(a: toml.Value, b: toml.Value) -> bool {
         (.Int { v: x }, .Float { v: y }) => x.to_f64() == y,
         (.Float { v: x }, .Int { v: y }) => x == y.to_f64(),
         (.Bool { v: x }, .Bool { v: y }) => x == y,
+        (.Table { entries: x }, .Table { entries: y }) => {
+            if x.len() != y.len() { return false }
+            for i in 0..x.len() {
+                if x[i].key != y[i].key || !toml_values_equal(x[i].value.clone(), y[i].value.clone()) { return false }
+            }
+            true
+        },
         (.Array { items: x }, .Array { items: y }) => {
             if x.len() != y.len() { return false }
             for i in 0..x.len() {
@@ -1399,6 +1830,314 @@ priv fn raw_toml(v: toml.Value) -> str {
     let out: std.bytes.Bytes = std.bytes.Bytes.new()
     write_raw_toml(v, mut out)
     out.to_str() ?? ""
+}
+
+/// Whether a dotted key belongs to the supported settings schema. Provider
+/// names and role names are dynamic; extension keys below a known table remain
+/// unknown and are preserved rather than becoming editable schema fields.
+pub fn known_setting_key(key: str) -> bool {
+    for known in [
+        "version", "providers", "profiles", "uplinks", "verify_roi", "routing", "control", "ui", "watch", "recording", "voice_output",
+        "blocked_apps", "private_apps", "allowed_apps", "allowed_urls", "blocked_urls",
+        "allowed_shells", "blocked_shells", "blocked_regions",
+        "boundaries", "privacy",
+    ] {
+        if key == known { return true }
+    }
+    for known in [
+        "task_kind", "model_timeout_secs", "max_task_responses", "max_task_secs", "monitor_id",
+        "verify_roi", "permission_profile", "review_policy", "default_capture_source", "visible_reply_bytes", "wake_enabled", "wake_words", "early_asr_ms",
+        "min_silence_ms", "min_speech_ms", "execution_speed", "max_actions_per_turn",
+        "confirm_destructive", "observation_ttl_ns", "claim_ttl_ns", "focus_mismatch", "stt_engine",
+        "stt_model", "stt_language", "input_device", "output_device", "tts_engine", "tts_voice",
+        "tts_speed", "tts_volume", "push_to_talk", "echo_suppression",
+    ] {
+        if key == "control.$known" { return true }
+    }
+    for known in [
+        "locale", "hud_anchor", "hud_style", "skin", "hud_scale", "share_annotations", "hud_monitor",
+        "hud_top_offset", "hud_opacity", "hud_auto_hide", "hud_always_on_top", "onboarding_completed",
+    ] {
+        if key == "ui.$known" { return true }
+    }
+    for known in [
+        "scope", "monitor_id", "x", "y", "width", "height", "call_budget", "idle_interval_ns",
+        "max_frame_age_ns",
+    ] {
+        if key == "watch.$known" { return true }
+    }
+    for known in [
+        "max_frames", "max_bytes", "max_duration_secs", "segment_frames", "segment_bytes",
+        "segment_duration_secs", "output_dir", "include_hud", "monitor_id", "audio_path", "audio_device",
+    ] {
+        if key == "recording.$known" { return true }
+    }
+    for known in [
+        "enabled", "endpoint", "model", "voice", "sample_rate", "stream_sentences", "api_key_env",
+        "credential_name",
+    ] {
+        if key == "voice_output.$known" { return true }
+    }
+    for known in [
+        "private_apps", "blocked_apps", "blocked_regions", "only_apps", "open_url_hosts",
+        "blocked_actions", "protect_password_managers",
+    ] {
+        if key == "boundaries.$known" { return true }
+    }
+    for known in ["excluded_apps", "allowed_apps", "allow_desktop", "allow_primary_taskbar"] {
+        if key == "privacy.$known" { return true }
+    }
+    if key == "routing.prompt_target" { return true }
+    if key.starts_with("control.verify_roi.") {
+        for field in ["x", "y", "width", "height"] {
+            if key.ends_with(".$field") { return true }
+        }
+    }
+    for role in ["speech", "brain", "decide", "motor", "verify"] {
+        if key == "routing.$role" || key == "routing.$role.provider" || key == "routing.$role.model" { return true }
+    }
+    if key.starts_with("providers.") || key.starts_with("profiles.") {
+        if key.contains(".http_headers.") { return true }
+        for field in ["prompt_cache_key", "anthropic_breakpoint", "gemini_prefix", "cache_prompt", "id_slot", "keep_alive", "install_snapshot", "drain", "frame_delivery", "pointing"] {
+            if key.ends_with(".$field") { return true }
+        }
+        for field in ["adapter", "kind", "protocol", "keyless", "endpoint", "model", "api_key_env", "credential_name", "thinking", "timeout_secs", "vision_max_edge", "http_headers", "transcription_language", "region", "workspace_id", "supports_store_false", "tools", "strict_confirmed_playback", "lifecycle", "thinking_budget", "reasoning_effort", "temperature", "top_p", "voice", "context_window", "max_tokens", "duplex", "vision_detail", "cache"] {
+            if key.ends_with(".$field") { return true }
+        }
+    }
+    false
+}
+
+/// Every editable key for one effective configuration, including provider-
+/// specific fields and typed nested tables. TUI and native clients use this
+/// same registry for display and edit/reload projections.
+pub fn setting_keys_for_config(cfg: AppConfig) -> Vec<str> {
+    let keys: Vec<str> = Vec.new<str>()
+    for key in ["version", "blocked_apps", "private_apps", "allowed_apps", "allowed_urls", "blocked_urls", "allowed_shells", "blocked_shells", "blocked_regions"] {
+        keys.push(key.clone())
+    }
+    for key in ["task_kind", "model_timeout_secs", "max_task_responses", "max_task_secs", "monitor_id", "verify_roi", "permission_profile", "review_policy", "default_capture_source", "visible_reply_bytes", "wake_enabled", "wake_words", "early_asr_ms", "min_silence_ms", "min_speech_ms", "execution_speed", "max_actions_per_turn", "confirm_destructive", "observation_ttl_ns", "claim_ttl_ns", "focus_mismatch", "stt_engine", "stt_model", "stt_language", "input_device", "output_device", "tts_engine", "tts_voice", "tts_speed", "tts_volume", "push_to_talk", "echo_suppression"] {
+        keys.push("control.$key")
+    }
+    for key in ["locale", "hud_anchor", "hud_style", "skin", "hud_scale", "share_annotations", "hud_monitor", "hud_top_offset", "hud_opacity", "hud_auto_hide", "hud_always_on_top", "onboarding_completed"] {
+        keys.push("ui.$key")
+    }
+    for key in ["scope", "monitor_id", "x", "y", "width", "height", "call_budget", "idle_interval_ns", "max_frame_age_ns"] {
+        keys.push("watch.$key")
+    }
+    for key in ["max_frames", "max_bytes", "max_duration_secs", "segment_frames", "segment_bytes", "segment_duration_secs", "output_dir", "include_hud", "monitor_id", "audio_path", "audio_device"] {
+        keys.push("recording.$key")
+    }
+    for key in ["enabled", "endpoint", "model", "voice", "sample_rate", "stream_sentences", "api_key_env", "credential_name"] {
+        keys.push("voice_output.$key")
+    }
+    for key in ["private_apps", "blocked_apps", "blocked_regions", "only_apps", "open_url_hosts", "blocked_actions", "protect_password_managers"] {
+        keys.push("boundaries.$key")
+    }
+    for key in ["excluded_apps", "allowed_apps", "allow_desktop", "allow_primary_taskbar"] {
+        keys.push("privacy.$key")
+    }
+    keys.push("routing.prompt_target")
+    for role in ["speech", "brain", "decide", "motor", "verify"] {
+        keys.push("routing.$role")
+        keys.push("routing.$role.provider")
+        keys.push("routing.$role.model")
+    }
+    for (name, _provider) in cfg.providers.clone() {
+        for field in ["kind", "protocol", "keyless", "endpoint", "model", "api_key_env", "credential_name", "thinking", "timeout_secs", "vision_max_edge", "transcription_language", "region", "workspace_id", "supports_store_false", "tools", "strict_confirmed_playback", "thinking_budget", "reasoning_effort", "temperature", "top_p", "voice", "context_window", "max_tokens", "duplex", "vision_detail"] {
+            keys.push("providers.${name}.$field")
+        }
+        for field in ["prompt_cache_key", "anthropic_breakpoint", "gemini_prefix", "cache_prompt", "id_slot", "keep_alive"] {
+            keys.push("providers.${name}.cache.$field")
+        }
+        for field in ["install_snapshot", "drain", "frame_delivery", "pointing"] {
+            keys.push("providers.${name}.lifecycle.$field")
+        }
+    }
+    keys
+}
+
+/// Formats one effective value for a settings line. Strings are unquoted;
+/// arrays/objects use their TOML representation and absent optionals are empty.
+pub fn config_setting_text(cfg: AppConfig, key: str) -> str {
+    let doc = parse_config_text(encode_config(cfg)) catch {
+        ConfigError.Missing { .. } | ConfigError.InvalidValue { .. } | ConfigError.Parse { .. } | ConfigError.Io { .. } => return ""
+    }
+    let value = query_value(doc, key) catch {
+        ConfigError.Missing { .. } | ConfigError.InvalidValue { .. } | ConfigError.Parse { .. } | ConfigError.Io { .. } => return ""
+    }
+    match value {
+        .Some(.Str { v: text }) => text.clone(),
+        .Some(raw) => raw_toml(raw),
+        .None => "",
+    }
+}
+
+priv fn parse_bool_setting(text: str) -> Option<bool> {
+    match std.text.ascii_lower_str(text.trim()) {
+        "on" | "true" | "yes" | "1" => .Some(true),
+        "off" | "false" | "no" | "0" => .Some(false),
+        _ => .None,
+    }
+}
+
+priv fn parse_toml_fragment(text: str) -> toml.Value fails { ConfigError } {
+    let doc = parse_config_text("value = ${text}")?
+    let .Some(value) = doc.get("value") else { fail ConfigError.InvalidValue { key: "value", detail: "expected a TOML value" } }
+    value.clone()
+}
+
+priv fn parse_string_array_setting(text: str) -> toml.Value {
+    let items: Vec<toml.Value> = Vec.new<toml.Value>()
+    for part in std.text.split(text, ",") {
+        let value = part.trim()
+        if value.len() > 0 { items.push(.Str { v: value.clone() }) }
+    }
+    .Array { items }
+}
+
+priv fn parse_object_setting(text: str) -> toml.Value fails { ConfigError } {
+    let trimmed = text.trim()
+    if trimmed.len() == 0 || trimmed == "{}" { return .Table { entries: [] } }
+    if trimmed.starts_with("{") { return parse_toml_fragment(trimmed)? }
+    let entries: Vec<toml.Entry> = Vec.new<toml.Entry>()
+    for pair in std.text.split(trimmed, ",") {
+        let at = pair.find("=") catch {
+            std.NotFound { .. } => fail ConfigError.InvalidValue { key: "object", detail: "expected key=value entries" }
+        }
+        let key = pair[0..at].trim()
+        let value = pair[at + 1..pair.len()].trim()
+        let parsed = parse_toml_fragment(value) catch {
+            ConfigError.Missing { .. } | ConfigError.InvalidValue { .. } | ConfigError.Parse { .. } | ConfigError.Io { .. } => .Str { v: value.clone() }
+        }
+        entries.push(toml.Entry { key: key.clone(), value: parsed })
+    }
+    .Table { entries }
+}
+
+/// Parses a TUI/native text edit using the current value's type, with schema
+/// defaults for absent optional fields. `null`/`reset` deletes the key.
+pub fn parse_setting_value(cfg: AppConfig, key: str, text: str) -> Option<toml.Value> fails { ConfigError } {
+    if !known_setting_key(key) {
+        fail ConfigError.InvalidValue { key: key.clone(), detail: "unsupported configuration key" }
+    }
+    let trimmed = text.trim()
+    if trimmed == "null" || trimmed == "reset" { return .None }
+    let doc = parse_config_text(encode_config(cfg))?
+    let current = query_value(doc, key)?
+    if current is .Some(.Str { .. }) { return .Some(.Str { v: text.clone() }) }
+    if current is .Some(.Bool { .. }) {
+        let .Some(value) = parse_bool_setting(text) else { fail ConfigError.InvalidValue { key: key.clone(), detail: "expected a boolean" } }
+        return .Some(.Bool { v: value })
+    }
+    for float in ["execution_speed", "hud_scale", "hud_opacity", "tts_speed", "tts_volume", "temperature", "top_p"] {
+        if key.ends_with(".$float") {
+            let value = std.num.parse_f64(trimmed) catch { std.Malformed { .. } => fail ConfigError.InvalidValue { key: key.clone(), detail: "invalid numeric value" } }
+            return .Some(.Float { v: value })
+        }
+    }
+    for integer in ["model_timeout_secs", "max_task_responses", "max_task_secs", "visible_reply_bytes", "early_asr_ms", "min_silence_ms", "min_speech_ms", "max_actions_per_turn", "observation_ttl_ns", "claim_ttl_ns", "hud_top_offset", "call_budget", "idle_interval_ns", "max_frame_age_ns", "max_frames", "max_bytes", "max_duration_secs", "segment_frames", "segment_bytes", "segment_duration_secs", "sample_rate", "timeout_secs", "vision_max_edge", "thinking_budget", "context_window", "max_tokens", "id_slot", "x", "y", "width", "height"] {
+        if key.ends_with(".$integer") {
+            let value = std.num.parse_i64(trimmed) catch { std.Malformed { .. } | std.Overflow { .. } => fail ConfigError.InvalidValue { key: key.clone(), detail: "invalid numeric value" } }
+            return .Some(.Int { v: value })
+        }
+    }
+    if current is .Some(.Int { .. }) {
+        let value = std.num.parse_i64(trimmed) catch { std.Malformed { .. } | std.Overflow { .. } => fail ConfigError.InvalidValue { key: key.clone(), detail: "invalid numeric value" } }
+        return .Some(.Int { v: value })
+    }
+    if current is .Some(.Float { .. }) || current is .Some(.Int { .. }) {
+        let value = std.num.parse_f64(trimmed) catch { std.Malformed { .. } => fail ConfigError.InvalidValue { key: key.clone(), detail: "invalid numeric value" } }
+        return .Some(.Float { v: value })
+    }
+    if current is .Some(.Array { .. }) {
+        if trimmed.starts_with("[") { return .Some(parse_toml_fragment(trimmed)?) }
+        return .Some(parse_string_array_setting(text))
+    }
+    if current is .Some(.Table { .. }) { return .Some(parse_object_setting(text)?) }
+    if key == "version" {
+        let value = std.num.parse_i64(trimmed) catch { std.Malformed { .. } | std.Overflow { .. } => fail ConfigError.InvalidValue { key: key.clone(), detail: "invalid numeric value" } }
+        return .Some(.Int { v: value })
+    }
+    for boolean in ["wake_enabled", "confirm_destructive", "push_to_talk", "echo_suppression", "share_annotations", "hud_auto_hide", "hud_always_on_top", "onboarding_completed", "include_hud", "enabled", "stream_sentences", "protect_password_managers", "allow_desktop", "allow_primary_taskbar", "supports_store_false", "tools", "strict_confirmed_playback", "duplex", "keyless", "thinking", "anthropic_breakpoint", "gemini_prefix", "cache_prompt", "install_snapshot", "drain", "frame_delivery", "pointing"] {
+        if key.ends_with(".$boolean") {
+            let .Some(value) = parse_bool_setting(text) else { fail ConfigError.InvalidValue { key: key.clone(), detail: "expected a boolean" } }
+            return .Some(.Bool { v: value })
+        }
+    }
+    for array in ["blocked_apps", "private_apps", "allowed_apps", "allowed_urls", "blocked_urls", "allowed_shells", "blocked_shells", "wake_words", "only_apps", "open_url_hosts", "blocked_actions", "excluded_apps"] {
+        if key == array || key.ends_with(".$array") { return .Some(parse_string_array_setting(text)) }
+    }
+    if key == "blocked_regions" || key == "boundaries.blocked_regions" || key == "routing" || key == "control" || key == "ui" || key == "watch" || key == "recording" || key == "voice_output" || key == "boundaries" || key == "privacy" || key == "providers" || key.contains(".cache") || key.contains(".lifecycle") || key.contains(".http_headers") || (key.starts_with("routing.") && key != "routing.prompt_target" && !key.ends_with(".provider") && !key.ends_with(".model")) {
+        return .Some(parse_object_setting(text)?)
+    }
+    .Some(.Str { v: text.clone() })
+}
+
+/// Objects merge recursively so editing `routing.brain` or a provider table
+/// cannot discard unknown route/provider/extension keys. Arrays are values and
+/// are replaced explicitly rather than concatenated.
+priv fn merge_toml_objects(current: toml.Value, patch: toml.Value) -> toml.Value {
+    if patch is .Table { entries: patch_entries } {
+        if current is .Table { entries: current_entries } {
+            let merged: Vec<toml.Entry> = Vec.new<toml.Entry>()
+            for existing in current_entries { merged.push(existing.clone()) }
+            for entry in patch_entries {
+                let found = false
+                for i in 0..merged.len() {
+                    if merged[i].key == entry.key {
+                        merged[i].value = merge_toml_objects(merged[i].value, entry.value)
+                        found = true
+                    }
+                }
+                if !found { merged.push(entry.clone()) }
+            }
+            return .Table { entries: merged }
+        }
+    }
+    patch.clone()
+}
+
+priv fn apply_config_patch_text(source: str, key: str, value: Option<toml.Value>) -> str fails { ConfigError } {
+    if !known_setting_key(key) {
+        fail ConfigError.InvalidValue { key: key.clone(), detail: "unsupported configuration key" }
+    }
+    match value {
+        .Some(raw) => {
+            let current_doc = parse_config_text(source.clone())?
+            let current = query_value(current_doc, key.clone())?
+            let merged = if current is .Some(current_value) {
+                merge_toml_objects(current_value, raw)
+            } else {
+                raw.clone()
+            }
+            if toml_options_equal(current, .Some(merged.clone())) { return source.clone() }
+            toml.set_value(source, key.clone(), raw_toml(merged)) catch {
+                e => fail ConfigError.InvalidValue { key: key.clone(), detail: std.text.show(e) }
+            }
+        },
+        .None => toml.delete_path_with(source, key.clone(), true, .V1_0) catch {
+            e => fail ConfigError.InvalidValue { key: key.clone(), detail: std.text.show(e) }
+        },
+    }
+}
+
+/// Applies one schema-checked raw TOML patch in memory. The save path reapplies
+/// the retained patch to the latest locked source, validates the whole document,
+/// and writes it with the usual backup/rollback protection.
+pub fn patch_config(move cfg: AppConfig, key: str, value: Option<toml.Value>) -> AppConfig fails { ConfigError } {
+    if !known_setting_key(key) {
+        fail ConfigError.InvalidValue { key: key.clone(), detail: "unsupported configuration key" }
+    }
+    let source = canonical_config_text(cfg.clone())?
+    let patched = apply_config_patch_text(source, key.clone(), value.clone())?
+    let doc = parse_config_text(patched)?
+    let updated = decode_config(doc)?
+    let source = cfg.source.clone()
+    let updated = updated
+    updated.source = source
+    updated.source.patch = .Some(ConfigPatch { key: key.clone(), value: value.clone() })
+    updated
 }
 
 priv fn query_value(doc: toml.Value, path: str) -> Option<toml.Value> fails { ConfigError } {
@@ -1520,7 +2259,7 @@ priv fn merge_providers(
             after_raw,
             empty_table(),
             path,
-            ["kind", "protocol", "keyless", "endpoint", "model", "api_key_env", "credential_name", "thinking", "timeout_secs", "vision_max_edge"],
+            ["kind", "protocol", "keyless", "endpoint", "model", "api_key_env", "credential_name", "thinking", "timeout_secs", "vision_max_edge", "http_headers", "transcription_language", "region", "workspace_id", "supports_store_false", "tools", "strict_confirmed_playback", "lifecycle", "thinking_budget", "reasoning_effort", "temperature", "top_p", "voice", "context_window", "max_tokens", "duplex", "vision_detail", "cache"],
         )?
     }
     out
@@ -1629,7 +2368,7 @@ priv fn merge_document(
         desired_doc,
         default_doc,
         "",
-        ["version", "blocked_apps", "private_apps"],
+        ["version", "blocked_apps", "private_apps", "allowed_urls", "blocked_urls", "allowed_shells", "blocked_shells"],
     )?
     let out = merge_providers(out, current_doc, current_cfg, base_doc, base_cfg, desired_doc, desired_cfg)?
     let out = merge_routing(out, current_doc, current_cfg, base_cfg, desired_cfg, desired_doc)?
@@ -1640,7 +2379,7 @@ priv fn merge_document(
         doc_table(desired_doc, "control"),
         doc_table(default_doc, "control"),
         "control",
-        ["task_kind", "model_timeout_secs", "max_task_responses", "max_task_secs", "monitor_id", "default_capture_source", "visible_reply_bytes", "wake_enabled", "wake_words", "early_asr_ms", "min_silence_ms", "min_speech_ms", "execution_speed", "max_actions_per_turn", "confirm_destructive", "observation_ttl_ns", "claim_ttl_ns", "focus_mismatch", "stt_engine", "stt_model", "stt_language", "tts_engine", "tts_voice", "tts_speed", "tts_volume", "push_to_talk", "echo_suppression"],
+        ["task_kind", "model_timeout_secs", "max_task_responses", "max_task_secs", "monitor_id", "verify_roi", "permission_profile", "review_policy", "default_capture_source", "visible_reply_bytes", "wake_enabled", "wake_words", "early_asr_ms", "min_silence_ms", "min_speech_ms", "execution_speed", "max_actions_per_turn", "confirm_destructive", "observation_ttl_ns", "claim_ttl_ns", "focus_mismatch", "stt_engine", "stt_model", "stt_language", "input_device", "output_device", "tts_engine", "tts_voice", "tts_speed", "tts_volume", "push_to_talk", "echo_suppression"],
     )?
     let out = sync_known_table(
         out,
@@ -1676,7 +2415,7 @@ priv fn merge_document(
         doc_table(desired_doc, "recording"),
         doc_table(default_doc, "recording"),
         "recording",
-        ["max_frames", "max_bytes", "max_duration_secs", "segment_frames", "segment_bytes", "segment_duration_secs", "audio_path"],
+        ["max_frames", "max_bytes", "max_duration_secs", "segment_frames", "segment_bytes", "segment_duration_secs", "output_dir", "include_hud", "monitor_id", "audio_path", "audio_device"],
     )?
     let out = sync_known_table(
         out,
@@ -1847,9 +2586,92 @@ priv fn merge_source_text(
     out
 }
 
+priv fn config_address_known(addr: [toml.AddrPart], keys: [toml.KeySegment]) -> bool {
+    let segments: Vec<str> = Vec.new<str>()
+    for part in addr { segments.push(part.key.clone()) }
+    for key in keys { segments.push(key.name.clone()) }
+    if segments.len() == 0 { return false }
+    if segments[0] == "control" && segments.len() == 4 && segments[1] == "verify_roi" {
+        return known_setting_key(std.text.join(segments, "."))
+    }
+    if segments[0] == "providers" || segments[0] == "profiles" {
+        // Direct provider fields plus the typed header/cache/lifecycle tables
+        // are schema-owned. Other nested extension tables remain unknown.
+        if segments.len() == 3 {
+            // direct provider field
+        } else if segments.len() == 4 && (segments[2] == "http_headers" || segments[2] == "cache" || segments[2] == "lifecycle") {
+            // typed nested field
+        } else {
+            return false
+        }
+    } else if segments.len() > 3 {
+        return false
+    }
+    known_setting_key(std.text.join(segments, "."))
+}
+
+/// Starts from the canonical document and overlays only unknown source entries.
+/// This forces a real v2 rewrite without dropping extension keys or nested
+/// provider/route metadata. Known values always come from the canonical encoder.
+priv fn merge_unknown_source_text(
+    canonical_text: str,
+    current_text: str,
+    canonical_doc: toml.Value,
+    current_doc: toml.Value,
+) -> str fails { ConfigError } {
+    let _canonical_cst = toml.parse_cst_bytes_with(canonical_text, .V1_0) catch {
+        e => fail ConfigError.Parse { detail: std.text.show(e) }
+    }
+    let current_cst = toml.parse_cst_bytes_with(current_text, .V1_0) catch {
+        e => fail ConfigError.Parse { detail: std.text.show(e) }
+    }
+    let _ = canonical_doc
+    let out = canonical_text.clone()
+    for section in current_cst.sections {
+        for item in section.items {
+            let .Entry(entry) = item else { continue }
+            if config_address_known(section.addr.view_of(), entry.keys.view_of()) { continue }
+            let source_path = entry_path(section.addr.view_of(), entry.keys.view_of())
+            let path = if source_path.starts_with("profiles.") {
+                let suffix = source_path["profiles.".len()..]
+                "providers.$suffix"
+            } else if source_path.starts_with("\"profiles\".") {
+                let suffix = source_path["\"profiles\".".len()..]
+                "providers.$suffix"
+            } else {
+                source_path.clone()
+            }
+            let span = entry.value_span
+            let raw = current_text[span.start..span.end].clone()
+            let _ = query_value(current_doc, source_path.clone())?
+            out = toml.set_value(out, path.clone(), raw) catch {
+                e => fail ConfigError.InvalidValue { key: path.clone(), detail: std.text.show(e) }
+            }
+        }
+    }
+    out
+}
+
+/// Produces the same canonical document used by `migrate_config --apply`.
+/// Unknown source entries are retained in both preview and apply.
+pub fn canonical_config_text(cfg: AppConfig) -> str fails { ConfigError } {
+    let canonical = encode_config(cfg.clone())
+    let canonical_doc = parse_config_text(canonical.clone())?
+    let source = cfg.source.text.clone()
+    let .Some(current) = source else { return canonical }
+    let current = migrate_legacy_source(current)?
+    let current_doc = parse_config_text(current.clone())?
+    merge_unknown_source_text(canonical, current, canonical_doc, current_doc)?
+}
+
 /// The locked read/merge/write half of `save_config`.
-priv fn save_config_locked(path: str, cfg: AppConfig) needs { std.sys.Fs } fails { ConfigError } {
-    let desired_text = encode_config(cfg)
+priv fn save_config_locked(path: str, cfg: AppConfig, force_canonical: bool) needs { std.sys.Fs } fails { ConfigError } {
+    let desired_text = encode_config(cfg.clone())
+    let desired_text = if cfg.source.patch is .Some(patch) {
+        apply_config_patch_text(desired_text, patch.key.clone(), patch.value.clone())?
+    } else {
+        desired_text
+    }
     let desired_doc = parse_config_text(desired_text)?
     let _ = decode_config(desired_doc)?
     let existing: Option<std.sys.Stat> = try {
@@ -1870,6 +2692,7 @@ priv fn save_config_locked(path: str, cfg: AppConfig) needs { std.sys.Fs } fails
         std.Malformed { .. } => fail ConfigError.Io { detail: "'$path' is not valid UTF-8" },
     }
     let original_source = current_source.clone()
+    current_source = migrate_legacy_source(current_source)?
     let current_doc = parse_config_text(current_source)?
     let current_cfg = decode_config(current_doc)?
     let same_source_path = cfg.source.path is .Some(source_path) && source_path == path
@@ -1881,29 +2704,54 @@ priv fn save_config_locked(path: str, cfg: AppConfig) needs { std.sys.Fs } fails
         current_cfg = decode_config(current_doc)?
     }
     let base_doc = if same_source_path && loaded_text is .Some(source) {
-        parse_config_text(source)?
+        parse_config_text(migrate_legacy_source(source)?)?
     } else {
         current_doc.clone()
     }
     let base_cfg = decode_config(base_doc)?
     let source_merge_changed = current_source != original_source
-    if base_cfg == cfg && !source_merge_changed { return }
-    let default_doc = parse_config_text(encode_config(default_config()))?
-    let output = merge_document(
-        current_source,
-        current_doc,
-        current_cfg,
-        base_doc,
-        base_cfg,
-        desired_doc,
-        cfg,
-        default_doc,
-    )?
+    let has_patch = cfg.source.patch is .Some(_)
+    if !force_canonical && !has_patch && base_cfg == cfg && !source_merge_changed { return }
+    let output = if cfg.source.patch is .Some(patch) {
+        let default_doc = parse_config_text(encode_config(default_config()))?
+        let merged = merge_document(
+            current_source,
+            current_doc,
+            current_cfg,
+            base_doc,
+            base_cfg,
+            desired_doc,
+            cfg,
+            default_doc,
+        )?
+        apply_config_patch_text(merged, patch.key.clone(), patch.value.clone())?
+    } else if force_canonical {
+        merge_unknown_source_text(desired_text, current_source, desired_doc, current_doc)?
+    } else {
+        let default_doc = parse_config_text(encode_config(default_config()))?
+        merge_document(
+            current_source,
+            current_doc,
+            current_cfg,
+            base_doc,
+            base_cfg,
+            desired_doc,
+            cfg,
+            default_doc,
+        )?
+    }
     let output_doc = parse_config_text(output)?
     let _ = decode_config(output_doc)?
-    if output == original_source { return }
-    atomic_write_private("$path.bak", original_source)?
-    atomic_write_private(path, output)?
+    if !force_canonical && output == original_source { return }
+    atomic_write_private("$path.bak", original_source.clone())?
+    atomic_write_private(path, output) catch {
+        e => {
+            // The staged replace failed. Restore the exact pre-write document;
+            // if that also fails, the private .bak remains the recovery copy.
+            let _ = atomic_write_private(path, original_source.clone()) catch { restore => { let _ = dbg(restore); } }
+            fail ConfigError.Io { detail: "cannot replace '$path'; original restored when possible: ${std.text.show(e)}" }
+        }
+    }
     ()
 }
 
@@ -1911,7 +2759,7 @@ priv fn save_config_locked(path: str, cfg: AppConfig) needs { std.sys.Fs } fails
 /// source baseline provides three-way merging; programmatic configs without a
 /// baseline fall back to a two-way diff. Existing files receive a private
 /// `.bak` containing the exact pre-write bytes.
-pub fn save_config(path: str, cfg: AppConfig) needs { std.sys.Fs } fails { ConfigError } {
+priv fn save_config_impl(path: str, cfg: AppConfig, force_canonical: bool) needs { std.sys.Fs } fails { ConfigError } {
     let updated: AppConfig = AppConfig { version: .Some(2), ..cfg.clone() }
     validate_config(updated)?
     let dir = std.path.parent(path) catch { std.NotFound { .. } => "." }
@@ -1938,7 +2786,25 @@ pub fn save_config(path: str, cfg: AppConfig) needs { std.sys.Fs } fails { Confi
         std.sys.IoError { .. } => fail ConfigError.Io { detail: "cannot lock '$lock_path'" }
     }
     defer { let _ = try std.sys.Fs.lock(lock_fd, .Unlock); }
-    save_config_locked(path, updated)?
+    save_config_locked(path, updated, force_canonical)?
+    ()
+}
+
+/// Saves only the caller's changes to the latest locked document. The loaded
+/// source baseline provides three-way merging; programmatic configs without a
+/// baseline fall back to a two-way diff. Existing files receive a private
+/// `.bak` containing the exact pre-write bytes.
+pub fn save_config(path: str, cfg: AppConfig) needs { std.sys.Fs } fails { ConfigError } {
+    save_config_impl(path, cfg, false)?
+    ()
+}
+
+/// Forces a canonical v2 rewrite even when the decoded configuration is
+/// unchanged. Unknown entries are overlaid from the latest source and the exact
+/// original bytes are retained in `.bak` before the atomic replacement.
+pub fn migrate_config(path: str) needs { std.sys.Fs } fails { ConfigError } {
+    let cfg = load_config_file(path)?
+    save_config_impl(path, cfg, true)?
     ()
 }
 

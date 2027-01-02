@@ -12,7 +12,7 @@ jobs:
       - name: Install native build and packaging dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y build-essential pkg-config libx11-dev libxrandr-dev libxtst-dev libxext-dev libwayland-dev libdbus-1-dev libdrm-dev shellcheck desktop-file-utils xvfb python3 ffmpeg alsa-utils
+          sudo apt-get install -y build-essential pkg-config libx11-dev libxrandr-dev libxtst-dev libxext-dev libwayland-dev libdbus-1-dev libdrm-dev shellcheck zip unzip desktop-file-utils xvfb python3 ffmpeg alsa-utils
       - name: Install Blood v0.0.28
         run: curl -fsSL https://blood-lang.org/install.sh | sh -s -- --version 0.0.28
       - name: Check for Blood updates
@@ -27,6 +27,39 @@ jobs:
         run: |
           export PATH="$HOME/.blood/bin:$PATH"
           blood build blooddrive.main --release -o blooddrive
+      - name: Create distribution archives and SHA256SUMS
+        run: |
+          ./install.sh dist
+          ./install.sh checksums
+      - name: Verify distribution archives
+        run: |
+          (cd dist && sha256sum -c SHA256SUMS)
+          for archive in dist/*.tar.gz dist/*.zip; do
+            ./install.sh verify "$archive"
+          done
+      - name: Round-trip distribution archives
+        run: |
+          rm -rf "$RUNNER_TEMP/blooddrive-dist-roundtrip"
+          mkdir -p "$RUNNER_TEMP/blooddrive-dist-roundtrip/tar-source" \
+            "$RUNNER_TEMP/blooddrive-dist-roundtrip/zip-source" \
+            "$RUNNER_TEMP/blooddrive-dist-roundtrip/tar-binary" \
+            "$RUNNER_TEMP/blooddrive-dist-roundtrip/zip-binary"
+          tar -xzf dist/*-source.tar.gz -C "$RUNNER_TEMP/blooddrive-dist-roundtrip/tar-source"
+          unzip -qq dist/*-source.zip -d "$RUNNER_TEMP/blooddrive-dist-roundtrip/zip-source"
+          tar -xzf dist/*-binary.tar.gz -C "$RUNNER_TEMP/blooddrive-dist-roundtrip/tar-binary"
+          unzip -qq dist/*-binary.zip -d "$RUNNER_TEMP/blooddrive-dist-roundtrip/zip-binary"
+          tar_source=$(find "$RUNNER_TEMP/blooddrive-dist-roundtrip/tar-source" -mindepth 1 -maxdepth 1 -type d)
+          zip_source=$(find "$RUNNER_TEMP/blooddrive-dist-roundtrip/zip-source" -mindepth 1 -maxdepth 1 -type d)
+          tar_binary=$(find "$RUNNER_TEMP/blooddrive-dist-roundtrip/tar-binary" -mindepth 1 -maxdepth 1 -type d)
+          zip_binary=$(find "$RUNNER_TEMP/blooddrive-dist-roundtrip/zip-binary" -mindepth 1 -maxdepth 1 -type d)
+          test -f "$tar_source/install.sh"
+          test -f "$zip_source/package.blood"
+          test ! -e "$tar_source/blooddrive"
+          test ! -e "$zip_source/blooddrive"
+          diff -r "$tar_source" "$zip_source"
+          diff -r "$tar_binary" "$zip_binary"
+          cmp blooddrive "$tar_binary/blooddrive"
+          cmp blooddrive "$zip_binary/blooddrive"
       - name: Run uncached tests
         run: |
           export PATH="$HOME/.blood/bin:$PATH"
@@ -105,5 +138,11 @@ jobs:
           grep -Fx 'version = 2' "$XDG_CONFIG_HOME/blooddrive/blooddrive.toml"
       - name: Test on-demand installation defaults
         run: sh tests/install_on_demand.sh
+      - name: Upload distribution archives and checksums
+        uses: actions/upload-artifact@v4
+        with:
+          name: blooddrive-distribution
+          path: dist/
+          if-no-files-found: error
       - name: Check diff hygiene
         run: git diff --check

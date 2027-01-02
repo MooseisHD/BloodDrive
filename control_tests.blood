@@ -765,6 +765,29 @@ data: [DONE]
     }
 }
 
+test "streaming session fails over to the backup brain without replay" {
+    provide { blooddrive.desktop.Fake, http.Client.Stub(.empty()), std.tasks.Tasks.Deterministic, std.sys.Stdio.Null, blooddrive.engine.AutoConfirm, std.sys.Env.Test, std.sys.MemFs(), std.sys.Clock.Fixed } {
+        http.ClientStubCtrl.on_post("/primary/chat", 503, "busy")
+        let sse = r#"data: {"choices":[{"delta":{"content":"{\"actions\":[],\"summary\":\"backup streamed\",\"status\":\"completed\"}"}}]}
+
+data: [DONE]
+
+"#
+        http.ClientStubCtrl.on_post("/backup/chat", 200, sse)
+        let bundle = stub_bundle()
+        bundle.brain.endpoint = .Some("https://stub.local/primary/chat")
+        let backup = bundle.brain.clone()
+        backup.name = "backup"
+        backup.endpoint = .Some("https://stub.local/backup/chat")
+        bundle.brain.fallbacks.push(backup)
+        let opts = SessionOptions { prompt: .Some("stream failover"), text_only: true, transcript: false, headless: false, task_kind: .Some(TaskKind.Run), config_path: .None, stream_replies: true }
+        let result = run_session(opts, stub_cfg(.None), bundle, [])?
+        assert result.summary == "backup streamed"
+        assert result.turns == 1 && result.observations == 1
+        assert http.ClientStubCtrl.request_count() == 4
+    }
+}
+
 test "role providers have deterministic no-provider fallbacks" {
     provide { http.Client.Stub(.empty()), std.tasks.Tasks.Deterministic } {
         let bundle = stub_bundle()

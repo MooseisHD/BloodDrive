@@ -153,8 +153,34 @@ priv fn test_env() -> std.sys.EnvMap fails { std.Malformed } {
     std.sys.EnvMap.from([
         ("HOME", "/home/agent-test"),
         ("PATH", "/usr/bin:/bin"),
+        ("CODEX_HOME", "/home/codex-home"),
+        ("CLAUDE_CONFIG_DIR", "/home/claude-home"),
+        ("GEMINI_CLI_HOME", "/home/gemini-home"),
+        ("DSH_HOME", "/home/dsh-home"),
+        ("COPILOT_HOME", "/home/copilot-home"),
+        ("GH_HOST", "github.example"),
         ("OPENCODE_CONFIG_CONTENT", "do-not-forward"),
+        ("OPENCODE_AUTH_CONTENT", "do-not-forward"),
+        ("OPENCODE_PERMISSION", "do-not-forward"),
+        ("OPENCODE_CONFIG", "do-not-forward"),
+        ("OPENCODE_CONFIG_DIR", "do-not-forward"),
         ("CODEX_THREAD_ID", "ambient-thread"),
+        ("CODEX_SESSION_ID", "ambient-session"),
+        ("CLAUDECODE", "ambient"),
+        ("CLAUDE_CODE_ENTRYPOINT", "ambient"),
+        ("CLAUDE_CODE_SESSION_ID", "ambient-session"),
+        ("AGY_PERMISSION_MODE", "ambient"),
+        ("AGY_AUTO_APPROVE", "true"),
+        ("GEMINI_APPROVAL_MODE", "ambient"),
+        ("GEMINI_YOLO", "true"),
+        ("DSH_PERMISSION_MODE", "ambient"),
+        ("CURSOR_AUTO_APPROVE", "true"),
+        ("CURSOR_UNSAFE_ALLOW_ALL", "true"),
+        ("COPILOT_ALLOW_ALL", "true"),
+        ("COPILOT_ASSISTED_APPROVAL", "true"),
+        ("QWEN_APPROVAL_MODE", "ambient"),
+        ("QWEN_YOLO", "true"),
+        ("GOOSE_MODE", "ambient"),
         ("DISPLAY", ":99"),
     ])?
 }
@@ -234,6 +260,81 @@ priv fn request_for(profile: AgentProfile) -> AgentRequest {
     agent_request(profile, "inspect the desktop", "/workspace")
 }
 
+priv fn agent_env_has(entries: [str], name: str) -> bool {
+    for entry in entries {
+        if entry.starts_with("$name=") {
+            return true
+        }
+    }
+    false
+}
+
+priv fn assert_ambient_agent_env(cmd: std.sys.Command) {
+    let entries = match cmd.env.clone() { .Some(values) => values, .None => [] }
+    let names: Vec<str> = [
+        "OPENCODE_CONFIG_CONTENT", "OPENCODE_AUTH_CONTENT", "OPENCODE_PERMISSION", "OPENCODE_CONFIG", "OPENCODE_CONFIG_DIR",
+        "CODEX_THREAD_ID", "CODEX_SESSION_ID", "CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT", "CLAUDE_CODE_SESSION_ID",
+        "AGY_PERMISSION_MODE", "AGY_AUTO_APPROVE", "GEMINI_APPROVAL_MODE", "GEMINI_YOLO", "DSH_PERMISSION_MODE",
+        "CURSOR_AUTO_APPROVE", "CURSOR_UNSAFE_ALLOW_ALL", "COPILOT_ALLOW_ALL", "COPILOT_ASSISTED_APPROVAL",
+        "QWEN_APPROVAL_MODE", "QWEN_YOLO", "GOOSE_MODE",
+    ]
+    for name in names {
+        assert !agent_env_has(entries.view_of(), name)
+    }
+}
+
+priv fn acp_transcript_for(session: str) -> str {
+    """
+    {"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentCapabilities":{"sessionCapabilities":{"resume":true}}}}
+    {"jsonrpc":"2.0","id":2,"result":{"sessionId":"$session"}}
+    {"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"$session","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"ACP answer"}}}}
+    {"jsonrpc":"2.0","id":3,"result":{"stopReason":"end_turn"}}
+    """
+}
+
+priv fn live_agent_script(root: str, executable: str, transport: AgentTransport) -> str {
+    let out = "#!/bin/sh\nprintf '%s\\n' \"$$@\" > \"$root/$executable.argv\"\n/usr/bin/env > \"$root/$executable.env\"\n"
+    if transport is .Acp {
+        out.push("""
+IFS= read -r request
+printf '%s\\n' '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentCapabilities":{"sessionCapabilities":{"resume":true}}}}'
+IFS= read -r request
+printf '%s\\n' '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"session-1"}}'
+IFS= read -r request
+printf '%s\\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session-1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"ACP answer"}}}}'
+printf '%s\\n' '{"jsonrpc":"2.0","id":3,"result":{"stopReason":"end_turn"}}'
+""")
+    } else if executable == "claude" {
+        out.push("""
+IFS= read -r request
+printf '%s\\n' '{"type":"system","subtype":"init","session_id":"claude-session"}'
+printf '%s\\n' '{"type":"assistant","message":{"content":[{"type":"text","text":"ignored"}]}}'
+printf '%s\\n' '{"type":"result","subtype":"success","is_error":false,"session_id":"claude-session","result":"Claude answer"}'
+""")
+    } else {
+        out.push("""
+IFS= read -r request || true
+printf '%s\\n' '{"type":"thread.started","thread_id":"thread-1"}'
+printf '%s\\n' '{"type":"item.completed","item":{"type":"agent_message","text":"Codex answer"}}'
+printf '%s\\n' '{"type":"turn.completed"}'
+""")
+    }
+    out
+}
+
+priv fn assert_ambient_env_text(text: str) {
+    let names: Vec<str> = [
+        "OPENCODE_CONFIG_CONTENT", "OPENCODE_AUTH_CONTENT", "OPENCODE_PERMISSION", "OPENCODE_CONFIG", "OPENCODE_CONFIG_DIR",
+        "CODEX_THREAD_ID", "CODEX_SESSION_ID", "CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT", "CLAUDE_CODE_SESSION_ID",
+        "AGY_PERMISSION_MODE", "AGY_AUTO_APPROVE", "GEMINI_APPROVAL_MODE", "GEMINI_YOLO", "DSH_PERMISSION_MODE",
+        "CURSOR_AUTO_APPROVE", "CURSOR_UNSAFE_ALLOW_ALL", "COPILOT_ALLOW_ALL", "COPILOT_ASSISTED_APPROVAL",
+        "QWEN_APPROVAL_MODE", "QWEN_YOLO", "GOOSE_MODE",
+    ]
+    for name in names {
+        assert !text.contains("$name=")
+    }
+}
+
 priv fn assert_one_call(state: std.sync.Shared<std.sync.Mutex<FakeAgentState>>, program: str) {
     std.sync.Shared.with_mutex<FakeAgentState, ()>(state, |mut s: FakeAgentState| {
         assert s.calls.len() == 1
@@ -283,6 +384,12 @@ priv const CODEX_TRANSCRIPT: str = """
 {"type":"turn.completed"}
 """
 
+priv const CLAUDE_TRANSCRIPT: str = """
+{"type":"system","subtype":"init","session_id":"claude-session"}
+{"type":"assistant","message":{"content":[{"type":"text","text":"not the final reply"}]}}
+{"type":"result","subtype":"success","is_error":false,"session_id":"claude-session","result":"Claude answer"}
+"""
+
 priv const ACP_LIVE_SCRIPT: str = """
 #!/bin/sh
 printf '%s\\n' '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentCapabilities":{"sessionCapabilities":{"resume":true}}}}'
@@ -321,6 +428,63 @@ test "installed presets build safe fixed commands" {
         assert cx_cmd.args == ["exec", "--skip-git-repo-check", "--json", "resume", "thread-1", "-"]
         let cx_env = match cx_cmd.env.clone() { .Some(entries) => entries, .None => [] }
         assert !cx_env.contains("CODEX_THREAD_ID=ambient-thread")
+    }
+}
+
+test "all installed presets launch with isolated protocol environments" {
+    let cases: Vec<(str, str, Vec<str>, AgentTransport, AgentInput)> = [
+        ("claude", "claude", ["-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose"], .Ndjson, .StreamJson),
+        ("codex", "codex", ["exec", "--skip-git-repo-check", "--json", "-"], .Ndjson, .Stdin),
+        ("agy", "agy", ["acp"], .Acp, .Stdin),
+        ("opencode", "opencode", ["acp"], .Acp, .Stdin),
+        ("gemini", "gemini", ["--acp", "--approval-mode", "default"], .Acp, .Stdin),
+        ("dsh", "dsh", ["--profile", "acp"], .Acp, .Stdin),
+        ("cursor", "cursor-agent", ["--disable-auto-update", "acp"], .Acp, .Stdin),
+        ("copilot", "copilot", ["--acp"], .Acp, .Stdin),
+        ("qwen", "qwen", ["--acp"], .Acp, .Stdin),
+        ("goose", "goose", ["acp"], .Acp, .Stdin),
+        ("droid", "droid", ["exec", "--output-format", "acp"], .Acp, .Stdin),
+        ("grok", "grok", ["agent", "stdio"], .Acp, .Stdin),
+        ("cline", "cline", ["--acp"], .Acp, .Stdin),
+        ("kiro", "kiro-cli", ["acp", "--agent-engine", "v3", "--auth-method", "cli"], .Acp, .Stdin),
+    ]
+    let env = test_env()?
+    provide { std.sys.Env.Fixed(move env) } {
+        for (name, executable, args, transport, input) in cases {
+            let profile = require_preset(name)?
+            validate_agent_profile(profile.clone())?
+            assert profile.executable == executable
+            assert profile.transport == transport
+            assert profile.input == input
+            let cmd = agent_command(request_for(profile))?
+            assert cmd.program == executable
+            assert cmd.args == args
+            assert_ambient_agent_env(cmd.clone())
+            let entries = match cmd.env.clone() { .Some(values) => values, .None => [] }
+            if name == "codex" {
+                assert entries.contains("CODEX_HOME=/home/codex-home")
+            } else if name == "claude" {
+                assert entries.contains("CLAUDE_CONFIG_DIR=/home/claude-home")
+            } else if name == "gemini" {
+                assert entries.contains("GEMINI_CLI_HOME=/home/gemini-home")
+                assert entries.contains("NO_BROWSER=true")
+            } else if name == "dsh" {
+                assert entries.contains("DSH_HOME=/home/dsh-home")
+            } else if name == "copilot" {
+                assert entries.contains("COPILOT_HOME=/home/copilot-home")
+                assert entries.contains("GH_HOST=github.example")
+            } else if name == "agy" {
+                assert entries.contains("AGY_CLI_DISABLE_AUTO_UPDATE=true")
+            } else if name == "opencode" {
+                assert entries.contains("OPENCODE_CLIENT=acp")
+                assert entries.contains("OPENCODE_ENABLE_QUESTION_TOOL=false")
+            } else if name == "droid" {
+                assert entries.contains("DROID_DISABLE_AUTO_UPDATE=true")
+                assert entries.contains("FACTORY_DROID_AUTO_UPDATE_ENABLED=false")
+            } else if name == "cline" {
+                assert entries.contains("CLINE_SESSION_BACKEND_MODE=local")
+            }
+        }
     }
 }
 
@@ -522,6 +686,152 @@ test "OpenCode resume handle and handoff reach the next invocation" {
     })
 }
 
+test "live processes exercise every preset argv environment protocol and resume" {
+    if std.os.target() is .Windows | .Wasm {
+        return
+    }
+    let root = "/tmp/opencode/dd-agent-all-presets-${std.os.current_pid()}"
+    let cases: Vec<(str, str, AgentTransport, str, str)> = [
+        ("claude", "claude", .Ndjson, "claude-session", "Claude answer"),
+        ("codex", "codex", .Ndjson, "thread-1", "Codex answer"),
+        ("agy", "agy", .Acp, "session-1", "ACP answer"),
+        ("opencode", "opencode", .Acp, "session-1", "ACP answer"),
+        ("gemini", "gemini", .Acp, "session-1", "ACP answer"),
+        ("dsh", "dsh", .Acp, "session-1", "ACP answer"),
+        ("cursor", "cursor-agent", .Acp, "session-1", "ACP answer"),
+        ("copilot", "copilot", .Acp, "session-1", "ACP answer"),
+        ("qwen", "qwen", .Acp, "session-1", "ACP answer"),
+        ("goose", "goose", .Acp, "session-1", "ACP answer"),
+        ("droid", "droid", .Acp, "session-1", "ACP answer"),
+        ("grok", "grok", .Acp, "session-1", "ACP answer"),
+        ("cline", "cline", .Acp, "session-1", "ACP answer"),
+        ("kiro", "kiro-cli", .Acp, "session-1", "ACP answer"),
+    ]
+    let launch_base = test_env()?
+    let launch_env = launch_base.set("PATH", "$root:/usr/bin:/bin")?
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live, Live, DenyAgentPermission, std.sys.Env.Fixed(move launch_env) } {
+        defer { let _ = std.sys.Fs.remove_tree(root.clone()) catch { e => { let _ = dbg(e); () } } }
+        std.sys.Fs.make_dir_all(root.clone())?
+        for (name, executable, transport, resume, expected) in cases.clone() {
+            let _ = (name.clone(), resume.clone(), expected.clone())
+            std.sys.write_text("$root/$executable", live_agent_script(root, executable.clone(), transport))?
+        }
+        let chmod = std.sys.command("/bin/chmod")
+        std.sys.arg(mut chmod, "+x")
+        for (name, executable, transport, resume, expected) in cases.clone() {
+            let _ = (name.clone(), transport, resume.clone(), expected.clone())
+            std.sys.arg(mut chmod, "$root/$executable")
+        }
+        let _ = std.sys.Process.run(chmod)?
+        for (name, executable, transport, resume, expected) in cases {
+            let base = test_env()?
+            let env = base.set("PATH", "$root:/usr/bin:/bin")?
+            let cancel = std.tasks.CancelSource.new()
+            defer std.tasks.CancelSource.close(move cancel)
+            let profile = require_preset(name)?
+            let expected_args = profile.args.clone()
+            let request = agent_request(profile, "inspect the desktop", "/tmp")
+            request.context.conversation_id = .Some(resume.clone())
+            provide { std.sys.Env.Fixed(move env) } {
+                let reply = run_foreground_agent(request, cancel)?
+                assert reply.text == expected
+                assert reply.conversation_id == .Some(resume.clone())
+            }
+            let argv = std.sys.Fs.read_text("$root/$executable.argv")?
+            for arg in expected_args {
+                assert argv.contains(arg)
+            }
+            if name == "claude" {
+                assert argv.contains("--resume")
+                assert argv.contains("claude-session")
+            } else if name == "codex" {
+                assert argv.contains("resume")
+                assert argv.contains("thread-1")
+            }
+            let child_env = std.sys.Fs.read_text("$root/$executable.env")?
+            assert_ambient_env_text(child_env)
+        }
+    }
+}
+
+test "every ACP preset processes resume and protocol output through the runner" {
+    let cases: Vec<(str, str, Vec<str>)> = [
+        ("agy", "agy", ["acp"]),
+        ("opencode", "opencode", ["acp"]),
+        ("gemini", "gemini", ["--acp", "--approval-mode", "default"]),
+        ("dsh", "dsh", ["--profile", "acp"]),
+        ("cursor", "cursor-agent", ["--disable-auto-update", "acp"]),
+        ("copilot", "copilot", ["--acp"]),
+        ("qwen", "qwen", ["--acp"]),
+        ("goose", "goose", ["acp"]),
+        ("droid", "droid", ["exec", "--output-format", "acp"]),
+        ("grok", "grok", ["agent", "stdio"]),
+        ("cline", "cline", ["--acp"]),
+        ("kiro", "kiro-cli", ["acp", "--agent-engine", "v3", "--auth-method", "cli"]),
+    ]
+    for (name, executable, args) in cases {
+        let state = fake_state([fake_capture(0, acp_transcript_for("session-1"), "")])
+        defer std.sync.Shared.release_mutex<FakeAgentState>(move state)
+        let env = test_env()?
+        let cancel = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move cancel)
+        provide { FakeAgentRunner(state), std.sys.Env.Fixed(move env) } {
+            let profile = require_preset(name)?
+            let request = request_for(profile)
+            request.context.conversation_id = .Some("session-1")
+            let cmd = agent_command(request.clone())?
+            assert cmd.program == executable
+            assert cmd.args == args
+            assert_ambient_agent_env(cmd)
+            let reply = run_foreground_agent(request, cancel)?
+            assert reply.text == "ACP answer"
+            assert reply.conversation_id == .Some("session-1".clone())
+        }
+        std.sync.Shared.with_mutex<FakeAgentState, ()>(state, |mut s: FakeAgentState| {
+            assert s.calls.len() == 1
+            let call = s.calls.get_cloned(0)
+            if call is .Some(value) {
+                assert value.cmd.program == executable
+                assert value.transport is .Acp
+                assert value.input is .Stdin
+                assert value.resume == .Some("session-1".clone())
+                assert value.mcp_servers_json == "[]"
+            } else {
+                assert false
+            }
+        })
+    }
+}
+
+test "Claude stream-json resumes with its protocol-specific argv and input" {
+    let state = fake_state([fake_capture(0, CLAUDE_TRANSCRIPT, "")])
+    defer std.sync.Shared.release_mutex<FakeAgentState>(move state)
+    let env = test_env()?
+    let cancel = std.tasks.CancelSource.new()
+    defer std.tasks.CancelSource.close(move cancel)
+    provide { FakeAgentRunner(state), std.sys.Env.Fixed(move env) } {
+        let profile = require_preset("claude")?
+        let request = request_for(profile)
+        request.context.conversation_id = .Some("claude-session")
+        let cmd = agent_command(request.clone())?
+        assert cmd.args == ["-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose", "--resume", "claude-session"]
+        assert_ambient_agent_env(cmd)
+        let reply = run_foreground_agent(request, cancel)?
+        assert reply.text == "Claude answer"
+        assert reply.conversation_id == .Some("claude-session".clone())
+        assert !reply.text.contains("not the final reply")
+    }
+    std.sync.Shared.with_mutex<FakeAgentState, ()>(state, |mut s: FakeAgentState| {
+        let call = s.calls.get_cloned(0)
+        if call is .Some(value) {
+            assert value.input is .StreamJson
+            assert value.resume == .Some("claude-session".clone())
+        } else {
+            assert false
+        }
+    })
+}
+
 test "Codex NDJSON keeps only the final agent message" {
     let state = fake_state([fake_capture(0, CODEX_TRANSCRIPT, "")])
     defer std.sync.Shared.release_mutex<FakeAgentState>(move state)
@@ -639,6 +949,64 @@ test "reply limit and invalid resume handles fail closed" {
         e => { let _ = dbg(e); false },
     }
     assert bad_resume
+}
+
+test "config-home isolation disables Codex and rejects ambient JSON servers" {
+    let env: std.sys.EnvMap = std.sys.EnvMap.from([
+        ("HOME", "/home/isolated-agent"),
+        ("CODEX_HOME", "/codex-home"),
+        ("PATH", "/usr/bin:/bin"),
+    ])?
+    provide { std.sys.Env.Fixed(move env), std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/home/isolated-agent/.cursor")?
+        std.sys.write_text("/home/isolated-agent/.cursor/mcp.json", "{\"mcpServers\":{\"blooddrive\":{\"command\":\"/bin/true\"}}}")?
+        let cursor = request_for(require_preset("cursor")?)
+        let rejected = try {
+            let _ = validate_agent_config_isolation(mut cursor)?
+            false
+        } catch {
+            AgentError.InvalidProfile { .. } => true,
+            e => { let _ = dbg(e); false },
+        }
+        assert rejected
+        std.sys.write_text("/home/isolated-agent/.cursor/mcp.json", "{\"mcpServers\":{\"other\":{\"command\":\"/bin/true\"}}}")?
+        let _ = validate_agent_config_isolation(mut cursor)?
+
+        std.sys.Fs.make_dir_all("/codex-home")?
+        std.sys.write_text("/codex-home/config.toml", "[mcp_servers.blooddrive]\ncommand='/bin/true'\n")?
+        let codex = request_for(require_preset("codex")?)
+        let isolated = validate_agent_config_isolation(mut codex)?
+        assert isolated.codex_ambient_registration
+        let cmd = agent_command(isolated)?
+        assert cmd.args.contains("-c")
+        assert cmd.args.contains("mcp_servers.blooddrive.enabled=false")
+    }
+}
+
+test "live runner sends Claude stream-json user envelopes" {
+    if std.os.target() is .Windows | .Wasm {
+        return
+    }
+    let root = "/tmp/opencode/dd-agent-stream-json-${std.os.current_pid()}"
+    let script = "$root/agent.sh"
+    let input_path = "$root/input.json"
+    let cancel = std.tasks.CancelSource.new()
+    defer std.tasks.CancelSource.close(move cancel)
+    provide { std.sys.Host, Live, DenyAgentPermission } {
+        defer { let _ = std.sys.Fs.remove_tree(root.clone()) catch { e => { let _ = dbg(e); () } } }
+        std.sys.Fs.make_dir_all(root.clone())?
+        std.sys.write_text(script.clone(), """
+#!/bin/sh
+IFS= read -r line
+printf '%s' "$$line" > "$$1"
+""")?
+        let cmd = std.sys.command("/bin/sh")
+        std.sys.arg(mut cmd, script)
+        std.sys.arg(mut cmd, input_path)
+        let _ = AgentProcessRunner.run(cmd, .Ndjson, .StreamJson, "hello world", "/tmp", .None, "[]", 1000000000, cancel)?
+        let input = std.sys.Fs.read_text(input_path)?
+        assert input == "{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":\"hello world\"}}"
+    }
 }
 
 test "live ACP cancellation before start never spawns a process" {
@@ -966,6 +1334,21 @@ priv fn shell_test_config(source: str) -> blooddrive.config.AppConfig {
     }
 }
 
+test "configured shell profiles accept every installed preset" {
+    let cases: Vec<(str, AgentPreset)> = [
+        ("claude", .Claude), ("codex", .Codex), ("agy", .Agy), ("opencode", .OpenCode),
+        ("gemini", .Gemini), ("dsh", .Dsh), ("cursor", .Cursor), ("copilot", .Copilot),
+        ("qwen", .Qwen), ("goose", .Goose), ("droid", .Droid), ("grok", .Grok),
+        ("cline", .Cline), ("kiro", .Kiro),
+    ]
+    for (kind, preset) in cases {
+        let cfg = shell_test_config("[shell]\nselected='private'\n[shells.private]\nkind='$kind'\ndesktop='off'\n")
+        let request = configured_shell_request(cfg, "inspect", "/workspace")?
+        assert request.profile.preset == preset
+        assert request.profile.desktop_required == false
+    }
+}
+
 test "configured shell profiles decode native presets and timeout" {
     let cfg = shell_test_config("""
 [routing]
@@ -1012,12 +1395,36 @@ input = 'argument'
     }
 }
 
+test "configured custom ACP profiles retain required desktop attachment" {
+    let cfg = shell_test_config("""
+[shell]
+selected = 'custom-acp'
+[shells.custom-acp]
+kind = 'custom'
+desktop = 'required'
+transport = 'acp'
+executable = '/opt/custom-agent'
+""")
+    let request = configured_shell_request(cfg, "inspect", "/workspace")?
+    assert request.profile.preset is .Custom
+    assert request.profile.desktop_required
+    assert request.profile.transport is .Acp
+    let binding = fixed_agent_binding()
+    let managed = managed_request_for_test(request.profile, binding)
+    let env = test_env()?
+    provide { std.sys.Env.Fixed(move env) } {
+        let cmd = agent_command(managed)?
+        assert cmd.program == "/opt/custom-agent"
+        assert cmd.args.len() == 0
+    }
+}
+
 test "configured shell profiles fail closed without owner attachment" {
     let required = shell_test_config("""
 [shell]
-selected = 'codex'
-[shells.codex]
-kind = 'codex'
+selected = 'cline'
+[shells.cline]
+kind = 'cline'
 desktop = 'required'
 """)
     let rejected = try {
@@ -1200,6 +1607,91 @@ test "configured OpenCode required profile automatically binds the daemon Owner"
     }
 }
 
+test "configured custom ACP required profile binds the daemon Owner" {
+    let cfg = shell_test_config("""
+[shell]
+selected = 'custom-acp'
+[shells.custom-acp]
+kind = 'custom'
+desktop = 'required'
+transport = 'acp'
+executable = '/opt/custom-agent'
+""")
+    let agent = fake_state([fake_capture(0, acp_transcript_for("session-1"), "")])
+    defer std.sync.Shared.release_mutex<FakeAgentState>(move agent)
+    let ipc = fake_ipc_state()
+    defer std.sync.Shared.release_mutex<FakeIpcState>(move ipc)
+    let env: std.sys.EnvMap = std.sys.EnvMap.from([
+        ("HOME", "/home/custom-attach"),
+        ("BLOODDRIVE_DAEMON_EXECUTABLE", "/opt/blood drive/blooddrive"),
+        ("PATH", "/usr/bin:/bin"),
+    ])?
+    let cancel = std.tasks.CancelSource.new()
+    defer std.tasks.CancelSource.close(move cancel)
+    provide {
+        FakeAgentRunner(agent), FakeIpcHost(ipc), DenyAgentPermission,
+        std.sys.Env.Fixed(move env), std.sys.MemFs(), std.sys.Random.Fixed,
+        std.sys.Process.Test, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Clock.Fixed,
+    } {
+        let run = "/home/custom-attach/.local/share/blooddrive/run"
+        std.sys.Fs.make_dir_all("$run/ipc")?
+        std.sys.write_text("$run/ipc/auth.token", "instance-a")?
+        std.sys.write_text("$run/daemon.json", std.json.encode(blooddrive.daemon.DaemonProcess {
+            pid: std.os.current_pid().to_u64(), started_ns: 42, state: "running",
+        }))?
+        std.sys.Fs.make_dir_all("/proc/${std.os.current_pid().to_u64()}")?
+        std.sys.write_text("/proc/${std.os.current_pid().to_u64()}/status", "State: S (sleeping)\n")?
+        let reply = run_configured_shell(cfg, "inspect", "/workspace", cancel, .None, "/agent-config")?
+        assert reply.text == "ACP answer"
+        std.sync.Shared.with_mutex<FakeAgentState, ()>(agent, |mut s: FakeAgentState| {
+            assert s.calls.len() == 1
+            let call = s.calls.get_cloned(0)
+            if call is .Some(value) {
+                let servers: Vec<std.json.Value> = std.json.decode(value.mcp_servers_json.clone())?
+                assert servers.len() == 1
+                assert json_field_text(servers[0].clone(), "name") == .Some("blooddrive".clone())
+            } else {
+                assert false
+            }
+        })
+        std.sync.Shared.with_mutex<FakeIpcState, ()>(ipc, |mut s: FakeIpcState| {
+            assert s.requests.len() == 2
+            assert s.requests[0] is .ShellBind
+            assert s.requests[1] is .ShellRetire
+        })
+    }
+}
+
+test "Codex and Claude required attachments use invocation-only configuration" {
+    let binding = fixed_agent_binding()
+    let codex = require_preset("codex")?
+    codex.desktop_required = true
+    let codex_request = managed_request_for_test(codex, binding.clone())
+    let env = test_env()?
+    provide { std.sys.Env.Fixed(move env) } {
+        let cmd = agent_command(codex_request)?
+        assert cmd.args.len() > 2
+        assert cmd.args.contains("-c")
+        assert cmd.args.contains("mcp_servers.blooddrive.enabled=false") == false
+        let entries = match cmd.env.clone() { .Some(values) => values, .None => [] }
+        assert agent_env_has(entries, "BLOODDRIVE_SHELL_RUN_ID")
+    }
+
+    let claude = require_preset("claude")?
+    claude.desktop_required = true
+    let claude_request = managed_request_for_test(claude, binding)
+    claude_request.claude_config_path = .Some("/tmp/opencode/claude-test.json")
+    claude_request.context.conversation_id = .Some("claude-session")
+    let env2 = test_env()?
+    provide { std.sys.Env.Fixed(move env2) } {
+        let cmd = agent_command(claude_request)?
+        assert cmd.args.contains("--mcp-config")
+        assert cmd.args.contains("/tmp/opencode/claude-test.json")
+        assert cmd.args.contains("--resume")
+        assert cmd.args.contains("claude-session")
+    }
+}
+
 test "ACP permission returns selected after the local Owner approval" {
     let binding = fixed_agent_binding()
     let profile = require_preset("opencode")?
@@ -1378,5 +1870,157 @@ test "manual ACP arrays stay validated without weakening required attachment" {
             e => { let _ = dbg(e); false },
         }
         assert rejected
+    }
+}
+
+test "named agent attaches retires and keeps preset context separate" {
+    let agent = fake_state([fake_capture(0, OPENCODE_NEW_TRANSCRIPT, "")])
+    defer std.sync.Shared.release_mutex<FakeAgentState>(move agent)
+    let ipc = fake_ipc_state()
+    defer std.sync.Shared.release_mutex<FakeIpcState>(move ipc)
+    let env: std.sys.EnvMap = std.sys.EnvMap.from([
+        ("HOME", "/home/named-agent"),
+        ("PWD", "/workspace"),
+        ("BLOODDRIVE_DAEMON_EXECUTABLE", "/opt/blood drive/blooddrive"),
+    ])?
+    let cancel = std.tasks.CancelSource.new()
+    defer std.tasks.CancelSource.close(move cancel)
+    provide {
+        FakeAgentRunner(agent), FakeIpcHost(ipc), DaemonAgentPermissionGate,
+        blooddrive.engine.AutoConfirm, std.sys.Env.Fixed(move env), std.sys.MemFs(),
+        std.sys.Random.Fixed, std.sys.Process.Test, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Clock.Fixed,
+    } {
+        let run = "/home/named-agent/.local/share/blooddrive/run"
+        std.sys.Fs.make_dir_all("$run/ipc")?
+        std.sys.write_text("$run/ipc/auth.token", "instance-a")?
+        std.sys.write_text("$run/daemon.json", std.json.encode(blooddrive.daemon.DaemonProcess {
+            pid: std.os.current_pid().to_u64(), started_ns: 42, state: "running",
+        }))?
+        std.sys.Fs.make_dir_all("/proc/${std.os.current_pid().to_u64()}")?
+        std.sys.write_text("/proc/${std.os.current_pid().to_u64()}/status", "State: S (sleeping)\n")?
+        let configured = AgentContext { conversation_id: .Some("configured-thread"), handoff: .None }
+        save_agent_context("/agent-config", configured.clone())?
+        let reply = run_named_agent("opencode", "inspect", "/workspace", true, cancel, .None, "/agent-config")?
+        assert reply.text == "Hello world"
+        assert reply.conversation_id == .Some("oc-session-1")
+        let direct = load_agent_context("/agent-config/agents/opencode")?
+        assert direct.conversation_id == .Some("oc-session-1")
+        assert direct.handoff is .Some
+        assert load_agent_context("/agent-config")? == configured
+        std.sync.Shared.with_mutex<FakeIpcState, ()>(ipc, |mut s: FakeIpcState| {
+            assert s.requests.len() == 2
+            assert s.requests[0] is .ShellBind
+            assert s.requests[1] is .ShellRetire
+        })
+    }
+}
+
+test "named agent failures preserve context and reject unsupported attachment" {
+    let rejected = try {
+        let _ = named_agent_request("cline", "inspect", "/workspace", true)?
+        false
+    } catch {
+        AgentError.InvalidProfile { .. } => true,
+        e => { let _ = dbg(e); false },
+    }
+    assert rejected
+
+    let prior = AgentContext {
+        conversation_id: .Some("prior-session"),
+        handoff: .Some(make_agent_handoff("prior prompt", "prior reply")?),
+    }
+    let agent = failing_fake_state(AgentError.Protocol { detail: "incomplete reply" })
+    defer std.sync.Shared.release_mutex<FakeAgentState>(move agent)
+    let ipc = fake_ipc_state()
+    defer std.sync.Shared.release_mutex<FakeIpcState>(move ipc)
+    let env = test_env()?
+    let cancel = std.tasks.CancelSource.new()
+    defer std.tasks.CancelSource.close(move cancel)
+    provide {
+        FakeAgentRunner(agent), FakeIpcHost(ipc), DenyAgentPermission,
+        std.sys.Env.Fixed(move env), std.sys.MemFs(), std.sys.Random.Fixed,
+        std.sys.Process.Test, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Clock.Fixed,
+    } {
+        save_agent_context("/agent-config/agents/opencode", prior.clone())?
+        let failed = try {
+            let _ = run_named_agent("opencode", "next prompt", "/workspace", false, cancel, .None, "/agent-config")?
+            false
+        } catch {
+            AgentError.Protocol { .. } => true,
+            e => { let _ = dbg(e); false },
+        }
+        assert failed
+        assert load_agent_context("/agent-config/agents/opencode")? == prior
+        std.sync.Shared.with_mutex<FakeIpcState, ()>(ipc, |mut s: FakeIpcState| {
+            assert s.requests.len() == 0
+        })
+    }
+}
+
+priv fn semantic_test_node(token: str, editable: bool) -> blooddrive.desktop.SemanticNode {
+    blooddrive.desktop.SemanticNode {
+        id: "semantic-node",
+        app: "editor",
+        role: "text",
+        name: "Editor",
+        description: "",
+        depth: 1,
+        active: false,
+        focused: false,
+        showing: true,
+        visible: true,
+        bounds: .None,
+        element_token: token.clone(),
+        editable,
+    }
+}
+
+priv fn semantic_test_tree() -> blooddrive.desktop.SemanticTree {
+    blooddrive.desktop.SemanticTree {
+        backend: "mock",
+        mode: "tree",
+        truncated: false,
+        nodes: [semantic_test_node("window-token", false), semantic_test_node("edit-token", true)],
+    }
+}
+
+layer SemanticAtspiFake: blooddrive.desktop.AtspiButtonOps {
+    fn buttons() -> Option<blooddrive.desktop.SemanticTree> { .Some(semantic_test_tree()) }
+    fn press(target: blooddrive.desktop.DesktopButtonTarget) -> i64 { let _ = target; -1 }
+    fn launch_app(target: str) -> i64 { if target == "editor.desktop" { 0 } else { -2 } }
+    fn focus_window(token: str) -> i64 { if token == "window-token" { 0 } else { -2 } }
+    fn paste_text(token: str, text: str) -> i64 {
+        if token == "edit-token" && text == "héllo 😀" { 0 } else { -2 }
+    }
+}
+
+test "semantic host intents use exact native targets and fresh guards" {
+    provide { SemanticAtspiFake } {
+        let tree = semantic_test_tree()
+        assert run_semantic_host_intent(.LaunchApp, "editor.desktop", "", tree.clone()) == .Launched
+        assert run_semantic_host_intent(.FocusWindow, "window-token", "", tree.clone()) == .Focused
+        assert run_semantic_host_intent(.ClipboardPaste, "edit-token", "héllo 😀", tree.clone()) == .Pasted
+        assert run_semantic_host_intent(.FocusWindow, "missing-token", "", tree.clone()) == .Stale
+        assert run_semantic_host_intent(.FocusWindow, "", "", tree.clone()) == .InvalidTarget
+        assert run_semantic_host_intent(.LaunchApp, "../editor.desktop", "", tree.clone()) == .InvalidTarget
+        assert run_semantic_host_intent(.LaunchApp, "--help", "", tree.clone()) == .InvalidTarget
+
+        let duplicate = blooddrive.desktop.SemanticTree {
+            nodes: [semantic_test_node("window-token", false), semantic_test_node("window-token", false)],
+            ..tree.clone()
+        }
+        assert run_semantic_host_intent(.FocusWindow, "window-token", "", duplicate) == .Ambiguous
+        let partial = blooddrive.desktop.SemanticTree { truncated: true, ..tree.clone() }
+        assert run_semantic_host_intent(.LaunchApp, "editor.desktop", "", partial.clone()) == .Launched
+        assert run_semantic_host_intent(.FocusWindow, "window-token", "", partial) == .Incomplete
+        let non_editable = blooddrive.desktop.SemanticTree {
+            nodes: [semantic_test_node("edit-token", false)],
+            ..tree.clone()
+        }
+        assert run_semantic_host_intent(.ClipboardPaste, "edit-token", "text", non_editable) == .InvalidTarget
+        assert semantic_host_intent_from_str("launch_app") == .Some(.LaunchApp)
+        assert semantic_host_intent_from_str("focus_window") == .Some(.FocusWindow)
+        assert semantic_host_intent_from_str("clipboard_paste") == .Some(.ClipboardPaste)
+        assert semantic_host_intent_from_str("unknown") is .None
     }
 }

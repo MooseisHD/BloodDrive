@@ -14,27 +14,27 @@ with small C shims for the native desktop APIs.
 
 ## Current verification snapshot
 
-Local milestone `5634284` adds a shared AT-SPI observation snapshot with a 100 ms discovery budget, reusable dynamic MCP response buffers, TTL-based delivered-observation compaction, coalesced portal leases, row-copy composition fast paths, and a native zlib PNG encoder with Sub/Up filtering.
+The source tree is based on pushed milestone `01e3b78` and includes the latest confirmation-safety
+and portal-reliability working-tree edits. `blood check --all-errors`, **718/718** uncached project
+tests, and `blood lint` with **0 findings** pass. The confirmation regression advances monotonic time
+inside the approval callback and verifies that an expired observation cannot inject input.
 
-Local milestone `5634284` passes `blood check --all-errors`, **685/685** uncached project tests, and
-`blood lint` with **0 findings**. The release binary at `/home/gumbyj/.local/bin/blooddrive` matches
-the source SHA-256 `fa403439b577ba7dbb6811094b84d3478b7f3258007e85a917c8884a347a5730`.
-The on-demand daemon now owns one combined GNOME portal session for capture and input; each
-dispatcher reuses one resident MCP child and forwards modern `server/discover` negotiation.
-Capability, discovery, status, and diagnostics probes do not trigger consent. Leases, atomic private restore-token
-rotation, denial latching, stop-file cancellation, and idle/Emergency Stop cleanup are implemented.
+These are source and deterministic-test results, not a new release or hardware-acceptance claim. No
+integration build or reinstall was performed after the latest edits. The existing release binary at
+`/home/gumbyj/.local/bin/blooddrive` and the other release copy match SHA-256
+`2bf615237bbb4e00542a80090e6ffbc32f1895d5b960d900be5f5703f7e7a370`, but predate the working-tree
+changes above. `blooddrive.service` remains **disabled and inactive**.
 
-Unlocked GNOME verification passed three-stream capture, sequential and concurrent dispatcher reuse,
-and idle shutdown. A real OpenCode/Basalt task completed `desktop_observe` and `move_cursor`. Genuine
-HUD approval completed a destructive drag with the correct mixed-scale DP-3 endpoint `(3072,2724)`;
-an unapproved timeout failed closed. A complete final benchmark has not finished; the partial
-report is not acceptance evidence.
+Earlier unlocked GNOME verification passed three-stream capture, sequential and concurrent dispatcher
+reuse, and idle shutdown. A real OpenCode/Basalt task completed `desktop_observe` and `move_cursor`.
+Genuine HUD approval completed a destructive drag with the correct mixed-scale DP-3 endpoint
+`(3072,2724)`; an unapproved timeout failed closed. Those historical results do not replace the
+remaining physical acceptance runs.
 
-`blooddrive.service` remains disabled/inactive. OpenCode's `mcp-dispatch`/`pool=false` registration,
-REA, and Basalt `mistral` with the **1,048,576-token** context are preserved. Native ASan is currently
-environment-blocked by the missing `libclang_rt.asan` runtime. Physical speaker, voice
-interruption/recovery, native HUD exclusion, recording, and extended stability remain open. BloodDrive
-is not yet production ready. See [HANDOFF.md](HANDOFF.md) for the complete evidence and blockers.
+OpenCode's `mcp-dispatch`/`pool=false` registration, REA, and Basalt `mistral` with the
+**1,048,576-token** context are preserved. Physical speaker, voice interruption/recovery, native HUD
+exclusion, recording, and extended stability remain open. BloodDrive is not yet production ready.
+See [HANDOFF.md](HANDOFF.md) for the complete evidence and blockers.
 
 The following native/integration results were also recorded in the verification log:
 

@@ -14,14 +14,24 @@ namespace blooddrive.daemon
 @derive(Copy, std.Eq, std.Show, std.Json)
 pub enum ExecutionMode { Run, Plan, Guide }
 
-/// Scalar values accepted by `ConfigUpdate`. Arrays and nested objects stay
-/// outside this patch API until they have an explicit configuration contract.
+/// One named nested object entry. A struct is required because Blood's JSON
+/// derive does not implement tuples inside recursive enums.
+@derive(std.Eq, std.Show, std.Json)
+pub struct ConfigObjectEntry {
+    name: str,
+    value: ConfigValue,
+}
+
+/// Values accepted by the shared schema-driven `ConfigUpdate` path. Objects use
+/// named entries so nested provider/route values retain their TOML key names.
 @derive(std.Eq, std.Show, std.Json)
 pub enum ConfigValue {
     String { text: str },
     Integer { number: i64 },
     Float { number: f64 },
     Boolean { value: bool },
+    Array { items: Vec<ConfigValue> },
+    Object { entries: Vec<ConfigObjectEntry> },
     Null,
 }
 
@@ -156,6 +166,9 @@ pub enum IpcRequest {
     MemoryAppend { profile: Option<str>, entry: str },
     MemoryForget { profile: Option<str>, index: u64 },
     MemoryReload,
+    CredentialList,
+    CredentialSet { name: str, secret: str },
+    CredentialRemove { name: str },
     RecordStart,
     RecordStop,
     RecordStatus,
@@ -182,6 +195,11 @@ pub enum IpcRequest {
     /// resident daemon. Calls without a resident generation remain Unsupported.
     ListeningStart,
     ListeningStop,
+    /// Real ALSA/PipeWire enumeration and persistent device selection. A null
+    /// device_id resets automatic default selection; status reports disconnects.
+    DeviceList { input: bool },
+    DeviceSelect { input: bool, device_id: Option<str> },
+    DeviceStatus { input: bool },
     /// Passive desktop observation. Start is the only operation that creates
     /// the single process-backed Watch worker; supervision never replays it.
     WatchStart,
@@ -204,21 +222,31 @@ pub enum IpcRequest {
     /// Return the effective persistent configuration as canonical TOML. Only
     /// credential references are included, never resolved secret values.
     ConfigGet,
+    OnboardingSet { completed: bool },
+    OnboardingStatus,
     /// Pull the next activity batch. Pass `next_cursor` as `after` on the next
     /// request; this preserves the one-request/one-connection socket contract.
     ActivitySubscribe { session_id: str, after: u64 },
     /// Retrieve metadata retained by the telemetry history ledger. The payload
     /// is `.None` unless a future executor stores a result payload.
     TaskResult { task_id: str },
+    Usage { days: u64 },
     /// Submit and retrieve typed workflow receipts within one client scope.
     WorkflowSubmit { client_id: str, request_id: str, receipt: WorkflowReceipt },
     WorkflowResult { client_id: str, request_id: str },
     /// Retain observation identity/hash/timestamp without a raster payload.
     Observation { client_id: str, request_id: str, observation: ObservationReceipt },
     ObservationResult { client_id: str, request_id: str },
-    RecordingStart { output_dir: Option<str>, monitor_id: Option<str> },
+    RecordingStart {
+        output_dir: Option<str>,
+        monitor_id: Option<str>,
+        include_hud: Option<bool> = .None,
+        audio_path: Option<str> = .None,
+    },
     RecordingStop,
     RecordingStatus,
+    RecordingPause,
+    RecordingResume,
     RecordingHistory { max_rows: u64 },
     Diagnostics,
     /// Explicit live capture/input self-check; never used for tab/status reads.
@@ -266,9 +294,22 @@ pub enum DesktopResponse {
     Unsupported { operation: str, detail: str },
     Configuration { text: str },
     ConfigurationUpdated { keys: Vec<str> },
+    Onboarding { completed: bool },
     Providers { providers: Vec<ProviderEntry> },
+    /// Credential names only; secret values never appear in typed responses.
+    Credentials { names: Vec<str> },
+    Devices {
+        input: bool,
+        devices: Vec<blooddrive.audio.DeviceInfo>,
+        selected: Option<str>,
+        default: Option<str>,
+        connected: bool,
+        pipewire_connected: bool = false,
+        detail: str,
+    },
     Activity { session_id: str, events: Vec<IpcEvent>, next_cursor: u64 },
     TaskResult { task_id: str, status: str, turns: u64, recorded_at: str, payload: Option<str>, summary: str = "", pid: Option<u64> = .None, queued: u64 = 0 },
+    Usage { summary: blooddrive.telemetry.UsageSummary },
     Workflow { receipt: WorkflowReceipt },
     Observation { observation: ObservationReceipt },
     RecordingStatus { status: blooddrive.session.RecordingStatus },
@@ -478,8 +519,19 @@ priv fn write_session_state(status: str, turns: u64, summary: str) -> bool needs
         .None => false,
         .Some(d) => {
             let path = "$d/session.json"
-            let text = std.json.encode(blooddrive.RunState { status: status.clone(), started_ns: std.perf.now_ns(), turns: turns, summary: summary.clone(), pid: .None })
-            let ok = try { std.sys.write_text(path, text)?; true } catch { std.sys.IoError { .. } => false }
+            let decoded = try {
+                let previous = std.sys.Fs.read_text(path.clone())?
+                if previous.len() > 0 {
+                    std.json.decode<blooddrive.RunState>(previous)?
+                } else {
+                    blooddrive.RunState { status: "", started_ns: 0, turns: 0, summary: "", pid: .None }
+                }
+            } catch {
+                std.sys.IoError { .. } | std.Malformed { .. } | std.json.Bad { .. } => blooddrive.RunState { status: "", started_ns: 0, turns: 0, summary: "", pid: .None }
+            }
+            let started_ns = if decoded.started_ns > 0 { decoded.started_ns } else { std.perf.now_ns() }
+            let text = std.json.encode(blooddrive.RunState { status: status.clone(), started_ns, turns, summary: summary.clone(), pid: decoded.pid })
+            let ok = try { std.sys.Fs.write_atomic(path, std.bytes.of_str(text))?; true } catch { std.sys.IoError { .. } => false }
             ok
         },
     }
@@ -526,13 +578,9 @@ priv fn prepare_private_file(path: str) -> bool needs { std.sys.Fs } {
 /// the token is written before the marker publishes readiness.
 priv fn write_private_text(path: str, text: str) -> bool needs { std.sys.Fs } {
     if !prepare_private_file(path) { return false }
-    let fd: std.os.Fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .ReadWriteCreateNoFollow, 0o600) catch { std.sys.IoError { .. } => return false }
-    defer std.sys.Fs.close_quiet(move fd)
-    std.sys.Fs.truncate(fd, 0) catch { std.sys.IoError { .. } => return false }
-    if std.sys.Fs.native_fd(fd) is .Some(_) {
-        std.sys.set_file_mode(fd, 0o600) catch { std.sys.IoError { .. } => return false }
-    }
-    try { std.sys.Fs.write_all(fd, std.bytes.of_str(text))?; true } catch { std.sys.IoError { .. } => false }
+    // Results, watermarks, approvals and shell bindings all benefit from a
+    // complete staged rename; a crash can no longer expose truncated JSON.
+    try { std.sys.Fs.write_atomic(path, std.bytes.of_str(text))?; true } catch { std.sys.IoError { .. } => false }
 }
 
 priv fn acquire_runtime_lock() -> Option<std.sys.Fs.Lock> needs { std.sys.Fs, std.sys.Env } {
@@ -1258,7 +1306,15 @@ fn make_ipc_reply(token: str, mut connection_id: u64, peer_pid: Option<i32>, pee
     // The idempotency fingerprint is only compared or persisted for
     // ID-carrying requests; anonymous traffic (portal operations, status
     // probes) skips the extra JSON encode of the whole request.
-    let fingerprint = if request_id is .Some(_) { std.json.encode(envelope.request.clone()) } else { "" }
+    let fingerprint = if request_id is .Some(_) {
+        let fingerprint_request = envelope.request.clone()
+        if fingerprint_request is .CredentialSet { name, secret } {
+            // Retain idempotency identity without persisting the secret itself.
+            "credential:${name}:${std.text.show(blooddrive.models.fnv1a64(secret.clone()))}"
+        } else {
+            std.json.encode(fingerprint_request)
+        }
+    } else { "" }
     let lookup_scope = result_lookup_scope(envelope.request.clone())
     let is_lookup = lookup_scope is .Some(_)
     let lookup_error: Option<str> = if !is_lookup {
@@ -1545,6 +1601,32 @@ priv fn config_optional_bool(value: ConfigValue, key: str) -> Option<bool> fails
     }
 }
 
+/// Recursively converts the wire value to TOML. Nested nulls are rejected because
+/// TOML has no null literal; top-level null is handled as key deletion by the
+/// shared config patch path.
+priv fn config_toml_value(value: ConfigValue, key: str) -> toml.Value fails { ConfigPatchError } {
+    match value {
+        .String { text } => .Str { v: text.clone() },
+        .Integer { number } => .Int { v: number },
+        .Float { number } => .Float { v: number },
+        .Boolean { value: boolean } => .Bool { v: boolean },
+        .Array { items } => {
+            let values: Vec<toml.Value> = Vec.new<toml.Value>()
+            for item in items { values.push(config_toml_value(item, key)?) }
+            .Array { items: values }
+        },
+        .Object { entries } => {
+            let values: Vec<toml.Entry> = Vec.new<toml.Entry>()
+            for entry in entries {
+                if entry.value is .Null { fail ConfigPatchError.Invalid { detail: "$key contains a nested null; TOML has no null value" } }
+                values.push(toml.Entry { key: entry.name.clone(), value: config_toml_value(entry.value.clone(), key)? })
+            }
+            .Table { entries: values }
+        },
+        .Null => fail config_type_error(key, "a TOML value"),
+    }
+}
+
 /// Applies one whitelisted scalar patch in memory. Persistence and semantic
 /// validation happen only after the complete patch has been applied.
 priv fn apply_config_patch(mut cfg: blooddrive.config.AppConfig, key: str, value: ConfigValue) -> blooddrive.config.AppConfig fails { ConfigPatchError } {
@@ -1622,15 +1704,38 @@ priv fn config_get_response() -> DesktopResponse needs { std.sys.Fs, std.sys.Env
     let cfg = blooddrive.config.load_config(.None) catch {
         e => return DesktopResponse.Error { detail: "configuration read failed: ${std.text.show(e)}" },
     }
-    DesktopResponse.Configuration { text: blooddrive.config.encode_config(cfg) }
+    let text = cfg.source.text.clone() ?? blooddrive.config.encode_config(cfg)
+    DesktopResponse.Configuration { text }
+}
+
+priv fn onboarding_status_response() -> DesktopResponse needs { std.sys.Fs, std.sys.Env } {
+    let cfg = blooddrive.config.load_config(.None) catch {
+        e => return DesktopResponse.Error { detail: "onboarding configuration read failed: ${std.text.show(e)}" },
+    }
+    DesktopResponse.Onboarding { completed: cfg.ui.onboarding_completed ?? false }
+}
+
+priv fn onboarding_set_response(completed: bool) -> DesktopResponse needs { std.sys.Fs, std.sys.Env } {
+    let updated = config_update_response("ui.onboarding_completed", ConfigValue.Boolean { value: completed })
+    if !(updated is .ConfigurationUpdated) { return updated }
+    onboarding_status_response()
 }
 
 priv fn config_update_response(key: str, value: ConfigValue) -> DesktopResponse needs { std.sys.Fs, std.sys.Env } {
     let cfg = blooddrive.config.load_config(.None) catch {
         e => return DesktopResponse.Error { detail: "configuration read failed: ${std.text.show(e)}" },
     }
-    let patched = apply_config_patch(mut cfg, key, value) catch {
-        ConfigPatchError.Unsupported { .. } => return DesktopResponse.Unsupported { operation: "config.update", detail: "unsupported configuration key '$key'" },
+    let raw: Option<toml.Value> = match value {
+        .Null => .None,
+        other => {
+            let converted = config_toml_value(other, key.clone()) catch {
+                ConfigPatchError.Unsupported { .. } => return DesktopResponse.Unsupported { operation: "config.update", detail: "unsupported configuration key '$key'" },
+                e => return DesktopResponse.Error { detail: "configuration update refused: ${std.text.show(e)}" },
+            }
+            .Some(converted)
+        },
+    }
+    let patched = blooddrive.config.patch_config(cfg, key.clone(), raw) catch {
         e => return DesktopResponse.Error { detail: "configuration update refused: ${std.text.show(e)}" },
     }
     save_persistent_config(patched, [key.clone()])
@@ -1699,6 +1804,94 @@ priv fn set_voice_response(engine: str, voice: Option<str>, stt_engine: Option<s
     save_persistent_config(blooddrive.config.AppConfig { control, ..cfg }, keys)
 }
 
+priv fn device_status_response(input: bool) -> DesktopResponse needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let cfg = blooddrive.config.load_config(.None) catch {
+        e => return DesktopResponse.Error { detail: "device configuration read failed: ${std.text.show(e)}" },
+    }
+    let selected = if input { cfg.control.input_device.clone() } else { cfg.control.output_device.clone() }
+    let devices = blooddrive.audio.enumerate_devices(input) catch {
+        e => return DesktopResponse.Devices {
+            input,
+            devices: [],
+            selected,
+            default: .None,
+            connected: false,
+            pipewire_connected: blooddrive.audio.pipewire_connected(),
+            detail: "audio device enumeration unavailable: ${std.text.show(e)}",
+        }
+    }
+    let default_id = blooddrive.audio.default_device(devices.clone())
+    let pipewire = blooddrive.audio.pipewire_connected()
+    DesktopResponse.Devices {
+        input,
+        connected: devices.len() > 0,
+        pipewire_connected: pipewire,
+        devices,
+        selected,
+        default: default_id,
+        detail: if devices.len() == 0 { "no audio devices enumerated" } else if pipewire { "connected" } else { "ALSA devices connected; PipeWire disconnected" },
+    }
+}
+
+priv fn device_select_response(input: bool, device_id: Option<str>) -> DesktopResponse needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let key = if input { "control.input_device" } else { "control.output_device" }
+    if device_id is .None {
+        let updated = config_update_response(key, ConfigValue.Null)
+        if !(updated is .ConfigurationUpdated) { return updated }
+        return device_status_response(input)
+    }
+    let .Some(requested) = device_id else { return DesktopResponse.Error { detail: "device selection requires an ID or null" } }
+    let id = blooddrive.audio.validate_device_id(requested) catch {
+        e => return DesktopResponse.Error { detail: "invalid audio device selection: ${std.text.show(e)}" },
+    }
+    let devices = blooddrive.audio.enumerate_devices(input) catch {
+        e => return DesktopResponse.Error { detail: "cannot validate audio device selection: ${std.text.show(e)}" },
+    }
+    let found = id == "default"
+    for device in devices {
+        if device.id == id { found = true }
+    }
+    if !found {
+        return DesktopResponse.Error { detail: "requested audio device '$id' is not connected" }
+    }
+    let updated = config_update_response(key, ConfigValue.String { text: id })
+    if !(updated is .ConfigurationUpdated) { return updated }
+    device_status_response(input)
+}
+
+priv fn credentials_response() -> DesktopResponse needs { std.sys.Fs, std.sys.Env } {
+    let .Some(dir) = blooddrive.config.profile_config_dir() else {
+        return DesktopResponse.Error { detail: "credential profile directory unavailable (HOME/XDG_CONFIG_HOME unset)" }
+    }
+    let entries = blooddrive.config.load_credentials(dir) catch {
+        e => return DesktopResponse.Error { detail: "credential read failed: ${std.text.show(e)}" },
+    }
+    let names: Vec<str> = Vec.new<str>()
+    for (name, _secret) in entries { names.push(name.clone()) }
+    DesktopResponse.Credentials { names }
+}
+
+priv fn credential_set_response(name: str, secret: str) -> DesktopResponse needs { std.sys.Fs, std.sys.Env } {
+    let .Some(dir) = blooddrive.config.profile_config_dir() else {
+        return DesktopResponse.Error { detail: "credential profile directory unavailable (HOME/XDG_CONFIG_HOME unset)" }
+    }
+    blooddrive.config.set_credential(dir, name, secret) catch {
+        e => return DesktopResponse.Error { detail: "credential update failed: ${std.text.show(e)}" },
+    }
+    credentials_response()
+}
+
+priv fn credential_remove_response(name: str) -> DesktopResponse needs { std.sys.Fs, std.sys.Env } {
+    let .Some(dir) = blooddrive.config.profile_config_dir() else {
+        return DesktopResponse.Error { detail: "credential profile directory unavailable (HOME/XDG_CONFIG_HOME unset)" }
+    }
+    let removed = blooddrive.config.remove_credential(dir, name) catch {
+        e => return DesktopResponse.Error { detail: "credential removal failed: ${std.text.show(e)}" },
+    }
+    if !removed { return DesktopResponse.Error { detail: "credential '$name' does not exist" } }
+    credentials_response()
+}
+
 priv fn provider_entries(cfg: blooddrive.config.AppConfig) -> Vec<ProviderEntry> {
     let entries = Vec.new<ProviderEntry>()
     for (name, provider) in cfg.providers.clone() {
@@ -1731,6 +1924,41 @@ priv fn provider_add_response(name: str, provider: blooddrive.config.ProviderCon
     providers_response()
 }
 
+/// Updates only supplied provider fields. Use `ConfigUpdate` with null to clear
+/// an optional field explicitly; omission never drops credentials or endpoints.
+priv fn merge_provider_update(existing: blooddrive.config.ProviderConfig, incoming: blooddrive.config.ProviderConfig) -> blooddrive.config.ProviderConfig {
+    blooddrive.config.ProviderConfig {
+        kind: incoming.kind.clone(),
+        protocol: if incoming.protocol is .Some(_) { incoming.protocol.clone() } else { existing.protocol.clone() },
+        keyless: if incoming.keyless is .Some(_) { incoming.keyless } else { existing.keyless },
+        endpoint: if incoming.endpoint is .Some(_) { incoming.endpoint.clone() } else { existing.endpoint.clone() },
+        model: if incoming.model is .Some(_) { incoming.model.clone() } else { existing.model.clone() },
+        api_key_env: if incoming.api_key_env is .Some(_) { incoming.api_key_env.clone() } else { existing.api_key_env.clone() },
+        credential_name: if incoming.credential_name is .Some(_) { incoming.credential_name.clone() } else { existing.credential_name.clone() },
+        thinking: if incoming.thinking is .Some(_) { incoming.thinking } else { existing.thinking },
+        timeout_secs: if incoming.timeout_secs is .Some(_) { incoming.timeout_secs } else { existing.timeout_secs },
+        vision_max_edge: if incoming.vision_max_edge is .Some(_) { incoming.vision_max_edge } else { existing.vision_max_edge },
+        http_headers: if incoming.http_headers.len() > 0 { incoming.http_headers.clone() } else { existing.http_headers.clone() },
+        transcription_language: if incoming.transcription_language is .Some(_) { incoming.transcription_language.clone() } else { existing.transcription_language.clone() },
+        r#region: if incoming.r#region is .Some(_) { incoming.r#region.clone() } else { existing.r#region.clone() },
+        workspace_id: if incoming.workspace_id is .Some(_) { incoming.workspace_id.clone() } else { existing.workspace_id.clone() },
+        supports_store_false: if incoming.supports_store_false is .Some(_) { incoming.supports_store_false } else { existing.supports_store_false },
+        tools: if incoming.tools is .Some(_) { incoming.tools } else { existing.tools },
+        strict_confirmed_playback: if incoming.strict_confirmed_playback is .Some(_) { incoming.strict_confirmed_playback } else { existing.strict_confirmed_playback },
+        lifecycle: if incoming.lifecycle is .Some(_) { incoming.lifecycle.clone() } else { existing.lifecycle.clone() },
+        thinking_budget: if incoming.thinking_budget is .Some(_) { incoming.thinking_budget } else { existing.thinking_budget },
+        reasoning_effort: if incoming.reasoning_effort is .Some(_) { incoming.reasoning_effort.clone() } else { existing.reasoning_effort.clone() },
+        temperature: if incoming.temperature is .Some(_) { incoming.temperature } else { existing.temperature },
+        top_p: if incoming.top_p is .Some(_) { incoming.top_p } else { existing.top_p },
+        voice: if incoming.voice is .Some(_) { incoming.voice.clone() } else { existing.voice.clone() },
+        context_window: if incoming.context_window is .Some(_) { incoming.context_window } else { existing.context_window },
+        max_tokens: if incoming.max_tokens is .Some(_) { incoming.max_tokens } else { existing.max_tokens },
+        duplex: if incoming.duplex is .Some(_) { incoming.duplex } else { existing.duplex },
+        vision_detail: if incoming.vision_detail is .Some(_) { incoming.vision_detail.clone() } else { existing.vision_detail.clone() },
+        cache: if incoming.cache is .Some(_) { incoming.cache.clone() } else { existing.cache.clone() },
+    }
+}
+
 priv fn provider_update_response(name: str, provider: blooddrive.config.ProviderConfig) -> DesktopResponse needs { std.sys.Fs, std.sys.Env } {
     let cfg = blooddrive.config.load_config(.None) catch {
         e => return DesktopResponse.Error { detail: "provider configuration read failed: ${std.text.show(e)}" },
@@ -1739,7 +1967,7 @@ priv fn provider_update_response(name: str, provider: blooddrive.config.Provider
     let found = false
     for (candidate, existing) in cfg.providers.clone() {
         if candidate == name {
-            updated.push((name.clone(), provider.clone()))
+            updated.push((name.clone(), merge_provider_update(existing.clone(), provider)))
             found = true
         } else {
             updated.push((candidate.clone(), existing.clone()))
@@ -1756,6 +1984,11 @@ priv fn provider_update_response(name: str, provider: blooddrive.config.Provider
 priv fn provider_remove_response(name: str) -> DesktopResponse needs { std.sys.Fs, std.sys.Env } {
     let cfg = blooddrive.config.load_config(.None) catch {
         e => return DesktopResponse.Error { detail: "provider configuration read failed: ${std.text.show(e)}" },
+    }
+    for route in [cfg.routing.speech.clone(), cfg.routing.brain.clone(), cfg.routing.decide.clone(), cfg.routing.motor.clone(), cfg.routing.verify.clone()] {
+        if route.provider == name {
+            return DesktopResponse.Error { detail: "provider '$name' is bound to a role route; reroute it before removal" }
+        }
     }
     let original = cfg.providers.len()
     let kept = cfg.providers.clone().filter { (entry) -> bool => entry.0 != name }
@@ -2485,6 +2718,16 @@ priv fn task_result_response(task_id: str) -> DesktopResponse needs { std.sys.Fs
         },
         .None => task_history_response(task_id),
     }
+}
+
+priv fn usage_response(days: u64) -> DesktopResponse needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    let .Some(ledger) = blooddrive.telemetry.ledger() else {
+        return DesktopResponse.Error { detail: "usage ledger unavailable (HOME/XDG_DATA_HOME unset)" }
+    }
+    let summary = blooddrive.telemetry.usage_summary(ledger, days) catch {
+        e => return DesktopResponse.Error { detail: "usage summary failed: ${std.text.show(e)}" },
+    }
+    DesktopResponse.Usage { summary }
 }
 
 priv fn activity_response(session_id: str, after: u64) -> DesktopResponse needs { std.sys.Fs, std.sys.Env } {
@@ -3534,8 +3777,14 @@ priv fn abort_recording_worker_start(move child: std.sys.IoChild, pid: u64, stat
     let _ = remove_path(stop_path)
 }
 
-priv fn recording_start_with_limits_for_daemon(output_dir: Option<str>, monitor_id: Option<str>, limits: blooddrive.session.RecordingLimits) -> blooddrive.session.RecordingStatus needs { std.sys.Env, std.sys.Fs, blooddrive.desktop.Backend } fails { blooddrive.telemetry.TelemetryError } {
-    blooddrive.session.recording_start_with_limits(output_dir, monitor_id, limits) catch {
+priv fn recording_start_with_limits_for_daemon(
+    output_dir: Option<str>,
+    monitor_id: Option<str>,
+    limits: blooddrive.session.RecordingLimits,
+    include_hud: bool,
+    audio_path: Option<str>,
+) -> blooddrive.session.RecordingStatus needs { std.sys.Env, std.sys.Fs, blooddrive.desktop.Backend } fails { blooddrive.telemetry.TelemetryError } {
+    let status = blooddrive.session.recording_start_with_options(output_dir, monitor_id, limits, include_hud, false) catch {
         blooddrive.telemetry.TelemetryError.Io { detail } => fail blooddrive.telemetry.TelemetryError.Io { detail },
         blooddrive.telemetry.TelemetryError.Bad { detail } => fail blooddrive.telemetry.TelemetryError.Bad { detail },
         blooddrive.desktop.DesktopError.Unavailable { detail } => fail blooddrive.telemetry.TelemetryError.Bad { detail: "recording backend unavailable: $detail" },
@@ -3544,6 +3793,16 @@ priv fn recording_start_with_limits_for_daemon(output_dir: Option<str>, monitor_
         blooddrive.desktop.DesktopError.Cancelled => fail blooddrive.telemetry.TelemetryError.Bad { detail: "recording start cancelled" },
         blooddrive.desktop.DesktopError.Backend { detail } => fail blooddrive.telemetry.TelemetryError.Bad { detail: "recording backend failed: $detail" },
     }
+    if audio_path is .Some(_) {
+        status.audio_path = audio_path.clone()
+        let .Some(path) = blooddrive.session.recording_state_path() else {
+            fail blooddrive.telemetry.TelemetryError.Io { detail: "recording state path unavailable" }
+        }
+        std.sys.Fs.write_atomic(path, std.bytes.of_str(std.json.encode(status.clone()))) catch {
+            std.sys.IoError { .. } => fail blooddrive.telemetry.TelemetryError.Io { detail: "cannot retain the recording audio path" },
+        }
+    }
+    status
 }
 
 priv fn recording_start_error(move detail: str) -> DesktopResponse needs { std.sys.Fs, std.sys.Env } {
@@ -3585,7 +3844,37 @@ priv fn recording_status_response(instance_id: str) -> DesktopResponse needs { s
     DesktopResponse.RecordingStatus { status: blooddrive.session.recording_status() }
 }
 
-priv fn recording_worker_start_response(instance_id: str, output_dir: Option<str>, monitor_id: Option<str>) -> DesktopResponse needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, blooddrive.desktop.Backend } {
+/// Pauses/resumes the existing recorder by atomically updating its persisted
+/// state. The capture loop already treats `ProtectedPaused` as a paused recording;
+/// no session API change or simulated status is required.
+priv fn recording_pause_resume_response(pause: bool) -> DesktopResponse needs { std.sys.Fs, std.sys.Env } {
+    let current = blooddrive.session.recording_status()
+    let next_state: blooddrive.session.RecordingState = if pause {
+        if current.state == .Recording { .ProtectedPaused }
+        else if current.state == .ProtectedPaused { .ProtectedPaused }
+        else { return DesktopResponse.Error { detail: "recording pause requires an active recording" } }
+    } else {
+        if current.state == .ProtectedPaused { .Recording }
+        else if current.state == .Recording { .Recording }
+        else { return DesktopResponse.Error { detail: "recording resume requires a paused recording" } }
+    }
+    let status = blooddrive.session.RecordingStatus { state: next_state, ..current }
+    let .Some(path) = blooddrive.session.recording_state_path() else {
+        return DesktopResponse.Error { detail: "recording state path unavailable (HOME unset)" }
+    }
+    std.sys.Fs.write_atomic(path, std.bytes.of_str(std.json.encode(status.clone()))) catch {
+        e => return DesktopResponse.Error { detail: "recording state update failed: ${std.text.show(e)}" },
+    }
+    DesktopResponse.RecordingStatus { status }
+}
+
+priv fn recording_worker_start_response(
+    instance_id: str,
+    output_dir: Option<str>,
+    monitor_id: Option<str>,
+    include_hud: Option<bool>,
+    audio_path: Option<str>,
+) -> DesktopResponse needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, blooddrive.desktop.Backend } {
     if instance_id.len() == 0 {
         return DesktopResponse.Unsupported { operation: "recording.start", detail: "no resident recording worker is available" }
     }
@@ -3626,6 +3915,10 @@ priv fn recording_worker_start_response(instance_id: str, output_dir: Option<str
     let cfg = blooddrive.config.load_config(.None) catch {
         e => return DesktopResponse.Error { detail: "recording configuration read failed: ${std.text.show(e)}" },
     }
+    let resolved_output_dir = if output_dir is .Some(_) { output_dir } else { cfg.recording.output_dir.clone() }
+    let resolved_monitor_id = if monitor_id is .Some(_) { monitor_id } else { cfg.recording.monitor_id.clone() }
+    let resolved_include_hud = include_hud ?? cfg.recording.include_hud
+    let resolved_audio_path = if audio_path is .Some(_) { audio_path } else { cfg.recording.audio_path.clone() }
     let current = blooddrive.session.recording_status()
     let active = current.state == .Recording || current.state == .ProtectedPaused || current.state == .Stopping
     if (active || current.state == .Failed) && current.frames > 0 {
@@ -3633,7 +3926,7 @@ priv fn recording_worker_start_response(instance_id: str, output_dir: Option<str
         // session reached Idle. Finalize that orphaned recording before a new
         // generation; never discard its raw frames or replay capture.
         let finalized = provide { blooddrive.session.FfmpegEncoder, blooddrive.session.FfmpegAudioMuxer } {
-            blooddrive.session.recording_stop_with_audio(cfg.recording.audio_path) catch {
+            blooddrive.session.recording_stop_with_audio(resolved_audio_path.clone()) catch {
                 e => return recording_start_error("recording finalization before restart failed: ${std.text.show(e)}")
             }
         }
@@ -3641,7 +3934,7 @@ priv fn recording_worker_start_response(instance_id: str, output_dir: Option<str
             return DesktopResponse.Error { detail: "a previous recording is still active; stop and finalize it before an explicit new start" }
         }
     }
-    let _status = recording_start_with_limits_for_daemon(output_dir, monitor_id, cfg.recording.limits) catch {
+    let _status = recording_start_with_limits_for_daemon(resolved_output_dir, resolved_monitor_id, cfg.recording.limits, resolved_include_hud, resolved_audio_path.clone()) catch {
         e => return recording_start_error("recording start failed: ${std.text.show(e)}")
     }
     let binary = task_executable() ?? ""
@@ -3657,7 +3950,7 @@ priv fn recording_worker_start_response(instance_id: str, output_dir: Option<str
     }
     let _ = remove_path(ready_path)
     let _ = remove_path(stop_path)
-    let audio = cfg.recording.audio_path.clone() ?? ""
+    let audio = resolved_audio_path ?? ""
     let worker_daemon_pid = match read_daemon_process() {
         .Some(process) => process.pid,
         .None => std.os.current_pid().to_u64(),
@@ -3894,7 +4187,7 @@ pub fn handle_request(req: IpcRequest) -> IpcResponse needs { std.sys.Fs, std.sy
     let instance_id = read_ipc_auth() ?? ""
     let listening_request = req is .ListeningStart || req is .ListeningStop
     let watch_request = req is .WatchStart || req is .WatchStop || req is .WatchStatus
-    let recording_request = req is .RecordStart || req is .RecordStop || req is .RecordStatus || req is .RecordingStart || req is .RecordingStop || req is .RecordingStatus
+    let recording_request = req is .RecordStart || req is .RecordStop || req is .RecordStatus || req is .RecordingStart || req is .RecordingStop || req is .RecordingStatus || req is .RecordingPause || req is .RecordingResume
     let lifecycle_request = req is .Cancel || req is .EmergencyStop || req is .Stop || req is .Shutdown
     let portal_request = req is .PortalLeaseAcquire || req is .PortalLeaseRelease || req is .PortalCapture || req is .PortalCaptureLeased || req is .PortalInput || req is .PortalInputLeased || req is .PortalClose
     let shell_request = req is .ShellBind || req is .ShellRetire || req is .ShellPermission
@@ -4023,6 +4316,9 @@ fn handle_request_scoped(req: IpcRequest, instance_id: str) -> IpcResponse needs
         .SubmitPrompt { task_id, prompt } => desktop_ipc_response("task.submit_prompt", submit_prompt_response(task_id, prompt)),
         .ListeningStart => desktop_ipc_response("listening.start", listening_start_response(instance_id)),
         .ListeningStop => desktop_ipc_response("listening.stop", listening_stop_response(instance_id)),
+        .DeviceList { input } => desktop_ipc_response("device.list", device_status_response(input)),
+        .DeviceSelect { input, device_id } => desktop_ipc_response("device.select", device_select_response(input, device_id)),
+        .DeviceStatus { input } => desktop_ipc_response("device.status", device_status_response(input)),
         .WatchStart => desktop_ipc_response("watch.start", desktop_watch_start_response(instance_id)),
         .WatchStop => desktop_ipc_response("watch.stop", desktop_watch_stop_response(instance_id)),
         .WatchStatus => desktop_ipc_response("watch.status", desktop_watch_status_response(instance_id)),
@@ -4048,8 +4344,11 @@ fn handle_request_scoped(req: IpcRequest, instance_id: str) -> IpcResponse needs
         .ShellPermission { request } => desktop_ipc_response("shell.permission", shell_permission_response(request, instance_id)),
         .ConfigUpdate { key, value } => desktop_ipc_response("config.update", config_update_response(key, value)),
         .ConfigGet => desktop_ipc_response("config.get", config_get_response()),
+        .OnboardingSet { completed } => desktop_ipc_response("onboarding.set", onboarding_set_response(completed)),
+        .OnboardingStatus => desktop_ipc_response("onboarding.status", onboarding_status_response()),
         .ActivitySubscribe { session_id, after } => desktop_ipc_response("activity.subscribe", activity_response(session_id, after)),
         .TaskResult { task_id } => desktop_ipc_response("task.result", task_result_response(task_id)),
+        .Usage { days } => desktop_ipc_response("usage.get", usage_response(days)),
         .WorkflowSubmit { client_id, request_id, receipt } => {
             if !valid_result_client(client_id) || !valid_result_request(request_id) || receipt.request_id != request_id {
                 return desktop_ipc_response("workflow.submit", DesktopResponse.Error { detail: "invalid workflow client/request scope" })
@@ -4146,9 +4445,12 @@ fn handle_request_scoped(req: IpcRequest, instance_id: str) -> IpcResponse needs
             let entries = blooddrive.config.load_memory(dir) catch { e => { dbg("memory store unavailable: ${std.text.show(e)}"); Vec.new<str>() } }
             IpcResponse.Memory { entries: entries }
         }
+        .CredentialList => desktop_ipc_response("credential.list", credentials_response()),
+        .CredentialSet { name, secret } => desktop_ipc_response("credential.set", credential_set_response(name, secret)),
+        .CredentialRemove { name } => desktop_ipc_response("credential.remove", credential_remove_response(name)),
         .RecordStart => {
             if instance_id.len() > 0 {
-                let response = recording_worker_start_response(instance_id, .None, .None)
+                let response = recording_worker_start_response(instance_id, .None, .None, .None, .None)
                 if response is .RecordingStatus { status } {
                     IpcResponse.Record { recording: true, detail: "recording started: ${std.text.show(status.state)}" }
                 } else if response is .Error { detail } {
@@ -4160,7 +4462,7 @@ fn handle_request_scoped(req: IpcRequest, instance_id: str) -> IpcResponse needs
                 let cfg = blooddrive.config.load_config(.None) catch {
                     e => return IpcResponse.Error { detail: "recording configuration read failed: ${std.text.show(e)}" }
                 }
-                let status = recording_start_with_limits_for_daemon(.None, .None, cfg.recording.limits) catch {
+                let status = recording_start_with_limits_for_daemon(cfg.recording.output_dir.clone(), cfg.recording.monitor_id.clone(), cfg.recording.limits, cfg.recording.include_hud, cfg.recording.audio_path.clone()) catch {
                     e => return IpcResponse.Error { detail: "recording start failed: ${std.text.show(e)}" }
                 }
                 IpcResponse.Record { recording: true, detail: "recording started: ${std.text.show(status.state)}" }
@@ -4180,8 +4482,10 @@ fn handle_request_scoped(req: IpcRequest, instance_id: str) -> IpcResponse needs
                 let cfg = blooddrive.config.load_config(.None) catch {
                     e => return IpcResponse.Error { detail: "recording configuration read failed: ${std.text.show(e)}" }
                 }
+                let current = blooddrive.session.recording_status()
+                let audio_path = if current.audio_path is .Some(_) { current.audio_path.clone() } else { cfg.recording.audio_path.clone() }
                 let status = provide { blooddrive.session.FfmpegEncoder, blooddrive.session.FfmpegAudioMuxer } {
-                    blooddrive.session.recording_stop_with_audio(cfg.recording.audio_path) catch { e => return IpcResponse.Error { detail: "recording stop failed: ${std.text.show(e)}" } }
+                    blooddrive.session.recording_stop_with_audio(audio_path) catch { e => return IpcResponse.Error { detail: "recording stop failed: ${std.text.show(e)}" } }
                 }
                 IpcResponse.Record { recording: false, detail: "recording stopped: ${status.last_file ?? "none"}" }
             }
@@ -4203,15 +4507,19 @@ fn handle_request_scoped(req: IpcRequest, instance_id: str) -> IpcResponse needs
                 IpcResponse.Record { recording, detail: "recording ${std.text.show(status.state)}; frames=${status.frames}" }
             }
         }
-        .RecordingStart { output_dir, monitor_id } => {
+        .RecordingStart { output_dir, monitor_id, include_hud, audio_path } => {
             if instance_id.len() > 0 {
-                let response = recording_worker_start_response(instance_id, output_dir, monitor_id)
+                let response = recording_worker_start_response(instance_id, output_dir, monitor_id, include_hud, audio_path)
                 desktop_ipc_response("recording.start", response)
             } else {
                 let cfg = blooddrive.config.load_config(.None) catch {
                     e => return desktop_ipc_response("recording.start", DesktopResponse.Error { detail: "recording configuration read failed: ${std.text.show(e)}" })
                 }
-                let status = recording_start_with_limits_for_daemon(output_dir, monitor_id, cfg.recording.limits) catch {
+                let output_dir = if output_dir is .Some(_) { output_dir } else { cfg.recording.output_dir.clone() }
+                let monitor_id = if monitor_id is .Some(_) { monitor_id } else { cfg.recording.monitor_id.clone() }
+                let include_hud = include_hud ?? cfg.recording.include_hud
+                let audio_path = if audio_path is .Some(_) { audio_path } else { cfg.recording.audio_path.clone() }
+                let status = recording_start_with_limits_for_daemon(output_dir, monitor_id, cfg.recording.limits, include_hud, audio_path.clone()) catch {
                     e => return desktop_ipc_response("recording.start", DesktopResponse.Error { detail: "recording start failed: ${std.text.show(e)}" })
                 }
                 desktop_ipc_response("recording.start", DesktopResponse.RecordingStatus { status })
@@ -4225,13 +4533,17 @@ fn handle_request_scoped(req: IpcRequest, instance_id: str) -> IpcResponse needs
                 let cfg = blooddrive.config.load_config(.None) catch {
                     e => return desktop_ipc_response("recording.stop", DesktopResponse.Error { detail: "recording configuration read failed: ${std.text.show(e)}" })
                 }
+                let current = blooddrive.session.recording_status()
+                let audio_path = if current.audio_path is .Some(_) { current.audio_path.clone() } else { cfg.recording.audio_path.clone() }
                 let status = provide { blooddrive.session.FfmpegEncoder, blooddrive.session.FfmpegAudioMuxer } {
-                    blooddrive.session.recording_stop_with_audio(cfg.recording.audio_path) catch { e => return desktop_ipc_response("recording.stop", DesktopResponse.Error { detail: "recording stop failed: ${std.text.show(e)}" }) }
+                    blooddrive.session.recording_stop_with_audio(audio_path) catch { e => return desktop_ipc_response("recording.stop", DesktopResponse.Error { detail: "recording stop failed: ${std.text.show(e)}" }) }
                 }
                 desktop_ipc_response("recording.stop", DesktopResponse.RecordingStatus { status })
             }
         }
         .RecordingStatus => desktop_ipc_response("recording.status", recording_status_response(instance_id)),
+        .RecordingPause => desktop_ipc_response("recording.pause", recording_pause_resume_response(true)),
+        .RecordingResume => desktop_ipc_response("recording.resume", recording_pause_resume_response(false)),
         .RecordingHistory { max_rows } => {
             let records = blooddrive.session.recording_history(max_rows) catch {
                 e => { let _ = dbg(e); return desktop_ipc_response("recording.history", DesktopResponse.Error { detail: "recording history unavailable" }) },
@@ -4556,10 +4868,15 @@ fn serve_legacy_ipc() -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Clock, st
         let _ = std.sys.write_text(req_p, "") catch { std.sys.IoError { .. } => std.sys.Stdio.eprintln("warning: cannot clear the IPC request slot") }
         return false
     } }
+    let logged_req = if req is .CredentialSet { name, .. } {
+        IpcRequest.CredentialSet { name: name.clone(), secret: "<redacted>" }
+    } else {
+        req.clone()
+    }
     let resp = handle_request(req)
     write_legacy_response(resp)
     let _ = std.sys.write_text(req_p, "") catch { std.sys.IoError { .. } => std.sys.Stdio.eprintln("warning: cannot clear the IPC request slot") }
-    daemon_log("served ${std.text.show(req)}")
+    daemon_log("served ${std.text.show(logged_req)}")
     if req is .Shutdown {
         daemon_log("shutdown request: shutting down")
         return true

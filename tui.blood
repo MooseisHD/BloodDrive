@@ -143,6 +143,13 @@ pub enum TuiCommand {
     PauseVoice,
     ResumeVoice,
     StopVoice,
+    PauseSession,
+    ResumeSession,
+    RecordingStart,
+    RecordingStop,
+    RecordingPause,
+    RecordingResume,
+    RecordingStatus,
 }
 
 /// Maps a key name (the terminal seam translates `KeyCode` to these names) to
@@ -167,6 +174,8 @@ pub fn key_action(key: str) -> Option<TuiCommand> {
         "?" => .Some(.ToggleSetting("help")),
         "v" => .Some(.StartVoice),
         "x" => .Some(.StopVoice),
+        "p" => .Some(.PauseSession),
+        "shift+r" => .Some(.ResumeSession),
         _ => .None,
     }
 }
@@ -207,7 +216,12 @@ pub struct TuiState {
     hud_style: str = "pill",
     hud_anchor: str = "top-center",
     hud_scale: f64 = 1.0,
+    hud_skin: str = "dark",
+    hud_opacity: f64 = 1.0,
     share_annotations: bool = true,
+    /// Present only after a real recording response; never invent a status on
+    /// a pure command transition.
+    recording_status: Option<str> = .None,
     /// The source configuration is retained so pure transitions can update the
     /// same values that are later loaded and saved by the console seam.
     config: blooddrive.config.AppConfig = blooddrive.config.default_config(),
@@ -413,14 +427,27 @@ fn settings_from_config(cfg: blooddrive.config.AppConfig) -> Vec<str> {
     let hud_style = cfg.ui.hud_style.clone() ?? "pill"
     let hud_anchor = cfg.ui.hud_anchor.clone() ?? "top-center"
     let hud_scale = cfg.ui.hud_scale ?? 1.0
+    let hud_skin = cfg.ui.skin.clone() ?? "dark"
+    let hud_opacity = cfg.ui.hud_opacity ?? 1.0
     let annotations = cfg.ui.share_annotations ?? true
     let confirm = cfg.control.confirm_destructive ?? true
     items.push("locale: ${blooddrive.i18n.locale_tag(locale)}")
     items.push("hud-style: ${hud_style}")
     items.push("hud-anchor: ${hud_anchor}")
     items.push("hud-scale: ${hud_scale}")
+    items.push("skin: ${hud_skin}")
+    items.push("opacity: ${hud_opacity}")
     items.push("annotations: ${setting_bool(annotations)}")
     items.push("confirm: ${setting_bool(confirm)}")
+    // Keep the compatibility aliases above, then expose every remaining
+    // schema field so edit/reload does not hide recording, voice, routing or
+    // provider settings behind terminal-only state.
+    for key in blooddrive.config.setting_keys_for_config(cfg.clone()) {
+        let legacy = key == "ui.locale" || key == "ui.hud_style" || key == "ui.hud_anchor" || key == "ui.hud_scale" || key == "ui.skin" || key == "ui.hud_opacity" || key == "ui.share_annotations" || key == "control.confirm_destructive"
+        if !legacy {
+            items.push("${key}: ${blooddrive.config.config_setting_text(cfg, key)}")
+        }
+    }
     items
 }
 
@@ -445,6 +472,8 @@ fn project_config(move s: TuiState, cfg: blooddrive.config.AppConfig) -> TuiStat
     let hud_style = cfg.ui.hud_style.clone() ?? "pill"
     let hud_anchor = cfg.ui.hud_anchor.clone() ?? "top-center"
     let hud_scale = cfg.ui.hud_scale ?? 1.0
+    let hud_skin = cfg.ui.skin.clone() ?? "dark"
+    let hud_opacity = cfg.ui.hud_opacity ?? 1.0
     let share_annotations = cfg.ui.share_annotations ?? true
     TuiState {
         providers,
@@ -453,6 +482,8 @@ fn project_config(move s: TuiState, cfg: blooddrive.config.AppConfig) -> TuiStat
         hud_style,
         hud_anchor,
         hud_scale,
+        hud_skin,
+        hud_opacity,
         share_annotations,
         model_name,
         selected_provider,
@@ -501,7 +532,10 @@ pub fn initial_state(tab: Tab) -> TuiState {
         hud_style: "pill",
         hud_anchor: "top-center",
         hud_scale: 1.0,
+        hud_skin: "dark",
+        hud_opacity: 1.0,
         share_annotations: true,
+        recording_status: .None,
         config: cfg.clone(),
         config_path: .None,
     }
@@ -538,7 +572,8 @@ pub fn prev_tab(move s: TuiState) -> TuiState {
 
 /// Finds a setting's current value from the dashboard lines.
 fn setting_value(s: TuiState, name: str) -> Option<str> {
-    let prefix = "${name}:"
+    let canonical_name = canonical_setting_name(name)
+    let prefix = "${canonical_name}:"
     for line in s.settings_lines {
         if line.starts_with(prefix) {
             return .Some(line[prefix.len()..].trim().clone())
@@ -547,49 +582,114 @@ fn setting_value(s: TuiState, name: str) -> Option<str> {
     .None
 }
 
-/// Writes one setting line and updates the structured HUD/locale fields.
+fn canonical_setting_name(name: str) -> str {
+    if name == "hud-skin" || name == "hud_skin" || name == "theme" { "skin".clone() }
+    else if name == "hud-opacity" || name == "hud_opacity" { "opacity".clone() }
+    else { name.clone() }
+}
+
+fn setting_bool_value(value: str) -> Option<bool> {
+    match std.text.ascii_lower_str(value.trim()) {
+        "on" | "true" | "yes" | "1" => .Some(true),
+        "off" | "false" | "no" | "0" => .Some(false),
+        _ => .None,
+    }
+}
+
+/// Writes one setting line and updates the structured HUD/locale fields. Known
+/// schema values are validated before any retained state is changed.
 fn set_setting_value(move s: TuiState, name: str, value: str) -> TuiState {
+    let normalized = value.trim().clone()
+    let parsed_number: Option<f64> = try { .Some(std.num.parse_f64(normalized)?) } catch {
+        std.Malformed { .. } => .None,
+    }
+    if name == "locale" && blooddrive.i18n.locale_from_tag(normalized) is .None {
+        return TuiState { notice: "invalid locale '${normalized}'", ..s }
+    }
+    if name == "hud-style" && normalized != "pill" && normalized != "panel" && normalized != "compact" && normalized != "tray-only" && normalized != "companion" {
+        return TuiState { notice: "invalid HUD style '${normalized}'", ..s }
+    }
+    if name == "hud-anchor" && normalized != "top-left" && normalized != "top-center" && normalized != "top-right" && normalized != "bottom-left" && normalized != "bottom-center" && normalized != "bottom-right" {
+        return TuiState { notice: "invalid HUD anchor '${normalized}'", ..s }
+    }
+    if (name == "skin" || name == "theme") && blooddrive.overlay.skin_from_str(normalized) is .None {
+        return TuiState { notice: "invalid HUD skin '${normalized}'", ..s }
+    }
+    if name == "hud-scale" {
+        if parsed_number is .None { return TuiState { notice: "invalid HUD scale '${normalized}'", ..s } }
+        let scale = parsed_number ?? s.hud_scale
+        if scale < 0.5 || scale > 3.0 { return TuiState { notice: "HUD scale must be 0.5..3.0", ..s } }
+    }
+    if name == "opacity" {
+        if parsed_number is .None { return TuiState { notice: "invalid HUD opacity '${normalized}'", ..s } }
+        let opacity = parsed_number ?? s.hud_opacity
+        if opacity < 0.2 || opacity > 1.0 { return TuiState { notice: "HUD opacity must be 0.2..1.0", ..s } }
+    }
+    let enabled = setting_bool_value(normalized)
+    if (name == "annotations" || name == "confirm" || name == "hud") && enabled is .None {
+        return TuiState { notice: "invalid boolean setting '${normalized}'", ..s }
+    }
+
+    let schema_key = if name == "locale" { "ui.locale".clone() }
+        else if name == "hud-style" { "ui.hud_style".clone() }
+        else if name == "hud-anchor" { "ui.hud_anchor".clone() }
+        else if name == "hud-scale" { "ui.hud_scale".clone() }
+        else if name == "skin" || name == "theme" { "ui.skin".clone() }
+        else if name == "opacity" { "ui.hud_opacity".clone() }
+        else if name == "annotations" { "ui.share_annotations".clone() }
+        else if name == "confirm" { "control.confirm_destructive".clone() }
+        else { canonical_setting_name(name) }
+    if name != "hud" && blooddrive.config.known_setting_key(schema_key.clone()) {
+        let parsed = blooddrive.config.parse_setting_value(s.config.clone(), schema_key.clone(), normalized.clone()) catch {
+            e => return TuiState { notice: "invalid setting '${schema_key}': ${std.text.show(e)}", ..s },
+        }
+        let patched = blooddrive.config.patch_config(s.config.clone(), schema_key.clone(), parsed) catch {
+            e => return TuiState { notice: "invalid setting '${schema_key}': ${std.text.show(e)}", ..s },
+        }
+        return TuiState { notice: "setting updated", ..project_config(s, patched) }
+    }
+
     let prefix = "${name}:"
     let items: Vec<str> = Vec.new<str>()
     let found = false
     for line in s.settings_lines.clone() {
-        if line.starts_with(prefix) && !found {
-            found = true
-            items.push("${prefix} ${value}")
+        if line.starts_with(prefix) {
+            if !found {
+                found = true
+                items.push("${prefix} ${normalized}")
+            }
         } else {
             items.push(line.clone())
         }
     }
-    if !found { items.push("${prefix} ${value}") }
+    if !found { items.push("${prefix} ${normalized}") }
     let locale = if name == "locale" {
-        blooddrive.i18n.locale_from_tag(value) ?? s.locale
+        blooddrive.i18n.locale_from_tag(normalized) ?? s.locale
     } else { s.locale }
-    let hud_style = if name == "hud-style" { value.clone() } else { s.hud_style.clone() }
-    let hud_anchor = if name == "hud-anchor" { value.clone() } else { s.hud_anchor.clone() }
-    let parsed_scale: Option<f64> = try { .Some(std.num.parse_f64(value)?) } catch {
-        std.Malformed { .. } => .None,
-    }
-    let hud_scale = if name == "hud-scale" { parsed_scale ?? s.hud_scale } else { s.hud_scale }
-    let share_annotations = if name == "annotations" {
-        value == "on" || value == "true" || value == "yes"
-    } else { s.share_annotations }
-    let hud_enabled = if name == "hud" {
-        value == "on" || value == "true" || value == "yes"
-    } else { s.hud_enabled }
-    let enabled = value == "on" || value == "true" || value == "yes"
+    let hud_style = if name == "hud-style" { normalized.clone() } else { s.hud_style.clone() }
+    let hud_anchor = if name == "hud-anchor" { normalized.clone() } else { s.hud_anchor.clone() }
+    let hud_scale = if name == "hud-scale" { parsed_number ?? s.hud_scale } else { s.hud_scale }
+    let hud_skin = if name == "skin" { normalized.clone() } else { s.hud_skin.clone() }
+    let hud_opacity = if name == "opacity" { parsed_number ?? s.hud_opacity } else { s.hud_opacity }
+    let share_annotations = if name == "annotations" { enabled ?? s.share_annotations } else { s.share_annotations }
+    let hud_enabled = if name == "hud" { enabled ?? s.hud_enabled } else { s.hud_enabled }
     let cfg = s.config.clone()
-    if name == "locale" { cfg.ui.locale = .Some(value.clone()) }
-    if name == "hud-style" { cfg.ui.hud_style = .Some(value.clone()) }
-    if name == "hud-anchor" { cfg.ui.hud_anchor = .Some(value.clone()) }
-    if name == "hud-scale" && parsed_scale is .Some(scale) { cfg.ui.hud_scale = .Some(scale) }
-    if name == "annotations" { cfg.ui.share_annotations = .Some(enabled) }
-    if name == "confirm" { cfg.control.confirm_destructive = .Some(enabled) }
+    if name == "locale" { cfg.ui.locale = .Some(normalized.clone()) }
+    if name == "hud-style" { cfg.ui.hud_style = .Some(normalized.clone()) }
+    if name == "hud-anchor" { cfg.ui.hud_anchor = .Some(normalized.clone()) }
+    if name == "hud-scale" && parsed_number is .Some(scale) { cfg.ui.hud_scale = .Some(scale) }
+    if name == "skin" { cfg.ui.skin = .Some(normalized.clone()) }
+    if name == "opacity" && parsed_number is .Some(opacity) { cfg.ui.hud_opacity = .Some(opacity) }
+    if name == "annotations" { cfg.ui.share_annotations = enabled }
+    if name == "confirm" { cfg.control.confirm_destructive = enabled }
     TuiState {
         settings_lines: items,
         locale,
         hud_style,
         hud_anchor,
         hud_scale,
+        hud_skin,
+        hud_opacity,
         share_annotations,
         hud_enabled,
         config: cfg,
@@ -620,6 +720,9 @@ pub fn dashboard_lines(s: TuiState) -> Vec<str> {
     if s.confirmation_prompt is .Some(prompt) {
         items.push("Confirmation: ${prompt} (local approval required)")
     }
+    if s.recording_status is .Some(status) {
+        items.push("Recording: ${status}")
+    }
     items
 }
 
@@ -648,9 +751,10 @@ pub fn hud_recorder_from_tui(s: TuiState) -> blooddrive.overlay.HudRecorder {
         scale: .Some(s.hud_scale),
         anchor,
         style,
-        skin: .None,
+        skin: .Some(s.hud_skin.clone()),
         locale: .Some(blooddrive.i18n.locale_tag(s.locale)),
         monitor_id: .None,
+        opacity: .Some(s.hud_opacity),
     }
     let r = blooddrive.overlay.HudRecorder.at(monitor)
     let r = blooddrive.overlay.HudRecorder.show(r, opts)
@@ -841,18 +945,23 @@ pub fn apply(move s: TuiState, move cmd: TuiCommand) -> TuiState {
             notice: "provider test requested for '${name}'; no result recorded until the request runs",
             ..s
         }
-        .ToggleSetting(name) => {
+        .ToggleSetting(raw_name) => {
+            let name = canonical_setting_name(raw_name)
             if name == "help" {
                 TuiState { show_help: !s.show_help, ..s }
             } else {
-                let current = setting_value(s, name) ?? "off"
-                let next = if name == "theme" {
-                    if current == "dark" { "light" } else { "dark" }
-                } else if current == "on" { "off" } else { "on" }
-                set_setting_value(s, name, next)
+                if name == "skin" || name == "theme" {
+                    let current = setting_value(s, "skin") ?? "dark"
+                    let next = if current == "dark" { "light" } else if current == "light" { "high-contrast" } else { "dark" }
+                    set_setting_value(s, "skin", next)
+                } else {
+                    let current = setting_value(s, name) ?? "off"
+                    let next = if current == "on" { "off" } else { "on" }
+                    set_setting_value(s, name, next)
+                }
             }
         }
-        .SetSetting(name, value) => set_setting_value(s, name, value),
+        .SetSetting(name, value) => set_setting_value(s, canonical_setting_name(name), value),
         .SetStatus(status) => TuiState { dashboard_status: status, notice: "status updated", ..s },
         .SetMic(level) => {
             let clamped = if level < 0.0 { 0.0 } else if level > 1.0 { 1.0 } else { level }
@@ -923,6 +1032,43 @@ pub fn apply(move s: TuiState, move cmd: TuiCommand) -> TuiState {
             notice: "voice stopped",
             ..s
         },
+        .PauseSession => TuiState {
+            dashboard_status: "Paused",
+            session_lines: append_line(s.session_lines, "Session pause requested"),
+            notice: "session pause requested",
+            ..s
+        },
+        .ResumeSession => TuiState {
+            dashboard_status: "Ready",
+            session_lines: append_line(s.session_lines, "Session resume requested"),
+            notice: "session resume requested",
+            ..s
+        },
+        .RecordingStart => TuiState {
+            session_lines: append_line(s.session_lines, "Recording start requested"),
+            notice: "recording start requested",
+            ..s
+        },
+        .RecordingStop => TuiState {
+            session_lines: append_line(s.session_lines, "Recording stop requested"),
+            notice: "recording stop requested",
+            ..s
+        },
+        .RecordingPause => TuiState {
+            session_lines: append_line(s.session_lines, "Recording pause requested"),
+            notice: "recording pause requested",
+            ..s
+        },
+        .RecordingResume => TuiState {
+            session_lines: append_line(s.session_lines, "Recording resume requested"),
+            notice: "recording resume requested",
+            ..s
+        },
+        .RecordingStatus => TuiState {
+            session_lines: append_line(s.session_lines, "Recording status requested"),
+            notice: "recording status requested",
+            ..s
+        },
     }
 }
 
@@ -941,6 +1087,64 @@ pub fn record_provider_test(move s: TuiState, name: str, ok: bool) -> TuiState {
     }
     if !replaced { items.push("${name}: ${verdict}") }
     TuiState { provider_test_results: items, notice: "provider test finished", ..s }
+}
+
+// --- Recording and session request seam ---
+
+/// Maps only recording operations present in the shared daemon wire API.
+/// Recording Pause and Resume are distinct from session Pause and Resume.
+pub fn recording_request(command: str) -> Option<blooddrive.daemon.IpcRequest> {
+    let normalized_command = std.text.ascii_lower_str(command.trim())
+    if normalized_command == "record start" || normalized_command == "recording start" {
+        .Some(blooddrive.daemon.IpcRequest.RecordingStart { output_dir: .None, monitor_id: .None })
+    } else if normalized_command == "record stop" || normalized_command == "recording stop" {
+        .Some(blooddrive.daemon.IpcRequest.RecordingStop)
+    } else if normalized_command == "record pause" || normalized_command == "recording pause" {
+        .Some(blooddrive.daemon.IpcRequest.RecordingPause)
+    } else if normalized_command == "record resume" || normalized_command == "recording resume" {
+        .Some(blooddrive.daemon.IpcRequest.RecordingResume)
+    } else if normalized_command == "record status" || normalized_command == "recording status" {
+        .Some(blooddrive.daemon.IpcRequest.RecordingStatus)
+    } else {
+        .None
+    }
+}
+
+pub fn session_request(command: str) -> Option<blooddrive.daemon.IpcRequest> {
+    let normalized_command = std.text.ascii_lower_str(command.trim())
+    if normalized_command == "pause" || normalized_command == "session pause" { .Some(blooddrive.daemon.IpcRequest.Pause) }
+    else if normalized_command == "resume" || normalized_command == "session resume" { .Some(blooddrive.daemon.IpcRequest.Resume) }
+    else { .None }
+}
+
+fn recording_status_text(status: blooddrive.session.RecordingStatus) -> str {
+    let output = status.output_dir.clone() ?? "none"
+    let file = status.last_file.clone() ?? "none"
+    let error = status.error_detail.clone() ?? "none"
+    "Recording ${std.text.show(status.state)}; frames=${status.frames}; output=$output; file=$file; error=$error"
+}
+
+fn recording_response_text(response: blooddrive.daemon.IpcResponse) -> str {
+    if response is .Error { detail } { return "Recording request failed: $detail" }
+    if response is .Record { detail } { return detail.clone() }
+    if response is .Ok { detail } { return detail.clone() }
+    let decoded = blooddrive.daemon.decode_desktop_result_payload(response)
+    let .Some(payload) = decoded else { return "Recording request returned no typed status" }
+    match payload {
+        .RecordingStatus { status } => recording_status_text(status),
+        .Error { detail } | .Unsupported { detail, .. } => "Recording request failed: $detail",
+        _ => "Recording request returned an unexpected response",
+    }
+}
+
+fn apply_recording_response(move s: TuiState, response: blooddrive.daemon.IpcResponse) -> TuiState {
+    let text = recording_response_text(response)
+    TuiState {
+        recording_status: .Some(text.clone()),
+        session_lines: append_line(s.session_lines, text.clone()),
+        notice: text,
+        ..s
+    }
 }
 
 // --- Persistent console seam ---
@@ -1430,6 +1634,13 @@ pub fn ConsoleSession.handle(move s: ConsoleSession, line: str) -> ConsoleSessio
     if input == "voice pause" { return ConsoleSession { state: apply(s.state, .PauseVoice) } }
     if input == "voice resume" { return ConsoleSession { state: apply(s.state, .ResumeVoice) } }
     if input == "voice stop" { return ConsoleSession { state: apply(s.state, .StopVoice) } }
+    if input == "pause" || input == "session pause" { return ConsoleSession { state: apply(s.state, .PauseSession) } }
+    if input == "resume" || input == "session resume" { return ConsoleSession { state: apply(s.state, .ResumeSession) } }
+    if input == "record start" || input == "recording start" { return ConsoleSession { state: apply(s.state, .RecordingStart) } }
+    if input == "record stop" || input == "recording stop" { return ConsoleSession { state: apply(s.state, .RecordingStop) } }
+    if input == "record pause" || input == "recording pause" { return ConsoleSession { state: apply(s.state, .RecordingPause) } }
+    if input == "record resume" || input == "recording resume" { return ConsoleSession { state: apply(s.state, .RecordingResume) } }
+    if input == "record status" || input == "recording status" { return ConsoleSession { state: apply(s.state, .RecordingStatus) } }
     if input == "confirm clear" { return ConsoleSession { state: apply(s.state, .ClearConfirmation) } }
     if tab_from_str(input) is .Some(tab) {
         return ConsoleSession { state: apply(s.state, .SelectTab(tab)) }
@@ -1484,13 +1695,25 @@ pub fn ConsoleSession.handle(move s: ConsoleSession, line: str) -> ConsoleSessio
     }
     if input.starts_with("set ") {
         let rest = input["set ".len()..].trim().clone()
-        let parts = rest.split(" ")
-        let name = parts.get_cloned(0) ?? ""
-        let value = parts.get_cloned(1) ?? ""
+        let separator = rest.find(" ") catch { std.NotFound { .. } => std.u64.MAX }
+        if separator == std.u64.MAX { return console_notice(s.state, "usage: set NAME VALUE") }
+        let name = rest[..separator].trim().clone()
+        let value = rest[separator + 1..].trim().clone()
         if name.len() == 0 || value.len() == 0 { return console_notice(s.state, "usage: set NAME VALUE") }
-        return ConsoleSession { state: apply(s.state, .SetSetting(name, value)) }
+        return ConsoleSession { state: apply(s.state, .SetSetting(canonical_setting_name(name), value)) }
     }
     console_notice(s.state, "unknown command; ? for help")
+}
+
+fn persistent_setting_command(input: str) -> bool {
+    if input.starts_with("model ") { return true }
+    if !input.starts_with("set ") { return false }
+    let rest = input["set ".len()..].trim()
+    let separator = rest.find(" ") catch { std.NotFound { .. } => return false }
+    let name = canonical_setting_name(rest[..separator].trim())
+    name == "locale" || name == "hud-style" || name == "hud-anchor" ||
+        name == "hud-scale" || name == "skin" || name == "opacity" ||
+        name == "annotations" || name == "confirm" || blooddrive.config.known_setting_key(name)
 }
 
 /// Applies a line with the side effects that pure `handle` intentionally lacks:
@@ -1533,10 +1756,12 @@ pub fn ConsoleSession.handle_persistent(move s: ConsoleSession, line: str) -> Co
     // Setup answers, model selection, and settings changes are all deferred
     // until the user completes Review and explicitly saves.
     if next.state.first_run && !next.state.setup_done { return next }
+    if next.state.notice.starts_with("invalid ") || next.state.notice.starts_with("HUD ") {
+        return next
+    }
     if input.starts_with("toggle ") || input.starts_with("set ") || input.starts_with("model ") {
-        // The schema has no theme/mic/hud fields. Those toggles remain useful
-        // for the current recorder session, but are not misreported as saved.
-        if input != "toggle help" && !input.starts_with("model ") && next.state.config == before_config {
+        // Mic/HUD visibility remain session-only when the schema has no field.
+        if input != "toggle help" && !persistent_setting_command(input) && next.state.config == before_config {
             return ConsoleSession { state: TuiState {
                 notice: "setting changed for this session only; the config schema has no field for it",
                 ..next.state
@@ -1545,6 +1770,54 @@ pub fn ConsoleSession.handle_persistent(move s: ConsoleSession, line: str) -> Co
         return ConsoleSession { state: persist_config_state(next.state, "configuration saved", false) }
     }
     next
+}
+
+/// Executes recording and session controls through the existing host API. The
+/// pure `handle_persistent` path remains available to embedders without a host;
+/// the interactive persistent loop uses this host-backed wrapper.
+fn handle_daemon_control(s: ConsoleSession, line: str) -> Option<ConsoleSession> needs { blooddrive.host.IpcHost } {
+    let input = line.trim().clone()
+    if recording_request(input.clone()) is .Some(request) {
+        let response = blooddrive.host.IpcHost.request(request) catch {
+            e => return .Some(ConsoleSession { state: TuiState {
+                notice: "recording IPC unavailable: ${std.text.show(e)}",
+                ..s.state.clone()
+            } })
+        }
+        return .Some(ConsoleSession { state: apply_recording_response(s.state.clone(), response) })
+    }
+    if session_request(input.clone()) is .Some(request) {
+        let pause = request is .Pause
+        let response = blooddrive.host.IpcHost.request(request) catch {
+            e => return .Some(ConsoleSession { state: TuiState {
+                notice: "session IPC unavailable: ${std.text.show(e)}",
+                ..s.state.clone()
+            } })
+        }
+        if response is .Ok { detail } {
+            let status = if pause { "Paused" } else { "Ready" }
+            let notice = if pause { "session paused" } else { "session resumed" }
+            return .Some(ConsoleSession { state: TuiState {
+                dashboard_status: status,
+                session_lines: append_line(s.state.session_lines.clone(), notice.clone()),
+                notice: if detail.len() > 0 { detail.clone() } else { notice },
+                ..s.state.clone()
+            } })
+        }
+        if response is .Error { detail } {
+            return .Some(ConsoleSession { state: TuiState { notice: "session request failed: $detail", ..s.state.clone() } })
+        }
+        return .Some(ConsoleSession { state: TuiState { notice: "session request returned an unexpected response", ..s.state.clone() } })
+    }
+    if input == "record pause" || input == "recording pause" || input == "record resume" || input == "recording resume" {
+        return .Some(ConsoleSession.handle(s.clone(), input))
+    }
+    .None
+}
+
+pub fn ConsoleSession.handle_persistent_with_host(move s: ConsoleSession, line: str) -> ConsoleSession needs { std.sys.Env, std.sys.Fs, http.Client, std.tasks.Tasks, blooddrive.host.IpcHost } {
+    if handle_daemon_control(s.clone(), line) is .Some(next) { return next }
+    ConsoleSession.handle_persistent(s, line)
 }
 
 /// Reads one UTF-8 line without waiting for EOF. One-byte reads make this work
@@ -1601,6 +1874,22 @@ pub fn run_console_session(move session: ConsoleSession, width: u64, height: u64
 
 /// Persistent interactive loop: refreshes from disk, saves config-backed
 /// changes, and executes provider tests through the model client.
+pub fn run_console_session_persistent_with_host(move session: ConsoleSession, width: u64, height: u64) -> TuiState needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, http.Client, std.tasks.Tasks, blooddrive.host.IpcHost } fails { std.sys.IoError, std.Malformed } {
+    write_console_frame(session, width, height)?
+    loop {
+        std.sys.Stdio.write_out("blooddrive> ")?
+        let line = read_console_line()?
+        if line is .None { break }
+        let .Some(text) = line else { break }
+        session = ConsoleSession.handle_persistent_with_host(session, text)
+        if session.should_quit() { break }
+        write_console_frame(session, width, height)?
+    }
+    session.state
+}
+
+/// Compatibility persistent loop for embedders that only have config/provider
+/// effects. New desktop callers should use `run_console_session_persistent_with_host`.
 pub fn run_console_session_persistent(move session: ConsoleSession, width: u64, height: u64) -> TuiState needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, http.Client, std.tasks.Tasks } fails { std.sys.IoError, std.Malformed } {
     write_console_frame(session, width, height)?
     loop {
@@ -1617,6 +1906,23 @@ pub fn run_console_session_persistent(move session: ConsoleSession, width: u64, 
 
 /// Runs a persistent normal console with an explicit or default config path.
 /// An incomplete onboarding flag reopens the setup wizard automatically.
+pub fn run_console_with_config_and_host(tab: Tab, width: u64, height: u64, config_path: Option<str>) -> TuiState needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, http.Client, std.tasks.Tasks, blooddrive.host.IpcHost } fails { blooddrive.config.ConfigError, std.sys.IoError, std.Malformed } {
+    let session = ConsoleSession.load(tab, config_path)?
+    let session = if session.state.config.ui.onboarding_completed == .Some(true) {
+        session
+    } else {
+        ConsoleSession { state: TuiState {
+            first_run: true,
+            setup_step: .Welcome,
+            setup_done: false,
+            setup_answers: [],
+            ..session.state
+        } }
+    }
+    run_console_session_persistent_with_host(session, width, height)?
+}
+
+/// Compatibility config entry point without a daemon host.
 pub fn run_console_with_config(tab: Tab, width: u64, height: u64, config_path: Option<str>) -> TuiState needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, http.Client, std.tasks.Tasks } fails { blooddrive.config.ConfigError, std.sys.IoError, std.Malformed } {
     let session = ConsoleSession.load(tab, config_path)?
     let session = if session.state.config.ui.onboarding_completed == .Some(true) {
@@ -1639,6 +1945,12 @@ pub fn run_console(tab: Tab, width: u64, height: u64) -> TuiState needs { std.sy
 }
 
 /// Runs persistent first-run setup with an explicit or default config path.
+pub fn run_first_run_console_with_config_and_host(locale: blooddrive.i18n.Locale, width: u64, height: u64, config_path: Option<str>) -> TuiState needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, http.Client, std.tasks.Tasks, blooddrive.host.IpcHost } fails { blooddrive.config.ConfigError, std.sys.IoError, std.Malformed } {
+    let session = ConsoleSession.load_first_run(locale, config_path)?
+    run_console_session_persistent_with_host(session, width, height)?
+}
+
+/// Compatibility first-run entry point without a daemon host.
 pub fn run_first_run_console_with_config(locale: blooddrive.i18n.Locale, width: u64, height: u64, config_path: Option<str>) -> TuiState needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, http.Client, std.tasks.Tasks } fails { blooddrive.config.ConfigError, std.sys.IoError, std.Malformed } {
     let session = ConsoleSession.load_first_run(locale, config_path)?
     run_console_session_persistent(session, width, height)?

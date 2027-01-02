@@ -84,11 +84,13 @@ test "drag offset places the pill and clamps it inside the monitor" {
 test "hud_monitor_for honors the configured monitor then the primary" {
     let m1 = blooddrive.desktop.MonitorInfo { id: "dp-1", bounds: blooddrive.desktop.Rect { x: 0, y: 0, width: 1920, height: 1080 }, scale_factor: 1.0, primary: false }
     let m2 = blooddrive.desktop.MonitorInfo { id: "dp-2", bounds: blooddrive.desktop.Rect { x: 1920, y: 0, width: 2560, height: 1440 }, scale_factor: 1.5, primary: true }
+    let m3 = blooddrive.desktop.MonitorInfo { id: "dp-3", bounds: blooddrive.desktop.Rect { x: -1280, y: 0, width: 1280, height: 1024 }, scale_factor: 1.0, primary: false }
     let monitors: Vec<blooddrive.desktop.MonitorInfo> = Vec.new<blooddrive.desktop.MonitorInfo>()
     monitors.push(m1)
     monitors.push(m2)
-    let picked = hud_monitor_for(HudOptions { monitor_id: .Some("dp-2"), ..default_hud_options() }, monitors)
-    assert picked == .Some(blooddrive.desktop.Rect { x: 1920, y: 0, width: 2560, height: 1440 })
+    monitors.push(m3)
+    let picked = hud_monitor_for(HudOptions { monitor_id: .Some("dp-3"), ..default_hud_options() }, monitors)
+    assert picked == .Some(blooddrive.desktop.Rect { x: -1280, y: 0, width: 1280, height: 1024 })
     let fallback = hud_monitor_for(default_hud_options(), monitors)
     assert fallback == .Some(blooddrive.desktop.Rect { x: 1920, y: 0, width: 2560, height: 1440 })
     let unknown = hud_monitor_for(HudOptions { monitor_id: .Some("dp-9"), ..default_hud_options() }, monitors)
@@ -224,6 +226,25 @@ test "button intents and native codes include expand microphone and drag" {
     assert hud_intent_code(.Drag) == 7
     assert hud_intent_from_code(2) == .Some(.MicrophoneOn)
     assert hud_intent_from_code(99) is .None
+}
+
+test "tray bits retain distinct show hide activate and recording intents" {
+    let show = tray_event_from_bits(4)
+    let hide = tray_event_from_bits(8)
+    let activate = tray_event_from_bits(1)
+    assert show is .Some(_) && hide is .Some(_) && activate is .Some(_)
+    if show is .Some(event) { assert event.intent == .Some(.Show) }
+    if hide is .Some(event) { assert event.intent == .Some(.Hide) }
+    if activate is .Some(event) { assert event.intent == .Some(.Activate) }
+    let start = tray_event_from_bits(64)
+    let stop = tray_event_from_bits(128)
+    if start is .Some(event) { assert event.intent == .Some(.RecordingStart) }
+    if stop is .Some(event) { assert event.intent == .Some(.RecordingStop) }
+    assert hud_intent_from_code(4) == .Some(.Pause)
+    assert hud_intent_from_code(5) == .Some(.Resume)
+    assert hud_intent_code(.RecordingPause) == 15
+    assert hud_intent_code(.RecordingResume) == 16
+    assert hud_intent_from_code(17) == .Some(.RecordingStatus)
 }
 
 test "native event decoding retains coordinates text and unknown codes" {
@@ -389,6 +410,36 @@ test "skins parse and transparent dims the surface" {
     assert skin_from_str("neon") == .None
     assert skin_alpha(.Transparent) < 1.0
     assert skin_alpha(.Dark) == 1.0
+}
+
+test "light high-contrast palettes and recorder opacity remain effective" {
+    let dark = hud_palette(.Dark)
+    let light = hud_palette(.Light)
+    let contrast = hud_palette(.HighContrast)
+    assert light.background != dark.background
+    assert light.text != dark.text
+    assert contrast.background == 0 && contrast.text == 0xFFFFFFFF
+    assert contrast.accent == 0xFFFFFF00
+    let monitor = blooddrive.desktop.Rect { x: 0, y: 0, width: 1920, height: 1080 }
+    let layout = pill_layout(default_hud_options(), monitor, monitor)
+    let dark_pixels = render_surface(layout, .Idle, hud_content_new(), .None, .Dark, false).pixels
+    let light_pixels = render_surface(layout, .Idle, hud_content_new(), .None, .Light, false).pixels
+    let contrast_pixels = render_surface(layout, .Idle, hud_content_new(), .None, .HighContrast, false).pixels
+    assert dark_pixels != light_pixels && dark_pixels != contrast_pixels && light_pixels != contrast_pixels
+    let recorder = HudRecorder.show(HudRecorder.new(), HudOptions {
+        skin: .Some("transparent"),
+        opacity: .Some(0.5),
+        ..default_hud_options()
+    })
+    assert recorder.opacity == 0.425
+    let updated = HudRecorder.set_opacity(recorder, 0.7)
+    assert updated.opacity == 0.7
+    let light_recorder = HudRecorder.show(HudRecorder.new(), HudOptions {
+        skin: .Some("light"),
+        opacity: .Some(0.6),
+        ..default_hud_options()
+    })
+    assert light_recorder.opacity == 0.6
 }
 
 test "pointer trails keep the newest points and drop stale ones" {

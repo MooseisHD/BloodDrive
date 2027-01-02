@@ -268,6 +268,39 @@ priv fn is_builtin_role(name: str) -> bool {
     name == "local" || name == "direct" || name == "os" || name == "passthrough"
 }
 
+/// Captures the doctor microphone test from the requested input. Empty and
+/// `default` IDs preserve the system-default capture path. An explicit ID must
+/// still be connected and is passed to the device-aware capture API; unknown
+/// IDs are device errors rather than silent fallbacks to the default input.
+priv fn capture_microphone_test(test_mic: Option<str>, inputs: Vec<blooddrive.audio.DeviceInfo>) -> str needs { blooddrive.audio.Audio } fails { blooddrive.audio.AudioError } {
+    let requested: Option<str> = match test_mic {
+        .Some(device) => {
+            let id = device.trim()
+            if id.len() == 0 || id == "default" {
+                .None
+            } else {
+                let selected = blooddrive.audio.validate_device_id(id)?
+                let connected = for input in inputs {
+                    if input.id == selected { break true }
+                } else { false }
+                if !connected {
+                    fail blooddrive.audio.AudioError.Device { detail: "requested microphone '$selected' is not connected" }
+                }
+                .Some(selected)
+            }
+        },
+        .None => .None,
+    }
+    let fmt = blooddrive.audio.default_audio_format()
+    let captured = match requested {
+        .Some(device) => blooddrive.audio.Audio.capture_device_ms(fmt, 1000, device)?,
+        .None => blooddrive.audio.Audio.capture_ms(fmt, 1000)?,
+    }
+    let rms = blooddrive.audio.frame_rms(captured)
+    let verdict = blooddrive.audio.gate_frames([captured], blooddrive.audio.default_wake_settings(), rms)
+    "captured 1000 ms, rms ${rms}, gating ${verdict}"
+}
+
 /// Runs the full doctor report: config shape, desktop capture, provider
 /// endpoint probes (with credentials when `auth`) and audio devices.
 /// `session_note` describes the detected display server. Everything is
@@ -401,13 +434,7 @@ pub fn run_doctor(cfg: blooddrive.config.AppConfig, session_note: str, dir: Opti
         let outs = blooddrive.audio.Audio.list_output_devices()?
         let def = blooddrive.audio.Audio.default_input()?
         let mic_test: Option<str> = match test_mic {
-            .Some(device) => {
-                let fmt = blooddrive.audio.default_audio_format()
-                let captured = blooddrive.audio.Audio.capture_ms(fmt, 1000)?
-                let rms = blooddrive.audio.frame_rms(captured)
-                let verdict = blooddrive.audio.gate_frames([captured], blooddrive.audio.default_wake_settings(), rms)
-                .Some("captured 1000 ms, rms ${rms}, gating ${verdict}")
-            }
+            .Some(_) => .Some(capture_microphone_test(test_mic.clone(), ins.clone())?),
             .None => .None,
         }
         .Some(AudioReport { input_devices: ins.len(), output_devices: outs.len(), default_input: def, mic_test: mic_test })
@@ -439,6 +466,47 @@ pub fn run_doctor(cfg: blooddrive.config.AppConfig, session_note: str, dir: Opti
         audio: audio_report,
         notes: notes,
         capture_measurement: capture_measurement,
+    }
+}
+
+layer DoctorMicrophoneFake: blooddrive.audio.Audio {
+    fn list_input_devices() -> Vec<blooddrive.audio.DeviceInfo> fails { blooddrive.audio.AudioError } {
+        [blooddrive.audio.DeviceInfo { id: "usb-mic", name: "USB Microphone" }]
+    }
+    fn list_output_devices() -> Vec<blooddrive.audio.DeviceInfo> fails { blooddrive.audio.AudioError } { [] }
+    fn capture_ms(fmt: blooddrive.audio.AudioFormat, ms: u64) -> blooddrive.audio.AudioFrame fails { blooddrive.audio.AudioError } {
+        let _ = ms
+        blooddrive.audio.AudioFrame { samples: Vec.filled<f64>(fmt.sample_rate / 10, 0.0), sample_rate: fmt.sample_rate }
+    }
+    fn capture_device_ms(fmt: blooddrive.audio.AudioFormat, ms: u64, device: str) -> blooddrive.audio.AudioFrame fails { blooddrive.audio.AudioError } {
+        let _ = ms
+        if device != "usb-mic" {
+            fail blooddrive.audio.AudioError.Device { detail: "wrong capture device" }
+        }
+        blooddrive.audio.AudioFrame { samples: Vec.filled<f64>(fmt.sample_rate / 10, 0.25), sample_rate: fmt.sample_rate }
+    }
+    fn play(fmt: blooddrive.audio.AudioFormat, frame: blooddrive.audio.AudioFrame) fails { blooddrive.audio.AudioError } { let _ = (fmt, frame.clone()) }
+    fn default_input() -> Option<str> fails { blooddrive.audio.AudioError } { .Some("default") }
+}
+
+test "doctor microphone test selects explicit IDs and preserves default capture" {
+    provide { DoctorMicrophoneFake } {
+        let inputs: Vec<blooddrive.audio.DeviceInfo> = [blooddrive.audio.DeviceInfo { id: "usb-mic", name: "USB Microphone" }]
+        let selected = capture_microphone_test(.Some(" usb-mic "), inputs.clone())?
+        assert selected.contains("rms 0.25")
+        let default = capture_microphone_test(.Some("default"), inputs.clone())?
+        let empty = capture_microphone_test(.Some("   "), inputs.clone())?
+        let omitted = capture_microphone_test(.None, inputs.clone())?
+        assert default == empty && default == omitted
+        assert selected != default
+        let unknown = try {
+            let _ = capture_microphone_test(.Some("missing-usb-mic"), inputs)?
+            "accepted"
+        } catch {
+            blooddrive.audio.AudioError.Device { detail } => if detail.contains("not connected") { "not-connected" } else { "wrong-error" },
+            e => std.text.show(e),
+        }
+        assert unknown == "not-connected"
     }
 }
 

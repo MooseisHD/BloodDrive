@@ -16,10 +16,9 @@
 //             multiple: true})
 //         RemoteDesktop.Start(session, "<x11:root-or-empty>", {handle_token})
 //         ScreenCast.OpenPipeWireRemote(session, {})  // materializes nodes
-//       Writes the stream descriptor "node=<primary> width=<w> height=<h>
-//       canvas_w=<cw> canvas_h=<ch>" (the primary stream's logical geometry
-//       and the composed canvas over ALL shared monitors), returns bytes
-//       written; negative on error. The portal shows its consent dialog.
+//       Writes the primary stream plus every authorized "stream=node:x:y:w:h"
+//       record and the actual canvas origin/size. Returns bytes written;
+//       negative on error. The portal shows its consent dialog.
 //   blooddrive_portal_capture(dst, cap, width, height)
 //       Consumes one frame per shared monitor through gst-launch-1.0
 //       (pipewiresrc fd=0 target-object=<pipewire-serial> ! videorate !
@@ -28,9 +27,12 @@
 //       concurrently, each with its own authorized PipeWire remote, then
 //       composes them onto the width x height canvas at each stream's
 //       position. Returns bytes written (width*height*4) or negative.
+//   blooddrive_portal_capture_canvas(dst, cap, width, height)
+//       Full-canvas variant for an already-zeroed destination; avoids the
+//       duplicate native memset used by blooddrive_portal_capture.
 //   blooddrive_portal_stream_info(dst, cap)
-//       The cached primary stream: "node=<n> width=<w> height=<h>";
-//       negative when no session is live.
+//       The complete cached stream/canvas descriptor; negative when no session
+//       is live or its geometry is malformed.
 //   blooddrive_portal_remote_ensure()
 //       Establishes the combined session when none is live; 1 when live,
 //       negative on error (consent dialog shown).
@@ -61,8 +63,9 @@
 //     ScreenCast SelectSources runs on the RemoteDesktop session, so the
 //     shared monitors and the virtual input devices live together.
 //   * The restore token from Start is cached and re-sent in the next
-//     SelectDevices (upstream token.rs), with persist_mode=2; a denied
-//     SelectDevices retries once without the token (stale-token recovery).
+//     SelectDevices (upstream token.rs), with persist_mode=2. Response 2 is a
+//     denial/cancellation and never retries; only an explicitly identified
+//     stale-token error retries once without the token.
 //   * All shared monitors are handled: SelectSources multiple=true, every
 //     stream parsed (node/position/size), composed onto one canvas.
 //   * One persistent session-bus connection: portal sessions are tied to
@@ -137,9 +140,9 @@ static char bd_portal_error[256] = "";
 static DBusConnection *bd_conn = NULL;      /* persistent session-bus connection */
 static char bd_session[256] = "";           /* combined session object path */
 static char bd_restore_token[128] = "";     /* reused across sessions */
-/* A cancelled/denied consent is latched until the owner explicitly closes
- * the session.  Otherwise every MCP child would immediately reopen the same
- * popup instead of waiting for an explicit retry. */
+/* Every failed authorization handshake is latched until the owner explicitly
+ * closes the session.  This includes malformed Start responses, PipeWire
+ * remote failures, transport errors and user denial/cancellation. */
 static int bd_denied = 0;
 static int bd_restore_token_seeded = 0;
 // The shared streams (all monitors selected in the consent dialog):
@@ -317,6 +320,7 @@ static DBusConnection *portal_open(void) {
     // grant are both discarded before a reconnect.
     if (bd_conn != NULL) {
         if (dbus_connection_get_is_connected(bd_conn)) return bd_conn;
+        if (bd_session[0] != '\0') bd_denied = 1;
         dbus_connection_close(bd_conn);
         dbus_connection_unref(bd_conn);
         bd_conn = NULL;
@@ -430,6 +434,34 @@ static void portal_abort_wait(DBusConnection *conn, PortalWait *w, DBusPendingCa
     }
 }
 
+static int portal_stale_token_response(DBusMessage *msg);
+
+// A stale restore token is a specific, retryable error.  In particular, a
+// normal response 2 is a user denial/cancellation and must never cause a
+// second automatic consent prompt.
+static int portal_stale_token_text(const char *text) {
+    if (text == NULL) return 0;
+    if (strcasestr(text, "restore token") == NULL &&
+        strcasestr(text, "restore_token") == NULL) return 0;
+    return strcasestr(text, "stale") != NULL ||
+           strcasestr(text, "invalid") != NULL ||
+           strcasestr(text, "expired") != NULL;
+}
+
+static int portal_stale_token_error(DBusMessage *msg) {
+    if (msg == NULL || dbus_message_get_type(msg) != DBUS_MESSAGE_TYPE_ERROR) return 0;
+    const char *name = dbus_message_get_error_name(msg);
+    if (name != NULL && strstr(name, "RestoreToken") != NULL &&
+        (strstr(name, "Invalid") != NULL || strstr(name, "Stale") != NULL ||
+         strstr(name, "Expired") != NULL)) return 1;
+    DBusMessageIter iter;
+    if (!dbus_message_iter_init(msg, &iter) ||
+        dbus_message_iter_get_arg_type(&iter) != DBUS_TYPE_STRING) return 0;
+    const char *text = NULL;
+    dbus_message_iter_get_basic(&iter, &text);
+    return portal_stale_token_text(text);
+}
+
 // Sends one method call and waits for its matching portal Response signal.
 static int portal_request(DBusConnection *conn, DBusMessage *msg, const char *handle_token,
                           DBusMessage **out_msg) {
@@ -483,10 +515,16 @@ static int portal_request(DBusConnection *conn, DBusMessage *msg, const char *ha
     dbus_pending_call_unref(pending);
     char request_path[256];
     DBusMessageIter iter;
-    if (!dbus_message_iter_init(reply, &iter) || dbus_message_iter_get_arg_type(&iter) != DBUS_TYPE_OBJECT_PATH) {
+    int stale_token = portal_stale_token_error(reply);
+    if (stale_token || !dbus_message_iter_init(reply, &iter) ||
+        dbus_message_iter_get_arg_type(&iter) != DBUS_TYPE_OBJECT_PATH) {
         dbus_message_unref(reply);
         dbus_connection_remove_filter(conn, portal_filter, &w);
         if (w.reply != NULL) dbus_message_unref(w.reply);
+        if (stale_token) {
+            portal_set_error("portal restore token is stale");
+            return 3;
+        }
         portal_set_error("portal reply is not a request object path");
         return -1;
     }
@@ -536,10 +574,15 @@ static int portal_request(DBusConnection *conn, DBusMessage *msg, const char *ha
         return -1;
     }
     if (code != 0) {
+        int stale_token = code == 2 && portal_stale_token_response(resp);
         dbus_message_unref(resp);
         if (code == 1) {
             portal_set_error("portal request cancelled by the user");
             return 1;
+        }
+        if (stale_token) {
+            portal_set_error("portal restore token is stale");
+            return 3;
         }
         portal_set_error("portal %s denied (response %d)", dbus_message_get_member(msg), code);
         return 2;
@@ -668,6 +711,41 @@ static int portal_results_property(DBusMessage *msg, const char *want, const cha
     return 0;
 }
 
+// Some portals report an invalid restore token in the response results rather
+// than as a D-Bus method error.  Accept only an explicit restore-token error;
+// an ordinary denied response with an empty results dictionary remains a
+// denial and is never retried automatically.
+static int portal_stale_token_response(DBusMessage *msg) {
+    if (msg == NULL || dbus_message_get_type(msg) != DBUS_MESSAGE_TYPE_SIGNAL) return 0;
+    DBusMessageIter iter;
+    if (!dbus_message_iter_init(msg, &iter) ||
+        dbus_message_iter_get_arg_type(&iter) != DBUS_TYPE_UINT32) return 0;
+    if (!dbus_message_iter_next(&iter) ||
+        dbus_message_iter_get_arg_type(&iter) != DBUS_TYPE_ARRAY) return 0;
+    DBusMessageIter dict;
+    dbus_message_iter_recurse(&iter, &dict);
+    while (dbus_message_iter_get_arg_type(&dict) == DBUS_TYPE_DICT_ENTRY) {
+        DBusMessageIter entry;
+        dbus_message_iter_recurse(&dict, &entry);
+        if (dbus_message_iter_get_arg_type(&entry) == DBUS_TYPE_STRING) {
+            const char *key = NULL;
+            dbus_message_iter_get_basic(&entry, &key);
+            if (key != NULL && dbus_message_iter_next(&entry) &&
+                dbus_message_iter_get_arg_type(&entry) == DBUS_TYPE_VARIANT) {
+                DBusMessageIter variant;
+                dbus_message_iter_recurse(&entry, &variant);
+                if (dbus_message_iter_get_arg_type(&variant) == DBUS_TYPE_STRING) {
+                    const char *value = NULL;
+                    dbus_message_iter_get_basic(&variant, &value);
+                    if (portal_stale_token_text(value)) return 1;
+                }
+            }
+        }
+        dbus_message_iter_next(&dict);
+    }
+    return 0;
+}
+
 // Opens and retains one authorized PipeWire connection.  The caller owns the
 // returned descriptor; libdbus owns the descriptor attached to the reply.
 static int portal_open_pipewire_remote(DBusConnection *conn) {
@@ -726,28 +804,141 @@ static int portal_open_pipewire_remote(DBusConnection *conn) {
 
 // --- The combined session (upstream authorize()) ---------------------------
 
-// Reads one (ii) struct out of a variant iterator (position/size pairs).
-static void portal_variant_pair(DBusMessageIter *variant, int32_t *out_a, int32_t *out_b) {
+static int portal_select_devices_retry(int rc, int attempt) {
+    return rc == 3 && attempt == 0 && bd_restore_token[0] != '\0';
+}
+
+// Reads exactly one (ii) struct out of a variant iterator.  Portal stream
+// positions and sizes are mandatory; silently defaulting either one can make
+// a partial authorization look like a valid monitor layout.
+static int portal_variant_pair(DBusMessageIter *variant, int32_t *out_a, int32_t *out_b) {
+    if (variant == NULL || dbus_message_iter_get_arg_type(variant) != DBUS_TYPE_STRUCT) return -1;
     DBusMessageIter pair;
     dbus_message_iter_recurse(variant, &pair);
-    if (dbus_message_iter_get_arg_type(&pair) == DBUS_TYPE_INT32) {
-        dbus_message_iter_get_basic(&pair, out_a);
-        dbus_message_iter_next(&pair);
-        if (dbus_message_iter_get_arg_type(&pair) == DBUS_TYPE_INT32) {
-            dbus_message_iter_get_basic(&pair, out_b);
+    if (dbus_message_iter_get_arg_type(&pair) != DBUS_TYPE_INT32) return -1;
+    dbus_message_iter_get_basic(&pair, out_a);
+    if (!dbus_message_iter_next(&pair) ||
+        dbus_message_iter_get_arg_type(&pair) != DBUS_TYPE_INT32) return -1;
+    dbus_message_iter_get_basic(&pair, out_b);
+    if (dbus_message_iter_next(&pair)) return -1;
+    return 0;
+}
+
+// Parse and validate the complete Start stream array before publishing any of
+// it.  Unknown stream properties are allowed for forward compatibility, but
+// node, position, size, their D-Bus types, duplicates and array bounds are
+// strict.  In particular, missing middle streams and malformed (ii) records
+// fail the handshake instead of being replaced by fabricated geometry.
+static int portal_parse_start_streams(DBusMessage *resp) {
+    uint32_t nodes[BD_MAX_STREAMS];
+    int32_t xs[BD_MAX_STREAMS], ys[BD_MAX_STREAMS];
+    uint32_t widths[BD_MAX_STREAMS], heights[BD_MAX_STREAMS];
+    uint64_t serials[BD_MAX_STREAMS];
+    int count = 0;
+    int have_streams = 0;
+    DBusMessageIter iter;
+    if (resp == NULL || !dbus_message_iter_init(resp, &iter) ||
+        dbus_message_iter_get_arg_type(&iter) != DBUS_TYPE_UINT32) return -1;
+    if (!dbus_message_iter_next(&iter) ||
+        dbus_message_iter_get_arg_type(&iter) != DBUS_TYPE_ARRAY) return -1;
+    DBusMessageIter dict;
+    dbus_message_iter_recurse(&iter, &dict);
+    while (dbus_message_iter_get_arg_type(&dict) == DBUS_TYPE_DICT_ENTRY) {
+        DBusMessageIter entry;
+        dbus_message_iter_recurse(&dict, &entry);
+        if (dbus_message_iter_get_arg_type(&entry) != DBUS_TYPE_STRING) return -1;
+        const char *key = NULL;
+        dbus_message_iter_get_basic(&entry, &key);
+        if (key == NULL || !dbus_message_iter_next(&entry) ||
+            dbus_message_iter_get_arg_type(&entry) != DBUS_TYPE_VARIANT) return -1;
+        DBusMessageIter variant;
+        dbus_message_iter_recurse(&entry, &variant);
+        if (strcmp(key, "streams") == 0) {
+            if (have_streams || dbus_message_iter_get_arg_type(&variant) != DBUS_TYPE_ARRAY) return -1;
+            have_streams = 1;
+            DBusMessageIter arr;
+            dbus_message_iter_recurse(&variant, &arr);
+            for (;;) {
+                int arr_type = dbus_message_iter_get_arg_type(&arr);
+                if (arr_type == DBUS_TYPE_INVALID) break;
+                if (arr_type != DBUS_TYPE_STRUCT || count >= BD_MAX_STREAMS) return -1;
+                DBusMessageIter stream;
+                dbus_message_iter_recurse(&arr, &stream);
+                if (dbus_message_iter_get_arg_type(&stream) != DBUS_TYPE_UINT32) return -1;
+                uint32_t node = 0;
+                dbus_message_iter_get_basic(&stream, &node);
+                if (node == 0 || !dbus_message_iter_next(&stream) ||
+                    dbus_message_iter_get_arg_type(&stream) != DBUS_TYPE_ARRAY) return -1;
+                for (int old = 0; old < count; old++) {
+                    if (nodes[old] == node) return -1;
+                }
+                int have_position = 0, have_size = 0;
+                int32_t sx = 0, sy = 0, sw = 0, sh = 0;
+                uint64_t serial = 0;
+                DBusMessageIter props;
+                dbus_message_iter_recurse(&stream, &props);
+                while (dbus_message_iter_get_arg_type(&props) == DBUS_TYPE_DICT_ENTRY) {
+                    DBusMessageIter pentry;
+                    dbus_message_iter_recurse(&props, &pentry);
+                    if (dbus_message_iter_get_arg_type(&pentry) != DBUS_TYPE_STRING) return -1;
+                    const char *pkey = NULL;
+                    dbus_message_iter_get_basic(&pentry, &pkey);
+                    if (pkey == NULL || !dbus_message_iter_next(&pentry) ||
+                        dbus_message_iter_get_arg_type(&pentry) != DBUS_TYPE_VARIANT) return -1;
+                    DBusMessageIter pvariant;
+                    dbus_message_iter_recurse(&pentry, &pvariant);
+                    if (strcmp(pkey, "position") == 0) {
+                        if (have_position || portal_variant_pair(&pvariant, &sx, &sy) != 0) return -1;
+                        have_position = 1;
+                    } else if (strcmp(pkey, "size") == 0) {
+                        if (have_size || portal_variant_pair(&pvariant, &sw, &sh) != 0) return -1;
+                        have_size = 1;
+                    } else if (strcmp(pkey, "pipewire-serial") == 0) {
+                        if (dbus_message_iter_get_arg_type(&pvariant) != DBUS_TYPE_UINT64) return -1;
+                        dbus_message_iter_get_basic(&pvariant, &serial);
+                    }
+                    dbus_message_iter_next(&props);
+                }
+                if (dbus_message_iter_get_arg_type(&props) != DBUS_TYPE_INVALID ||
+                    dbus_message_iter_next(&stream) ||
+                    !have_position || !have_size || sw <= 0 || sh <= 0) return -1;
+                nodes[count] = node;
+                xs[count] = sx;
+                ys[count] = sy;
+                widths[count] = (uint32_t)sw;
+                heights[count] = (uint32_t)sh;
+                serials[count] = serial;
+                count++;
+                dbus_message_iter_next(&arr);
+            }
         }
+        dbus_message_iter_next(&dict);
     }
+    if (dbus_message_iter_get_arg_type(&dict) != DBUS_TYPE_INVALID ||
+        !have_streams || count == 0) return -1;
+    for (int i = 0; i < count; i++) {
+        bd_stream_node[i] = nodes[i];
+        bd_stream_x[i] = xs[i];
+        bd_stream_y[i] = ys[i];
+        bd_stream_w[i] = widths[i];
+        bd_stream_h[i] = heights[i];
+        bd_stream_serial[i] = serials[i];
+    }
+    bd_stream_count = count;
+    return 0;
 }
 
 // The combined handshake: RemoteDesktop CreateSession -> SelectDevices ->
 // ScreenCast SelectSources (same session) -> RemoteDesktop Start ->
 // OpenPipeWireRemote. Caches session + streams + restore token.
 static int portal_ensure_session_inner(DBusConnection *conn) {
-    if (bd_session[0] != '\0') return 0; // cached
+    // The latch takes precedence even if a transport failure left a stale
+    // cached session behind.  Only the explicit close clears it.
     if (bd_denied) {
-        portal_set_error("portal authorization was denied or cancelled; explicit retry required");
+        portal_set_error("portal authorization or handshake failed; explicit retry required");
         return 2;
     }
+    if (bd_session[0] != '\0') return 0; // cached
     // Each portal call gets its OWN handle_token: the portal derives the
     // request object path from it, and one shared token across calls
     // collides ("An object is already exported ..." — observed with
@@ -853,12 +1044,10 @@ static int portal_ensure_session_inner(DBusConnection *conn) {
             if (resp != NULL) dbus_message_unref(resp);
             break;
         }
-        // A cancelled/denied request is a user decision, not a stale token
-        // failure.  Transport errors are not retried as though the token were
-        // stale either.
-        if (rc != 2 || attempt == 1 || bd_restore_token[0] == '\0') return rc;
-        // Stale restore token: retry once without it.  Clear the old value so
-        // a Start response without a replacement cannot resurrect it.
+        // Response 2 is a denial/cancellation, never a stale-token retry.
+        // Only the explicit stale-token result (3) may retry, and only when a
+        // token was actually supplied on this attempt.
+        if (!portal_select_devices_retry(rc, attempt)) return rc;
         bd_restore_token[0] = '\0';
         portal_set_error("");
     }
@@ -906,84 +1095,20 @@ static int portal_ensure_session_inner(DBusConnection *conn) {
 
     // 5. Parse the Start results: devices, streams (all shared monitors),
     //    restore_token (cached for the next SelectSources).
-    bd_stream_count = 0;
-    portal_pw_extras_reset();
     if (resp != NULL) {
         const char *token = NULL;
         uint32_t dummy = 0;
         if (portal_results_property(resp, "restore_token", &token, &dummy) && token != NULL && token[0] != '\0') {
             snprintf(bd_restore_token, sizeof(bd_restore_token), "%s", token);
         }
-        DBusMessageIter scratch;
-        DBusMessageIter *dict2 = portal_results_dict(resp, &scratch);
-        if (dict2 != NULL) {
-            while (dbus_message_iter_get_arg_type(dict2) == DBUS_TYPE_DICT_ENTRY) {
-                DBusMessageIter entry;
-                dbus_message_iter_recurse(dict2, &entry);
-                const char *key = NULL;
-                dbus_message_iter_get_basic(&entry, &key);
-                dbus_message_iter_next(&entry);
-                DBusMessageIter variant;
-                dbus_message_iter_recurse(&entry, &variant);
-                if (key != NULL && strcmp(key, "streams") == 0) {
-                    // Variant containing an array of (u, a{sv}) structs
-                    // (GNOME's xdg-desktop-portal-gnome shape, verified
-                    // live): node id + {id, source_type, position, size}.
-                    DBusMessageIter arr;
-                    dbus_message_iter_recurse(&variant, &arr);
-                    while (dbus_message_iter_get_arg_type(&arr) == DBUS_TYPE_STRUCT && bd_stream_count < BD_MAX_STREAMS) {
-                        DBusMessageIter stream;
-                        dbus_message_iter_recurse(&arr, &stream); // (u, a{sv})
-                        uint32_t snode = 0;
-                        if (dbus_message_iter_get_arg_type(&stream) == DBUS_TYPE_UINT32) {
-                            dbus_message_iter_get_basic(&stream, &snode);
-                        }
-                        dbus_message_iter_next(&stream); // to a{sv}
-                        int32_t sx = 0, sy = 0, sw = 0, sh = 0;
-                        uint64_t serial = 0;
-                        if (dbus_message_iter_get_arg_type(&stream) == DBUS_TYPE_ARRAY) {
-                            DBusMessageIter sprops;
-                            dbus_message_iter_recurse(&stream, &sprops);
-                            while (dbus_message_iter_get_arg_type(&sprops) == DBUS_TYPE_DICT_ENTRY) {
-                                DBusMessageIter pentry;
-                                dbus_message_iter_recurse(&sprops, &pentry);
-                                const char *pkey = NULL;
-                                dbus_message_iter_get_basic(&pentry, &pkey);
-                                dbus_message_iter_next(&pentry);
-                                DBusMessageIter pvariant;
-                                dbus_message_iter_recurse(&pentry, &pvariant);
-                                if (pkey != NULL && strcmp(pkey, "position") == 0) {
-                                    portal_variant_pair(&pvariant, &sx, &sy);
-                                } else if (pkey != NULL && strcmp(pkey, "size") == 0) {
-                                    portal_variant_pair(&pvariant, &sw, &sh);
-                                } else if (pkey != NULL && strcmp(pkey, "pipewire-serial") == 0 &&
-                                           dbus_message_iter_get_arg_type(&pvariant) == DBUS_TYPE_UINT64) {
-                                    dbus_message_iter_get_basic(&pvariant, &serial);
-                                }
-                                dbus_message_iter_next(&sprops);
-                            }
-                        }
-                        if (snode != 0) {
-                            bd_stream_node[bd_stream_count] = snode;
-                            bd_stream_x[bd_stream_count] = sx;
-                            bd_stream_y[bd_stream_count] = sy;
-                            bd_stream_w[bd_stream_count] = sw > 0 ? (uint32_t)sw : 1920;
-                            bd_stream_h[bd_stream_count] = sh > 0 ? (uint32_t)sh : 1080;
-                            bd_stream_serial[bd_stream_count] = serial;
-                            bd_stream_count++;
-                        }
-                        dbus_message_iter_next(&arr);
-                    }
-                }
-                dbus_message_iter_next(dict2);
-            }
-        }
-        dbus_message_unref(resp);
     }
-    if (bd_stream_count == 0) {
-        portal_set_error("portal Start returned no streams");
+    if (portal_parse_start_streams(resp) != 0) {
+        portal_set_error("portal Start returned malformed or missing stream records");
+        if (resp != NULL) dbus_message_unref(resp);
         return -1;
     }
+    if (resp != NULL) dbus_message_unref(resp);
+    portal_pw_extras_reset();
     snprintf(bd_session, sizeof(bd_session), "%s", session_path);
 
     // 6. OpenPipeWireRemote materializes the streams' PipeWire nodes.  Keep
@@ -997,15 +1122,25 @@ static int portal_ensure_session_inner(DBusConnection *conn) {
     return 0;
 }
 
-static int portal_ensure_session(DBusConnection *conn) {
-    int rc = portal_ensure_session_inner(conn);
+static int portal_ensure_session_finish(int rc) {
     if (rc == 0) {
         bd_denied = 0;
     } else {
-        if (rc == 1 || rc == 2) bd_denied = 1;
+        // Malformed Start data, missing streams, PipeWire failures and bus
+        // transport errors all require the same explicit close/retry boundary
+        // as a user denial.
+        bd_denied = 1;
         portal_retire_session();
     }
     return rc;
+}
+
+static int portal_ensure_session(DBusConnection *conn) {
+    if (conn == NULL) {
+        portal_set_error("no session bus for portal handshake");
+        return portal_ensure_session_finish(-1);
+    }
+    return portal_ensure_session_finish(portal_ensure_session_inner(conn));
 }
 
 static int portal_ensure_stream_remote(DBusConnection *conn, int index) {
@@ -1038,19 +1173,75 @@ static void portal_pw_wait_settle(void) {
 }
 
 // The composed canvas over all shared streams (union of their rectangles).
-static void portal_canvas(uint32_t *out_w, uint32_t *out_h, int32_t *out_min_x, int32_t *out_min_y) {
-    int32_t min_x = bd_stream_x[0], min_y = bd_stream_y[0];
-    int32_t max_x = min_x + (int32_t)bd_stream_w[0], max_y = min_y + (int32_t)bd_stream_h[0];
-    for (int i = 1; i < bd_stream_count; i++) {
-        if (bd_stream_x[i] < min_x) min_x = bd_stream_x[i];
-        if (bd_stream_y[i] < min_y) min_y = bd_stream_y[i];
-        if (bd_stream_x[i] + (int32_t)bd_stream_w[i] > max_x) max_x = bd_stream_x[i] + (int32_t)bd_stream_w[i];
-        if (bd_stream_y[i] + (int32_t)bd_stream_h[i] > max_y) max_y = bd_stream_y[i] + (int32_t)bd_stream_h[i];
+// All extent arithmetic is 64-bit: int32 positions plus positive sizes can
+// exceed int32 even though each individual portal record is valid.
+static int portal_canvas(uint32_t *out_w, uint32_t *out_h, int64_t *out_min_x, int64_t *out_min_y) {
+    if (out_w == NULL || out_h == NULL || out_min_x == NULL || out_min_y == NULL ||
+        bd_stream_count <= 0 || bd_stream_count > BD_MAX_STREAMS) return -1;
+    int64_t min_x = bd_stream_x[0], min_y = bd_stream_y[0];
+    int64_t max_x = min_x + (int64_t)bd_stream_w[0];
+    int64_t max_y = min_y + (int64_t)bd_stream_h[0];
+    for (int i = 0; i < bd_stream_count; i++) {
+        if (bd_stream_w[i] == 0 || bd_stream_h[i] == 0 ||
+            bd_stream_w[i] > INT32_MAX || bd_stream_h[i] > INT32_MAX) return -1;
+        int64_t x = bd_stream_x[i], y = bd_stream_y[i];
+        int64_t right = x + (int64_t)bd_stream_w[i];
+        int64_t bottom = y + (int64_t)bd_stream_h[i];
+        if (x < min_x) min_x = x;
+        if (y < min_y) min_y = y;
+        if (right > max_x) max_x = right;
+        if (bottom > max_y) max_y = bottom;
     }
+    int64_t width = max_x - min_x, height = max_y - min_y;
+    if (width <= 0 || height <= 0 || width > UINT32_MAX || height > UINT32_MAX) return -1;
     *out_min_x = min_x;
     *out_min_y = min_y;
-    *out_w = (uint32_t)(max_x - min_x);
-    *out_h = (uint32_t)(max_y - min_y);
+    *out_w = (uint32_t)width;
+    *out_h = (uint32_t)height;
+    return 0;
+}
+
+static int portal_descriptor_append(char *dst, size_t cap, size_t *used, const char *fmt, ...) {
+    if (*used >= cap) return -1;
+    va_list ap;
+    va_start(ap, fmt);
+    int n = vsnprintf(dst + *used, cap - *used, fmt, ap);
+    va_end(ap);
+    if (n < 0 || (size_t)n >= cap - *used) return -1;
+    *used += (size_t)n;
+    return 0;
+}
+
+// The descriptor carries both the primary stream and every authorized stream
+// rectangle.  Blood uses the records to match native logical outputs exactly;
+// canvas_x/canvas_y are the actual union origin, not an inferred (0, 0).
+static int64_t portal_write_descriptor(char *dst, int64_t cap) {
+    if (dst == NULL || cap <= 0 || (uint64_t)cap > (uint64_t)SIZE_MAX) return -1;
+    size_t capacity = (size_t)cap;
+    uint32_t cw = 0, ch = 0;
+    int64_t min_x = 0, min_y = 0;
+    if (portal_canvas(&cw, &ch, &min_x, &min_y) != 0) {
+        portal_set_error("portal canvas geometry overflow or invalid stream");
+        return -1;
+    }
+    size_t used = 0;
+    dst[0] = '\0';
+    if (portal_descriptor_append(dst, capacity, &used,
+            "node=%u serial=%llu width=%u height=%u canvas_w=%u canvas_h=%u canvas_x=%lld canvas_y=%lld",
+            bd_stream_node[0], (unsigned long long)bd_stream_serial[0],
+            bd_stream_w[0], bd_stream_h[0], cw, ch,
+            (long long)min_x, (long long)min_y) != 0) goto too_small;
+    for (int i = 0; i < bd_stream_count; i++) {
+        if (portal_descriptor_append(dst, capacity, &used,
+                " stream=%u:%d:%d:%u:%u", bd_stream_node[i], bd_stream_x[i],
+                bd_stream_y[i], bd_stream_w[i], bd_stream_h[i]) != 0) goto too_small;
+    }
+    return (int64_t)used;
+
+too_small:
+    dst[0] = '\0';
+    portal_set_error("portal stream descriptor buffer is too small");
+    return -1;
 }
 
 int64_t blooddrive_portal_screencast(char *dst, int64_t cap) {
@@ -1062,20 +1253,25 @@ int64_t blooddrive_portal_screencast(char *dst, int64_t cap) {
         if (timing) bd_timing_done("portal_screencast", started);
         return -1;
     }
+    dst[0] = '\0';
     DBusConnection *conn = portal_open();
     if (conn == NULL) {
+        bd_denied = 1;
         if (timing) bd_timing_done("portal_screencast", started);
         return -1;
     }
     int rc = portal_ensure_session(conn);
-    if (rc == 0 && cap > 0) {
-        uint32_t cw = 0, ch = 0;
-        int32_t min_x = 0, min_y = 0;
-        portal_canvas(&cw, &ch, &min_x, &min_y);
-        snprintf(dst, (size_t)cap, "node=%u width=%u height=%u canvas_w=%u canvas_h=%u", bd_stream_node[0], bd_stream_w[0], bd_stream_h[0], cw, ch);
+    int64_t written = -1;
+    if (rc == 0) {
+        written = portal_write_descriptor(dst, cap);
+        if (written < 0) {
+            rc = -1;
+            bd_denied = 1;
+            portal_retire_session();
+        }
     }
     if (timing) bd_timing_done("portal_screencast", started);
-    return rc == 0 ? (int64_t)strlen(dst) : -1;
+    return rc == 0 ? (int64_t)written : -1;
 }
 
 int64_t blooddrive_portal_stream_info(char *dst, int64_t cap) {
@@ -1087,10 +1283,12 @@ int64_t blooddrive_portal_stream_info(char *dst, int64_t cap) {
         portal_set_error("no portal session live");
         return -1;
     }
-    if (cap > 0) {
-        snprintf(dst, (size_t)cap, "node=%u width=%u height=%u", bd_stream_node[0], bd_stream_w[0], bd_stream_h[0]);
+    int64_t written = portal_write_descriptor(dst, cap);
+    if (written < 0) {
+        bd_denied = 1;
+        portal_retire_session();
     }
-    return (int64_t)strlen(dst);
+    return (int64_t)written;
 }
 
 // Start one one-shot GStreamer pipeline. The caller retains ownership of
@@ -1468,11 +1666,11 @@ static int portal_region_cache_prepare(DBusConnection *conn, int first) {
         }
         if (cached) goto ordered;
     }
-    // A one-shot child must not share a PipeWire remote with a reader that
-    // failed to produce a complete frame.
-    bd_persistent_stop_all();
-    if (portal_consume_gst_batch(indices, count, bd_region_cache_frames,
-                                 bd_region_cache_needs, bd_region_cache_got) != 0) goto fail;
+    // A failed persistent batch falls back to the ordinary per-region path.
+    // Do not stop healthy readers here; that path restarts only the readers
+    // that actually missed and combines one-shot fallback frames with them.
+    portal_set_error("persistent region batch did not produce every frame");
+    goto fail;
 
 ordered:
     // Match desktop_wayland.blood's logical (x, y) output ordering.  The
@@ -1692,6 +1890,7 @@ static void *bd_persistent_reader(void *arg) {
 }
 
 static int bd_persistent_start_one(int index) {
+    if (getenv("BLOODDRIVE_DISABLE_PERSISTENT") != NULL) return -1;
     if (index < 0 || index >= bd_stream_count) return -1;
     BdPersistentCapture *s = &bd_persistent[index];
     pthread_mutex_lock(&s->mutex);
@@ -1749,18 +1948,26 @@ static int bd_persistent_ensure(DBusConnection *conn, const int *indices, int co
     if (getenv("BLOODDRIVE_DISABLE_PERSISTENT") != NULL) return -1;
     bd_persistent_init_once();
     portal_pw_wait_settle();
+    int failed = 0;
     for (int n = 0; n < count; n++) {
         int index = indices[n];
+        if (index < 0 || index >= bd_stream_count) {
+            failed = 1;
+            continue;
+        }
+        // A remote or spawn failure belongs to this stream only.  Continue
+        // starting the other readers so one bad monitor cannot idle the rest.
         if (portal_ensure_stream_remote(conn, index) != 0) {
             fprintf(stderr, "BD persistent remote failed index=%d error=%s\n", index, bd_portal_error);
-            return -1;
+            failed = 1;
+            continue;
         }
         if (bd_persistent_start_one(index) != 0) {
             fprintf(stderr, "BD persistent spawn failed index=%d error=%s\n", index, bd_portal_error);
-            return -1;
+            failed = 1;
         }
     }
-    return 0;
+    return failed ? -1 : 0;
 }
 
 static int64_t bd_persistent_copy(int index, uint8_t *dst, int64_t cap) {
@@ -1844,9 +2051,10 @@ static void bd_persistent_stop_all(void) {
     for (int i = 0; i < BD_MAX_STREAMS; i++) bd_persistent_stop_one(i);
 }
 
-static int64_t portal_capture_region_connected(DBusConnection *conn, uint8_t *dst, int64_t cap,
-                                                int64_t width, int64_t height,
-                                                int64_t origin_x, int64_t origin_y) {
+static int64_t portal_capture_region_connected_ex(DBusConnection *conn, uint8_t *dst, int64_t cap,
+                                                  int64_t width, int64_t height,
+                                                  int64_t origin_x, int64_t origin_y,
+                                                  int zero_canvas) {
     if (dst == NULL || width <= 0 || height <= 0 || cap < 0 ||
         width > INT32_MAX || height > INT32_MAX ||
         origin_x < INT32_MIN || origin_x > INT32_MAX ||
@@ -1868,7 +2076,7 @@ static int64_t portal_capture_region_connected(DBusConnection *conn, uint8_t *ds
     size_t canvas_need = (size_t)canvas_need64;
     // Portal positions and sizes are logical pixels.  Use 64-bit offsets so
     // negative desktop origins and large monitor layouts cannot wrap int32_t.
-    memset(dst, 0, canvas_need);
+    if (zero_canvas) memset(dst, 0, canvas_need);
     int active[BD_MAX_STREAMS];
     uint8_t *frames[BD_MAX_STREAMS] = {0};
     size_t frame_needs[BD_MAX_STREAMS] = {0};
@@ -1945,7 +2153,8 @@ static int64_t portal_capture_region_connected(DBusConnection *conn, uint8_t *ds
         // Another monitor may be unavailable.  A selected valid monitor can
         // still use the ordinary one-shot path without retiring the session.
         portal_region_cache_clear();
-        bd_persistent_stop_all();
+        // Keep every healthy persistent reader alive for the ordinary recovery
+        // path below; only a reader that misses is restarted or stopped.
         bd_region_batch_enabled = 0;
     }
 
@@ -1955,73 +2164,70 @@ static int64_t portal_capture_region_connected(DBusConnection *conn, uint8_t *ds
         frames[i] = portal_capture_frame_buffer(i, frame_needs[i]);
         if (frames[i] == NULL) goto fail_local;
     }
-    // Warm persistent readers first. Once a complete frame is cached, subsequent
-    // observations copy it directly instead of spawning another GStreamer child.
-    if (bd_persistent_ensure(conn, active, active_count) == 0) {
-        int cached = 1;
+    // Warm persistent readers independently.  A miss stops and restarts only
+    // that stream; healthy readers keep their original pid, thread and frame
+    // cache.  If the restart is still unavailable, that stream alone falls
+    // back to one-shot acquisition while the other persistent frames remain
+    // valid and are composed below.
+    int persistent_enabled = getenv("BLOODDRIVE_DISABLE_PERSISTENT") == NULL;
+    if (persistent_enabled) (void)bd_persistent_ensure(conn, active, active_count);
+    int fallback[BD_MAX_STREAMS];
+    int fallback_count = 0;
+    for (int n = 0; n < active_count; n++) {
+        int i = active[n];
+        int64_t got = -1;
+        int64_t needed = direct_single ? (int64_t)canvas_need : (int64_t)frame_needs[i];
+        uint8_t *persistent_dst = direct_single ? dst : frames[i];
+        if (persistent_enabled && portal_pw_fd_for_stream(i) >= 0) {
+            got = bd_persistent_copy(i, persistent_dst, needed);
+            if (got != needed) {
+                // Restart only the missed reader and retry its copy once.
+                bd_persistent_stop_one(i);
+                if (bd_persistent_start_one(i) == 0)
+                    got = bd_persistent_copy(i, persistent_dst, needed);
+            }
+        }
+        if (got == needed) {
+            if (!direct_single) frame_got[i] = got;
+            continue;
+        }
+        // The reader is unavailable after the retry.  Stop this reader only;
+        // do not disturb any healthy reader's identity or authorized remote.
+        bd_persistent_stop_one(i);
+        fallback[fallback_count++] = i;
+    }
+
+    if (fallback_count == 0) {
+        if (direct_single) return (int64_t)canvas_need;
         for (int n = 0; n < active_count; n++) {
             int i = active[n];
-            int64_t got;
-            if (direct_single) {
-                got = bd_persistent_copy(i, dst, (int64_t)canvas_need);
-                if (got != (int64_t)canvas_need) {
-                    // Recover this reader independently: restart only the
-                    // failed reader and retry its copy once.
-                    bd_persistent_stop_one(i);
-                    if (bd_persistent_start_one(i) == 0)
-                        got = bd_persistent_copy(i, dst, (int64_t)canvas_need);
-                }
-                if (got != (int64_t)canvas_need) cached = 0;
-            } else {
-                got = bd_persistent_copy(i, frames[i], (int64_t)frame_needs[i]);
-                if (got != (int64_t)frame_needs[i]) {
-                    bd_persistent_stop_one(i);
-                    if (bd_persistent_start_one(i) == 0)
-                        got = bd_persistent_copy(i, frames[i], (int64_t)frame_needs[i]);
-                }
-                if (got != (int64_t)frame_needs[i]) cached = 0;
-                else frame_got[i] = got;
-            }
+            portal_compose_frame(dst, w, width, height,
+                                 (int64_t)bd_stream_x[i] - origin_x, (int64_t)bd_stream_y[i] - origin_y,
+                                 bd_stream_w[i], bd_stream_h[i], frames[i], frame_got[i], canvas_need);
         }
-        if (cached) {
-            if (!direct_single) {
-                for (int n = 0; n < active_count; n++) {
-                    int i = active[n];
-                    portal_compose_frame(dst, w, width, height,
-                                         (int64_t)bd_stream_x[i] - origin_x, (int64_t)bd_stream_y[i] - origin_y,
-                                         bd_stream_w[i], bd_stream_h[i], frames[i], frame_got[i], canvas_need);
-                }
-            }
-            return (int64_t)canvas_need;
-        }
+        return (int64_t)canvas_need;
     }
-    // Do not let a failed persistent reader share its authorized remote with
-    // the fallback one-shot child.
-    bd_persistent_stop_all();
 
-    if (active_count == 1) {
-        // Keep the proven one-shot PipeWire path for primary/region captures,
-        // but use the selected stream's own authorized remote (including when
-        // the selected stream is not the primary).
-        int i = active[0];
-        if (portal_ensure_stream_remote(conn, i) != 0) goto fail;
-        if (direct_single) {
-            int64_t got = portal_consume_gst(bd_stream_node[i], bd_stream_w[i], bd_stream_h[i],
-                                             portal_pw_fd_for_stream(i), dst, canvas_need);
-            if (got < 0) goto fail;
-            return (int64_t)canvas_need;
-        }
+    // Only failed streams need a one-shot child.  Healthy persistent readers
+    // stay alive and their already-copied frames are retained for composition.
+    for (int n = 0; n < fallback_count; n++) {
+        if (portal_ensure_stream_remote(conn, fallback[n]) != 0) goto fail;
+    }
+    if (direct_single) {
+        int i = fallback[0];
+        int64_t got = portal_consume_gst(bd_stream_node[i], bd_stream_w[i], bd_stream_h[i],
+                                         portal_pw_fd_for_stream(i), dst, canvas_need);
+        if (got != (int64_t)canvas_need) goto fail;
+        return (int64_t)canvas_need;
+    }
+    if (fallback_count == 1) {
+        int i = fallback[0];
         int64_t got = portal_consume_gst(bd_stream_node[i], bd_stream_w[i], bd_stream_h[i],
                                          portal_pw_fd_for_stream(i), frames[i], (int64_t)frame_needs[i]);
-        if (got < 0) goto fail;
+        if (got != (int64_t)frame_needs[i]) goto fail;
         frame_got[i] = got;
-    } else {
-        // A full canvas starts every intersecting monitor's one-shot child
-        // together, with a separate authorized remote for each monitor.
-        for (int n = 0; n < active_count; n++) {
-            if (portal_ensure_stream_remote(conn, active[n]) != 0) goto fail;
-        }
-        if (portal_consume_gst_batch(active, active_count, frames, frame_needs, frame_got) != 0) goto fail;
+    } else if (portal_consume_gst_batch(fallback, fallback_count, frames, frame_needs, frame_got) != 0) {
+        goto fail;
     }
 
     // Compose at the same logical desktop offsets as the original sequential
@@ -2047,14 +2253,25 @@ fail:
     // session, lost session bus) is handled by portal_ensure_session() and
     // portal_open(), which retire the session when it is actually lost.
     portal_region_cache_clear();
-    bd_persistent_stop_all();
+    // Frame failure is recoverable without another consent prompt.  Healthy
+    // persistent readers remain running; stop_all is reserved for explicit
+    // session teardown in portal_clear_session().
     return -1;
+}
+
+static int64_t portal_capture_region_connected(DBusConnection *conn, uint8_t *dst, int64_t cap,
+                                                int64_t width, int64_t height,
+                                                int64_t origin_x, int64_t origin_y) {
+    return portal_capture_region_connected_ex(conn, dst, cap, width, height, origin_x, origin_y, 1);
 }
 
 static int64_t portal_capture_region(uint8_t *dst, int64_t cap, int64_t width, int64_t height,
                                      int64_t origin_x, int64_t origin_y) {
     DBusConnection *conn = portal_open();
-    if (conn == NULL) return -1;
+    if (conn == NULL) {
+        bd_denied = 1;
+        return -1;
+    }
     if (portal_ensure_session(conn) != 0) return -1;
     return portal_capture_region_connected(conn, dst, cap, width, height, origin_x, origin_y);
 }
@@ -2064,6 +2281,7 @@ int64_t blooddrive_portal_capture(uint8_t *dst, int64_t cap, int64_t width, int6
     double started = bd_now_ms();
     DBusConnection *conn = portal_open();
     if (conn == NULL) {
+        bd_denied = 1;
         if (timing) bd_timing_done("portal_capture", started);
         return -1;
     }
@@ -2072,11 +2290,39 @@ int64_t blooddrive_portal_capture(uint8_t *dst, int64_t cap, int64_t width, int6
         return -1;
     }
     uint32_t cw = 0, ch = 0;
-    int32_t min_x = 0, min_y = 0;
-    portal_canvas(&cw, &ch, &min_x, &min_y);
+    int64_t min_x = 0, min_y = 0;
+    if (portal_canvas(&cw, &ch, &min_x, &min_y) != 0) {
+        portal_set_error("portal canvas geometry overflow or invalid stream");
+        bd_denied = 1;
+        portal_retire_session();
+        if (timing) bd_timing_done("portal_capture", started);
+        return -1;
+    }
     int64_t got = portal_capture_region_connected(conn, dst, cap, width, height, min_x, min_y);
     if (timing) bd_timing_done("portal_capture", started);
     return got;
+}
+
+// Full-canvas entry point for Blood's already-zeroed destination.  The caller
+// pays for one zero fill; native composition does not repeat it.  The original
+// blooddrive_portal_capture entry point retains its zeroing contract for other
+// native callers and tests.
+int64_t blooddrive_portal_capture_canvas(uint8_t *dst, int64_t cap, int64_t width, int64_t height) {
+    DBusConnection *conn = portal_open();
+    if (conn == NULL) {
+        bd_denied = 1;
+        return -1;
+    }
+    if (portal_ensure_session(conn) != 0) return -1;
+    uint32_t cw = 0, ch = 0;
+    int64_t min_x = 0, min_y = 0;
+    if (portal_canvas(&cw, &ch, &min_x, &min_y) != 0) {
+        portal_set_error("portal canvas geometry overflow or invalid stream");
+        bd_denied = 1;
+        portal_retire_session();
+        return -1;
+    }
+    return portal_capture_region_connected_ex(conn, dst, cap, width, height, min_x, min_y, 0);
 }
 
 // Capture exactly the requested desktop rectangle, including negative origins.
@@ -2100,7 +2346,10 @@ int64_t blooddrive_portal_remote_live(void) {
 
 int64_t blooddrive_portal_remote_ensure(void) {
     DBusConnection *conn = portal_open();
-    if (conn == NULL) return -1;
+    if (conn == NULL) {
+        bd_denied = 1;
+        return -1;
+    }
     int rc = portal_ensure_session(conn);
     return rc == 0 ? 1 : -1;
 }
@@ -2111,6 +2360,7 @@ static int64_t portal_notify_send(DBusMessage *msg) {
     DBusConnection *conn = portal_open();
     if (conn == NULL) {
         dbus_message_unref(msg);
+        bd_denied = 1;
         portal_clear_session();
         return -1;
     }
@@ -2121,6 +2371,7 @@ static int64_t portal_notify_send(DBusMessage *msg) {
     if (reply == NULL) {
         portal_set_error("portal session closed, denied or restarted (%s); reconnect and authorize again",
                          err.message ? err.message : "unknown");
+        bd_denied = 1;
         portal_retire_session();
         dbus_error_free(&err);
         return -1;

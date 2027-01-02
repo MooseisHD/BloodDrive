@@ -7,7 +7,10 @@
 #define _POSIX_C_SOURCE 200809L
 
 #include <dbus/dbus.h>
+#include <X11/Xlib.h>
+#include <X11/Xatom.h>
 
+#include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
@@ -37,6 +40,9 @@
 #define MENU_QUIT 4
 #define MENU_RECORD_START 5
 #define MENU_RECORD_STOP 6
+#define MENU_PAUSE 7
+#define MENU_RESUME 8
+#define MENU_RECORDING_STATUS 9
 #define EVENT_ACTIVATED (1u << 0)
 #define EVENT_MENU_OPEN (1u << 1)
 #define EVENT_MENU_SHOW (1u << 2)
@@ -45,12 +51,35 @@
 #define EVENT_WATCHER_LOST (1u << 5)
 #define EVENT_MENU_RECORD_START (1u << 6)
 #define EVENT_MENU_RECORD_STOP (1u << 7)
+#define EVENT_MENU_PAUSE (1u << 8)
+#define EVENT_MENU_RESUME (1u << 9)
+#define EVENT_MENU_RECORDING_STATUS (1u << 10)
+#define EVENT_SHOW EVENT_MENU_SHOW
+#define EVENT_HIDE EVENT_MENU_HIDE
+#define EVENT_ACTIVATE EVENT_ACTIVATED
 
 int64_t blooddrive_tray_initialize(void);
 int64_t blooddrive_tray_show(int64_t visible);
 int64_t blooddrive_tray_hide(void);
 int64_t blooddrive_tray_activate(void);
 int64_t blooddrive_tray_menu_event(int64_t id);
+int64_t blooddrive_tray_pause(void);
+int64_t blooddrive_tray_resume(void);
+int64_t blooddrive_tray_recording_status(void);
+int64_t blooddrive_tray_record_start(void);
+int64_t blooddrive_tray_record_stop(void);
+int64_t blooddrive_tray_set_recording_state(int64_t recording, int64_t paused);
+int64_t blooddrive_tray_get_recording_state(int64_t *recording, int64_t *paused);
+int64_t blooddrive_tray_set_recording_mode(int64_t state);
+int64_t blooddrive_tray_recording_state(void);
+int64_t blooddrive_tray_set_recording(int64_t recording);
+int64_t blooddrive_tray_set_paused(int64_t paused);
+int64_t blooddrive_tray_set_tooltip(const char *tooltip);
+int64_t blooddrive_tray_get_tooltip(char *dst, int64_t cap);
+int64_t blooddrive_tray_set_title(const char *title);
+int64_t blooddrive_tray_get_title(char *dst, int64_t cap);
+int64_t blooddrive_tray_set_status(const char *status);
+int64_t blooddrive_tray_get_status(char *dst, int64_t cap);
 int64_t blooddrive_tray_set_x11_fallback(int64_t active);
 int64_t blooddrive_tray_status(char *dst, int64_t cap);
 int64_t blooddrive_tray_service_name(char *dst, int64_t cap);
@@ -76,10 +105,17 @@ int64_t blooddrive_tray_shutdown(void);
 static pid_t daemon_pid = -1;
 static pid_t watcher_pid = -1;
 static pid_t fixture_pid = -1;
+static pid_t xvfb_pid = -1;
 static DBusConnection *other_connection;
 static uint32_t collected_events;
 static char *original_bus_address;
 static const char *test_program_path = "tray_tests";
+static void check_status(const char *expected);
+static int32_t client_property_id;
+static const char *client_property_name;
+static const char *client_property_expected;
+static const char *client_property_title;
+static int client_property_boolean;
 
 static int64_t monotonic_ms(void) {
     struct timespec ts;
@@ -395,6 +431,294 @@ static void stop_watcher(void) {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Xvfb and dynamically loaded X11 fixture for the real XEmbed fallback.
+
+typedef struct {
+    void *handle;
+    int loaded;
+    Display *display;
+    Window owner;
+    Atom selection;
+    Display *(*open_display)(const char *);
+    int (*close_display)(Display *);
+    int (*default_screen)(Display *);
+    Window (*default_root_window)(Display *);
+    Window (*create_simple_window)(Display *, Window, int, int, unsigned int,
+                                   unsigned int, unsigned int, unsigned long,
+                                   unsigned long);
+    int (*destroy_window)(Display *, Window);
+    int (*sync)(Display *, int);
+    Atom (*intern_atom)(Display *, const char *, int);
+    int (*set_selection_owner)(Display *, Atom, Window, unsigned long);
+    Window (*get_selection_owner)(Display *, Atom);
+    int (*query_tree)(Display *, Window, Window *, Window *, Window **,
+                      unsigned int *);
+    int (*get_window_attributes)(Display *, Window, XWindowAttributes *);
+    int (*get_window_property)(Display *, Window, Atom, long, long, int, Atom,
+                               Atom *, int *, unsigned long *, unsigned long *,
+                               unsigned char **);
+    int (*free_data)(void *);
+} TestX11;
+
+static TestX11 test_x11;
+
+static void stop_xvfb(void);
+
+static int test_x11_load(void) {
+    if (test_x11.loaded) return 0;
+    test_x11.handle = dlopen("libX11.so.6", RTLD_LAZY | RTLD_LOCAL);
+    if (test_x11.handle == NULL) test_x11.handle = dlopen("libX11.so", RTLD_LAZY | RTLD_LOCAL);
+    if (test_x11.handle == NULL) return -1;
+#define TEST_X11_LOAD(member, symbol) do { \
+        *(void **)(&test_x11.member) = dlsym(test_x11.handle, symbol); \
+        if (test_x11.member == NULL) return -1; \
+    } while (0)
+    TEST_X11_LOAD(open_display, "XOpenDisplay");
+    TEST_X11_LOAD(close_display, "XCloseDisplay");
+    TEST_X11_LOAD(default_screen, "XDefaultScreen");
+    TEST_X11_LOAD(default_root_window, "XDefaultRootWindow");
+    TEST_X11_LOAD(create_simple_window, "XCreateSimpleWindow");
+    TEST_X11_LOAD(destroy_window, "XDestroyWindow");
+    TEST_X11_LOAD(sync, "XSync");
+    TEST_X11_LOAD(intern_atom, "XInternAtom");
+    TEST_X11_LOAD(set_selection_owner, "XSetSelectionOwner");
+    TEST_X11_LOAD(get_selection_owner, "XGetSelectionOwner");
+    TEST_X11_LOAD(query_tree, "XQueryTree");
+    TEST_X11_LOAD(get_window_attributes, "XGetWindowAttributes");
+    TEST_X11_LOAD(get_window_property, "XGetWindowProperty");
+    TEST_X11_LOAD(free_data, "XFree");
+#undef TEST_X11_LOAD
+    test_x11.loaded = 1;
+    return 0;
+}
+
+static int start_xvfb(void) {
+    if (test_x11_load() != 0) return 0;
+    int fds[2];
+    if (pipe(fds) != 0) return 0;
+    pid_t pid = fork();
+    if (pid < 0) {
+        close(fds[0]);
+        close(fds[1]);
+        return 0;
+    }
+    if (pid == 0) {
+        close(fds[0]);
+        int nullfd = open("/dev/null", O_WRONLY);
+        if (nullfd >= 0) {
+            (void)dup2(nullfd, STDERR_FILENO);
+            close(nullfd);
+        }
+        char number[32];
+        snprintf(number, sizeof(number), "%d", fds[1]);
+        execlp("Xvfb", "Xvfb", "-displayfd", number, "-screen", "0",
+               "640x480x24", "-nolisten", "tcp", (char *)NULL);
+        _exit(127);
+    }
+    close(fds[1]);
+    char number[64] = {0};
+    size_t used = 0;
+    int64_t deadline = monotonic_ms() + 5000;
+    while (used + 1 < sizeof(number) && monotonic_ms() < deadline) {
+        struct pollfd pfd = { .fd = fds[0], .events = POLLIN, .revents = 0 };
+        int ready = poll(&pfd, 1, 100);
+        if (ready < 0 && errno == EINTR) continue;
+        if (ready <= 0) continue;
+        ssize_t got = read(fds[0], number + used, 1);
+        if (got < 0 && errno == EINTR) continue;
+        if (got <= 0) break;
+        if (number[used++] == '\n') break;
+    }
+    close(fds[0]);
+    while (used > 0 && (number[used - 1] == '\n' || number[used - 1] == '\r')) used--;
+    number[used] = '\0';
+    char *end = NULL;
+    long display_number = strtol(number, &end, 10);
+    if (used == 0 || end == number || display_number < 0 || display_number > 9999) {
+        int status = 0;
+        (void)kill(pid, SIGTERM);
+        (void)waitpid(pid, &status, 0);
+        return 0;
+    }
+    xvfb_pid = pid;
+    char display[64];
+    snprintf(display, sizeof(display), ":%ld", display_number);
+    if (setenv("DISPLAY", display, 1) != 0) {
+        stop_xvfb();
+        return 0;
+    }
+    test_x11.display = test_x11.open_display(NULL);
+    if (test_x11.display == NULL) {
+        stop_xvfb();
+        return 0;
+    }
+    return 1;
+}
+
+static void stop_xvfb(void) {
+    if (test_x11.display != NULL) {
+        if (test_x11.owner != 0 && test_x11.destroy_window != NULL) {
+            test_x11.destroy_window(test_x11.display, test_x11.owner);
+            test_x11.sync(test_x11.display, False);
+        }
+        test_x11.close_display(test_x11.display);
+        test_x11.display = NULL;
+    }
+    test_x11.owner = 0;
+    test_x11.selection = 0;
+    if (xvfb_pid > 0) {
+        (void)kill(xvfb_pid, SIGTERM);
+        int status = 0;
+        (void)waitpid(xvfb_pid, &status, 0);
+        xvfb_pid = -1;
+    }
+}
+
+static int embedded_icon_count(void) {
+    if (test_x11.display == NULL || test_x11.owner == 0) return -1;
+    Window root = 0, parent = 0;
+    Window *children = NULL;
+    unsigned int count = 0;
+    if (!test_x11.query_tree(test_x11.display, test_x11.owner, &root, &parent,
+                             &children, &count)) return -1;
+    int found = 0;
+    Atom embed_info = test_x11.intern_atom(test_x11.display, "_XEMBED_INFO", False);
+    for (unsigned int i = 0; i < count; i++) {
+        XWindowAttributes attributes;
+        if (!test_x11.get_window_attributes(test_x11.display, children[i], &attributes))
+            continue;
+        if (attributes.width != 24 || attributes.height != 24) continue;
+        Atom actual_type = 0;
+        int actual_format = 0;
+        unsigned long items = 0, bytes_after = 0;
+        unsigned char *property = NULL;
+        int property_status = test_x11.get_window_property(test_x11.display, children[i], embed_info,
+                                         0, 2, False, XA_CARDINAL, &actual_type,
+                                         &actual_format, &items, &bytes_after, &property);
+        /* XGetWindowProperty returns Success (0), not a boolean. */
+        if (property_status == 0) {
+            if (property != NULL) {
+                if (actual_format == 32 && items >= 2) found++;
+                test_x11.free_data(property);
+            }
+        }
+    }
+    if (children != NULL) test_x11.free_data(children);
+    return found;
+}
+
+static void test_x11_fallback(void) {
+    const char *old_display = getenv("DISPLAY");
+    char *saved_display = old_display != NULL ? strdup(old_display) : NULL;
+    CHECK(old_display == NULL || saved_display != NULL);
+    if (!start_xvfb()) {
+        fprintf(stderr, "tray_tests: Xvfb/X11 unavailable; real fallback test skipped\n");
+        stop_xvfb();
+        if (saved_display != NULL) CHECK(setenv("DISPLAY", saved_display, 1) == 0);
+        else CHECK(unsetenv("DISPLAY") == 0);
+        free(saved_display);
+        return;
+    }
+
+    /* A display without a selection owner is not a fallback. */
+    CHECK(blooddrive_tray_set_x11_fallback(1) == -1);
+    check_status("unavailable");
+    char error[512];
+    CHECK(blooddrive_tray_error(error, sizeof(error)) >= 0);
+    CHECK(strstr(error, "selection owner") != NULL);
+
+    int screen = test_x11.default_screen(test_x11.display);
+    Window root = test_x11.default_root_window(test_x11.display);
+    test_x11.owner = test_x11.create_simple_window(test_x11.display, root, 0, 0,
+                                                   64, 64, 0, 0, 0);
+    CHECK(test_x11.owner != 0);
+    char selection_name[64];
+    snprintf(selection_name, sizeof(selection_name), "_NET_SYSTEM_TRAY_S%d", screen);
+    test_x11.selection = test_x11.intern_atom(test_x11.display, selection_name, False);
+    test_x11.set_selection_owner(test_x11.display, test_x11.selection, test_x11.owner,
+                                 CurrentTime);
+    test_x11.sync(test_x11.display, False);
+    CHECK(test_x11.get_selection_owner(test_x11.display, test_x11.selection) ==
+          test_x11.owner);
+
+    CHECK(blooddrive_tray_set_x11_fallback(1) == 0);
+    check_status("x11-fallback");
+    CHECK(embedded_icon_count() == 1);
+    CHECK(blooddrive_tray_error(error, sizeof(error)) >= 0);
+    CHECK(strstr(error, "XEmbed") != NULL);
+
+    collected_events = 0;
+    CHECK(blooddrive_tray_menu_event(MENU_SHOW) == 0);
+    pump_tray(0);
+    CHECK((collected_events & EVENT_MENU_SHOW) != 0);
+    CHECK((collected_events & (EVENT_ACTIVATED | EVENT_MENU_HIDE)) == 0);
+    collected_events = 0;
+    CHECK(blooddrive_tray_menu_event(MENU_HIDE) == 0);
+    pump_tray(0);
+    CHECK((collected_events & EVENT_MENU_HIDE) != 0);
+    CHECK((collected_events & (EVENT_ACTIVATED | EVENT_MENU_SHOW)) == 0);
+    collected_events = 0;
+    CHECK(blooddrive_tray_menu_event(MENU_ACTIVATE) == 0);
+    pump_tray(0);
+    CHECK((collected_events & EVENT_ACTIVATED) != 0);
+    CHECK((collected_events & (EVENT_MENU_SHOW | EVENT_MENU_HIDE)) == 0);
+    collected_events = 0;
+    CHECK(blooddrive_tray_menu_event(MENU_PAUSE) == 0);
+    CHECK(blooddrive_tray_menu_event(MENU_RESUME) == 0);
+    CHECK(blooddrive_tray_menu_event(MENU_RECORDING_STATUS) == 0);
+    pump_tray(0);
+    CHECK((collected_events & EVENT_MENU_PAUSE) != 0);
+    CHECK((collected_events & EVENT_MENU_RESUME) != 0);
+    CHECK((collected_events & EVENT_MENU_RECORDING_STATUS) != 0);
+
+    CHECK(blooddrive_tray_set_x11_fallback(0) == 0);
+    check_status("unavailable");
+    CHECK(embedded_icon_count() == 0);
+
+    /* Losing the selection owner also destroys the embedded window. */
+    CHECK(blooddrive_tray_set_x11_fallback(1) == 0);
+    CHECK(embedded_icon_count() == 1);
+    test_x11.set_selection_owner(test_x11.display, test_x11.selection, None, CurrentTime);
+    test_x11.sync(test_x11.display, False);
+    collected_events = 0;
+    pump_tray(0);
+    CHECK((collected_events & EVENT_WATCHER_LOST) != 0);
+    check_status("unavailable");
+    CHECK(embedded_icon_count() == 0);
+
+    /* Shutdown also destroys a live fallback, not just the D-Bus registration. */
+    test_x11.set_selection_owner(test_x11.display, test_x11.selection, test_x11.owner,
+                                 CurrentTime);
+    test_x11.sync(test_x11.display, False);
+    CHECK(blooddrive_tray_set_x11_fallback(1) == 0);
+    CHECK(embedded_icon_count() == 1);
+    test_x11.destroy_window(test_x11.display, test_x11.owner);
+    test_x11.sync(test_x11.display, False);
+    test_x11.owner = 0;
+    collected_events = 0;
+    pump_tray(0);
+    CHECK((collected_events & EVENT_WATCHER_LOST) != 0);
+    check_status("unavailable");
+
+    test_x11.owner = test_x11.create_simple_window(test_x11.display, root, 0, 0,
+                                                   64, 64, 0, 0, 0);
+    CHECK(test_x11.owner != 0);
+    test_x11.set_selection_owner(test_x11.display, test_x11.selection, test_x11.owner,
+                                 CurrentTime);
+    test_x11.sync(test_x11.display, False);
+    CHECK(blooddrive_tray_set_x11_fallback(1) == 0);
+    CHECK(embedded_icon_count() == 1);
+    CHECK(blooddrive_tray_shutdown() == 0);
+    check_status("unavailable");
+    CHECK(embedded_icon_count() == 0);
+
+    stop_xvfb();
+    if (saved_display != NULL) CHECK(setenv("DISPLAY", saved_display, 1) == 0);
+    else CHECK(unsetenv("DISPLAY") == 0);
+    free(saved_display);
+}
+
 static void cleanup_fixture(void) {
     /* atexit handlers are inherited by forked children.  Only the process
      * which created the fixture may stop its children.  Every process closes
@@ -403,6 +727,10 @@ static void cleanup_fixture(void) {
     if (owner) {
         (void)blooddrive_tray_shutdown();
         stop_watcher();
+        stop_xvfb();
+    } else if (test_x11.display != NULL) {
+        test_x11.close_display(test_x11.display);
+        test_x11.display = NULL;
     }
     if (other_connection != NULL) {
         dbus_connection_close(other_connection);
@@ -447,6 +775,13 @@ typedef enum {
     CLIENT_MENU_EVENT_QUIT,
     CLIENT_MENU_EVENT_RECORD_START,
     CLIENT_MENU_EVENT_RECORD_STOP,
+    CLIENT_MENU_EVENT_PAUSE,
+    CLIENT_MENU_EVENT_RESUME,
+    CLIENT_MENU_EVENT_RECORDING_STATUS,
+    CLIENT_MENU_PROPERTY,
+    CLIENT_MENU_INTERFACE_PROPERTY,
+    CLIENT_SNI_STRING,
+    CLIENT_SNI_TOOLTIP,
     CLIENT_SNI_ACTIVATE,
     CLIENT_SNI_CONTEXT_MENU,
 } ClientOperation;
@@ -574,6 +909,40 @@ static void client_sni_string(DBusConnection *conn, const char *service, const c
     dbus_message_unref(reply);
 }
 
+static void client_sni_tooltip(DBusConnection *conn, const char *service) {
+    DBusMessage *message = client_new_call(service, ITEM_PATH, PROPERTIES_INTERFACE, "Get");
+    DBusMessageIter append;
+    dbus_message_iter_init_append(message, &append);
+    client_append_string(&append, SNI_INTERFACE);
+    client_append_string(&append, "ToolTip");
+    DBusMessage *reply = client_call_block(conn, message);
+    DBusMessageIter out, variant, tooltip, pixmaps;
+    CLIENT_CHECK(dbus_message_iter_init(reply, &out));
+    CLIENT_CHECK(dbus_message_iter_get_arg_type(&out) == DBUS_TYPE_VARIANT);
+    dbus_message_iter_recurse(&out, &variant);
+    CLIENT_CHECK(dbus_message_iter_get_arg_type(&variant) == DBUS_TYPE_STRUCT);
+    dbus_message_iter_recurse(&variant, &tooltip);
+    const char *icon = NULL;
+    CLIENT_CHECK(dbus_message_iter_get_arg_type(&tooltip) == DBUS_TYPE_STRING);
+    dbus_message_iter_get_basic(&tooltip, &icon);
+    CLIENT_CHECK(icon != NULL && strcmp(icon, "blooddrive") == 0);
+    CLIENT_CHECK(dbus_message_iter_next(&tooltip));
+    CLIENT_CHECK(dbus_message_iter_get_arg_type(&tooltip) == DBUS_TYPE_ARRAY);
+    dbus_message_iter_recurse(&tooltip, &pixmaps);
+    CLIENT_CHECK(dbus_message_iter_get_arg_type(&pixmaps) != DBUS_TYPE_STRUCT);
+    CLIENT_CHECK(dbus_message_iter_next(&tooltip));
+    const char *title = NULL, *description = NULL;
+    CLIENT_CHECK(dbus_message_iter_get_arg_type(&tooltip) == DBUS_TYPE_STRING);
+    dbus_message_iter_get_basic(&tooltip, &title);
+    CLIENT_CHECK(title != NULL && strcmp(title, client_property_title) == 0);
+    CLIENT_CHECK(dbus_message_iter_next(&tooltip));
+    CLIENT_CHECK(dbus_message_iter_get_arg_type(&tooltip) == DBUS_TYPE_STRING);
+    dbus_message_iter_get_basic(&tooltip, &description);
+    CLIENT_CHECK(description != NULL && strcmp(description, client_property_expected) == 0);
+    CLIENT_CHECK(!dbus_message_iter_next(&tooltip));
+    dbus_message_unref(reply);
+}
+
 static void client_properties_get_all(DBusConnection *conn, const char *service,
                                       const char *path, const char *interface) {
     DBusMessage *message = client_new_call(service, path, PROPERTIES_INTERFACE, "GetAll");
@@ -669,7 +1038,7 @@ static void client_menu_introspect_and_layout(DBusConnection *conn, const char *
         int32_t id = 0;
         CLIENT_CHECK(dbus_message_iter_get_arg_type(&node) == DBUS_TYPE_INT32);
         dbus_message_iter_get_basic(&node, &id);
-        CLIENT_CHECK(id >= MENU_ACTIVATE && id <= MENU_RECORD_STOP);
+        CLIENT_CHECK(id >= MENU_ACTIVATE && id <= MENU_RECORDING_STATUS);
         seen |= 1u << id;
         count++;
         CLIENT_CHECK(dbus_message_iter_next(&node));
@@ -703,9 +1072,11 @@ static void client_menu_introspect_and_layout(DBusConnection *conn, const char *
         CLIENT_CHECK(dbus_message_iter_get_arg_type(&no_children) != DBUS_TYPE_VARIANT);
         if (!dbus_message_iter_next(&children)) break;
     }
-    CLIENT_CHECK(count == 6 && seen == ((1u << MENU_ACTIVATE) | (1u << MENU_SHOW) |
+    CLIENT_CHECK(count == 9 && seen == ((1u << MENU_ACTIVATE) | (1u << MENU_SHOW) |
                                         (1u << MENU_HIDE) | (1u << MENU_QUIT) |
-                                        (1u << MENU_RECORD_START) | (1u << MENU_RECORD_STOP)));
+                                        (1u << MENU_RECORD_START) | (1u << MENU_RECORD_STOP) |
+                                        (1u << MENU_PAUSE) | (1u << MENU_RESUME) |
+                                        (1u << MENU_RECORDING_STATUS)));
     dbus_message_unref(reply);
 }
 
@@ -723,6 +1094,42 @@ static void client_menu_get_property(DBusConnection *conn, const char *service) 
     dbus_message_iter_recurse(&out, &variant);
     dbus_message_iter_get_basic(&variant, &label);
     CLIENT_CHECK(label != NULL && strcmp(label, "Activate BloodDrive") == 0);
+    dbus_message_unref(reply);
+}
+
+static void client_menu_property(DBusConnection *conn, const char *service, int interface_property) {
+    DBusMessage *message;
+    DBusMessageIter append;
+    if (interface_property) {
+        message = client_new_call(service, MENU_PATH, PROPERTIES_INTERFACE, "Get");
+        dbus_message_iter_init_append(message, &append);
+        client_append_string(&append, MENU_INTERFACE);
+        client_append_string(&append, client_property_name);
+    } else {
+        message = client_new_call(service, MENU_PATH, MENU_INTERFACE, "GetProperty");
+        dbus_message_iter_init_append(message, &append);
+        client_append_int(&append, client_property_id);
+        client_append_string(&append, client_property_name);
+    }
+    DBusMessage *reply = client_call_block(conn, message);
+    DBusMessageIter out, variant;
+    CLIENT_CHECK(dbus_message_iter_init(reply, &out));
+    CLIENT_CHECK(dbus_message_iter_get_arg_type(&out) == DBUS_TYPE_VARIANT);
+    dbus_message_iter_recurse(&out, &variant);
+    if (client_property_boolean) {
+        dbus_bool_t value = FALSE;
+        CLIENT_CHECK(dbus_message_iter_get_arg_type(&variant) == DBUS_TYPE_BOOLEAN);
+        dbus_message_iter_get_basic(&variant, &value);
+        if (value != (dbus_bool_t)(client_property_expected[0] == '1'))
+            fprintf(stderr, "boolean property %d/%s: got %d expected %s\n", client_property_id,
+                    client_property_name, (int)value, client_property_expected);
+        CLIENT_CHECK(value == (dbus_bool_t)(client_property_expected[0] == '1'));
+    } else {
+        const char *value = NULL;
+        CLIENT_CHECK(dbus_message_iter_get_arg_type(&variant) == DBUS_TYPE_STRING);
+        dbus_message_iter_get_basic(&variant, &value);
+        CLIENT_CHECK(value != NULL && strcmp(value, client_property_expected) == 0);
+    }
     dbus_message_unref(reply);
 }
 
@@ -863,6 +1270,13 @@ static int client_operation(ClientOperation operation, const char *argument) {
         case CLIENT_MENU_EVENT_QUIT: client_menu_event(conn, service, MENU_QUIT); break;
         case CLIENT_MENU_EVENT_RECORD_START: client_menu_event(conn, service, MENU_RECORD_START); break;
         case CLIENT_MENU_EVENT_RECORD_STOP: client_menu_event(conn, service, MENU_RECORD_STOP); break;
+        case CLIENT_MENU_EVENT_PAUSE: client_menu_event(conn, service, MENU_PAUSE); break;
+        case CLIENT_MENU_EVENT_RESUME: client_menu_event(conn, service, MENU_RESUME); break;
+        case CLIENT_MENU_EVENT_RECORDING_STATUS: client_menu_event(conn, service, MENU_RECORDING_STATUS); break;
+        case CLIENT_MENU_PROPERTY: client_menu_property(conn, service, 0); break;
+        case CLIENT_MENU_INTERFACE_PROPERTY: client_menu_property(conn, service, 1); break;
+        case CLIENT_SNI_STRING: client_sni_string(conn, service, client_property_name, client_property_expected); break;
+        case CLIENT_SNI_TOOLTIP: client_sni_tooltip(conn, service); break;
         case CLIENT_SNI_ACTIVATE: client_sni_activate(conn, service, 0); break;
         case CLIENT_SNI_CONTEXT_MENU: client_sni_activate(conn, service, 1); break;
     }
@@ -892,6 +1306,37 @@ static void run_client(ClientOperation operation, const char *argument) {
     int status = run_client_status(operation, argument);
     if (status != 0) fprintf(stderr, "client operation %d exited %d\n", operation, status);
     CHECK(status == 0);
+}
+
+static void expect_menu_property(int32_t id, const char *name, const char *expected,
+                                 int boolean, const char *service) {
+    client_property_id = id;
+    client_property_name = name;
+    client_property_expected = expected;
+    client_property_boolean = boolean;
+    run_client(CLIENT_MENU_PROPERTY, service);
+}
+
+static void expect_menu_interface_property(const char *name, const char *expected,
+                                           int boolean, const char *service) {
+    client_property_id = 0;
+    client_property_name = name;
+    client_property_expected = expected;
+    client_property_boolean = boolean;
+    run_client(CLIENT_MENU_INTERFACE_PROPERTY, service);
+}
+
+static void expect_sni_string(const char *name, const char *expected, const char *service) {
+    client_property_name = name;
+    client_property_expected = expected;
+    run_client(CLIENT_SNI_STRING, service);
+}
+
+static void expect_sni_tooltip(const char *title, const char *description,
+                               const char *service) {
+    client_property_title = title;
+    client_property_expected = description;
+    run_client(CLIENT_SNI_TOOLTIP, service);
 }
 
 // ---------------------------------------------------------------------------
@@ -929,8 +1374,13 @@ static void test_unavailable_bus(void) {
     CHECK(blooddrive_tray_activate() == -1);
     CHECK(blooddrive_tray_menu_event(MENU_ACTIVATE) == -1);
     CHECK(blooddrive_tray_service_name(NULL, 0) == -1);
-    CHECK(blooddrive_tray_set_x11_fallback(1) == 0);
-    check_status("x11-fallback");
+    CHECK(setenv("DISPLAY", ":59999", 1) == 0);
+    CHECK(blooddrive_tray_set_x11_fallback(1) == -1);
+    check_status("unavailable");
+    char fallback_error[512];
+    CHECK(blooddrive_tray_error(fallback_error, sizeof(fallback_error)) >= 0);
+    CHECK(strstr(fallback_error, "DISPLAY") != NULL);
+    CHECK(strstr(fallback_error, "AppIndicator") != NULL);
     CHECK(blooddrive_tray_set_x11_fallback(0) == 0);
     check_status("unavailable");
     check_bounded_buffers();
@@ -963,8 +1413,9 @@ static void test_watcher_absent(void) {
     CHECK(blooddrive_tray_error(error, sizeof(error)) >= 0);
     CHECK(strstr(error, "StatusNotifierWatcher unavailable") != NULL);
     run_client(CLIENT_LIST_NO_SNI, NULL);
-    CHECK(blooddrive_tray_set_x11_fallback(1) == 0);
-    check_status("x11-fallback");
+    CHECK(setenv("DISPLAY", ":59999", 1) == 0);
+    CHECK(blooddrive_tray_set_x11_fallback(1) == -1);
+    check_status("unavailable");
     CHECK(blooddrive_tray_set_x11_fallback(0) == 0);
     CHECK(blooddrive_tray_shutdown() == 0);
 }
@@ -1003,13 +1454,80 @@ static void test_registered_host(void) {
     run_client(CLIENT_MENU_EVENT_GROUP_EMPTY, service);
     run_client(CLIENT_MENU_ABOUT_GROUP_EMPTY, service);
 
+    /* Initial menu enabled state is derived from visible/recording state. */
+    expect_menu_property(MENU_SHOW, "enabled", "1", 1, service);
+    expect_menu_property(MENU_HIDE, "enabled", "0", 1, service);
+    expect_menu_property(MENU_RECORD_START, "enabled", "1", 1, service);
+    expect_menu_property(MENU_RECORD_STOP, "enabled", "0", 1, service);
+    expect_menu_property(MENU_PAUSE, "enabled", "0", 1, service);
+    expect_menu_property(MENU_RESUME, "enabled", "0", 1, service);
+    expect_menu_property(MENU_RECORDING_STATUS, "enabled", "1", 1, service);
+    expect_menu_interface_property("Status", "normal", 0, service);
+    expect_menu_interface_property("Recording", "0", 1, service);
+    expect_menu_interface_property("Paused", "0", 1, service);
+
+    CHECK(blooddrive_tray_set_recording_state(1, 0) == 0);
+    int64_t recording = 0, paused = 1;
+    CHECK(blooddrive_tray_get_recording_state(&recording, &paused) == 0);
+    CHECK(recording == 1 && paused == 0);
+    CHECK(blooddrive_tray_recording_state() == 1);
+    expect_menu_property(MENU_RECORD_START, "enabled", "0", 1, service);
+    expect_menu_property(MENU_RECORD_STOP, "enabled", "1", 1, service);
+    expect_menu_property(MENU_PAUSE, "enabled", "1", 1, service);
+    expect_menu_property(MENU_RESUME, "enabled", "0", 1, service);
+    expect_menu_interface_property("Status", "recording", 0, service);
+    expect_menu_interface_property("Recording", "1", 1, service);
+    CHECK(blooddrive_tray_set_recording_mode(2) == 0);
+    CHECK(blooddrive_tray_recording_state() == 2);
+    expect_menu_property(MENU_PAUSE, "enabled", "0", 1, service);
+    expect_menu_property(MENU_RESUME, "enabled", "1", 1, service);
+    expect_menu_interface_property("Status", "paused", 0, service);
+    expect_menu_interface_property("Paused", "1", 1, service);
+    CHECK(blooddrive_tray_set_recording(0) == 0);
+    CHECK(blooddrive_tray_recording_state() == 0);
+    CHECK(blooddrive_tray_set_recording_state(2, 0) == -1);
+
+    CHECK(blooddrive_tray_set_tooltip("Recording is paused") == 0);
+    char text[1024];
+    CHECK(blooddrive_tray_get_tooltip(text, sizeof(text)) == (int64_t)strlen("Recording is paused"));
+    CHECK(strcmp(text, "Recording is paused") == 0);
+    expect_sni_string("Tooltip", "Recording is paused", service);
+    expect_sni_tooltip("BloodDrive", "Recording is paused", service);
+    expect_menu_property(MENU_PAUSE, "tooltip", "Recording is paused", 0, service);
+    CHECK(blooddrive_tray_set_title("BloodDrive Test") == 0);
+    CHECK(blooddrive_tray_get_title(text, sizeof(text)) == (int64_t)strlen("BloodDrive Test"));
+    expect_sni_string("Title", "BloodDrive Test", service);
+    expect_menu_property(MENU_ACTIVATE, "label", "Activate BloodDrive Test", 0, service);
+    expect_menu_property(MENU_RECORDING_STATUS, "label", "Recording Status BloodDrive Test", 0, service);
+    expect_sni_tooltip("BloodDrive Test", "Recording is paused", service);
+    CHECK(blooddrive_tray_set_status("NeedsAttention") == 0);
+    expect_sni_string("Status", "NeedsAttention", service);
+    CHECK(blooddrive_tray_get_status(text, sizeof(text)) == (int64_t)strlen("NeedsAttention"));
+    CHECK(strcmp(text, "NeedsAttention") == 0);
+    CHECK(blooddrive_tray_set_status("Passive") == 0);
+    CHECK(blooddrive_tray_set_title("BloodDrive") == 0);
+    CHECK(blooddrive_tray_set_tooltip(NULL) == 0);
+    expect_sni_string("Tooltip", "", service);
+    expect_sni_tooltip("BloodDrive", "", service);
+
+    collected_events = 0;
     CHECK(blooddrive_tray_show(1) == 0);
+    pump_tray(0);
+    CHECK((collected_events & EVENT_SHOW) != 0);
+    CHECK((collected_events & (EVENT_HIDE | EVENT_ACTIVATE)) == 0);
     check_status("registered:visible");
     run_client(CLIENT_SNI_STATUS_ACTIVE, service);
+    collected_events = 0;
     CHECK(blooddrive_tray_hide() == 0);
+    pump_tray(0);
+    CHECK((collected_events & EVENT_HIDE) != 0);
+    CHECK((collected_events & (EVENT_SHOW | EVENT_ACTIVATE)) == 0);
     check_status("registered:hidden");
     run_client(CLIENT_SNI_STATUS_PASSIVE, service);
+    collected_events = 0;
     CHECK(blooddrive_tray_show(1) == 0);
+    pump_tray(0);
+    CHECK((collected_events & EVENT_SHOW) != 0);
     CHECK(blooddrive_tray_set_x11_fallback(1) == -1);
 
     collected_events = 0;
@@ -1027,10 +1545,12 @@ static void test_registered_host(void) {
     collected_events = 0;
     run_client(CLIENT_MENU_EVENT_SHOW, service);
     CHECK((collected_events & EVENT_MENU_SHOW) != 0);
+    CHECK((collected_events & (EVENT_ACTIVATED | EVENT_MENU_HIDE)) == 0);
     check_status("registered:visible");
     collected_events = 0;
     run_client(CLIENT_MENU_EVENT_HIDE, service);
     CHECK((collected_events & EVENT_MENU_HIDE) != 0);
+    CHECK((collected_events & (EVENT_ACTIVATED | EVENT_MENU_SHOW)) == 0);
     check_status("registered:hidden");
     collected_events = 0;
     run_client(CLIENT_MENU_EVENT_QUIT, service);
@@ -1041,6 +1561,16 @@ static void test_registered_host(void) {
     collected_events = 0;
     run_client(CLIENT_MENU_EVENT_RECORD_STOP, service);
     CHECK((collected_events & EVENT_MENU_RECORD_STOP) != 0);
+    collected_events = 0;
+    run_client(CLIENT_MENU_EVENT_PAUSE, service);
+    CHECK((collected_events & EVENT_MENU_PAUSE) != 0);
+    CHECK((collected_events & (EVENT_MENU_RESUME | EVENT_MENU_RECORDING_STATUS)) == 0);
+    collected_events = 0;
+    run_client(CLIENT_MENU_EVENT_RESUME, service);
+    CHECK((collected_events & EVENT_MENU_RESUME) != 0);
+    collected_events = 0;
+    run_client(CLIENT_MENU_EVENT_RECORDING_STATUS, service);
+    CHECK((collected_events & EVENT_MENU_RECORDING_STATUS) != 0);
 
     // The public menu ABI uses the same actions as the D-Bus Event method.
     collected_events = 0;
@@ -1056,10 +1586,45 @@ static void test_registered_host(void) {
     CHECK(blooddrive_tray_menu_event(MENU_RECORD_STOP) == 0);
     pump_tray(0);
     CHECK((collected_events & EVENT_MENU_RECORD_STOP) != 0);
+    collected_events = 0;
+    CHECK(blooddrive_tray_menu_event(MENU_PAUSE) == 0);
+    pump_tray(0);
+    CHECK((collected_events & EVENT_MENU_PAUSE) != 0);
+    collected_events = 0;
+    CHECK(blooddrive_tray_menu_event(MENU_RESUME) == 0);
+    pump_tray(0);
+    CHECK((collected_events & EVENT_MENU_RESUME) != 0);
+    collected_events = 0;
+    CHECK(blooddrive_tray_menu_event(MENU_RECORDING_STATUS) == 0);
+    pump_tray(0);
+    CHECK((collected_events & EVENT_MENU_RECORDING_STATUS) != 0);
     CHECK(blooddrive_tray_menu_event(999) == -1);
+    collected_events = 0;
+    CHECK(blooddrive_tray_record_start() == 0);
+    pump_tray(0);
+    CHECK((collected_events & EVENT_MENU_RECORD_START) != 0);
+    collected_events = 0;
+    CHECK(blooddrive_tray_record_stop() == 0);
+    pump_tray(0);
+    CHECK((collected_events & EVENT_MENU_RECORD_STOP) != 0);
+    collected_events = 0;
+    CHECK(blooddrive_tray_pause() == 0);
+    pump_tray(0);
+    CHECK((collected_events & EVENT_MENU_PAUSE) != 0);
+    collected_events = 0;
+    CHECK(blooddrive_tray_resume() == 0);
+    pump_tray(0);
+    CHECK((collected_events & EVENT_MENU_RESUME) != 0);
+    collected_events = 0;
+    CHECK(blooddrive_tray_recording_status() == 0);
+    pump_tray(0);
+    CHECK((collected_events & EVENT_MENU_RECORDING_STATUS) != 0);
+    collected_events = 0;
     CHECK(blooddrive_tray_activate() == 0);
     pump_tray(0);
     CHECK(blooddrive_tray_activation_count() == 4);
+    CHECK((collected_events & EVENT_ACTIVATED) != 0);
+    CHECK((collected_events & (EVENT_SHOW | EVENT_HIDE)) == 0);
 }
 
 static void test_forked_child_exit(void) {
@@ -1196,6 +1761,7 @@ int main(int argc, char **argv) {
     CHECK(start_daemon() == 1);
     open_other_client();
     test_watcher_absent();
+    test_x11_fallback();
     CHECK(start_watcher() == 0);
     test_registered_host();
     test_forked_child_exit();

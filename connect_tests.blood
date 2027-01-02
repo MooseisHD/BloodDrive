@@ -25,6 +25,24 @@ fn as_text(v: std.json.Value) -> str {
     ""
 }
 
+/// Fails one atomic rename to exercise connect's backup/rollback path.
+layer ConnectCommitFaultFs(
+    fail_at: u64,
+    renames: std.sync.Shared<std.sync.Mutex<u64>>,
+): std.sys.Fs needs { std.sys.Fs } {
+    fn rename_os(from: std.path.OsPath, to: std.path.OsPath) fails { std.sys.IoError } {
+        let current: u64 = std.sync.Shared.with_mutex<u64, u64>(renames, |mut n: u64| {
+            n = n + 1
+            n
+        })
+        if current == fail_at {
+            fail std.sys.io(std.sys.IoKind.Other { code: std.os.EINTR }, "rename")
+        }
+        std.sys.Fs.rename_os(from, to)?
+    }
+    ..
+}
+
 test "host_from_str accepts cli spellings and aliases" {
     let cases: Vec<(str, HostKind)> = [
         ("claude-code", HostKind.ClaudeCode),
@@ -452,5 +470,103 @@ test "env dir override resolves under the absolute directory" {
     provide { std.sys.Env.Fixed(move env), std.sys.MemFs } {
         let p = host_config_path(HostKind.Codex, .None)?
         assert p == "/srv/codex/config.toml"
+    }
+}
+
+test "managed json hosts refresh stale executable paths and keep backups" {
+    let env: std.sys.EnvMap = std.sys.EnvMap.from([("HOME", "/home/stale-json")])?
+    provide { std.sys.Env.Fixed(move env), std.sys.MemFs } {
+        let path = "/home/stale-json/.cursor/mcp.json"
+        std.sys.Fs.make_dir_all("/home/stale-json/.cursor")?
+        let original = "{\"theme\":\"dark\",\"mcpServers\":{\"blooddrive\":{\"command\":\"/old/blooddrive\",\"args\":[\"mcp\"]},\"other\":{\"command\":\"keep\"}}}"
+        std.sys.write_text(path, original)?
+        let out = connect(HostKind.Cursor, "/new/blooddrive", .None)?
+        match out {
+            .Registered { changed, .. } => assert changed,
+            .Removed { .. } => assert false,
+        }
+        assert std.sys.Fs.read_text("$path.bak")? == original
+        let doc = std.json.Value.parse(std.sys.Fs.read_text(path)?)?
+        let servers = member(doc, "mcpServers") ?? .Object { keys: std.buf.new<str>(), values: std.buf.new<std.json.Value>() }
+        let dd = member(servers, "blooddrive") ?? .Object { keys: std.buf.new<str>(), values: std.buf.new<std.json.Value>() }
+        assert as_text(member(dd, "command") ?? .Str { value: "" }) == "/new/blooddrive"
+        assert member(servers, "other") is .Some(_)
+    }
+}
+
+test "opencode managed entry refreshes executable and cwd without adopting custom entries" {
+    let env: std.sys.EnvMap = std.sys.EnvMap.from([("HOME", "/home/stale-opencode")])?
+    provide { std.sys.Env.Fixed(move env), std.sys.MemFs } {
+        let path = "/home/stale-opencode/.config/opencode/opencode.json"
+        std.sys.Fs.make_dir_all("/home/stale-opencode/.config/opencode")?
+        let original = "{\"mcp\":{\"servers\":{\"blooddrive\":{\"type\":\"local\",\"command\":[\"/old/blooddrive\",\"mcp-dispatch\"],\"pool\":false,\"cwd\":\"/old\"}}}}"
+        std.sys.write_text(path, original)?
+        let out = connect(HostKind.Opencode, "/new/blooddrive", .None)?
+        match out {
+            .Registered { changed, .. } => assert changed,
+            .Removed { .. } => assert false,
+        }
+        assert std.sys.Fs.read_text("$path.bak")? == original
+        let doc = std.json.Value.parse(std.sys.Fs.read_text(path)?)?
+        let mcp = member(doc, "mcp") ?? .Object { keys: std.buf.new<str>(), values: std.buf.new<std.json.Value>() }
+        let servers = member(mcp, "servers") ?? .Object { keys: std.buf.new<str>(), values: std.buf.new<std.json.Value>() }
+        let dd = member(servers, "blooddrive") ?? .Object { keys: std.buf.new<str>(), values: std.buf.new<std.json.Value>() }
+        assert std.json.Value.encode(member(dd, "command") ?? .Null) == "[\"/new/blooddrive\",\"mcp-dispatch\"]"
+        assert as_text(member(dd, "cwd") ?? .Str { value: "" }) == "/new"
+    }
+}
+
+test "codex refreshes a stale managed command while preserving comments" {
+    let env: std.sys.EnvMap = std.sys.EnvMap.from([("HOME", "/home/stale-codex")])?
+    provide { std.sys.Env.Fixed(move env), std.sys.MemFs } {
+        let path = "/home/stale-codex/.codex/config.toml"
+        std.sys.Fs.make_dir_all("/home/stale-codex/.codex")?
+        let original = "# keep\n[mcp_servers.blooddrive]\ncommand = \"/old/blooddrive\"\nargs = [\"mcp\"]\nenv_vars = []\n"
+        std.sys.write_text(path, original)?
+        let out = connect(HostKind.Codex, "/new/blooddrive", .None)?
+        match out {
+            .Registered { changed, .. } => assert changed,
+            .Removed { .. } => assert false,
+        }
+        assert std.sys.Fs.read_text("$path.bak")? == original
+        let text = std.sys.Fs.read_text(path)?
+        assert text.contains("# keep")
+        let doc = toml.parse(text)?
+        let servers = doc.get("mcp_servers") ?? toml.Value.Table { entries: [] }
+        let dd = servers.get("blooddrive") ?? toml.Value.Table { entries: [] }
+        assert dd.get_str("command") == .Some("/new/blooddrive")
+    }
+}
+
+test "mcp connection status is parsed per server row" {
+    let listing = "blooddrive  connected\nrea  disconnected\nother  error\nnot-blooddrive  connected\n"
+    assert parse_mcp_connection_status(listing, "blooddrive") == .Connected
+    assert parse_mcp_connection_status(listing, "rea") == .Disconnected
+    assert parse_mcp_connection_status(listing, "other") == .Disconnected
+    assert parse_mcp_connection_status(listing, "missing") == .Unknown
+    assert parse_mcp_connection_status("blooddrive  disconnected\nblooddrive  connected\n", "blooddrive") == .Disconnected
+    assert parse_mcp_connection_status("blooddrive  not connected\n", "blooddrive") == .Disconnected
+}
+
+test "atomic host publish restores the previous document on rename failure" {
+    provide { std.sys.MemFs, std.sys.Env.Empty } {
+        let path = "/atomic/cursor.json"
+        std.sys.Fs.make_dir_all("/atomic")?
+        let original = "{\"mcpServers\":{\"blooddrive\":{\"command\":\"/old/blooddrive\",\"args\":[\"mcp\"]}}}"
+        std.sys.write_text(path, original)?
+        let renames: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(0)
+        defer std.sync.Shared.release_mutex<u64>(move renames)
+        provide { ConnectCommitFaultFs(2, renames) } {
+            let result = try {
+                let _ = connect(HostKind.Cursor, "/new/blooddrive", .Some(path.clone()))?
+                "accepted"
+            } catch {
+                ConnectError.Io { .. } => "io",
+                e => std.text.show(e),
+            }
+            assert result == "io"
+        }
+        assert std.sys.Fs.read_text(path)? == original
+        assert std.sys.Fs.read_text("$path.bak")? == original
     }
 }

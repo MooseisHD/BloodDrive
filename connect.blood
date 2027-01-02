@@ -53,6 +53,59 @@ pub fn host_to_str(h: HostKind) -> str {
     }
 }
 
+/// Connection state parsed from one MCP server's own status row.
+@derive(Copy, std.Eq, std.Show)
+pub enum McpConnectionStatus {
+    Connected,
+    Disconnected,
+    Unknown,
+}
+
+priv fn mcp_name_byte(byte: u8) -> bool {
+    (byte >= 65 && byte <= 90) || (byte >= 97 && byte <= 122) ||
+        (byte >= 48 && byte <= 57) || byte == 95 || byte == 45
+}
+
+/// Matches a complete server name, not a substring of `not-blooddrive` or a
+/// different server with the same suffix.
+priv fn mcp_row_names(row: str, server: str) -> bool {
+    if server.len() == 0 {
+        return false
+    }
+    let offset = 0u64
+    while offset < row.len() {
+        let at = row.find_from(server, offset) catch { std.NotFound { .. } => return false }
+        let before_ok = at == 0 || !mcp_name_byte(row.byte(at - 1))
+        let after = at + server.len()
+        let after_ok = after >= row.len() || !mcp_name_byte(row.byte(after))
+        if before_ok && after_ok {
+            return true
+        }
+        offset = at + 1
+    }
+    false
+}
+
+/// Parses `opencode mcp list`-style output independently for each server. A
+/// status on one row can never make another server look connected. Unknown
+/// means the server was absent or its row had no recognizable state.
+pub fn parse_mcp_connection_status(text: str, server: str) -> McpConnectionStatus {
+    for line in text.lines() {
+        let row = std.text.ascii_lower_str(line.trim())
+        if !mcp_row_names(row, std.text.ascii_lower_str(server)) {
+            continue
+        }
+        if row.contains("disconnected") || row.contains("not connected") || row.contains("error") || row.contains("failed") || row.contains("unavailable") {
+            return .Disconnected
+        }
+        if row.contains("connected") {
+            return .Connected
+        }
+        return .Unknown
+    }
+    .Unknown
+}
+
 /// The default config path relative to `$HOME` (mirrors `HOST_DESCRIPTORS`).
 fn relative_path(host: HostKind) -> str {
     match host {
@@ -133,18 +186,62 @@ fn read_existing(path: str) -> Option<str> needs { std.sys.Fs } fails { ConnectE
     .Some(text)
 }
 
-/// Creates the parent directory of `path` (when it has one) and writes `text`.
+/// Creates the parent directory and publishes `text` with an atomic durable
+/// rename. A failed staged write never exposes a partially written host file.
 fn write_config(path: str, text: str) needs { std.sys.Fs } fails { ConnectError } {
     if std.path.parent_view(path) is .Some(pv) {
         let dir: str = pv.to_owned()
         if dir.len() > 0 {
             std.sys.Fs.make_dir_all(dir) catch {
-                std.sys.IoError { .. } => fail ConnectError.Io { detail: "cannot create directory for '$path'" },
+                _ => fail ConnectError.Io { detail: "cannot create directory for '$path'" },
             }
         }
     }
-    std.sys.write_text(path, text) catch {
-        std.sys.IoError { .. } => fail ConnectError.Io { detail: "cannot write '$path'" },
+    let staged: std.sys.AtomicFile = std.sys.AtomicFile.create(path, 0o600) catch {
+        e => fail ConnectError.Io { detail: "cannot stage '$path': ${std.text.show(e)}" },
+    }
+    std.sys.AtomicFile.write_all(staged, std.bytes.of_str(text).view_of()) catch {
+        e => {
+            std.sys.AtomicFile.abort(move staged)
+            fail ConnectError.Io { detail: "cannot write '$path': ${std.text.show(e)}" }
+        }
+    }
+    std.sys.AtomicFile.commit_durable(move staged, .Stable) catch {
+        e => fail ConnectError.Io { detail: "cannot publish '$path': ${std.text.show(e)}" },
+    }
+}
+
+/// Restores the exact previous document after a publish failure. For a newly
+/// created config, removes the incomplete/new target instead. Rollback errors
+/// are included in the diagnostic rather than hidden.
+fn rollback_config(path: str, previous: Option<str>) needs { std.sys.Fs } fails { ConnectError } {
+    if previous is .Some(before) {
+        write_config(path, before)?
+        return
+    }
+    let exists = std.sys.Fs.exists(path) catch {
+        _ => fail ConnectError.Io { detail: "cannot inspect '$path' during rollback" },
+    }
+    if exists {
+        std.sys.Fs.remove(path) catch {
+            e => fail ConnectError.Io { detail: "cannot remove incomplete '$path': ${std.text.show(e)}" },
+        }
+    }
+}
+
+/// Writes a changed host config with an exact `.bak` recovery copy for every
+/// host, then restores the previous bytes (or removes a new file) on failure.
+fn write_config_change(path: str, previous: Option<str>, next: str) needs { std.sys.Fs } fails { ConnectError } {
+    if previous is .Some(before) {
+        write_config("$path.bak", before)?
+    }
+    write_config(path, next) catch {
+        e => {
+            rollback_config(path, previous.clone()) catch {
+                rollback => fail ConnectError.Io { detail: "cannot write '$path' (${std.text.show(e)}); rollback also failed (${std.text.show(rollback)})" },
+            }
+            fail ConnectError.Io { detail: "cannot write '$path': ${std.text.show(e)}; previous config restored" }
+        }
     }
 }
 
@@ -280,19 +377,65 @@ fn opencode_managed(entry: std.json.Value) -> bool {
     true
 }
 
-/// Whether a managed OpenCode entry still uses the pre-dispatch `mcp` mode.
-/// Custom entries never reach this migration path.
-fn opencode_legacy(entry: std.json.Value) -> bool {
-    if !opencode_managed(entry) { return false }
+/// Whether a standard/Copilot JSON entry has exactly the shape owned by this
+/// module. Custom sibling options make it user-owned and are never refreshed.
+fn standard_managed(entry: std.json.Value) -> bool {
+    if !(entry is .Object) {
+        return false
+    }
+    let copilot = json_member(entry, "tools") is .Some(_)
+    if entry is .Object { keys, .. } {
+        if (!copilot && keys.len() != 2) || (copilot && keys.len() != 4) {
+            return false
+        }
+    }
+    if json_member(entry, "command") is .None || json_member(entry, "args") is .None {
+        return false
+    }
+    if copilot {
+        if json_member(entry, "type") is .None || json_member(entry, "tools") is .None {
+            return false
+        }
+        match json_member(entry, "type") {
+            .Some(.Str { value }) => if value != "local" { return false },
+            _ => return false,
+        }
+        let tools = match json_member(entry, "tools") {
+            .Some(.List { items }) => items,
+            _ => return false,
+        }
+        if tools.len() != 1 {
+            return false
+        }
+        match tools.get(0) {
+            .Str { value } => if value != "*" { return false },
+            _ => return false,
+        }
+    }
     let command = match json_member(entry, "command") {
+        .Some(.Str { value }) => value.clone(),
+        _ => return false,
+    }
+    if command.len() == 0 {
+        return false
+    }
+    let args = match json_member(entry, "args") {
         .Some(.List { items }) => items,
         _ => return false,
     }
-    if command.len() != 2 { return false }
-    match command.get(1) {
+    if args.len() != 1 {
+        return false
+    }
+    match args.get(0) {
         .Str { value } => value == "mcp",
         _ => false,
     }
+}
+
+/// Managed entries may be refreshed when the installed executable moves. A
+/// same-named entry with custom options remains user-owned.
+fn managed_entry_for_update(entry: std.json.Value) -> bool {
+    opencode_managed(entry) || standard_managed(entry)
 }
 
 /// Picks the entry shape for a host.
@@ -321,9 +464,9 @@ fn contains_key(obj: std.json.Value, key: str) -> bool {
     false
 }
 
-/// Adds, removes or migrates the `blooddrive` member of a leaf container
-/// object, keeping every other member. `replace` is enabled only for OpenCode's
-/// managed legacy entry; custom entries remain user-owned.
+/// Adds, removes or refreshes the `blooddrive` member of a leaf container
+/// object, keeping every other member. `replace` is enabled for managed entries;
+/// custom entries remain user-owned.
 priv fn edit_leaf(container: std.json.Value, entry: std.json.Value, remove: bool, replace: bool) -> (bool, std.json.Value) fails { ConnectError } {
     let present = contains_key(container, "blooddrive")
     let changed = false
@@ -337,12 +480,18 @@ priv fn edit_leaf(container: std.json.Value, entry: std.json.Value, remove: bool
             if k == "blooddrive" {
                 if remove {
                     changed = true
-                } else if replace && opencode_legacy(v) {
-                    // Migrate only the exact managed mcp/pool=true shape (or
-                    // its original pool-less variant), never custom options.
+                } else if replace && managed_entry_for_update(v) {
+                    // Refresh managed command/mode metadata (including stale
+                    // absolute executable paths), never custom user entries.
+                    let before = std.json.Value.encode(v.clone())
+                    let after = std.json.Value.encode(entry)
                     out_keys.push(k.clone())
-                    out_values.push(entry.clone())
-                    changed = true
+                    if before != after {
+                        out_values.push(entry.clone())
+                        changed = true
+                    } else {
+                        out_values.push(v.clone())
+                    }
                 } else {
                     out_keys.push(k.clone())
                     out_values.push(v.clone())
@@ -516,6 +665,31 @@ fn codex_entry_has_env_vars(doc: toml.Value) -> bool {
     false
 }
 
+/// Only the module-owned Codex table is eligible for executable refreshes.
+/// Extra user keys make the entry custom and preserve it byte-for-byte.
+fn codex_managed_entry(doc: toml.Value) -> bool {
+    if doc.get("mcp_servers") is .Some(servers) {
+        if servers.get("blooddrive") is .Some(entry) {
+            if entry is .Table { entries } {
+                if entries.len() < 2 || entries.len() > 3 {
+                    return false
+                }
+                let command = false
+                let args = false
+                let env_vars = false
+                for i in 0..entries.len() {
+                    let item = entries[i].clone()
+                    if item.key == "command" && item.value is .Str { command = true }
+                    if item.key == "args" && item.value is .Array { args = true }
+                    if item.key == "env_vars" && item.value is .Array { env_vars = true }
+                }
+                return command && args && (env_vars || entries.len() == 2)
+            }
+        }
+    }
+    false
+}
+
 /// Edits the Codex TOML config in place with `pkg/toml` (comments preserved).
 ///
 /// Approach: `set_value` inserts/updates `mcp_servers.blooddrive.command`,
@@ -528,10 +702,29 @@ fn edit_toml(raw: str, binary: Option<str>) -> (bool, str) fails { ConnectError 
     let doc = toml.parse(raw) catch { e => fail ConnectError.BadConfig { detail: "codex config is not valid TOML: ${std.text.show(e)}" } }
     if binary is .Some(cmd) {
         if codex_has_entry(doc) {
-            if codex_entry_has_env_vars(doc) {
+            if !codex_managed_entry(doc) {
                 return (false, raw.clone())
             }
-            let out = toml.set_value(raw, "mcp_servers.blooddrive.env_vars", codex_env_vars_literal()) catch { e => fail ConnectError.BadConfig { detail: std.text.show(e) } }
+            let current: Option<str> = if doc.get("mcp_servers") is .Some(servers) {
+                if servers.get("blooddrive") is .Some(entry) { entry.get_str("command") } else { Option.None }
+            } else {
+                Option.None
+            }
+            let command_stale = current != .Some(cmd.clone())
+            let env_missing = !codex_entry_has_env_vars(doc)
+            if !command_stale && !env_missing {
+                return (false, raw.clone())
+            }
+            let out = if command_stale {
+                let updated = toml.set_value(raw, "mcp_servers.blooddrive.command", toml.format_toml_string(cmd.clone())) catch { e => fail ConnectError.BadConfig { detail: std.text.show(e) } }
+                toml.set_value(updated, "mcp_servers.blooddrive.args", "[\"mcp\"]") catch { e => fail ConnectError.BadConfig { detail: std.text.show(e) } }
+            } else {
+                raw.clone()
+            }
+            if env_missing {
+                let out = toml.set_value(out, "mcp_servers.blooddrive.env_vars", codex_env_vars_literal()) catch { e => fail ConnectError.BadConfig { detail: std.text.show(e) } }
+                return (true, out)
+            }
             return (true, out)
         }
         let out = toml.set_value(raw, "mcp_servers.blooddrive.command", toml.format_toml_string(cmd)) catch { e => fail ConnectError.BadConfig { detail: std.text.show(e) } }
@@ -569,18 +762,12 @@ pub fn connect(host: HostKind, binary: str, path_override: Option<str>) -> Conne
     let (changed, next): (bool, str) = match host {
         .Codex => edit_toml(raw ?? "", .Some(binary.clone()))?,
         .Opencode => edit_opencode_json(raw, entry, false)?,
-        _ => edit_json(raw, ["mcpServers"], entry, false, false)?,
+        _ => edit_json(raw, ["mcpServers"], entry, false, true)?,
     }
     if changed {
-        if host is .Opencode {
-            if raw is .Some(before) {
-                // Keep an exact recovery backup before rewriting. The backup
-                // may contain credentials supplied by the user; this module
-                // never prints the document or any of its keys/values.
-                write_config("$path.bak", before)?
-            }
-        }
-        write_config(path, next)?
+        // Keep an exact recovery backup for every host. The backup may contain
+        // credentials; this module never prints the document or its values.
+        write_config_change(path, raw.clone(), next)?
     }
     ConnectOutcome.Registered { path, changed }
 }
@@ -600,12 +787,7 @@ pub fn disconnect(host: HostKind, path_override: Option<str>) -> ConnectOutcome 
         _ => edit_json(raw, ["mcpServers"], .Str { value: "" }, true, false)?,
     }
     if changed {
-        if host is .Opencode {
-            if raw is .Some(before) {
-                write_config("$path.bak", before)?
-            }
-        }
-        write_config(path, next)?
+        write_config_change(path, raw.clone(), next)?
     }
     ConnectOutcome.Removed { path, changed }
 }

@@ -3,6 +3,24 @@
 /// command family.
 namespace blooddrive.tui
 
+priv layer TuiTestIpcHost: blooddrive.host.IpcHost {
+    fn request(req: blooddrive.daemon.IpcRequest) -> blooddrive.daemon.IpcResponse fails { blooddrive.host.HostError } {
+        if req is .RecordingStatus {
+            let status = blooddrive.session.RecordingStatus.idle()
+            let payload = blooddrive.daemon.DesktopResponse.RecordingStatus { status }
+            return blooddrive.daemon.IpcResponse.Result {
+                request_id: "recording.status".clone(),
+                payload: std.json.encode(payload),
+            }
+        }
+        blooddrive.daemon.IpcResponse.Ok { detail: "fake daemon accepted request" }
+    }
+
+    fn client_id() -> blooddrive.host.ClientId {
+        blooddrive.host.ClientId { id: 1 }
+    }
+}
+
 test "tab cycling wraps in both directions" {
     let s = initial_state(.Session)
     assert next_tab(s.clone()).tab == .Settings
@@ -40,6 +58,8 @@ test "key_action maps the documented key table" {
     assert key_action("?") == .Some(.ToggleSetting("help"))
     assert key_action("v") == .Some(.StartVoice)
     assert key_action("x") == .Some(.StopVoice)
+    assert key_action("p") == .Some(.PauseSession)
+    assert key_action("shift+r") == .Some(.ResumeSession)
     assert key_action("z") == .None
     assert key_action("") == .None
 }
@@ -371,6 +391,8 @@ fn persistence_config() -> blooddrive.config.AppConfig {
     cfg.ui.hud_anchor = .Some("bottom-right")
     cfg.ui.hud_style = .Some("compact")
     cfg.ui.hud_scale = .Some(1.25)
+    cfg.ui.skin = .Some("high-contrast")
+    cfg.ui.hud_opacity = .Some(0.65)
     cfg.ui.share_annotations = .Some(false)
     cfg.control.confirm_destructive = .Some(false)
     cfg
@@ -384,6 +406,8 @@ test "state projection and refresh use configured providers and models" {
     assert s.providers[0].contains("work (ollama)")
     assert s.providers[0].contains("llama3.2")
     assert setting_value(s, "hud-scale") == .Some("1.25")
+    assert setting_value(s, "skin") == .Some("high-contrast")
+    assert setting_value(s, "opacity") == .Some("0.65")
     assert setting_value(s, "annotations") == .Some("off")
     assert setting_value(s, "confirm") == .Some("off")
     let refreshed = apply(s.clone(), .Refresh)
@@ -397,6 +421,67 @@ test "state projection and refresh use configured providers and models" {
     assert pure_refresh.model_name == "llama3.3"
 }
 
+test "TUI skin opacity edits are validated and retained in the recorder" {
+    let s = state_from_config(.Settings, persistence_config())
+    let edited = apply(s, .SetSetting("skin", "light"))
+    assert setting_value(edited, "skin") == .Some("light")
+    assert edited.config.ui.skin == .Some("light")
+    let edited = apply(edited, .SetSetting("opacity", "0.75"))
+    assert setting_value(edited, "opacity") == .Some("0.75")
+    assert edited.config.ui.hud_opacity == .Some(0.75)
+    let recorder = hud_recorder_from_tui(edited.clone())
+    assert recorder.opacity == 0.75
+    let invalid = apply(edited, .SetSetting("opacity", "1.4"))
+    assert invalid.config.ui.hud_opacity == .Some(0.75)
+    assert setting_value(invalid, "opacity") == .Some("0.75")
+    assert invalid.notice.contains("opacity")
+    let invalid_skin = apply(invalid, .SetSetting("skin", "neon"))
+    assert invalid_skin.config.ui.skin == .Some("light")
+    assert setting_value(invalid_skin, "skin") == .Some("light")
+    let parsed = ConsoleSession.handle(ConsoleSession.new(.Settings), "set skin high-contrast")
+    assert parsed.state.hud_skin == "high-contrast"
+    let parsed = ConsoleSession.handle(parsed, "set opacity 0.8")
+    assert parsed.state.hud_opacity == 0.8
+    let aliased = ConsoleSession.handle(ConsoleSession.new(.Settings), "set hud_opacity 0.8")
+    assert aliased.state.hud_opacity == 0.8
+    let aliased = ConsoleSession.handle(aliased, "set hud-skin high-contrast")
+    assert aliased.state.hud_skin == "high-contrast"
+}
+
+test "TUI recording requests use only shared IPC variants" {
+    assert recording_request("record start") == .Some(blooddrive.daemon.IpcRequest.RecordingStart { output_dir: .None, monitor_id: .None })
+    assert recording_request("recording stop") == .Some(blooddrive.daemon.IpcRequest.RecordingStop)
+    assert recording_request("record status") == .Some(blooddrive.daemon.IpcRequest.RecordingStatus)
+    assert recording_request("record pause") == .Some(blooddrive.daemon.IpcRequest.RecordingPause)
+    assert recording_request("record resume") == .Some(blooddrive.daemon.IpcRequest.RecordingResume)
+    assert session_request("pause") == .Some(blooddrive.daemon.IpcRequest.Pause)
+    assert session_request("resume") == .Some(blooddrive.daemon.IpcRequest.Resume)
+    let unsupported = ConsoleSession.handle(ConsoleSession.new(.Session), "record pause")
+    assert unsupported.state.notice == "recording pause requested"
+    let requested = ConsoleSession.handle(ConsoleSession.new(.Session), "record status")
+    assert requested.state.notice == "recording status requested"
+}
+
+test "TUI host seam applies recording status and session controls" {
+    provide { TuiTestIpcHost } {
+        let session = ConsoleSession.new(.Session)
+        let requested = handle_daemon_control(session, "record status")
+        assert requested is .Some(_)
+        if requested is .Some(next) {
+            assert next.state.recording_status is .Some(_)
+            assert dashboard_lines(next.state).len() == 4
+        }
+        let recording_paused = handle_daemon_control(session.clone(), "record pause")
+        if recording_paused is .Some(next) { assert next.state.recording_status is .Some(_) }
+        let recording_resumed = handle_daemon_control(session.clone(), "record resume")
+        if recording_resumed is .Some(next) { assert next.state.recording_status is .Some(_) }
+        let paused = handle_daemon_control(session.clone(), "pause")
+        if paused is .Some(next) { assert next.state.dashboard_status == "Paused" }
+        let resumed = handle_daemon_control(session, "resume")
+        if resumed is .Some(next) { assert next.state.dashboard_status == "Ready" }
+    }
+}
+
 test "persistent settings save atomically and refresh from disk" {
     provide { std.sys.MemFs(), std.sys.Env.Test, http.Client.Stub(.empty()), std.tasks.Tasks.Deterministic } {
         std.sys.Env.Test.set("XDG_CONFIG_HOME", "/tui-config")
@@ -408,10 +493,16 @@ test "persistent settings save atomically and refresh from disk" {
         assert session.state.notice == "configuration saved"
         let session = ConsoleSession.handle_persistent(session, "set hud-scale 1.5")
         assert session.state.notice == "configuration saved"
+        let session = ConsoleSession.handle_persistent(session, "set skin light")
+        assert session.state.notice == "configuration saved"
+        let session = ConsoleSession.handle_persistent(session, "set opacity 0.7")
+        assert session.state.notice == "configuration saved"
         let saved = blooddrive.config.load_config_file(path)?
         assert saved.routing.brain.model == .Some("llama3.3")
         assert saved.providers[0].1.model == .Some("llama3.3")
         assert saved.ui.hud_scale == .Some(1.5)
+        assert saved.ui.skin == .Some("light")
+        assert saved.ui.hud_opacity == .Some(0.7)
         assert std.sys.Fs.exists("${path}.bak")?
 
         // A refresh must observe an external writer, not restore TUI defaults.
@@ -422,6 +513,36 @@ test "persistent settings save atomically and refresh from disk" {
         assert refreshed.state.locale == .En
         assert refreshed.state.model_name == "llama3.3"
         assert refreshed.state.notice == "configuration reloaded"
+    }
+}
+
+test "TUI schema edits persist recording devices arrays and nested routes" {
+    provide { std.sys.MemFs(), std.sys.Env.Test, http.Client.Stub(.empty()), std.tasks.Tasks.Deterministic } {
+        std.sys.Env.Test.set("XDG_CONFIG_HOME", "/tui-schema-config")
+        let path = "/tui-schema-config/blooddrive/blooddrive.toml"
+        blooddrive.config.save_config(path, persistence_config())?
+        let session = ConsoleSession.load(.Settings, .Some(path.clone()))?
+        let session = ConsoleSession.handle_persistent(session, "set recording.output_dir /new-recordings")
+        let session = ConsoleSession.handle_persistent(session, "set recording.include_hud off")
+        let session = ConsoleSession.handle_persistent(session, "set recording.monitor_id DP-2")
+        let session = ConsoleSession.handle_persistent(session, "set recording.audio_device usb-audio")
+        let session = ConsoleSession.handle_persistent(session, "set control.input_device usb-mic")
+        let session = ConsoleSession.handle_persistent(session, "set control.output_device usb-speakers")
+        let session = ConsoleSession.handle_persistent(session, "set control.wake_words hey,new")
+        let session = ConsoleSession.handle_persistent(session, "set allowed_urls https://docs.example")
+        let session = ConsoleSession.handle_persistent(session, "set routing.brain provider=\"work\",model=\"new-model\"")
+        assert session.state.notice == "configuration saved"
+        let saved = blooddrive.config.load_config_file(path)?
+        assert saved.recording.output_dir == .Some("/new-recordings")
+        assert !saved.recording.include_hud
+        assert saved.recording.monitor_id == .Some("DP-2")
+        assert saved.recording.audio_device == .Some("usb-audio")
+        assert saved.control.input_device == .Some("usb-mic")
+        assert saved.control.output_device == .Some("usb-speakers")
+        assert saved.control.wake_words == ["hey", "new"]
+        assert saved.allowed_urls == ["https://docs.example"]
+        assert saved.routing.brain.provider == "work"
+        assert saved.routing.brain.model == .Some("new-model")
     }
 }
 

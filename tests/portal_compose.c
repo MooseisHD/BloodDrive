@@ -443,6 +443,153 @@ static int read_all(int fd, uint8_t *bytes, size_t count) {
     return 0;
 }
 
+static void append_test_pair(DBusMessageIter *dict, const char *key,
+                             int32_t a, int32_t b, int malformed) {
+    DBusMessageIter entry, variant;
+    dbus_message_iter_open_container(dict, DBUS_TYPE_DICT_ENTRY, NULL, &entry);
+    dbus_message_iter_append_basic(&entry, DBUS_TYPE_STRING, &key);
+    if (malformed) {
+        uint32_t value = (uint32_t)b;
+        dbus_message_iter_open_container(&entry, DBUS_TYPE_VARIANT, "u", &variant);
+        dbus_message_iter_append_basic(&variant, DBUS_TYPE_UINT32, &value);
+    } else {
+        dbus_message_iter_open_container(&entry, DBUS_TYPE_VARIANT, "(ii)", &variant);
+        DBusMessageIter pair;
+        dbus_message_iter_open_container(&variant, DBUS_TYPE_STRUCT, NULL, &pair);
+        dbus_message_iter_append_basic(&pair, DBUS_TYPE_INT32, &a);
+        dbus_message_iter_append_basic(&pair, DBUS_TYPE_INT32, &b);
+        dbus_message_iter_close_container(&variant, &pair);
+    }
+    dbus_message_iter_close_container(&entry, &variant);
+    dbus_message_iter_close_container(dict, &entry);
+}
+
+static void append_test_stream(DBusMessageIter *arr, uint32_t node, int index, int mode) {
+    DBusMessageIter stream, props;
+    dbus_message_iter_open_container(arr, DBUS_TYPE_STRUCT, NULL, &stream);
+    dbus_message_iter_append_basic(&stream, DBUS_TYPE_UINT32, &node);
+    dbus_message_iter_open_container(&stream, DBUS_TYPE_ARRAY, "{sv}", &props);
+    if (mode != 1 || index != 1)
+        append_test_pair(&props, "position", -2 + index * 2, -1, 0);
+    append_test_pair(&props, "size", 2, 2, mode == 2 && index == 1);
+    dbus_message_iter_close_container(&stream, &props);
+    dbus_message_iter_close_container(arr, &stream);
+}
+
+static DBusMessage *make_test_start_response(int mode) {
+    DBusMessage *msg = dbus_message_new_signal("/blooddrive/test", BD_PORTAL_REQUEST, "Response");
+    assert(msg != NULL);
+    DBusMessageIter iter, dict;
+    dbus_message_iter_init_append(msg, &iter);
+    uint32_t accepted = 0;
+    dbus_message_iter_append_basic(&iter, DBUS_TYPE_UINT32, &accepted);
+    dbus_message_iter_open_container(&iter, DBUS_TYPE_ARRAY, "{sv}", &dict);
+    if (mode != 3) {
+        DBusMessageIter entry, variant, arr;
+        const char *key = "streams";
+        dbus_message_iter_open_container(&dict, DBUS_TYPE_DICT_ENTRY, NULL, &entry);
+        dbus_message_iter_append_basic(&entry, DBUS_TYPE_STRING, &key);
+        dbus_message_iter_open_container(&entry, DBUS_TYPE_VARIANT, "a(ua{sv})", &variant);
+        dbus_message_iter_open_container(&variant, DBUS_TYPE_ARRAY, "(ua{sv})", &arr);
+        for (int i = 0; i < 3; i++) {
+            if (mode == 5 && i == 1) continue; // authorized middle stream absent
+            uint32_t node = mode == 4 && i == 1 ? 11u : (uint32_t)(11 + i);
+            append_test_stream(&arr, node, i, mode);
+        }
+        dbus_message_iter_close_container(&variant, &arr);
+        dbus_message_iter_close_container(&entry, &variant);
+        dbus_message_iter_close_container(&dict, &entry);
+    }
+    dbus_message_iter_close_container(&iter, &dict);
+    return msg;
+}
+
+static void test_start_stream_handshake(void) {
+    DBusMessage *valid = make_test_start_response(0);
+    assert(portal_parse_start_streams(valid) == 0);
+    assert(bd_stream_count == 3);
+    assert(bd_stream_node[0] == 11 && bd_stream_node[1] == 12 && bd_stream_node[2] == 13);
+    assert(bd_stream_x[0] == -2 && bd_stream_x[1] == 0 && bd_stream_x[2] == 2);
+    char descriptor[4096];
+    assert(portal_write_descriptor(descriptor, sizeof(descriptor)) > 0);
+    assert(strstr(descriptor, "canvas_x=-2 canvas_y=-1") != NULL);
+    assert(strstr(descriptor, "stream=12:0:-1:2:2") != NULL);
+    dbus_message_unref(valid);
+
+    for (int mode = 1; mode <= 4; mode++) {
+        DBusMessage *bad = make_test_start_response(mode);
+        assert(portal_parse_start_streams(bad) < 0);
+        dbus_message_unref(bad);
+    }
+    // A missing middle stream is a valid partial authorization at the C layer;
+    // Blood must reject it when matching the requested native monitor set.
+    DBusMessage *missing_middle = make_test_start_response(5);
+    assert(portal_parse_start_streams(missing_middle) == 0);
+    assert(bd_stream_count == 2);
+    assert(portal_write_descriptor(descriptor, sizeof(descriptor)) > 0);
+    assert(strstr(descriptor, "stream=12:") == NULL);
+    dbus_message_unref(missing_middle);
+
+    // Malformed Start data uses the same latch as denial and transport errors.
+    DBusMessage *bad = make_test_start_response(1);
+    int parse_rc = portal_parse_start_streams(bad);
+    assert(parse_rc < 0);
+    portal_ensure_session_finish(parse_rc);
+    assert(bd_denied);
+    dbus_message_unref(bad);
+    assert(blooddrive_portal_remote_close() == 0);
+    assert(!bd_denied);
+    bd_stream_count = 0;
+    puts("strict Start streams, shifted canvas origins, and handshake latch passed");
+}
+
+static void test_stale_token_and_checked_canvas(void) {
+    DBusMessage *denied = dbus_message_new_signal("/blooddrive/test", BD_PORTAL_REQUEST, "Response");
+    assert(denied != NULL);
+    DBusMessageIter iter, dict;
+    dbus_message_iter_init_append(denied, &iter);
+    uint32_t code = 2;
+    dbus_message_iter_append_basic(&iter, DBUS_TYPE_UINT32, &code);
+    dbus_message_iter_open_container(&iter, DBUS_TYPE_ARRAY, "{sv}", &dict);
+    dbus_message_iter_close_container(&iter, &dict);
+    assert(!portal_stale_token_response(denied));
+    dbus_message_unref(denied);
+
+    DBusMessage *stale = dbus_message_new_signal("/blooddrive/test", BD_PORTAL_REQUEST, "Response");
+    assert(stale != NULL);
+    dbus_message_iter_init_append(stale, &iter);
+    dbus_message_iter_append_basic(&iter, DBUS_TYPE_UINT32, &code);
+    dbus_message_iter_open_container(&iter, DBUS_TYPE_ARRAY, "{sv}", &dict);
+    portal_dict_string(&dict, "error", "stale restore token");
+    dbus_message_iter_close_container(&iter, &dict);
+    assert(portal_stale_token_response(stale));
+    dbus_message_unref(stale);
+
+    snprintf(bd_restore_token, sizeof(bd_restore_token), "token");
+    assert(!portal_select_devices_retry(2, 0)); // denial never retries
+    assert(portal_select_devices_retry(3, 0));  // explicit stale token retries once
+    assert(!portal_select_devices_retry(3, 1));
+    bd_restore_token[0] = '\0';
+    assert(!portal_select_devices_retry(3, 0));
+
+    bd_stream_count = 2;
+    bd_stream_x[0] = INT32_MAX - 1;
+    bd_stream_x[1] = INT32_MAX;
+    bd_stream_y[0] = bd_stream_y[1] = 0;
+    bd_stream_w[0] = bd_stream_w[1] = 2;
+    bd_stream_h[0] = bd_stream_h[1] = 1;
+    uint32_t cw = 0, ch = 0;
+    int64_t ox = 0, oy = 0;
+    assert(portal_canvas(&cw, &ch, &ox, &oy) == 0);
+    assert(ox == (int64_t)INT32_MAX - 1 && cw == 3 && ch == 1);
+    bd_stream_x[0] = INT32_MIN;
+    bd_stream_x[1] = INT32_MAX;
+    bd_stream_w[0] = bd_stream_w[1] = 1;
+    assert(portal_canvas(&cw, &ch, &ox, &oy) < 0);
+    bd_stream_count = 0;
+    puts("stale-token retry gate and checked 64-bit canvas arithmetic passed");
+}
+
 static void test_parent_window_override(void) {
     char parent[64];
     assert(setenv("BLOODDRIVE_PORTAL_PARENT_WINDOW", "x11:1234", 1) == 0);
@@ -513,14 +660,27 @@ static int fake_gst_main(int argc, char **argv) {
     uint32_t width = 0, height = 0;
     assert(sscanf(caps, "video/x-raw,format=RGBA,width=%u,height=%u", &width, &height) == 2);
     uint8_t marker = 0;
-    assert(read_all(0, &marker, 1) == 0); // authorized remote arrives as fd=0
+    if (read_all(0, &marker, 1) != 0) return 0; // closed authorized remote
     size_t need = (size_t)width * height * 4u;
     uint8_t *frame = malloc(need);
     assert(frame != NULL);
+    // 0xfe makes a persistent reader exit without a frame, while a one-shot
+    // child still produces its normal frame.  This drives independent fallback.
+    if (persistent && marker == 0xfe) {
+        free(frame);
+        return 0;
+    }
+    if (!persistent && marker == 0xee) {
+        size_t short_need = need / 2;
+        for (size_t i = 0; i < short_need; ++i) frame[i] = (uint8_t)(marker + i * 13u);
+        (void)write_all(1, frame, short_need);
+        free(frame);
+        return 0;
+    }
     for (;;) {
         for (size_t i = 0; i < need; ++i) frame[i] = (uint8_t)(marker + i * 13u);
         if (write_all(1, frame, need) != 0) break; // fdsink arrives as fd=1
-        if (!persistent) break;
+        if (!persistent || marker == 0xff) break;   // 0xff exits after one frame
         marker++;
         usleep(1000);
     }
@@ -786,9 +946,26 @@ static void test_gst_spawn(void) {
     bd_pw_extra_initialized = 0;
     bd_stream_count = 0;
 
+    // A short one-shot frame is a delivery failure, never a successful partial
+    // monitor image.
+    int short_remote[2];
+    make_remote_pair(short_remote);
+    bd_stream_count = 1;
+    bd_stream_node[0] = 64;
+    bd_stream_serial[0] = 5005;
+    bd_pw_fd = short_remote[0];
+    uint8_t short_marker = 0xee;
+    assert(write_all(short_remote[1], &short_marker, 1) == 0);
+    uint8_t short_frame[16];
+    assert(portal_consume_gst(64, 2, 2, short_remote[0], short_frame, sizeof(short_frame)) < 0);
+    assert(close(short_remote[0]) == 0);
+    assert(close(short_remote[1]) == 0);
+    bd_pw_fd = -1;
+    bd_stream_count = 0;
+
     const char *sources[] = {
         "target-object=987654", "target-object=1001", "target-object=2002", "target-object=3003",
-        "target-object=4004", "target-object=4006"
+        "target-object=4004", "target-object=4006", "target-object=5005"
     };
     for (size_t i = 0; i < sizeof(sources) / sizeof(sources[0]); ++i) {
         char path[PATH_MAX];
@@ -799,7 +976,7 @@ static void test_gst_spawn(void) {
     assert(rmdir(dir) == 0);
     assert(unsetenv("BD_PORTAL_TEST_DIR") == 0);
     assert(unsetenv("BLOODDRIVE_DISABLE_PERSISTENT") == 0);
-    puts("fake gst spawn, region composition, fd ownership, independent remotes, and fresh frames passed");
+    puts("fake gst spawn, short-frame rejection, region composition, fd ownership, and fresh frames passed");
 }
 
 // The fake gst labels each persistent frame with a marker that increments
@@ -892,6 +1069,113 @@ static void test_persistent_reader(void) {
     puts("persistent reader cache, cleanup, and restart passed");
 }
 
+static int wait_reader_state(int index, int want_stop) {
+    for (int attempt = 0; attempt < 3000; attempt++) {
+        BdPersistentCapture *s = &bd_persistent[index];
+        pthread_mutex_lock(&s->mutex);
+        int ready = want_stop ? s->stop : (s->sequence > 0);
+        pthread_mutex_unlock(&s->mutex);
+        if (ready) return 0;
+        usleep(1000);
+    }
+    return -1;
+}
+
+static void assert_canvas_region_base(const uint8_t *canvas, uint32_t canvas_w,
+                                      uint32_t x, uint32_t y, uint8_t base) {
+    for (uint32_t row = 0; row < 2; row++) {
+        for (uint32_t col = 0; col < 2; col++) {
+            size_t di = ((size_t)(y + row) * canvas_w + x + col) * 4u;
+            size_t si = ((size_t)row * 2u + col) * 4u;
+            for (size_t c = 0; c < 4; c++)
+                assert(canvas[di + c] == (uint8_t)(base + (si + c) * 13u));
+        }
+    }
+}
+
+static void test_independent_reader_recovery(void) {
+    assert(unsetenv("BLOODDRIVE_DISABLE_PERSISTENT") == 0);
+    char dir[] = "/tmp/opencode/portal-independent-XXXXXX";
+    assert(mkdtemp(dir) != NULL);
+    char exe[PATH_MAX];
+    assert(snprintf(exe, sizeof(exe), "%s/gst-launch-1.0", dir) > 0);
+    assert(symlink(test_executable, exe) == 0);
+    assert(setenv("BD_PORTAL_TEST_DIR", dir, 1) == 0);
+    assert(setenv("PATH", dir, 1) == 0);
+
+    int first[2], second[2];
+    make_remote_pair(first);
+    make_remote_pair(second);
+    bd_persistent_init_once();
+    bd_persistent_stop_all();
+    bd_stream_count = 2;
+    bd_stream_node[0] = 81;
+    bd_stream_node[1] = 82;
+    bd_stream_serial[0] = 8001;
+    bd_stream_serial[1] = 8002;
+    bd_stream_x[0] = 0;
+    bd_stream_x[1] = 2;
+    bd_stream_y[0] = bd_stream_y[1] = 0;
+    bd_stream_w[0] = bd_stream_w[1] = 2;
+    bd_stream_h[0] = bd_stream_h[1] = 2;
+    bd_pw_fd = first[0];
+    bd_pw_extra_initialized = 1;
+    bd_pw_extra_fd[0] = -1;
+    bd_pw_extra_fd[1] = second[0];
+    bd_pw_remote_settle = 0;
+    snprintf(bd_session, sizeof(bd_session), "/blooddrive/independent-test");
+    blooddrive_portal_batch_scope(0);
+
+    uint8_t healthy_marker = 0x91, failed_marker = 0xff;
+    assert(write_all(first[1], &healthy_marker, 1) == 0);
+    assert(write_all(second[1], &failed_marker, 1) == 0);
+    assert(bd_persistent_start_one(0) == 0);
+    assert(bd_persistent_start_one(1) == 0);
+    assert(wait_reader_state(0, 0) == 0);
+    assert(wait_reader_state(1, 1) == 0);
+    pthread_t healthy_thread = bd_persistent[0].thread;
+    pid_t healthy_pid = bd_persistent[0].pid;
+    assert(healthy_pid > 0 && bd_persistent[0].active);
+
+    // The restarted persistent reader consumes two 0xfe markers and exits;
+    // the one-shot fallback then consumes 0x64 and supplies the missing tile.
+    uint8_t fallback_markers[3] = {0xfe, 0xfe, 0x64};
+    assert(write_all(second[1], fallback_markers, sizeof(fallback_markers)) == 0);
+    uint8_t canvas[32];
+    int64_t got = portal_capture_region_connected(NULL, canvas, sizeof(canvas), 4, 2, 0, 0);
+    assert(got == (int64_t)sizeof(canvas));
+    assert(bd_persistent[0].active && bd_persistent[0].pid == healthy_pid);
+    assert(pthread_equal(bd_persistent[0].thread, healthy_thread));
+    assert(!bd_persistent[1].active);
+    assert_canvas_region_base(canvas, 4, 2, 0, 0x64);
+
+    // If the failed stream remains unavailable, acquisition fails without
+    // stopping or replacing the healthy reader.
+    assert(close(second[1]) == 0);
+    second[1] = -1;
+    got = portal_capture_region_connected(NULL, canvas, sizeof(canvas), 4, 2, 0, 0);
+    assert(got < 0);
+    assert(bd_persistent[0].active && bd_persistent[0].pid == healthy_pid);
+    assert(pthread_equal(bd_persistent[0].thread, healthy_thread));
+    assert(!bd_persistent[1].active);
+
+    bd_persistent_stop_all();
+    portal_clear_session();
+    assert(close(first[1]) == 0);
+    char path[PATH_MAX];
+    const char *sources[] = {"target-object=8001", "target-object=8002"};
+    for (size_t i = 0; i < 2; i++) {
+        assert(snprintf(path, sizeof(path), "%s/%s.args", dir, sources[i]) > 0);
+        assert(unlink(path) == 0);
+    }
+    assert(unlink(exe) == 0);
+    assert(rmdir(dir) == 0);
+    assert(unsetenv("BD_PORTAL_TEST_DIR") == 0);
+    bd_stream_count = 0;
+    bd_session[0] = '\0';
+    puts("independent reader recovery preserves healthy identity and combines fallback frames");
+}
+
 int main(int argc,char **argv) {
     const char *slash = strrchr(argv[0], '/');
     const char *program = slash ? slash + 1 : argv[0];
@@ -905,8 +1189,11 @@ int main(int argc,char **argv) {
     test_batch_scope();
     test_parent_window_override();
     test_dispatch_buffer();
+    test_start_stream_handshake();
+    test_stale_token_and_checked_canvas();
     test_gst_spawn();
     test_persistent_reader();
+    test_independent_reader_recovery();
     if (argc>1 && !strcmp(argv[1],"--bench")) { benchmark(); png_bench(); }
     return 0;
 }

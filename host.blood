@@ -51,13 +51,15 @@ pub enum PostAction {
 /// Recording-only host action. Keeping this separate from the older generic
 /// `PostAction` makes the opt-in contract explicit at IPC call sites.
 @derive(Copy, std.Eq, std.Show)
-pub enum RecordAction { Start, Stop, Status }
+pub enum RecordAction { Start, Stop, Pause, Resume, Status }
 
 /// Maps a host recording action to the daemon's existing wire request.
 pub fn record_request(action: RecordAction) -> blooddrive.daemon.IpcRequest {
     match action {
         .Start => blooddrive.daemon.IpcRequest.RecordStart,
         .Stop => blooddrive.daemon.IpcRequest.RecordStop,
+        .Pause => blooddrive.daemon.IpcRequest.RecordingPause,
+        .Resume => blooddrive.daemon.IpcRequest.RecordingResume,
         .Status => blooddrive.daemon.IpcRequest.RecordStatus,
     }
 }
@@ -213,6 +215,75 @@ pub fn socket_get_result(client: ClientId, request_id: str) -> blooddrive.daemon
     IpcHost.request(blooddrive.daemon.IpcRequest.GetResult { client_id: scope, request_id: request_id.clone() })?
 }
 
+// --- Native semantic host intents ---
+
+/// Native semantic operations exposed by the desktop panel/controller.
+@derive(Copy, std.Eq, std.Show)
+pub enum SemanticHostIntent { LaunchApp, FocusWindow, ClipboardPaste }
+
+/// Result of checking an intent against a delivered semantic observation.
+@derive(Copy, std.Eq, std.Show)
+pub enum SemanticHostGuard { Ready, Stale, Ambiguous, Incomplete, InvalidTarget }
+
+pub fn semantic_host_intent_from_str(name: str) -> Option<SemanticHostIntent> {
+    match std.text.ascii_lower_str(name) {
+        "launch_app" | "launch" => .Some(.LaunchApp),
+        "focus_window" | "focus" => .Some(.FocusWindow),
+        "clipboard_paste" | "paste" => .Some(.ClipboardPaste),
+        _ => .None,
+    }
+}
+
+fn semantic_host_target_invalid(target: str) -> bool {
+    if target.trim().len() == 0 { return true }
+    for ch in target.chars() {
+        if ch < 32u32 || ch == 127u32 { return true }
+    }
+    false
+}
+
+/// Requires a complete observation and an exact, unique element_token for
+/// window/editable operations. Application launch targets remain exact XDG or
+/// native application identities and are never resolved by display label.
+pub fn guard_semantic_host_intent(intent: SemanticHostIntent, target: str, tree: blooddrive.desktop.SemanticTree) -> SemanticHostGuard {
+    if semantic_host_target_invalid(target) { return .InvalidTarget }
+    if intent is .LaunchApp {
+        let trimmed = target.trim()
+        if trimmed.starts_with("-") || trimmed.contains("/") || trimmed.contains("\\") { return .InvalidTarget }
+        return .Ready
+    }
+    if tree.truncated { return .Incomplete }
+    let matches: u64 = 0
+    let editable = false
+    for node in tree.nodes {
+        if node.element_token == target {
+            matches = matches + 1
+            editable = node.editable
+        }
+    }
+    if matches == 0 { return .Stale }
+    if matches > 1 { return .Ambiguous }
+    if intent is .ClipboardPaste && !editable { return .InvalidTarget }
+    .Ready
+}
+
+/// Dispatches one guarded semantic intent through the native desktop wrappers.
+/// The observation is checked before the native wrapper performs its own fresh
+/// identity recheck; no label or fuzzy target substitution is allowed.
+pub fn run_semantic_host_intent(intent: SemanticHostIntent, target: str, text: str, tree: blooddrive.desktop.SemanticTree) -> blooddrive.desktop.AtspiHostOutcome needs { blooddrive.desktop.AtspiButtonOps } {
+    match guard_semantic_host_intent(intent, target.clone(), tree.clone()) {
+        .Ready => {
+            if intent is .LaunchApp { blooddrive.desktop.launch_app(target) }
+            else if intent is .FocusWindow { blooddrive.desktop.focus_window(target) }
+            else { blooddrive.desktop.clipboard_paste(target, text) }
+        },
+        .Stale => .Stale,
+        .Ambiguous => .Ambiguous,
+        .Incomplete => .Incomplete,
+        .InvalidTarget => .InvalidTarget,
+    }
+}
+
 // --- Foreground agents (chunk 18) ---
 
 /// Default foreground-agent budget: 900 seconds, matching the upstream shell
@@ -240,24 +311,39 @@ pub const AGENT_CANCEL_DRAIN_MS: u64 = 100
 pub enum AgentTransport {
     /// Plain stdout; one-shot commands have no persistent conversation handle.
     Text,
-    /// Codex `exec --json` newline-delimited JSON events.
+    /// Codex `exec --json` or Claude stream-json newline-delimited events.
     Ndjson,
     /// Agent Client Protocol v1 newline-delimited JSON-RPC.
     Acp,
 }
 
-/// Whether a custom command receives the prompt as one argv word or on stdin.
+/// How a command receives the prompt. `StreamJson` is Claude Code's
+/// stream-json user-message envelope; the other variants retain stdin/argv
+/// behavior for custom commands.
 @derive(Copy, std.Eq, std.Show)
 pub enum AgentInput {
     Stdin,
     Argument,
+    StreamJson,
 }
 
 /// The installed command presets supported without a custom executable.
 @derive(Copy, std.Eq, std.Show)
 pub enum AgentPreset {
-    OpenCode,
+    Claude,
     Codex,
+    Agy,
+    OpenCode,
+    Gemini,
+    Dsh,
+    Cursor,
+    Copilot,
+    Qwen,
+    Goose,
+    Droid,
+    Grok,
+    Cline,
+    Kiro,
     Custom,
 }
 
@@ -322,6 +408,12 @@ pub struct AgentRequest {
     /// Optional daemon control latch polled by the live supervisor. Tests and
     /// embedders retain `.None`; no dedicated watcher thread is required.
     control_path: Option<str> = .None,
+    /// Private Claude stream-json MCP configuration created for a required
+    /// attachment. It is invocation-scoped and removed after the process.
+    claude_config_path: Option<str> = .None,
+    /// Set by config-home isolation when Codex must disable an ambient
+    /// BloodDrive registration for a desktop-off invocation.
+    codex_ambient_registration: bool = false,
 }
 
 /// A completed foreground-agent turn. `handoff` can be persisted and passed as
@@ -471,11 +563,40 @@ pub fn agent_request(profile: AgentProfile, prompt: str, cwd: str) -> AgentReque
         mcp_servers_json: "[]",
         mcp_binding: .None,
         control_path: .None,
+        claude_config_path: .None,
+        codex_ambient_registration: false,
     }
 }
 
 fn preset_profile(preset: AgentPreset) -> AgentProfile {
     match preset {
+        .Claude => AgentProfile {
+            name: "claude",
+            preset: .Claude,
+            executable: "claude",
+            args: ["-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose"],
+            transport: .Ndjson,
+            input: .StreamJson,
+            desktop_required: false,
+        },
+        .Codex => AgentProfile {
+            name: "codex",
+            preset: .Codex,
+            executable: "codex",
+            args: ["exec", "--skip-git-repo-check", "--json", "-"],
+            transport: .Ndjson,
+            input: .Stdin,
+            desktop_required: false,
+        },
+        .Agy => AgentProfile {
+            name: "agy",
+            preset: .Agy,
+            executable: "agy",
+            args: ["acp"],
+            transport: .Acp,
+            input: .Stdin,
+            desktop_required: false,
+        },
         .OpenCode => AgentProfile {
             name: "opencode",
             preset: .OpenCode,
@@ -485,12 +606,93 @@ fn preset_profile(preset: AgentPreset) -> AgentProfile {
             input: .Stdin,
             desktop_required: false,
         },
-        .Codex => AgentProfile {
-            name: "codex",
-            preset: .Codex,
-            executable: "codex",
-            args: ["exec", "--skip-git-repo-check", "--json", "-"],
-            transport: .Ndjson,
+        .Gemini => AgentProfile {
+            name: "gemini",
+            preset: .Gemini,
+            executable: "gemini",
+            args: ["--acp", "--approval-mode", "default"],
+            transport: .Acp,
+            input: .Stdin,
+            desktop_required: false,
+        },
+        .Dsh => AgentProfile {
+            name: "dsh",
+            preset: .Dsh,
+            executable: "dsh",
+            args: ["--profile", "acp"],
+            transport: .Acp,
+            input: .Stdin,
+            desktop_required: false,
+        },
+        .Cursor => AgentProfile {
+            name: "cursor",
+            preset: .Cursor,
+            executable: "cursor-agent",
+            args: ["--disable-auto-update", "acp"],
+            transport: .Acp,
+            input: .Stdin,
+            desktop_required: false,
+        },
+        .Copilot => AgentProfile {
+            name: "copilot",
+            preset: .Copilot,
+            executable: "copilot",
+            args: ["--acp"],
+            transport: .Acp,
+            input: .Stdin,
+            desktop_required: false,
+        },
+        .Qwen => AgentProfile {
+            name: "qwen",
+            preset: .Qwen,
+            executable: "qwen",
+            args: ["--acp"],
+            transport: .Acp,
+            input: .Stdin,
+            desktop_required: false,
+        },
+        .Goose => AgentProfile {
+            name: "goose",
+            preset: .Goose,
+            executable: "goose",
+            args: ["acp"],
+            transport: .Acp,
+            input: .Stdin,
+            desktop_required: false,
+        },
+        .Droid => AgentProfile {
+            name: "droid",
+            preset: .Droid,
+            executable: "droid",
+            args: ["exec", "--output-format", "acp"],
+            transport: .Acp,
+            input: .Stdin,
+            desktop_required: false,
+        },
+        .Grok => AgentProfile {
+            name: "grok",
+            preset: .Grok,
+            executable: "grok",
+            args: ["agent", "stdio"],
+            transport: .Acp,
+            input: .Stdin,
+            desktop_required: false,
+        },
+        .Cline => AgentProfile {
+            name: "cline",
+            preset: .Cline,
+            executable: "cline",
+            args: ["--acp"],
+            transport: .Acp,
+            input: .Stdin,
+            desktop_required: false,
+        },
+        .Kiro => AgentProfile {
+            name: "kiro",
+            preset: .Kiro,
+            executable: "kiro-cli",
+            args: ["acp", "--agent-engine", "v3", "--auth-method", "cli"],
+            transport: .Acp,
             input: .Stdin,
             desktop_required: false,
         },
@@ -506,17 +708,27 @@ fn preset_profile(preset: AgentPreset) -> AgentProfile {
     }
 }
 
-/// Resolves an installed OpenCode or Codex preset by CLI spelling. Aliases
-/// `open-code` and case-insensitive names are accepted.
+/// Resolves an installed preset by CLI spelling. Aliases used by host
+/// registration and the original OpenCode spelling are accepted.
 pub fn agent_preset(name: str) -> Option<AgentProfile> {
     let key = std.text.ascii_lower_str(name)
-    if key == "opencode" || key == "open-code" {
-        return .Some(preset_profile(.OpenCode))
+    match key {
+        "claude" | "claude-code" => .Some(preset_profile(.Claude)),
+        "codex" => .Some(preset_profile(.Codex)),
+        "agy" | "antigravity" => .Some(preset_profile(.Agy)),
+        "opencode" | "open-code" => .Some(preset_profile(.OpenCode)),
+        "gemini" | "gemini-cli" => .Some(preset_profile(.Gemini)),
+        "dsh" => .Some(preset_profile(.Dsh)),
+        "cursor" => .Some(preset_profile(.Cursor)),
+        "copilot" | "github-copilot" => .Some(preset_profile(.Copilot)),
+        "qwen" => .Some(preset_profile(.Qwen)),
+        "goose" => .Some(preset_profile(.Goose)),
+        "droid" => .Some(preset_profile(.Droid)),
+        "grok" => .Some(preset_profile(.Grok)),
+        "cline" => .Some(preset_profile(.Cline)),
+        "kiro" | "kiro-cli" => .Some(preset_profile(.Kiro)),
+        _ => .None,
     }
-    if key == "codex" {
-        return .Some(preset_profile(.Codex))
-    }
-    .None
 }
 
 fn agent_word_has_control(word: str) -> bool {
@@ -537,6 +749,16 @@ fn sensitive_agent_word(word: str) -> bool {
         "--api-key" | "--yolo" | "--dangerously-skip-permissions" | "--password" | "--token" | "--auth-token" | "--secret" | "--access-token" => true,
         _ => false,
     }
+}
+
+fn agent_required_desktop_supported(profile: AgentProfile) -> bool {
+    if profile.preset is .Custom {
+        return profile.transport is .Acp
+    }
+    if profile.preset is .Claude | .Codex {
+        return profile.transport is .Ndjson
+    }
+    profile.transport is .Acp && !(profile.preset is .Cline)
 }
 
 /// Validates preset immutability, custom executable/argv safety, prompt
@@ -577,8 +799,14 @@ pub fn validate_agent_profile(profile: AgentProfile) fails { AgentError } {
         if profile.input is .Argument && !(profile.transport is .Text) {
             fail AgentError.InvalidProfile { detail: "only text transport supports argument input" }
         }
+        if profile.input is .StreamJson {
+            fail AgentError.InvalidProfile { detail: "custom profiles do not select a stream-json protocol" }
+        }
         if profile.transport is .Text && profile.desktop_required {
             fail AgentError.InvalidProfile { detail: "custom text transport requires desktop = 'off'" }
+        }
+        if profile.desktop_required && !agent_required_desktop_supported(profile.clone()) {
+            fail AgentError.InvalidProfile { detail: "custom managed desktop attachment requires ACP transport" }
         }
         return
     }
@@ -586,8 +814,8 @@ pub fn validate_agent_profile(profile: AgentProfile) fails { AgentError } {
     if profile.name != expected.name || profile.executable != expected.executable || profile.args != expected.args || profile.transport != expected.transport || profile.input != expected.input {
         fail AgentError.InvalidProfile { detail: "built-in agent presets use fixed launch settings" }
     }
-    if profile.desktop_required && !(profile.preset is .OpenCode && profile.transport is .Acp) {
-        fail AgentError.InvalidProfile { detail: "only the ACP OpenCode preset can require a managed desktop" }
+    if profile.desktop_required && !agent_required_desktop_supported(profile.clone()) {
+        fail AgentError.InvalidProfile { detail: "this agent preset requires desktop = 'off'" }
     }
 }
 
@@ -672,9 +900,9 @@ priv fn shell_toml_table(value: toml.Value, key: str, prefix: str) -> Option<tom
 }
 
 /// Decodes the retained raw TOML without changing config.blood's public schema.
-/// The initial production slice intentionally supports native profiles with
-/// desktop='off'; managed desktop attachment remains an explicit error rather
-/// than silently launching an unbound agent.
+/// Native profiles use their fixed descriptor; custom profiles retain explicit
+/// transport/input settings. Required desktop attachment is bound by the Owner
+/// before launch instead of silently starting an unbound agent.
 pub fn configured_shell_request(cfg: blooddrive.config.AppConfig, prompt: str, cwd: str) -> AgentRequest fails { AgentError } {
     let .Some(source) = cfg.source.text.clone() else {
         fail shell_profile_error("the active configuration has no retained shell profile source")
@@ -727,14 +955,12 @@ pub fn configured_shell_request(cfg: blooddrive.config.AppConfig, prompt: str, c
     let executable = shell_toml_optional_string(profile_value, "executable", prefix.clone())?
     let argv = shell_toml_optional_strings(profile_value, "argv", prefix.clone())?
     let input = shell_toml_optional_string(profile_value, "input", prefix.clone())?
-    if kind == "codex" || kind == "opencode" || kind == "open-code" {
+    let built_in = agent_preset(kind.clone())
+    if built_in is .Some(_) {
         if transport is .Some(_) || executable is .Some(_) || argv is .Some(_) || input is .Some(_) {
             fail shell_profile_error("built-in agent profiles use fixed launch settings")
         }
-        if desktop_required && kind == "codex" {
-            fail shell_profile_error("only the OpenCode ACP preset can require a managed desktop")
-        }
-        let .Some(profile) = agent_preset(kind) else {
+        let .Some(profile) = built_in else {
             fail shell_profile_error("unsupported built-in agent '$kind'")
         }
         profile.desktop_required = desktop_required
@@ -743,9 +969,6 @@ pub fn configured_shell_request(cfg: blooddrive.config.AppConfig, prompt: str, c
         request.timeout_ms = timeout_secs * 1000
         request
     } else if kind == "custom" {
-        if desktop_required {
-            fail shell_profile_error("only configured OpenCode ACP profiles can require a managed desktop")
-        }
         let .Some(transport) = transport else {
             fail shell_profile_error("custom agents require transport = 'text' or 'acp'")
         }
@@ -765,7 +988,7 @@ pub fn configured_shell_request(cfg: blooddrive.config.AppConfig, prompt: str, c
             },
             .None => AgentInput.Stdin,
         }
-        let profile = custom_agent_profile(selected, executable, argv ?? [], agent_transport, agent_input, false)?
+        let profile = custom_agent_profile(selected, executable, argv ?? [], agent_transport, agent_input, desktop_required)?
         let request = agent_request(profile, prompt, cwd)
         request.timeout_ms = timeout_secs * 1000
         request
@@ -807,11 +1030,20 @@ priv fn managed_agent_binary() -> str needs { std.sys.Env, std.sys.Process } fai
     }
 }
 
-/// Adds exactly one attach-only ACP server while retaining validated manual
-/// entries. The Owner bind happens before OpenCode is launched.
+/// Adds exactly one attach-only server while retaining validated manual ACP
+/// entries. NDJSON hosts receive the same identity through their private
+/// invocation configuration instead of an ACP `mcpServers` array.
 priv fn attach_managed_desktop(mut request: AgentRequest) -> AgentMcpBinding needs { IpcHost, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Unix, std.sys.Net, std.sys.Clock } fails { AgentError } {
-    if !request.profile.desktop_required || !(request.profile.preset is .OpenCode) || !(request.profile.transport is .Acp) {
-        fail AgentError.InvalidProfile { detail: "managed attachment requires an OpenCode ACP profile" }
+    if !request.profile.desktop_required || !agent_required_desktop_supported(request.profile.clone()) {
+        fail AgentError.InvalidProfile { detail: "managed attachment is unsupported for this agent profile" }
+    }
+    if !(request.profile.transport is .Acp) {
+        let initial: Vec<std.json.Value> = std.json.decode(request.mcp_servers_json.clone()) catch {
+            std.json.Bad { .. } => fail AgentError.InvalidProfile { detail: "mcp_servers_json must be an array" },
+        }
+        if initial.len() != 0 {
+            fail AgentError.InvalidProfile { detail: "NDJSON attachment does not accept manual MCP entries" }
+        }
     }
     if request.mcp_binding is .Some(_) {
         fail AgentError.InvalidProfile { detail: "managed desktop is already bound" }
@@ -864,6 +1096,11 @@ priv fn attach_managed_desktop(mut request: AgentRequest) -> AgentMcpBinding nee
     if response is .Error { detail } {
         fail AgentError.Busy { detail: "daemon Owner refused managed attachment: $detail" }
     }
+    errdefer {
+        let _ = IpcHost.request(blooddrive.daemon.IpcRequest.ShellRetire { binding: daemon_shell_binding(binding.clone()) }) catch {
+            e => { let _ = dbg(e); blooddrive.daemon.IpcResponse.Error { detail: "managed agent binding retirement failed" } }
+        }
+    }
     let server = AgentMcpServer {
         name: "blooddrive".clone(),
         command: binary,
@@ -882,26 +1119,238 @@ priv fn attach_managed_desktop(mut request: AgentRequest) -> AgentMcpBinding nee
     let managed = std.json.Value.parse(std.json.encode(server)) catch {
         e => fail AgentError.Protocol { detail: "cannot encode managed MCP server: ${std.text.show(e)}" },
     }
+    if request.profile.preset is .Claude {
+        let path = "/tmp/opencode/blooddrive-agent-claude-$run_id.json"
+        std.sys.Fs.make_dir_all("/tmp/opencode") catch {
+            e => fail AgentError.Io { detail: "cannot create the private Claude config directory: ${std.text.show(e)}" },
+        }
+        let body = "{\"mcpServers\":{\"blooddrive\":${std.json.encode(managed.clone())}}}"
+        blooddrive.config.atomic_write_private(path.clone(), body) catch {
+            e => fail AgentError.Io { detail: "cannot write the private Claude MCP config '$path': ${std.text.show(e)}" },
+        }
+        request.claude_config_path = .Some(path)
+    }
     servers.push(managed)
     request.mcp_servers_json = std.json.encode(servers)
     request.mcp_binding = .Some(binding.clone())
     binding
 }
 
-/// Runs one configured native shell profile with the live bounded supervisor.
-/// The durable sidecar is updated only after a complete, validated reply; a
-/// failed or cancelled invocation leaves the last committed conversation intact.
-pub fn run_configured_shell(cfg: blooddrive.config.AppConfig, prompt: str, cwd: str, cancel: std.tasks.CancelSource, control_path: Option<str>, config_dir: str) -> AgentReply needs { AgentProcessRunner, AgentPermissionGate, IpcHost, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Unix, std.sys.Net, std.sys.Clock } fails { AgentError } {
-    let prior = load_agent_context(config_dir)?
-    let request = configured_shell_request(cfg, prompt, cwd)?
+fn agent_config_home(key: str, fallback: str, use_env: bool) -> str needs { std.sys.Env } fails { AgentError } {
+    let dir = fallback.clone()
+    if use_env {
+        if std.sys.Env.var(key) is .Some(value) {
+            if value.trim().len() > 0 {
+                dir = value
+            }
+        }
+    }
+    if !std.path.is_abs(dir) {
+        fail AgentError.InvalidProfile { detail: "agent config home '$dir' must be absolute" }
+    }
+    dir.clone()
+}
+
+fn agent_read_config(path: str) -> Option<str> needs { std.sys.Fs } fails { AgentError } {
+    let exists = std.sys.Fs.exists(path.clone()) catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !exists {
+        return .None
+    }
+    let text = std.sys.Fs.read_text(path.clone()) catch {
+        std.sys.IoError { .. } => fail AgentError.InvalidProfile { detail: "cannot read agent config '$path'" },
+        std.Malformed { .. } => fail AgentError.InvalidProfile { detail: "agent config '$path' is not UTF-8" },
+    }
+    if text.len() > 8388608 {
+        fail AgentError.InvalidProfile { detail: "agent config '$path' exceeds 8 MiB" }
+    }
+    .Some(text)
+}
+
+fn agent_json_direct_registration(value: std.json.Value) -> bool {
+    if json_member(value.clone(), "mcpServers") is .Some(servers) {
+        if json_member(servers, "blooddrive") is .Some(_) {
+            return true
+        }
+    }
+    if json_member(value.clone(), "mcp") is .Some(mcp) {
+        if json_member(mcp.clone(), "blooddrive") is .Some(_) {
+            return true
+        }
+        if json_member(mcp, "servers") is .Some(servers) {
+            if json_member(servers, "blooddrive") is .Some(_) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+fn agent_json_registration(value: std.json.Value) -> bool {
+    if agent_json_direct_registration(value.clone()) {
+        return true
+    }
+    if json_member(value, "projects") is .Some(.Object { keys, values }) {
+        let count = std.num.min<u64>(keys.len(), values.len())
+        let index: u64 = 0
+        while index < count {
+            if agent_json_direct_registration(values[index].clone()) {
+                return true
+            }
+            index = index + 1
+        }
+    }
+    false
+}
+
+fn agent_json_config_registration(path: str) -> bool needs { std.sys.Fs } fails { AgentError } {
+    let .Some(text) = agent_read_config(path.clone())? else { return false }
+    let raw = if text.starts_with("\u{feff}") { text[3..].clone() } else { text }
+    let document = std.json.Value.parse(raw) catch {
+        e => fail AgentError.InvalidProfile { detail: "agent config '$path' is not valid JSON: ${std.text.show(e)}" },
+    }
+    agent_json_registration(document)
+}
+
+fn agent_codex_config_registration(path: str) -> bool needs { std.sys.Fs } fails { AgentError } {
+    let .Some(raw) = agent_read_config(path.clone())? else { return false }
+    let document = toml.parse_with(raw, .V1_0) catch {
+        e => fail AgentError.InvalidProfile { detail: "Codex config '$path' is not valid TOML: ${std.text.show(e)}" },
+    }
+    if document.get("mcp_servers") is .Some(servers) {
+        return servers.get("blooddrive") is .Some(_)
+    }
+    false
+}
+
+fn agent_project_configs(cwd: str, relative: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let current = cwd.clone()
+    loop {
+        out.push(std.path.join(current.clone(), relative))
+        let parent = std.path.parent(current.clone()) catch {
+            std.NotFound => break,
+        }
+        if parent == current {
+            break
+        }
+        current = parent
+    }
+    out
+}
+
+fn agent_isolation_preset(profile: AgentProfile) -> Option<AgentPreset> {
+    if !(profile.preset is .Custom) {
+        return .Some(profile.preset)
+    }
+    let filename: str = std.path.file_name(profile.executable) catch { e => { let _ = dbg(e); "" } }
+    if filename == "cursor-agent" {
+        return .Some(.Cursor)
+    }
+    let preset = agent_preset(filename)
+    if preset is .Some(value) {
+        return .Some(value.preset)
+    }
+    .None
+}
+
+/// Refuses ambient JSON registrations for desktop-off agents and marks Codex
+/// registrations for an invocation-only disable override. No host config file
+/// is edited; all overrides remain scoped to this child process.
+pub fn validate_agent_config_isolation(mut request: AgentRequest) -> AgentRequest needs { std.sys.Env, std.sys.Fs } fails { AgentError } {
+    if request.profile.desktop_required {
+        return request.clone()
+    }
+    let .Some(kind) = agent_isolation_preset(request.profile.clone()) else { return request.clone() }
+    let home = std.sys.Env.var("HOME") ?? fail AgentError.InvalidProfile { detail: "agent isolation requires HOME" }
+    if !std.path.is_abs(home) {
+        fail AgentError.InvalidProfile { detail: "agent isolation requires an absolute HOME" }
+    }
+    if kind is .Codex {
+        let codex_home = agent_config_home("CODEX_HOME", std.path.join(home.clone(), ".codex"), true)?
+        let primary = std.path.join(codex_home, "config.toml")
+        if agent_codex_config_registration(primary.clone())? {
+            if request.profile.preset is .Custom {
+                fail AgentError.InvalidProfile { detail: "custom Codex found an ambient BloodDrive registration" }
+            }
+            request.codex_ambient_registration = true
+        }
+        for path in agent_project_configs(request.cwd.clone(), ".codex/config.toml") {
+            if agent_codex_config_registration(path)? {
+                if request.profile.preset is .Custom {
+                    fail AgentError.InvalidProfile { detail: "custom Codex found an ambient BloodDrive registration" }
+                }
+                request.codex_ambient_registration = true
+            }
+        }
+        return request.clone()
+    }
+    let paths: Vec<str> = []
+    if kind is .Claude {
+        let dir = agent_config_home("CLAUDE_CONFIG_DIR", std.path.join(home.clone(), ".claude"), true)?
+        paths.push(std.path.join(dir.clone(), ".claude.json"))
+        paths.push(std.path.join(dir, "claude.json"))
+        paths.push(std.path.join(home, ".claude.json"))
+        for path in agent_project_configs(request.cwd.clone(), ".mcp.json") {
+            paths.push(path.clone())
+        }
+    } else if kind is .OpenCode {
+        let config = agent_config_home("XDG_CONFIG_HOME", std.path.join(home.clone(), ".config"), true)?
+        paths.push(std.path.join(config, "opencode/opencode.json"))
+        paths.push(std.path.join(home.clone(), ".config/opencode/opencode.json"))
+        for path in agent_project_configs(request.cwd.clone(), "opencode.json") {
+            paths.push(path.clone())
+        }
+    } else if kind is .Gemini {
+        let dir = agent_config_home("GEMINI_CLI_HOME", home.clone(), true)?
+        paths.push(std.path.join(dir, ".gemini/settings.json"))
+        for path in agent_project_configs(request.cwd.clone(), ".gemini/settings.json") {
+            paths.push(path.clone())
+        }
+    } else if kind is .Cursor {
+        paths.push(std.path.join(home.clone(), ".cursor/mcp.json"))
+        for path in agent_project_configs(request.cwd.clone(), ".cursor/mcp.json") {
+            paths.push(path.clone())
+        }
+    } else if kind is .Agy {
+        paths.push(std.path.join(home, ".gemini/config/mcp_config.json"))
+    } else if kind is .Copilot {
+        let dir = agent_config_home("COPILOT_HOME", std.path.join(home.clone(), ".copilot"), true)?
+        paths.push(std.path.join(dir, "mcp-config.json"))
+        paths.push(std.path.join(home, ".copilot/mcp-config.json"))
+    } else {
+        return request.clone()
+    }
+    for path in paths {
+        if agent_json_config_registration(path.clone())? {
+            fail AgentError.InvalidProfile { detail: "agent config '$path' contains an ambient BloodDrive registration" }
+        }
+    }
+    request.clone()
+}
+
+/// Runs a validated request through the common foreground-agent path. The
+/// durable sidecar is updated only after a complete, validated reply; failed or
+/// cancelled invocations leave the last committed conversation intact.
+pub fn run_agent_request(mut request: AgentRequest, cancel: std.tasks.CancelSource, control_path: Option<str>, config_dir: str) -> AgentReply needs { AgentProcessRunner, AgentPermissionGate, IpcHost, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Unix, std.sys.Net, std.sys.Clock } fails { AgentError } {
+    let prior = load_agent_context(config_dir.clone())?
+    validate_agent_profile(request.profile.clone())?
     request.control_path = control_path.clone()
     request.context = prior.clone()
+    if !request.profile.desktop_required {
+        request = validate_agent_config_isolation(mut request)?
+    }
     let required = request.profile.desktop_required
     if required {
         let _ = attach_managed_desktop(mut request)?
     }
     let attached_binding: Option<AgentMcpBinding> = if required { request.mcp_binding.clone() } else { Option.None }
+    let claude_config_path = request.claude_config_path.clone()
     defer {
+        if claude_config_path is .Some(path) {
+            let _ = std.sys.Fs.remove(path) catch { e => { let _ = dbg(e); () } }
+        }
         if attached_binding is .Some(binding) {
             let _ = IpcHost.request(blooddrive.daemon.IpcRequest.ShellRetire { binding: daemon_shell_binding(binding.clone()) }) catch {
                 e => {
@@ -916,6 +1365,31 @@ pub fn run_configured_shell(cfg: blooddrive.config.AppConfig, prompt: str, cwd: 
     let next = append_agent_context(prior, original_prompt, reply.clone())?
     save_agent_context(config_dir, next)?
     reply
+}
+
+/// Builds an invocation-only request for a direct CLI preset. No configured
+/// shell profile is consulted or rewritten.
+pub fn named_agent_request(name: str, prompt: str, cwd: str, desktop_required: bool) -> AgentRequest fails { AgentError } {
+    let .Some(profile) = agent_preset(name.clone()) else {
+        fail AgentError.InvalidProfile { detail: "unknown agent preset '$name'" }
+    }
+    profile.desktop_required = desktop_required
+    validate_agent_profile(profile.clone())?
+    agent_request(profile, prompt, cwd)
+}
+
+/// Runs a direct preset with isolated per-preset conversation context. The
+/// configured `agent-shell-context.json` and `[shell].selected` are untouched.
+pub fn run_named_agent(name: str, prompt: str, cwd: str, desktop_required: bool, cancel: std.tasks.CancelSource, control_path: Option<str>, config_dir: str) -> AgentReply needs { AgentProcessRunner, AgentPermissionGate, IpcHost, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Unix, std.sys.Net, std.sys.Clock } fails { AgentError } {
+    let request = named_agent_request(name, prompt, cwd, desktop_required)?
+    let context_dir = std.path.join(config_dir, std.path.join("agents", request.profile.name.clone()))
+    run_agent_request(mut request, cancel, control_path, context_dir)?
+}
+
+/// Runs one configured native shell profile with the live bounded supervisor.
+pub fn run_configured_shell(cfg: blooddrive.config.AppConfig, prompt: str, cwd: str, cancel: std.tasks.CancelSource, control_path: Option<str>, config_dir: str) -> AgentReply needs { AgentProcessRunner, AgentPermissionGate, IpcHost, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Unix, std.sys.Net, std.sys.Clock } fails { AgentError } {
+    let request = configured_shell_request(cfg, prompt, cwd)?
+    run_agent_request(mut request, cancel, control_path, config_dir)?
 }
 
 fn validate_resume_handle(id: str) fails { AgentError } {
@@ -1056,14 +1530,25 @@ pub fn save_agent_context(config_dir: str, context: AgentContext) needs { std.sy
     }
 }
 
-fn safe_agent_environment() -> Vec<str> needs { std.sys.Env } {
-    let names = [
+fn safe_agent_environment(preset: AgentPreset) -> Vec<str> needs { std.sys.Env } {
+    let names: Vec<str> = [
         "PATH", "HOME", "USER", "LOGNAME", "LANG", "LC_ALL", "LC_CTYPE", "TMPDIR",
         "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME", "XDG_CACHE_HOME", "XDG_RUNTIME_DIR",
         "XDG_SESSION_TYPE", "DBUS_SESSION_BUS_ADDRESS", "DISPLAY", "WAYLAND_DISPLAY", "XAUTHORITY",
         "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY", "http_proxy", "https_proxy", "all_proxy", "no_proxy",
-        "CODEX_HOME", "CLAUDE_CONFIG_DIR", "GEMINI_CLI_HOME", "COPILOT_HOME", "GH_HOST",
     ]
+    if preset is .Codex {
+        names.push("CODEX_HOME".clone())
+    } else if preset is .Claude {
+        names.push("CLAUDE_CONFIG_DIR".clone())
+    } else if preset is .Gemini {
+        names.push("GEMINI_CLI_HOME".clone())
+    } else if preset is .Dsh {
+        names.push("DSH_HOME".clone())
+    } else if preset is .Copilot {
+        names.push("COPILOT_HOME".clone())
+        names.push("GH_HOST".clone())
+    }
     let out: Vec<str> = []
     for name in names {
         if std.sys.Env.var(name) is .Some(value) {
@@ -1206,11 +1691,55 @@ fn mcp_array_has_server(raw: str, expected: str) -> bool {
     false
 }
 
+fn managed_agent_server(raw: str) -> Option<AgentMcpServer> {
+    let parsed = std.json.Value.parse(raw) catch { std.json.Bad { .. } => return .None }
+    if parsed is .List { items } {
+        let index: u64 = 0
+        while index < items.len() {
+            let server = items[index].clone()
+            if mcp_server_name(server.clone()) == .Some("blooddrive".clone()) {
+                let decoded = std.json.decode<AgentMcpServer>(std.json.encode(server)) catch {
+                    std.json.Bad { .. } => return .None,
+                }
+                return .Some(decoded)
+            }
+            index = index + 1
+        }
+    }
+    .None
+}
+
+/// Codex receives its invocation-only server as a `-c` TOML override. This
+/// avoids modifying the user's persistent `~/.codex/config.toml`.
+fn codex_agent_override(request: AgentRequest) -> Option<str> fails { AgentError } {
+    if request.profile.desktop_required {
+        let .Some(server) = managed_agent_server(request.mcp_servers_json.clone()) else {
+            fail AgentError.InvalidProfile { detail: "Codex desktop attachment is missing its managed server" }
+        }
+        if !std.path.is_abs(server.command) || server.args != ["mcp-dispatch", "--attach-only"] {
+            fail AgentError.InvalidProfile { detail: "Codex managed server has an invalid attach-only command" }
+        }
+        let command = std.json.encode(server.command)
+        return .Some("mcp_servers.blooddrive={command=$command,args=[\"mcp-dispatch\",\"--attach-only\"],env_vars=[\"WAYLAND_DISPLAY\",\"DISPLAY\",\"XAUTHORITY\",\"XDG_RUNTIME_DIR\",\"XDG_SESSION_TYPE\",\"DBUS_SESSION_BUS_ADDRESS\",\"BLOODDRIVE_IPC_ENDPOINT\",\"BLOODDRIVE_IPC_INSTANCE\",\"BLOODDRIVE_SHELL_RUN_ID\",\"BLOODDRIVE_SHELL_CLIENT_ID\",\"BLOODDRIVE_SHELL_SESSION_ID\"],required=true,startup_readiness=\"connection\"}")
+    }
+    if request.codex_ambient_registration {
+        return .Some("mcp_servers.blooddrive.enabled=false".clone())
+    }
+    .None
+}
+
 /// Builds the exact argv/environment for a validated preset or custom command.
 /// Ambient permission, thread, session, and OpenCode config overlays are not
 /// forwarded; only the explicit safe environment whitelist crosses the boundary.
 pub fn agent_command(request: AgentRequest) -> std.sys.Command needs { std.sys.Env } fails { AgentError } {
     validate_agent_profile(request.profile)?
+    if request.profile.preset is .Codex {
+        if std.sys.Env.var("CODEX_HOME") is .Some(value) {
+            if value.trim().len() > 0 && !std.path.is_abs(value) {
+                fail AgentError.InvalidProfile { detail: "CODEX_HOME must be absolute" }
+            }
+        }
+    }
     if request.timeout_ms == 0 || request.timeout_ms > 86400000 {
         fail AgentError.InvalidProfile { detail: "agent timeout_ms must be in 1..=86400000" }
     }
@@ -1228,38 +1757,50 @@ pub fn agent_command(request: AgentRequest) -> std.sys.Command needs { std.sys.E
         e => fail AgentError.InvalidProfile { detail: "mcp_servers_json is not valid JSON: ${std.text.show(e)}" }
     }
     let mcp_empty = if parsed is .List { items } { items.len() == 0 } else { false }
-    if !mcp_empty && !(request.profile.transport is .Acp) {
-        fail AgentError.InvalidProfile { detail: "only ACP transport accepts a non-empty mcpServers array directly" }
-    }
     let managed = agent_mcp_binding_from_servers(request.mcp_servers_json.clone())
     let has_managed_name = mcp_array_has_server(request.mcp_servers_json.clone(), "blooddrive")
     if has_managed_name && managed is .None {
         fail AgentError.InvalidProfile { detail: "blooddrive MCP server must use the attach-only command and complete identity environment" }
     }
+    if !mcp_empty && !(request.profile.transport is .Acp) {
+        let ndjson_attachment = request.profile.desktop_required && managed is .Some(_) && (request.profile.preset is .Codex | .Claude)
+        let one_managed_server = if parsed is .List { items } { items.len() == 1 } else { false }
+        if !ndjson_attachment || !one_managed_server {
+            fail AgentError.InvalidProfile { detail: "only one managed Codex/Claude attachment or an ACP mcpServers array is accepted" }
+        }
+    }
+    if request.profile.preset is .Cline && !mcp_empty {
+        fail AgentError.InvalidProfile { detail: "Cline ignores ACP mcpServers; launch it with desktop = 'off' and no attachment" }
+    }
     if request.profile.desktop_required && managed is .None {
-        fail AgentError.InvalidProfile { detail: "desktop = 'required' requires a managed ACP server binding" }
+        fail AgentError.InvalidProfile { detail: "desktop = 'required' requires a managed desktop server binding" }
     }
     if !request.profile.desktop_required && managed is .Some(_) {
-        fail AgentError.InvalidProfile { detail: "desktop = 'off' cannot carry a managed ACP server binding" }
+        fail AgentError.InvalidProfile { detail: "desktop = 'off' cannot carry a managed server binding" }
     }
     if request.mcp_binding is .Some(_) && request.mcp_binding != managed {
-        fail AgentError.InvalidProfile { detail: "request identity does not match the managed ACP server environment" }
+        fail AgentError.InvalidProfile { detail: "request identity does not match the managed server environment" }
     }
-    if request.mcp_binding is .Some(_) && !(request.profile.transport is .Acp) {
-        fail AgentError.InvalidProfile { detail: "only ACP transport can carry an invocation binding" }
+    if request.mcp_binding is .Some(_) && !(request.profile.transport is .Acp) && !(request.profile.preset is .Codex | .Claude) {
+        fail AgentError.InvalidProfile { detail: "only ACP, Codex, or Claude transport can carry an invocation binding" }
+    }
+    if request.profile.preset is .Claude && request.profile.desktop_required {
+        let path = request.claude_config_path.clone() ?? fail AgentError.InvalidProfile { detail: "Claude desktop attachment requires a private MCP config" }
+        if !std.path.is_abs(path) {
+            fail AgentError.InvalidProfile { detail: "Claude private MCP config path must be absolute" }
+        }
     }
     let prompt = render_agent_prompt(request.prompt, request.context.handoff)?
     let cmd = std.sys.command(request.profile.executable)
-    if request.profile.preset is .Custom && request.profile.input is .Argument {
+    if request.profile.preset is .Codex {
+        let override_arg = codex_agent_override(request.clone())?
         for arg in request.profile.args {
-            std.sys.arg(mut cmd, if arg == "{prompt}" { prompt } else { arg.clone() })
-        }
-    } else {
-        for arg in request.profile.args {
+            if arg == "--json" && override_arg is .Some(value) {
+                std.sys.arg(mut cmd, "-c")
+                std.sys.arg(mut cmd, value)
+            }
             std.sys.arg(mut cmd, arg)
         }
-    }
-    if request.profile.preset is .Codex {
         // Insert resume immediately before Codex's final stdin marker.
         if request.context.conversation_id is .Some(id) {
             let _ = cmd.args.pop() catch { e => { let _ = dbg(e); "" } }
@@ -1267,16 +1808,50 @@ pub fn agent_command(request: AgentRequest) -> std.sys.Command needs { std.sys.E
             std.sys.arg(mut cmd, id)
             std.sys.arg(mut cmd, "-")
         }
-    }
-    if request.profile.preset is .OpenCode {
-        cmd.env = .Some(safe_agent_environment())
-        let env = match cmd.env.clone() { .Some(entries) => entries, .None => [] }
-        env.push("OPENCODE_CLIENT=acp")
-        env.push("OPENCODE_ENABLE_QUESTION_TOOL=false")
-        cmd.env = .Some(env)
     } else {
-        cmd.env = .Some(safe_agent_environment())
+        if request.profile.preset is .Custom && request.profile.input is .Argument {
+            for arg in request.profile.args {
+                std.sys.arg(mut cmd, if arg == "{prompt}" { prompt } else { arg.clone() })
+            }
+        } else {
+            for arg in request.profile.args {
+                std.sys.arg(mut cmd, arg)
+            }
+        }
+        if request.profile.preset is .Claude && request.profile.desktop_required {
+            std.sys.arg(mut cmd, "--mcp-config")
+            std.sys.arg(mut cmd, request.claude_config_path.clone() ?? "")
+        }
+        if request.profile.preset is .Claude {
+            if request.context.conversation_id is .Some(id) {
+                std.sys.arg(mut cmd, "--resume")
+                std.sys.arg(mut cmd, id)
+            }
+        }
     }
+    let env = safe_agent_environment(request.profile.preset)
+    if request.profile.preset is .Agy {
+        env.push("AGY_CLI_DISABLE_AUTO_UPDATE=true".clone())
+    } else if request.profile.preset is .OpenCode {
+        env.push("OPENCODE_CLIENT=acp".clone())
+        env.push("OPENCODE_ENABLE_QUESTION_TOOL=false".clone())
+    } else if request.profile.preset is .Gemini {
+        env.push("NO_BROWSER=true".clone())
+    } else if request.profile.preset is .Droid {
+        env.push("DROID_DISABLE_AUTO_UPDATE=true".clone())
+        env.push("FACTORY_DROID_AUTO_UPDATE_ENABLED=false".clone())
+    } else if request.profile.preset is .Cline {
+        env.push("CLINE_SESSION_BACKEND_MODE=local".clone())
+    }
+    if request.profile.preset is .Codex && request.profile.desktop_required {
+        let managed_server = managed_agent_server(request.mcp_servers_json.clone())
+        if managed_server is .Some(server) {
+            for variable in server.env {
+                env.push("${variable.name}=${variable.value}")
+            }
+        }
+    }
+    cmd.env = .Some(env)
     if request.control_path is .Some(path) {
         let env = match cmd.env.clone() { .Some(entries) => entries, .None => [] }
         env.push("BLOODDRIVE_AGENT_CONTROL_PATH=$path")
@@ -1470,6 +2045,66 @@ pub fn parse_codex_agent_reply(stdout: str, resume: Option<str>) -> AgentReply f
         }
     }
     fail AgentError.Protocol { detail: "Codex exited without turn.completed" }
+}
+
+/// Parses Claude Code `--output-format stream-json`. Only the successful
+/// `result` message is reply text; init, reasoning, and tool events are ignored.
+pub fn parse_claude_agent_reply(stdout: str, resume: Option<str>) -> AgentReply fails { AgentError } {
+    if resume is .Some(id) {
+        validate_resume_handle(id)?
+    }
+    let observed: Option<str> = .None
+    for raw in stdout.lines() {
+        if raw.trim().len() == 0 {
+            continue
+        }
+        let frame = parse_json_line(raw)?
+        let event = required_json_text(json_field_text(frame, "type"))?
+        if event == "error" || event == "turn.failed" {
+            let detail = json_field_text(frame, "message") ?? "Claude agent turn failed"
+            if login_required_text(detail.clone()) {
+                fail AgentError.LoginRequired { detail }
+            }
+            fail AgentError.Exited { detail }
+        }
+        if event == "system" && json_field_text(frame, "subtype") == .Some("init".clone()) {
+            let id = required_json_text(json_field_text(frame, "session_id"))?
+            validate_resume_handle(id.clone())?
+            if observed is .Some(previous) && previous != id {
+                fail AgentError.ResumeUnavailable { detail: "Claude changed conversation identity mid-turn" }
+            }
+            if resume is .Some(expected) && expected != id {
+                fail AgentError.ResumeUnavailable { detail: "Claude resumed a different conversation" }
+            }
+            observed = .Some(id)
+        } else if event == "result" {
+            let subtype = required_json_text(json_field_text(frame, "subtype"))?
+            let failed = match json_member(frame, "is_error") {
+                .Some(.Bool { value }) => value,
+                _ => false,
+            }
+            if subtype != "success" || failed {
+                let detail = json_field_text(frame, "result") ?? "Claude agent turn failed"
+                if login_required_text(detail.clone()) {
+                    fail AgentError.LoginRequired { detail }
+                }
+                fail AgentError.Exited { detail }
+            }
+            let id = required_json_text(json_field_text(frame, "session_id"))?
+            validate_resume_handle(id.clone())?
+            if observed is .Some(previous) && previous != id {
+                fail AgentError.ResumeUnavailable { detail: "Claude changed conversation identity mid-turn" }
+            }
+            if resume is .Some(expected) && expected != id {
+                fail AgentError.ResumeUnavailable { detail: "Claude resumed a different conversation" }
+            }
+            observed = .Some(id)
+            let message = required_json_text(json_field_text(frame, "result"))?
+            let text = sanitize_agent_text(message)?
+            return AgentReply { text, conversation_id: observed, handoff: .None }
+        }
+    }
+    fail AgentError.Protocol { detail: "Claude exited without a successful stream-json result" }
 }
 
 // --- ACP v1 conversation state machine ---
@@ -2012,7 +2647,13 @@ pub fn run_foreground_agent_with_gate(request: AgentRequest, cancel: std.tasks.C
     let reply = if request.profile.transport is .Text {
         parse_text_agent_reply(capture.stdout)?
     } else if request.profile.transport is .Ndjson {
-        parse_codex_agent_reply(capture.stdout, request.context.conversation_id)?
+        if request.profile.preset is .Claude {
+            parse_claude_agent_reply(capture.stdout, request.context.conversation_id)?
+        } else if request.profile.preset is .Codex {
+            parse_codex_agent_reply(capture.stdout, request.context.conversation_id)?
+        } else {
+            fail AgentError.ProtocolUnsupported { detail: "custom NDJSON profiles must select a known protocol" }
+        }
     } else {
         parse_acp_agent_reply_bound(capture.stdout, request.context.conversation_id, mcp_binding, cancel.share())?
     }
@@ -2053,6 +2694,37 @@ fn agent_io_error(error: std.sys.IoError, program: str, timeout_ms: u64) -> Agen
         return AgentError.Exited { detail: "agent closed its input pipe: ${std.text.show(error)}" }
     }
     AgentError.Io { detail: "agent process I/O failed: ${std.text.show(error)}" }
+}
+
+fn resolve_agent_program(move cmd: std.sys.Command) -> std.sys.Command needs { std.sys.Fs } fails { AgentError } {
+    if std.path.is_abs(cmd.program) {
+        return cmd
+    }
+    let path: Option<str> = .None
+    if cmd.env is .Some(entries) {
+        for entry in entries {
+            if entry.starts_with("PATH=") {
+                path = .Some(entry[5..].clone())
+            }
+        }
+    }
+    let .Some(path) = path else {
+        fail AgentError.NotFound { program: cmd.program }
+    }
+    for dir in path.split(":") {
+        if dir.len() == 0 || !std.path.is_abs(dir) {
+            continue
+        }
+        let candidate = std.path.join(dir, cmd.program)
+        let exists = std.sys.Fs.exists(candidate.clone()) catch {
+            std.sys.IoError { .. } => false,
+        }
+        if exists {
+            cmd.program = candidate
+            return cmd
+        }
+    }
+    fail AgentError.NotFound { program: cmd.program }
 }
 
 fn spawn_agent_process(cmd: std.sys.Command, program: str, timeout_ms: u64) -> std.sys.IoChild needs { std.sys.Process } fails { AgentError } {
@@ -2264,6 +2936,7 @@ pub layer Live: AgentProcessRunner needs { std.sys.Process, std.sys.Clock, std.s
                 }
             }
         }
+        let launch = resolve_agent_program(move launch)?
         let child = spawn_agent_process(launch, program, timeout_ms)?
         let started = std.perf.now_ns()
         let parser = new_agent_acp_parser_bound(prompt, cwd, resume, mcp_servers_json.clone(), agent_mcp_binding_from_servers(mcp_servers_json))
@@ -2272,6 +2945,11 @@ pub layer Live: AgentProcessRunner needs { std.sys.Process, std.sys.Clock, std.s
             let initial = agent_acp_start(mut parser)
             let data = std.bytes.of_str(initial)
             write_agent_input(mut child, program, data.view_of(), timeout_ms)?
+        } else if transport is .Ndjson && input is .StreamJson {
+            let frame = "{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":${std.json.encode(prompt)}}}\n"
+            let data = std.bytes.of_str(frame)
+            write_agent_input(mut child, program, data.view_of(), timeout_ms)?
+            child.close_stdin()
         } else if transport is .Text && input is .Argument {
             child.close_stdin()
         } else {
@@ -2362,6 +3040,8 @@ test "default submit options and client ids" {
     assert cid.id == 4242
     let post = PostAction.Prompt { text: "open the editor" }
     assert post == PostAction.Prompt { text: "open the editor" }
+    assert record_request(.Pause) == blooddrive.daemon.IpcRequest.RecordingPause
+    assert record_request(.Resume) == blooddrive.daemon.IpcRequest.RecordingResume
 }
 
 test "FileHost round-trips a request through the IPC files" {

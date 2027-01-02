@@ -1,12 +1,28 @@
 # BloodDrive handoff: current state and next work
 
-Current integration handoff: 2026-12-31, Blood 0.0.28 optimization candidate
-`fd412d4105ed364a7af9c4b9ee64f5101dfaf2a0`; see [TUTORIAL.md](TUTORIAL.md) for the quickstart and
-[README.md](README.md) for build/release commands. The source commit is pushed to `origin/main`.
-The release/installed binary remains at the prior `6278f51` build until the lead performs the
-integration build; see the native evidence and remaining MCP gate below.
+Current integration handoff: 2027-01-01, based on pushed commit
+`01e3b78348fbbb9d6cf68ee284f9cdbec6bf1f32`; see [TUTORIAL.md](TUTORIAL.md) for the quickstart and
+[README.md](README.md) for build/release commands. The working tree also contains the confirmation
+freshness regression fix and the portal reliability edits described below. The release build and
+user installation must be refreshed before those uncommitted source changes can be released.
 
-## Native optimization and GNOME Start milestone — `fd412d4`
+## Confirmation safety and portal reliability working tree — 2027-01-01
+
+- `blood check --all-errors`, **718/718** uncached tests, and `blood lint` (**0 findings**) pass.
+- Destructive MCP actions now sample a fresh monotonic timestamp after approval before checking
+  observation freshness. A regression advances the clock inside `confirm()`, expires a one-
+  nanosecond-TTL observation, and verifies that no input is injected. Existing application/window
+  change and unknown-focus approval regressions also pass.
+- Full-canvas portal composition now fails when an overlapping monitor lies outside the authorized
+  canvas, when a per-monitor frame is empty, or when any requested region is missing instead of
+  returning a partial screenshot. The updated frame-acquisition and malformed-handshake branches
+  preserve the authorized session for a later explicit retry.
+- The existing release and installed binaries still match SHA-256
+  `2bf615237bbb4e00542a80090e6ffbc32f1895d5b960d900be5f5703f7e7a370`, but they predate these
+  working-tree edits. No integration build or reinstall was performed for this handoff.
+  `blooddrive.service` remains **disabled and inactive**.
+
+## Native optimization and GNOME Start milestone — `fd412d4` (historical)
 
 - The final source gates passed `blood check --all-errors`, **715/715** uncached tests, and **0**
   lint findings with isolated XDG directories, `BLOOD_JOBS=2`, `nice -n 10`, and `ionice -c3`.

@@ -148,7 +148,9 @@ pub fn main() -> u8 needs { std.sys.Host } {
     // Local-first HTTP: plain http (Basalt/llama.cpp/ollama on the loopback)
     // and private addresses are allowed; every other http default stays
     // fail-closed.
-    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, std.mem.Arena, tls.Unaudited, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }), blooddrive.confirm_ui.UiConfirm, overlay.NativeHud, desktop.AtspiButtonOps.Native, session.FfmpegEncoder, session.FfmpegAudioMuxer, mcp_server.McpDispatchLive, host.SocketHost, host.DaemonAgentPermissionGate } {
+    let retained_hud = overlay.retained_native_hud_state(overlay.hud_for_options(overlay.default_hud_options()))
+    defer std.sync.Shared.release_mutex<overlay.NativeHudState>(move retained_hud)
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, std.mem.Arena, tls.Unaudited, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }), blooddrive.confirm_ui.UiConfirm, overlay.RetainedNativeHud(retained_hud), MainHudPresentationLive(retained_hud.share()), overlay.NativeTray, desktop.AtspiButtonOps.Native, mcp_server.McpAtspiHost.Native, session.FfmpegEncoder, session.FfmpegAudioMuxer, mcp_server.McpDispatchLive, host.SocketHost, host.DaemonAgentPermissionGate } {
         // Backend selection (phase 4): a Wayland session gets the native
         // Wayland layer (wlr-screencopy capture with portal/KWin seams and
         // XTEST input through XWayland), an X11 session the X11 layer, and
@@ -213,6 +215,21 @@ pub fn record_worker_command(cfg: config.AppConfig) -> u8 needs { std.sys.Env, s
         return EXIT_USAGE
     }
     let audio_path = recording_audio_from_env(cfg.recording.audio_path)
+    if cfg.recording.audio_device is .Some(device) {
+        audio.Audio.select_input(device.clone()) catch {
+            e => {
+                std.sys.Stdio.eprintln("error: cannot select recording audio device '${device}': ${std.text.show(e)}")
+                return EXIT_UNAVAILABLE
+            },
+        }
+    } else {
+        audio.Audio.use_default_input() catch {
+            e => {
+                std.sys.Stdio.eprintln("error: cannot select the default recording audio input: ${std.text.show(e)}")
+                return EXIT_UNAVAILABLE
+            },
+        }
+    }
     let initial = session.recording_status()
     if initial.state == .Recording || initial.state == .ProtectedPaused || initial.state == .Stopping {
         let _encoder = session.probe_ffmpeg() catch {
@@ -237,7 +254,7 @@ pub fn record_worker_command(cfg: config.AppConfig) -> u8 needs { std.sys.Env, s
     }
 }
 
-pub fn run_cli(c: cli.Cli, detected: session.Session) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Unix, std.sys.Net, http.Client, audio.Audio, voice.WatchSpeechToText, desktop.Backend, std.tasks.Tasks, blooddrive.engine.ConfirmGate, blooddrive.engine.Engine, overlay.Hud, desktop.AtspiButtonOps, session.RecordingEncoder, session.RecordingAudioMuxer, mcp_server.McpDispatchRunner, host.IpcHost, host.AgentPermissionGate } fails { config.ConfigError, desktop.DesktopError, models.ModelError, control.ControlError, connect.ConnectError, mcp_server.McpError, telemetry.TelemetryError, std.sys.IoError, std.sys.Nonzero, std.json.Bad, std.Malformed } {
+pub fn run_cli(c: cli.Cli, detected: session.Session) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Unix, std.sys.Net, http.Client, audio.Audio, voice.WatchSpeechToText, desktop.Backend, std.tasks.Tasks, blooddrive.engine.ConfirmGate, blooddrive.engine.Engine, overlay.Hud, desktop.AtspiButtonOps, session.RecordingEncoder, session.RecordingAudioMuxer, mcp_server.McpDispatchRunner, host.IpcHost, host.AgentPermissionGate, MainHudPresentation, mcp_server.McpAtspiHost } fails { config.ConfigError, desktop.DesktopError, models.ModelError, control.ControlError, connect.ConnectError, mcp_server.McpError, telemetry.TelemetryError, std.sys.IoError, std.sys.Nonzero, std.json.Bad, std.Malformed } {
     // Logging: the --log spec and --log-format/--log-file flags override the
     // defaults (the config [logging] section lands with the config phase).
     let log_overrides = match c.log {
@@ -293,6 +310,7 @@ pub fn run_cli(c: cli.Cli, detected: session.Session) -> u8 needs { std.sys.Env,
         // of falling through to the configured default (run).
         .Plan(options) => task_command(c.json, cfg, detected, dir, config_dir, .Some("plan"), options, false)?,
         .Guide(options) => task_command(c.json, cfg, detected, dir, config_dir, .Some("guide"), options, false)?,
+        .Agent { preset, desktop_required, options } => named_agent_task_command(c.json, cfg, detected, dir, config_dir, options, preset, desktop_required)?,
         .Ui => {
             print_line(blooddrive.i18n.system_welcome())?
             let locale = blooddrive.i18n.locale_from_tag(cfg.ui.locale.clone() ?? "en") ?? blooddrive.i18n.Locale.En
@@ -304,9 +322,9 @@ pub fn run_cli(c: cli.Cli, detected: session.Session) -> u8 needs { std.sys.Env,
                 },
             }
             if config_missing || !(cfg.ui.onboarding_completed ?? false) {
-                let _ = blooddrive.tui.run_first_run_console_with_config(locale, 80, 24, c.config)?
+                let _ = blooddrive.tui.run_first_run_console_with_config_and_host(locale, 80, 24, c.config)?
             } else {
-                let _ = blooddrive.tui.run_console_with_config(blooddrive.tui.Tab.Session, 80, 24, c.config)?
+                let _ = blooddrive.tui.run_console_with_config_and_host(blooddrive.tui.Tab.Session, 80, 24, c.config)?
             }
             EXIT_OK
         },
@@ -360,7 +378,7 @@ pub fn run_cli(c: cli.Cli, detected: session.Session) -> u8 needs { std.sys.Env,
 
 /// Runs one CLI command and maps every failure to a friendly stderr message
 /// plus the Rust `ExitStatusCode` contract.
-priv fn run_cli_mapped(c: cli.Cli, detected: session.Session) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Unix, std.sys.Net, http.Client, audio.Audio, voice.WatchSpeechToText, desktop.Backend, std.tasks.Tasks, blooddrive.engine.ConfirmGate, blooddrive.engine.Engine, overlay.Hud, desktop.AtspiButtonOps, session.RecordingEncoder, session.RecordingAudioMuxer, mcp_server.McpDispatchRunner, host.IpcHost, host.AgentPermissionGate } {
+priv fn run_cli_mapped(c: cli.Cli, detected: session.Session) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Unix, std.sys.Net, http.Client, audio.Audio, voice.WatchSpeechToText, desktop.Backend, std.tasks.Tasks, blooddrive.engine.ConfirmGate, blooddrive.engine.Engine, overlay.Hud, desktop.AtspiButtonOps, session.RecordingEncoder, session.RecordingAudioMuxer, mcp_server.McpDispatchRunner, host.IpcHost, host.AgentPermissionGate, MainHudPresentation, mcp_server.McpAtspiHost } {
     try {
         run_cli(c, detected)?
     } catch {
@@ -632,6 +650,8 @@ priv fn voice_loop(json: bool, cfg: config.AppConfig, detected: session.Session,
     blooddrive.voice.set_voice_mode(mut p, voice_mode)
     let cap = cfg.control.max_task_responses ?? 50
     let utterances: u64 = 0
+    let total_observations: u64 = 0
+    let total_applied: u64 = 0
     let last_summary = ""
     let conversation_history: Vec<models.BrainMessage> = []
     let empty_cycles: u64 = 0
@@ -691,7 +711,7 @@ priv fn voice_loop(json: bool, cfg: config.AppConfig, detected: session.Session,
             break
         }
         // Spoken emergency stop: release everything automation holds.
-        if text == "stop" || text == "quiet" || text == "cancel" || text == "be quiet" || text == "halt" {
+        if voice.is_emergency_stop_phrase(text) {
             stopped_by_user = true
             blooddrive.voice.cancel_speech(mut p)
             blooddrive.desktop.Backend.release_all_inputs() catch { e => std.sys.Stdio.eprintln("warning: input release failed: ${std.text.show(e)}") }
@@ -703,18 +723,29 @@ priv fn voice_loop(json: bool, cfg: config.AppConfig, detected: session.Session,
         let task_opts = control.SessionOptions { prompt: .Some(text.clone()), text_only: opts.text_only, transcript: opts.transcript, headless: opts.headless, task_kind: .Some(kind), config_path: .None, wake: wake, control_path: control_path.clone(), state_path: state_path.clone(), claim: .Some(claim.clone()), history: conversation_history.clone() }
         let outcome = try {
             let result = voice.run_session_with_watch(task_opts, cfg, bundle, memory, session_cancel)?
-            if result.stopped_by_user {
+            let result_stopped = result.stopped_by_user || result.stop_reason == "stop_command" || result.stop_reason == "user_stop" || result.stop_reason == "double_escape"
+            if result_stopped {
                 stopped_by_user = true
                 voice_running = false
             }
+            total_observations = total_observations + result.observations
+            total_applied = total_applied + result.applied.len()
             conversation_history = result.history.clone()
             utterances = utterances + 1
             last_summary = result.summary.clone()
-            write_run_state(state_path, "running", utterances, last_summary)?
+            write_run_state(state_path, if result_stopped { "stopped" } else { "running" }, utterances, last_summary)?
             // Speak the finalized visible response (internal text is filtered).
-            voice.speak_response(mut p, result.summary)?
+            voice.speak_response(mut p, result.summary.clone())?
             if json {
-                print_line(std.json.encode(TaskOutput { status: "completed", summary: result.summary, turns: result.turns, observations: result.observations, applied: result.applied.len(), stopped_by_user: result.stopped_by_user, stop_reason: result.stop_reason }))?
+                let output_status = if result_stopped {
+                    "stopped"
+                } else {
+                    match result.status {
+                        blooddrive.control.FinishDisposition.Completed => "completed",
+                        blooddrive.control.FinishDisposition.Blocked => "blocked",
+                    }
+                }
+                print_line(std.json.encode(TaskOutput { status: output_status, summary: result.summary, turns: result.turns, observations: result.observations, applied: result.applied.len(), stopped_by_user: result_stopped, stop_reason: result.stop_reason }))?
             } else {
                 print_kv("utterance", text)?
                 print_kv("summary", result.summary)?
@@ -743,7 +774,7 @@ priv fn voice_loop(json: bool, cfg: config.AppConfig, detected: session.Session,
         telemetry.record_history(l, telemetry.HistoryRecord { ts: now_ts(), task: control.task_kind_to_str(kind), status: final_status.clone(), turns: utterances })?
     }
     if json {
-        print_line(std.json.encode(TaskOutput { status: final_status, summary: last_summary, turns: utterances, observations: utterances, applied: 0, stopped_by_user: stopped_by_user, stop_reason: if stopped_by_user { "user_stop" } else { "voice_session_end" } }))?
+        print_line(std.json.encode(TaskOutput { status: final_status, summary: last_summary, turns: utterances, observations: total_observations, applied: total_applied, stopped_by_user: stopped_by_user, stop_reason: if stopped_by_user { "user_stop" } else { "voice_session_end" } }))?
     } else {
         print_kv("status", final_status)?
         print_kv("utterances", "${utterances}")?
@@ -800,18 +831,20 @@ priv fn hud_monitor_from_config(cfg: config.AppConfig, monitors: Vec<desktop.Mon
         .None => cfg.control.monitor_id.clone(),
     }
     let fallback: Option<desktop.Rect> = .None
+    let primary: Option<desktop.Rect> = .None
+    // A configured display can appear after the primary in X11 enumeration.
     for monitor in monitors {
         if selected is .Some(id) && monitor.id == id {
             return .Some(monitor.bounds)
         }
-        if monitor.primary {
-            return .Some(monitor.bounds)
+        if monitor.primary && primary is .None {
+            primary = .Some(monitor.bounds)
         }
         if fallback is .None {
             fallback = .Some(monitor.bounds)
         }
     }
-    fallback
+    if primary is .Some(_) { primary } else { fallback }
 }
 
 priv fn hud_monitor_at(monitors: Vec<desktop.MonitorInfo>, x: i32, y: i32) -> Option<desktop.Rect> {
@@ -838,7 +871,21 @@ priv fn hud_current_monitor(cfg: config.AppConfig) -> Option<desktop.Rect> needs
 /// Daemon-reentered foreground-agent task. This path preserves the running /
 /// completed RunState and TaskOutput contracts used by task-result reconciliation,
 /// while bypassing local-brain model construction entirely.
-priv fn agent_shell_task_command(json: bool, cfg: config.AppConfig, detected: session.Session, dir: Option<str>, config_dir: str, opts: cli.TaskOptions) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Unix, std.sys.Net, std.tasks.Tasks, blooddrive.engine.ConfirmGate, blooddrive.engine.Engine, overlay.Hud, host.IpcHost, host.AgentPermissionGate } fails { telemetry.TelemetryError, std.sys.IoError } {
+priv fn agent_task_command(json: bool, cfg: config.AppConfig, detected: session.Session, dir: Option<str>, config_dir: str, opts: cli.TaskOptions, named_preset: Option<str>, desktop_required: bool) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Unix, std.sys.Net, std.tasks.Tasks, blooddrive.engine.ConfirmGate, blooddrive.engine.Engine, overlay.Hud, host.IpcHost, host.AgentPermissionGate } fails { telemetry.TelemetryError, std.sys.IoError } {
+    let pwd = std.sys.Env.var("PWD") ?? ""
+    let cwd = if std.path.is_abs(pwd) { pwd.clone() } else if std.path.is_abs(config_dir) { config_dir.clone() } else { "/" }
+    let direct_request: Option<host.AgentRequest> = if named_preset is .Some(name) {
+        try {
+            .Some(host.named_agent_request(name.clone(), opts.prompt.clone() ?? "", cwd.clone(), desktop_required)?)
+        } catch {
+            e => {
+                std.sys.Stdio.eprintln("error: invalid agent preset '$name': ${std.text.show(e)}")
+                return EXIT_USAGE
+            },
+        }
+    } else {
+        .None
+    }
     let state_path = state_file_path(dir)
     let control_path = control_file_path(dir)
     write_control_file(control_path, "")?
@@ -856,16 +903,18 @@ priv fn agent_shell_task_command(json: bool, cfg: config.AppConfig, detected: se
     if task_backend_note(detected, opts.headless) is .Some(note) {
         if detected is session.Session.Headless { print_line(note)? } else { std.sys.Stdio.eprintln("error: $note") }
     }
-    let pwd = std.sys.Env.var("PWD") ?? ""
-    let cwd = if std.path.is_abs(pwd) { pwd.clone() } else if std.path.is_abs(config_dir) { config_dir.clone() } else { "/" }
     // A managed MCP action must be able to acquire the cross-process execution
     // lock while the foreground agent is running. The daemon admits exactly one
     // managed invocation, so no second agent-shell claim is needed for it.
-    let managed_required = try {
-        let request = host.configured_shell_request(cfg.clone(), opts.prompt.clone() ?? "", cwd.clone())?
+    let managed_required = if direct_request is .Some(request) {
         request.profile.desktop_required
-    } catch {
-        e => { let _ = dbg(e); false }
+    } else {
+        try {
+            let request = host.configured_shell_request(cfg.clone(), opts.prompt.clone() ?? "", cwd.clone())?
+            request.profile.desktop_required
+        } catch {
+            e => { let _ = dbg(e); false }
+        }
     }
     let claim: Option<blooddrive.engine.Claim> = if managed_required {
         .None
@@ -891,7 +940,11 @@ priv fn agent_shell_task_command(json: bool, cfg: config.AppConfig, detected: se
     defer std.tasks.CancelSource.close(move cancel)
     let outcome: Result<host.AgentReply, host.AgentError> = try {
         Result.Ok(provide { host.Live } {
-            host.run_configured_shell(cfg.clone(), opts.prompt.clone() ?? "", cwd, cancel, control_path, config_dir)?
+            if direct_request is .Some(request) {
+                host.run_named_agent(request.profile.name.clone(), opts.prompt.clone() ?? "", cwd, request.profile.desktop_required, cancel, control_path, config_dir)?
+            } else {
+                host.run_configured_shell(cfg.clone(), opts.prompt.clone() ?? "", cwd, cancel, control_path, config_dir)?
+            }
         })
     } catch {
         e => Result.Err(e),
@@ -933,6 +986,14 @@ priv fn agent_shell_task_command(json: bool, cfg: config.AppConfig, detected: se
         telemetry.record_history(ledger, telemetry.HistoryRecord { ts: now_ts(), task: control.task_kind_to_str(kind), status: "completed".clone(), turns: 1 })?
     }
     EXIT_OK
+}
+
+priv fn agent_shell_task_command(json: bool, cfg: config.AppConfig, detected: session.Session, dir: Option<str>, config_dir: str, opts: cli.TaskOptions) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Unix, std.sys.Net, std.tasks.Tasks, blooddrive.engine.ConfirmGate, blooddrive.engine.Engine, overlay.Hud, host.IpcHost, host.AgentPermissionGate } fails { telemetry.TelemetryError, std.sys.IoError } {
+    agent_task_command(json, cfg, detected, dir, config_dir, opts, .None, false)?
+}
+
+priv fn named_agent_task_command(json: bool, cfg: config.AppConfig, detected: session.Session, dir: Option<str>, config_dir: str, opts: cli.TaskOptions, preset: str, desktop_required: bool) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Unix, std.sys.Net, std.tasks.Tasks, blooddrive.engine.ConfirmGate, blooddrive.engine.Engine, overlay.Hud, host.IpcHost, host.AgentPermissionGate } fails { telemetry.TelemetryError, std.sys.IoError } {
+    agent_task_command(json, cfg, detected, dir, config_dir, opts, .Some(preset.clone()), desktop_required)?
 }
 
 priv fn task_command(json: bool, cfg: config.AppConfig, detected: session.Session, dir: Option<str>, config_dir: str, kind_override: Option<str>, opts: cli.TaskOptions, dev: bool) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Unix, std.sys.Net, http.Client, audio.Audio, voice.WatchSpeechToText, desktop.Backend, std.tasks.Tasks, blooddrive.engine.ConfirmGate, blooddrive.engine.Engine, overlay.Hud, host.IpcHost, host.AgentPermissionGate } fails { config.ConfigError, models.ModelError, control.ControlError, desktop.DesktopError, telemetry.TelemetryError, std.sys.IoError } {
@@ -1038,7 +1099,8 @@ priv fn task_command(json: bool, cfg: config.AppConfig, detected: session.Sessio
     }
     if dev { dbg("dev tracing: session finished") }
 
-    let status_str = if result.stopped_by_user {
+    let result_stopped = result.stopped_by_user || result.stop_reason == "stop_command" || result.stop_reason == "user_stop" || result.stop_reason == "double_escape"
+    let status_str = if result_stopped {
         "stopped"
     } else {
         match result.status {
@@ -1047,14 +1109,14 @@ priv fn task_command(json: bool, cfg: config.AppConfig, detected: session.Sessio
         }
     }
     if json {
-        print_line(std.json.encode(TaskOutput { status: status_str.clone(), summary: result.summary.clone(), turns: result.turns, observations: result.observations, applied: result.applied.len(), stopped_by_user: result.stopped_by_user, stop_reason: result.stop_reason.clone() }))?
+        print_line(std.json.encode(TaskOutput { status: status_str.clone(), summary: result.summary.clone(), turns: result.turns, observations: result.observations, applied: result.applied.len(), stopped_by_user: result_stopped, stop_reason: result.stop_reason.clone() }))?
     } else {
         print_kv("status", status_str)?
         print_kv("summary", result.summary)?
         print_kv("turns", "${result.turns}")?
         print_kv("observations", "${result.observations}")?
         print_kv("applied", "${result.applied.len()}")?
-        print_kv("stopped_by_user", if result.stopped_by_user { "yes" } else { "no" })?
+        print_kv("stopped_by_user", if result_stopped { "yes" } else { "no" })?
         // Defect 12: accurate limit/timeout/interrupt reporting.
         print_kv("stop_reason", if result.stop_reason.len() > 0 { result.stop_reason.clone() } else { "unknown" })?
     }
@@ -1145,20 +1207,17 @@ priv fn doctor_command(json: bool, cfg: config.AppConfig, detected: session.Sess
 
 /// Runs the lightweight OpenCode dispatcher without resolving a desktop
 /// session or loading the full application configuration.
-priv fn mcp_dispatch_command(headless: bool, config_path: Option<str>) -> u8 needs { std.sys.Stdio, std.sys.Process, std.sys.Fs, mcp_server.McpDispatchRunner } {
+priv fn mcp_dispatch_command(headless: bool, config_path: Option<str>) -> u8 needs { std.sys.Stdio, std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, mcp_server.McpDispatchRunner } {
     let binary = std.sys.Process.self_path() catch { std.sys.IoError { .. } => "blooddrive" }
-    let status = try {
-        mcp_server.run_mcp_dispatch(binary, headless, config_path)?
-        EXIT_OK
-    } catch {
+    mcp_server.run_mcp_dispatch(binary, headless, config_path) catch {
         e => {
             std.sys.Stdio.eprintln("error: mcp dispatch: ${std.text.show(e)}")
-            EXIT_RUNTIME
+            return EXIT_RUNTIME
         },
     }
     // stdout is the JSON-RPC transport; diagnostics belong on stderr.
     std.sys.Stdio.eprintln("mcp dispatch stopped")
-    status
+    EXIT_OK
 }
 
 /// Attach-only startup authenticates the explicit Owner before reading ACP's
@@ -1180,7 +1239,7 @@ priv fn mcp_dispatch_attach_only_command(headless: bool, config_path: Option<str
     mcp_dispatch_command(headless, config_path)
 }
 
-priv fn mcp_command(detected: session.Session, print_config: bool, headless: bool, config_path: Option<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Unix, std.sys.Net, desktop.Backend, overlay.Hud, desktop.AtspiButtonOps, blooddrive.engine.ConfirmGate } fails { mcp_server.McpError, std.sys.IoError } {
+priv fn mcp_command(detected: session.Session, print_config: bool, headless: bool, config_path: Option<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Unix, std.sys.Net, desktop.Backend, overlay.Hud, desktop.AtspiButtonOps, blooddrive.engine.ConfirmGate, mcp_server.McpAtspiHost } fails { mcp_server.McpError, std.sys.IoError } {
     if print_config {
         let binary = std.sys.Process.self_path() catch { std.sys.IoError { .. } => "blooddrive" }
         print_line(mcp_server.print_server_config(binary))?
@@ -1252,6 +1311,199 @@ priv fn bench_run(output: str, gui: bool, json: bool) -> u8 needs { std.sys.Fs, 
 }
 
 // --- Config management ---
+
+priv struct ConfigMigrationPreview {
+    source: str,
+    output: str,
+    diff: str,
+}
+
+@derive(std.Json)
+priv struct ConfigMigrationOutput {
+    changed: bool,
+    diff: str,
+    backup: Option<str>,
+}
+
+priv fn config_diff_emit(mark: str, line: str) -> str {
+    let out = mark.clone()
+    out.push(line)
+    out.push("\n")
+    out
+}
+
+/// A full-context unified diff without adding a package dependency. Matching
+/// lines remain context; inserted and removed lines are emitted in order.
+priv fn unified_config_diff(before: str, after: str) -> str {
+    if before == after { return "" }
+    let old_lines = before.lines()
+    let new_lines = after.lines()
+    let old_start: u64 = if old_lines.len() == 0 { 0 } else { 1 }
+    let new_start: u64 = if new_lines.len() == 0 { 0 } else { 1 }
+    let out = "--- a/blooddrive.toml\n+++ b/blooddrive.toml\n@@ -${old_start},${old_lines.len()} +${new_start},${new_lines.len()} @@\n"
+    let next_new: u64 = 0
+    for old_line in old_lines {
+        let found: Option<u64> = .None
+        let index: u64 = next_new
+        while index < new_lines.len() {
+            if new_lines[index] == old_line {
+                found = .Some(index)
+                break
+            }
+            index = index + 1
+        }
+        if found is .Some(index) {
+            for addition in next_new..index {
+                out.push(config_diff_emit("+", new_lines[addition].clone()))
+            }
+            out.push(config_diff_emit(" ", old_line))
+            next_new = index + 1
+        } else {
+            out.push(config_diff_emit("-", old_line))
+        }
+    }
+    for addition in next_new..new_lines.len() {
+        out.push(config_diff_emit("+", new_lines[addition].clone()))
+    }
+    out
+}
+
+priv fn read_config_source(path: str) -> str needs { std.sys.Fs } fails { config.ConfigError } {
+    std.sys.Fs.read_text(path.clone()) catch {
+        std.sys.IoError { .. } => fail config.ConfigError.Io { detail: "cannot read '$path'" },
+        std.Malformed { .. } => fail config.ConfigError.Io { detail: "'$path' is not valid UTF-8" },
+    }
+}
+
+priv fn preview_config_migration(path: str) -> ConfigMigrationPreview needs { std.sys.Fs } fails { config.ConfigError } {
+    let source = read_config_source(path.clone())?
+    let cfg = config.load_config_file(path)?
+    let output = config.canonical_config_text(cfg)?
+    let document = toml.parse_with(output.clone(), .V1_0) catch {
+        e => fail config.ConfigError.Parse { detail: "migrated configuration is invalid: ${std.text.show(e)}" },
+    }
+    let _ = config.decode_config(document)?
+    let diff = unified_config_diff(source.clone(), output.clone())
+    ConfigMigrationPreview { source, output, diff }
+}
+
+priv fn config_save_lock(path: str) -> std.os.Fd needs { std.sys.Fs } fails { config.ConfigError } {
+    let lock_path = "$path.lock"
+    let lock_fd: std.os.Fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(lock_path), .ReadWriteCreateNoFollow, 0o600) catch {
+        std.sys.IoError { .. } => fail config.ConfigError.Io { detail: "cannot open lock '$lock_path'" },
+    }
+    let lock_stat = std.sys.Fs.stat_fd(lock_fd) catch {
+        e => {
+            std.sys.close_quiet(move lock_fd)
+            fail config.ConfigError.Io { detail: "cannot inspect lock '$lock_path': ${std.text.show(e)}" }
+        }
+    }
+    if !(lock_stat.kind is std.sys.FileKind.File) {
+        std.sys.close_quiet(move lock_fd)
+        fail config.ConfigError.Io { detail: "'$lock_path' is not a regular file" }
+    }
+    if std.sys.Fs.native_fd(lock_fd) is .Some(_) {
+        std.sys.set_file_mode(lock_fd, 0o600) catch {
+            e => {
+                std.sys.close_quiet(move lock_fd)
+                fail config.ConfigError.Io { detail: "cannot make lock '$lock_path' private: ${std.text.show(e)}" }
+            }
+        }
+    }
+    std.sys.Fs.lock(lock_fd, .Exclusive) catch {
+        e => {
+            std.sys.close_quiet(move lock_fd)
+            fail config.ConfigError.Io { detail: "cannot lock '$lock_path': ${std.text.show(e)}" }
+        }
+    }
+    lock_fd
+}
+
+/// Removes only crashed AtomicFile siblings belonging to this configuration
+/// and its backup. The caller holds the same lock as config.save_config.
+priv fn recover_config_staging(path: str) needs { std.sys.Fs } fails { config.ConfigError } {
+    let parent = std.path.parent(path.clone()) catch { std.NotFound { .. } => "." }
+    let leaf: str = std.path.file_name(path.clone()) catch { e => { let _ = dbg(e); "" } }
+    if leaf.len() == 0 { return }
+    let entries = std.sys.Fs.list(parent.clone()) catch {
+        std.sys.IoError { kind: std.sys.IoKind.NotFound, .. } => return,
+        std.sys.IoError { .. } => fail config.ConfigError.Io { detail: "cannot inspect config staging directory '$parent'" },
+    }
+    for entry in entries {
+        if !entry.name.contains(".blood-tmp-") { continue }
+        if !entry.name.contains(leaf) && !entry.name.contains("$leaf.bak") { continue }
+        let staged = std.path.join(parent, entry.name.clone())
+        let stat = std.sys.Fs.stat(staged.clone()) catch {
+            std.sys.IoError { .. } => continue,
+        }
+        if !(stat.kind is std.sys.FileKind.File) { continue }
+        std.sys.Fs.remove(staged) catch {
+            std.sys.IoError { .. } => fail config.ConfigError.Io { detail: "cannot remove stale config staging file '$staged'" },
+        }
+    }
+}
+
+priv fn apply_config_migration(path: str, expected: ConfigMigrationPreview) -> (bool, Option<str>) needs { std.sys.Fs } fails { config.ConfigError } {
+    let lock_fd = config_save_lock(path.clone())?
+    defer std.sys.close_quiet(move lock_fd)
+    defer { let _ = try std.sys.Fs.lock(lock_fd, .Unlock); }
+    let current = preview_config_migration(path.clone())?
+    if current.source != expected.source || current.output != expected.output || current.diff != expected.diff {
+        fail config.ConfigError.InvalidValue { key: "config", detail: "Configuration changed. Preview migration again" }
+    }
+    if current.output == current.source {
+        return (false, .None)
+    }
+    recover_config_staging(path.clone())?
+    // Backup publication errors happen before the target is touched.
+    config.atomic_write_private("$path.bak", current.source.clone())?
+    config.atomic_write_private(path.clone(), current.output.clone()) catch {
+        e => {
+            let restore_error: Option<config.ConfigError> = try {
+                config.atomic_write_private(path.clone(), current.source.clone())?
+                .None
+            } catch {
+                restore => .Some(restore),
+            }
+            if restore_error is .Some(error) {
+                fail config.ConfigError.Io { detail: "cannot replace '$path': ${std.text.show(e)}; original restore also failed: ${std.text.show(error)}; recovery copy: $path.bak" }
+            }
+            fail config.ConfigError.Io { detail: "cannot replace '$path'; original restored: ${std.text.show(e)}" }
+        }
+    }
+    (true, .Some("$path.bak"))
+}
+
+priv fn rollback_config(path: str) -> str needs { std.sys.Fs } fails { config.ConfigError } {
+    let lock_fd = config_save_lock(path.clone())?
+    defer std.sys.close_quiet(move lock_fd)
+    defer { let _ = try std.sys.Fs.lock(lock_fd, .Unlock); }
+    let backup_path = "$path.bak"
+    let backup = read_config_source(backup_path.clone())?
+    let document = toml.parse_with(backup.clone(), .V1_0) catch {
+        e => fail config.ConfigError.Parse { detail: "configuration backup '$backup_path' is malformed: ${std.text.show(e)}" },
+    }
+    let _ = config.decode_config(document)?
+    let current = read_config_source(path.clone())?
+    let rollback_backup = "$path.rollback-backup"
+    recover_config_staging(path.clone())?
+    config.atomic_write_private(rollback_backup.clone(), current.clone())?
+    config.atomic_write_private(path.clone(), backup.clone()) catch {
+        e => {
+            let restore_error: Option<config.ConfigError> = try {
+                config.atomic_write_private(path.clone(), current)?
+                .None
+            } catch {
+                restore => .Some(restore),
+            }
+            if restore_error is .Some(error) {
+                fail config.ConfigError.Io { detail: "cannot restore '$path': ${std.text.show(e)}; current document restore also failed: ${std.text.show(error)}; recovery copy: $rollback_backup" }
+            }
+            fail config.ConfigError.Io { detail: "cannot restore '$path'; current document restored: ${std.text.show(e)}" }
+        }
+    }
+    rollback_backup
+}
 
 pub fn config_command(json: bool, config_path: Option<str>, cfg: config.AppConfig, sub: cli.ConfigCommand) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } fails { config.ConfigError, std.sys.IoError } {
     match sub {
@@ -1347,30 +1599,50 @@ pub fn config_command(json: bool, config_path: Option<str>, cfg: config.AppConfi
             EXIT_OK
         }
         .Migrate { preview, apply } => {
-            if !preview && !apply {
-                std.sys.Stdio.eprintln("error: choose --preview or --apply")
+            if preview == apply {
+                std.sys.Stdio.eprintln("error: choose exactly one of --preview or --apply")
                 return EXIT_USAGE
             }
-            let text = config.encode_config(cfg)
-            if preview {
-                print_line(text)?
-                print_line("# preview: applying rewrites the canonical v2 document; the current file is kept as <config>.bak")?
+            let target = save_path_for(config_path)
+            let .Some(p) = target else {
+                std.sys.Stdio.eprintln("error: no config path (HOME unset); pass --config PATH")
+                return EXIT_CONFIG
             }
-            if apply {
-                // Defect 10: migration never destroys the previous settings
-                // without a private backup.
-                let target = save_path_for(config_path)
-                let .Some(p) = target else {
-                    std.sys.Stdio.eprintln("error: no config path (HOME unset); pass --config PATH")
-                    return EXIT_CONFIG
+            // Always reload at dispatch time. Apply repeats this read and the
+            // same canonical transformation after taking the save lock.
+            let preview_value = preview_config_migration(p.clone())?
+            if preview {
+                if json {
+                    print_line(std.json.encode(ConfigMigrationOutput { changed: preview_value.output != preview_value.source, diff: preview_value.diff, backup: .None }))?
+                } else if preview_value.diff.len() > 0 {
+                    std.sys.Stdio.write_out(preview_value.diff)?
                 }
-                let exists = std.sys.Fs.exists(p) catch { std.sys.IoError { .. } => false }
-                if exists {
-                    let _ = std.sys.Fs.copy_file(p, "$p.bak") catch { std.sys.IoError { .. } => 0 }
-                    print_kv("backup", "$p.bak")?
-                }
-                save_config_or_exit(config_path, cfg)?
+                return EXIT_OK
+            }
+            let (changed, backup) = apply_config_migration(p.clone(), preview_value)?
+            if json {
+                print_line(std.json.encode(ConfigMigrationOutput { changed, diff: "", backup }))?
+            } else if changed {
+                let .Some(backup_path) = backup else { return EXIT_RUNTIME }
+                print_kv("backup", backup_path)?
                 print_kv("migrated", "saved")?
+            } else {
+                print_kv("migrated", "unchanged")?
+            }
+            EXIT_OK
+        }
+        .Rollback => {
+            let target = save_path_for(config_path)
+            let .Some(p) = target else {
+                std.sys.Stdio.eprintln("error: no config path (HOME unset); pass --config PATH")
+                return EXIT_CONFIG
+            }
+            let rollback_backup = rollback_config(p.clone())?
+            if json {
+                print_line(std.json.encode(ConfigMigrationOutput { changed: true, diff: "", backup: .Some(rollback_backup) }))?
+            } else {
+                print_kv("restored", "$p from $p.bak")?
+                print_kv("rollback_backup", rollback_backup)?
             }
             EXIT_OK
         }
@@ -1408,6 +1680,131 @@ priv fn resolve_named_provider(cfg: config.AppConfig, name: str, role: str, dir:
     models.role_provider(bundle, role)
 }
 
+priv fn empty_provider_config(kind: str) -> config.ProviderConfig {
+    config.ProviderConfig {
+        kind: kind.clone(),
+        protocol: .None,
+        keyless: .None,
+        endpoint: .None,
+        model: .None,
+        api_key_env: .None,
+        credential_name: .None,
+        thinking: .None,
+        timeout_secs: .None,
+        vision_max_edge: .None,
+        http_headers: [],
+        transcription_language: .None,
+        r#region: .None,
+        workspace_id: .None,
+        supports_store_false: .None,
+        tools: .None,
+        strict_confirmed_playback: .None,
+        lifecycle: .None,
+        thinking_budget: .None,
+        reasoning_effort: .None,
+        temperature: .None,
+        top_p: .None,
+        voice: .None,
+        context_window: .None,
+        max_tokens: .None,
+        duplex: .None,
+        vision_detail: .None,
+        cache: .None,
+    }
+}
+
+priv fn parse_provider_http_headers(raw: str) -> Vec<config.HttpHeader> fails { config.ConfigError } {
+    let document = std.json.Value.parse(raw) catch {
+        e => fail config.ConfigError.InvalidValue { key: "providers.http_headers", detail: "expected a JSON object: ${std.text.show(e)}" },
+    }
+    if !(document is .Object { .. }) {
+        fail config.ConfigError.InvalidValue { key: "providers.http_headers", detail: "expected a JSON object of string values" }
+    }
+    let .Object { keys, values } = document else {
+        fail config.ConfigError.InvalidValue { key: "providers.http_headers", detail: "expected a JSON object" }
+    }
+    let headers: Vec<config.HttpHeader> = Vec.new<config.HttpHeader>()
+    let count = std.num.min<u64>(keys.len(), values.len())
+    for index in 0..count {
+        if values[index] is .Str { value: value } {
+            headers.push(config.HttpHeader { name: keys[index].clone(), value: value.clone() })
+        } else {
+            fail config.ConfigError.InvalidValue { key: "providers.http_headers.${keys[index]}", detail: "header values must be strings" }
+        }
+    }
+    headers
+}
+
+priv fn apply_provider_fields(input: config.ProviderConfig, fields: cli.ProviderFields) -> config.ProviderConfig fails { config.ConfigError } {
+    let provider = input.clone()
+    if fields.kind is .Some(kind) { provider.kind = kind.clone() }
+    if fields.protocol is .Some(value) { provider.protocol = .Some(value.clone()) }
+    if fields.endpoint is .Some(value) { provider.endpoint = .Some(value.clone()) }
+    if fields.model is .Some(value) { provider.model = .Some(value.clone()) }
+    if fields.api_key_env is .Some(value) { provider.api_key_env = .Some(value.clone()) }
+    if fields.credential_name is .Some(value) { provider.credential_name = .Some(value.clone()) }
+    if fields.keyless is .Some(value) { provider.keyless = .Some(value) }
+    if fields.thinking is .Some(value) { provider.thinking = .Some(value) }
+    if fields.timeout_secs is .Some(value) { provider.timeout_secs = .Some(value) }
+    if fields.vision_max_edge is .Some(value) { provider.vision_max_edge = .Some(value) }
+    if fields.transcription_language is .Some(value) { provider.transcription_language = .Some(value.clone()) }
+    if fields.r#region is .Some(value) { provider.r#region = .Some(value.clone()) }
+    if fields.workspace_id is .Some(value) { provider.workspace_id = .Some(value.clone()) }
+    if fields.supports_store_false is .Some(value) { provider.supports_store_false = .Some(value) }
+    if fields.tools is .Some(value) { provider.tools = .Some(value) }
+    if fields.strict_confirmed_playback is .Some(value) { provider.strict_confirmed_playback = .Some(value) }
+    if fields.thinking_budget is .Some(value) { provider.thinking_budget = .Some(value) }
+    if fields.reasoning_effort is .Some(value) { provider.reasoning_effort = .Some(value.clone()) }
+    if fields.temperature is .Some(value) { provider.temperature = .Some(value) }
+    if fields.top_p is .Some(value) { provider.top_p = .Some(value) }
+    if fields.voice is .Some(value) { provider.voice = .Some(value.clone()) }
+    if fields.context_window is .Some(value) { provider.context_window = .Some(value) }
+    if fields.max_tokens is .Some(value) { provider.max_tokens = .Some(value) }
+    if fields.duplex is .Some(value) { provider.duplex = .Some(value) }
+    if fields.vision_detail is .Some(value) { provider.vision_detail = .Some(value.clone()) }
+    if fields.http_headers is .Some(raw) {
+        provider.http_headers = parse_provider_http_headers(raw.clone())?
+    }
+
+    let cache_requested = fields.cache_prompt_key is .Some(_) || fields.cache_anthropic_breakpoint is .Some(_) || fields.cache_gemini_prefix is .Some(_) || fields.cache_prompt is .Some(_) || fields.cache_id_slot is .Some(_) || fields.cache_keep_alive is .Some(_)
+    if cache_requested {
+        let base = match provider.cache.clone() {
+            .Some(value) => value,
+            .None => config.ProviderCacheConfig {
+                prompt_cache_key: .None,
+                anthropic_breakpoint: .None,
+                gemini_prefix: .None,
+                cache_prompt: .None,
+                id_slot: .None,
+                keep_alive: .None,
+            },
+        }
+        provider.cache = .Some(config.ProviderCacheConfig {
+            prompt_cache_key: match fields.cache_prompt_key { .Some(value) => .Some(value.clone()), .None => base.prompt_cache_key.clone() },
+            anthropic_breakpoint: match fields.cache_anthropic_breakpoint { .Some(value) => .Some(value), .None => base.anthropic_breakpoint },
+            gemini_prefix: match fields.cache_gemini_prefix { .Some(value) => .Some(value), .None => base.gemini_prefix },
+            cache_prompt: match fields.cache_prompt { .Some(value) => .Some(value), .None => base.cache_prompt },
+            id_slot: match fields.cache_id_slot { .Some(value) => .Some(value), .None => base.id_slot },
+            keep_alive: match fields.cache_keep_alive { .Some(value) => .Some(value.clone()), .None => base.keep_alive.clone() },
+        })
+    }
+
+    let lifecycle_requested = fields.lifecycle_install_snapshot is .Some(_) || fields.lifecycle_drain is .Some(_) || fields.lifecycle_frame_delivery is .Some(_) || fields.lifecycle_pointing is .Some(_)
+    if lifecycle_requested {
+        let base = match provider.lifecycle.clone() {
+            .Some(value) => value,
+            .None => config.ProviderLifecycle { install_snapshot: false, drain: false, frame_delivery: false, pointing: false },
+        }
+        provider.lifecycle = .Some(config.ProviderLifecycle {
+            install_snapshot: match fields.lifecycle_install_snapshot { .Some(value) => value, .None => base.install_snapshot },
+            drain: match fields.lifecycle_drain { .Some(value) => value, .None => base.drain },
+            frame_delivery: match fields.lifecycle_frame_delivery { .Some(value) => value, .None => base.frame_delivery },
+            pointing: match fields.lifecycle_pointing { .Some(value) => value, .None => base.pointing },
+        })
+    }
+    provider
+}
+
 pub fn provider_command(json: bool, config_path: Option<str>, cfg: config.AppConfig, sub: cli.ProviderCommand) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, http.Client, std.tasks.Tasks } fails { config.ConfigError, std.sys.IoError } {
     match sub {
         .List => {
@@ -1436,18 +1833,8 @@ pub fn provider_command(json: bool, config_path: Option<str>, cfg: config.AppCon
                     return EXIT_USAGE
                 },
             }
-            let pc = config.ProviderConfig {
-                kind: kind,
-                protocol: pf.protocol.clone(),
-                endpoint: pf.endpoint.clone(),
-                model: pf.model.clone(),
-                api_key_env: pf.api_key_env.clone(),
-                credential_name: pf.credential_name.clone(),
-                keyless: pf.keyless,
-                thinking: pf.thinking,
-                timeout_secs: .None,
-                vision_max_edge: .None,
-            }
+            let pc_base = empty_provider_config(kind)
+            let pc = apply_provider_fields(pc_base, pf)?
             let providers = push_provider(cfg.providers, pname, pc)
             let new_cfg = config.AppConfig { providers: providers, ..cfg.clone() }
             save_config_or_exit(config_path, new_cfg)?
@@ -1460,23 +1847,11 @@ pub fn provider_command(json: bool, config_path: Option<str>, cfg: config.AppCon
                 std.sys.Stdio.eprintln("error: unknown provider '$pname'")
                 return EXIT_CONFIG
             }
-            let kind = match pf.kind { .Some(k) => k.clone(), .None => base_p.kind.clone() }
-            let endpoint: Option<str> = match pf.endpoint { .Some(e) => .Some(e.clone()), .None => base_p.endpoint.clone() }
-            let model: Option<str> = match pf.model { .Some(m) => .Some(m.clone()), .None => base_p.model.clone() }
-            let pc = config.ProviderConfig {
-                kind: kind,
-                // Defect 10: an edit without --protocol keeps the existing
-                // value; every untouched field survives the edit.
-                protocol: match pf.protocol { .Some(p) => .Some(p.clone()), .None => base_p.protocol.clone() },
-                endpoint: endpoint,
-                model: model,
-                api_key_env: match pf.api_key_env { .Some(e) => .Some(e.clone()), .None => base_p.api_key_env.clone() },
-                credential_name: match pf.credential_name { .Some(c) => .Some(c.clone()), .None => base_p.credential_name.clone() },
-                keyless: match pf.keyless { .Some(k) => .Some(k), .None => base_p.keyless },
-                thinking: match pf.thinking { .Some(t) => .Some(t), .None => base_p.thinking },
-                timeout_secs: base_p.timeout_secs,
-                vision_max_edge: base_p.vision_max_edge,
-            }
+            // Start from the complete decoded provider. The field helper only
+            // replaces explicitly supplied flags, including nested cache and
+            // lifecycle tables, so an edit cannot drop untouched settings.
+            let pc_base = base_p.clone()
+            let pc = apply_provider_fields(pc_base, pf)?
             let new_name = match rename { .Some(r) => r.clone(), .None => pname.clone() }
             if new_name != pname && doctor.find_provider(cfg, new_name) is .Some(_) {
                 std.sys.Stdio.eprintln("error: provider '$new_name' already exists")
@@ -2319,6 +2694,10 @@ priv fn hud_recording_request(prompt: str) -> Option<(str, blooddrive.daemon.Ipc
         .Some(("recording.start", blooddrive.daemon.IpcRequest.RecordingStart { output_dir: .None, monitor_id: .None }))
     } else if command == "record stop" || command == "recording stop" {
         .Some(("recording.stop", blooddrive.daemon.IpcRequest.RecordingStop))
+    } else if command == "record pause" || command == "recording pause" {
+        .Some(("recording.pause", blooddrive.daemon.IpcRequest.RecordingPause))
+    } else if command == "record resume" || command == "recording resume" {
+        .Some(("recording.resume", blooddrive.daemon.IpcRequest.RecordingResume))
     } else if command == "record status" || command == "recording status" {
         .Some(("recording.status", blooddrive.daemon.IpcRequest.RecordingStatus))
     } else {
@@ -2331,6 +2710,8 @@ priv fn hud_recording_request(prompt: str) -> Option<(str, blooddrive.daemon.Ipc
 @derive(std.Eq)
 priv enum HudPanelAction {
     SessionStatus,
+    Pause,
+    Resume,
     RetryTask,
     CancelTask,
     ApprovePending,
@@ -2349,11 +2730,16 @@ priv enum HudPanelAction {
     ExportMonitor,
     ExportRegion(desktop.Rect),
     ExportWindow,
+    LaunchApp(str),
+    FocusWindow(str),
+    ClipboardPaste(str, str),
     WatchStart,
     WatchStop,
     WatchStatus,
     RecordingStart,
     RecordingStop,
+    RecordingPause,
+    RecordingResume,
     RecordingStatus,
     ConnectionsStatus,
     DaemonReconnect,
@@ -2428,6 +2814,8 @@ priv fn hud_panel_action(tab: str, input: str) -> HudPanelAction {
     let tab_name = std.text.ascii_lower_str(tab)
     if hud_panel_mode(command) is .Some(mode) { return HudPanelAction.Mode(mode) }
     if command == "session status" || command == "task status" { return .SessionStatus }
+    if command == "pause" || command == "session pause" { return .Pause }
+    if command == "resume" || command == "session resume" { return .Resume }
     if command == "retry task" || command == "retry" { return .RetryTask }
     if command == "cancel task" || command == "cancel" { return .CancelTask }
     if command == "approve" { return .ApprovePending }
@@ -2489,6 +2877,24 @@ priv fn hud_panel_action(tab: str, input: str) -> HudPanelAction {
     }
 
     if tab_name == "desktop" {
+        if command.starts_with("launch app ") || command.starts_with("launch_app ") {
+            let at = if command.starts_with("launch app ") { "launch app ".len() } else { "launch_app ".len() }
+            return .LaunchApp(original[at..].trim().clone())
+        }
+        if command.starts_with("focus window ") || command.starts_with("focus_window ") {
+            let at = if command.starts_with("focus window ") { "focus window ".len() } else { "focus_window ".len() }
+            return .FocusWindow(original[at..].trim().clone())
+        }
+        if command.starts_with("clipboard paste ") || command.starts_with("clipboard_paste ") {
+            let at = if command.starts_with("clipboard paste ") { "clipboard paste ".len() } else { "clipboard_paste ".len() }
+            let rest = original[at..].trim()
+            let fields = rest.split(" ")
+            if fields.len() < 2 { return .Unknown }
+            let token = fields[0].clone()
+            let text = rest[token.len()..].trim().clone()
+            if text.len() == 0 { return .Unknown }
+            return .ClipboardPaste(token, text)
+        }
         if command == "capture monitor" { return .ExportMonitor }
         if command == "capture full" || command == "capture screen" || command == "capture desktop" { return .ExportScreen }
         if command == "capture window" { return .ExportWindow }
@@ -2504,9 +2910,11 @@ priv fn hud_panel_action(tab: str, input: str) -> HudPanelAction {
         if command == "watch start" || command == "automation watch start" { return .WatchStart }
         if command == "watch stop" || command == "automation watch stop" { return .WatchStop }
         if command == "watch status" || command == "automation watch status" { return .WatchStatus }
-        if command == "record start" { return .RecordingStart }
-        if command == "record stop" { return .RecordingStop }
-        if command == "record status" { return .RecordingStatus }
+        if command == "record start" || command == "recording start" { return .RecordingStart }
+        if command == "record stop" || command == "recording stop" { return .RecordingStop }
+        if command == "record pause" || command == "recording pause" { return .RecordingPause }
+        if command == "record resume" || command == "recording resume" { return .RecordingResume }
+        if command == "record status" || command == "recording status" { return .RecordingStatus }
         if command == "recording history" || command == "recordings" { return .RecordingHistory }
         if command.starts_with("recording limit ") {
             let rest = original["recording limit ".len()..].trim()
@@ -2626,15 +3034,69 @@ priv fn hud_recording_status_text(status: session.RecordingStatus) -> str {
     "Recording ${std.text.show(status.state)}; frames=${status.frames}; output=$output; file=$file; error=$error"
 }
 
+/// Recording pause/resume are deliberately not aliases for session Pause and
+/// Resume. Keep an explicit unavailable fallback for clients without the shared
+/// recording variants rather than inventing a wire shape.
+priv fn hud_recording_unsupported(prompt: str) -> bool {
+    let command = prompt.trim()
+    command == "record pause" || command == "recording pause" ||
+        command == "record resume" || command == "recording resume"
+}
+
+priv fn hud_recording_intent(prompt: str) -> overlay.HudIntent {
+    let command = prompt.trim()
+    if command == "record start" || command == "recording start" { .RecordingStart }
+    else if command == "record stop" || command == "recording stop" { .RecordingStop }
+    else if command == "record pause" || command == "recording pause" { .RecordingPause }
+    else if command == "record resume" || command == "recording resume" { .RecordingResume }
+    else { .RecordingStatus }
+}
+
+priv fn hud_recording_response(config_path: Option<str>, prompt: str) -> Option<HudRecordingUpdate> needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Unix, std.sys.Net, std.sys.Clock } {
+    let .Some((operation, request)) = hud_recording_request(prompt.clone()) else { return .None }
+    let response = hud_request(config_path, operation, request)
+    .Some(hud_recording_update(response))
+}
+
 /// Sends one real recording IPC request and returns a user-visible status or
 /// error. A non-recording prompt returns `.None` and is handled as a task.
 priv fn hud_recording_prompt(config_path: Option<str>, prompt: str) -> Option<str> needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Unix, std.sys.Net, std.sys.Clock } {
-    let .Some((operation, request)) = hud_recording_request(prompt) else { return .None }
-    let response = hud_request(config_path, operation, request)
-    match hud_recording_update(response) {
+    let .Some(update) = hud_recording_response(config_path, prompt.clone()) else {
+        if hud_recording_unsupported(prompt) {
+            return .Some("Recording request unavailable: shared daemon IPC does not support this operation")
+        }
+        return .None
+    }
+    match update {
         HudRecordingUpdate.Status { status } => .Some(hud_recording_status_text(status)),
         HudRecordingUpdate.Error { detail } => .Some("Recording request failed: $detail"),
     }
+}
+
+priv fn hud_apply_recording_update(retained: std.sync.Shared<std.sync.Mutex<overlay.NativeHudState>>, update: HudRecordingUpdate) -> Option<str> needs { MainHudPresentation } {
+    match update {
+        HudRecordingUpdate.Status { status } => {
+            let text = hud_recording_status_text(status.clone())
+            let recording = status.state == .Recording || status.state == .ProtectedPaused || status.state == .Stopping
+            let paused = status.state == .ProtectedPaused
+            let mode: u32 = if status.state == .ProtectedPaused { 2 } else if recording { 1 } else { 0 }
+            let _ = MainHudPresentation.set_recording_state(recording, paused) catch { e => { let _ = dbg(e); () } }
+            let _ = MainHudPresentation.set_recording_mode(mode) catch { e => { let _ = dbg(e); () } }
+            let _ = MainHudPresentation.present_status(retained, text.clone()) catch { e => { let _ = dbg(e); () } }
+            .Some(text)
+        },
+        HudRecordingUpdate.Error { detail } => .Some("Recording request failed: $detail"),
+    }
+}
+
+priv fn hud_recording_prompt_retained(retained: std.sync.Shared<std.sync.Mutex<overlay.NativeHudState>>, config_path: Option<str>, prompt: str) -> Option<str> needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Unix, std.sys.Net, std.sys.Clock, MainHudPresentation } {
+    let .Some(update) = hud_recording_response(config_path, prompt.clone()) else {
+        return hud_recording_prompt(config_path, prompt)
+    }
+    if update is .Status { .. } {
+        let _ = hud_retained_session_event(retained, hud_recording_intent(prompt))
+    }
+    hud_apply_recording_update(retained, update)
 }
 
 /// Every request uses a fresh authenticated socket connection. Startup and the
@@ -2741,8 +3203,8 @@ priv fn hud_opencode_health() -> str needs { std.sys.Process, std.sys.Env } {
         return "OpenCode/REA: mcp list failed (${code})"
     }
     let text = out.stdout
-    let blooddrive_ok = text.contains("blooddrive") && text.contains("connected")
-    let rea_ok = text.contains("rea") && text.contains("connected")
+    let blooddrive_ok = connect.parse_mcp_connection_status(text.clone(), "blooddrive") == .Connected
+    let rea_ok = connect.parse_mcp_connection_status(text, "rea") == .Connected
     "OpenCode blooddrive=${blooddrive_ok}; REA=${rea_ok}"
 }
 
@@ -2981,6 +3443,7 @@ priv fn hud_apply_config_update(move cfg: config.AppConfig, config_path: Option<
         .Float { number } => std.text.show(number),
         .Boolean { value: boolean } => if boolean { "true" } else { "false" },
         .Null => "",
+        _ => return (cfg, "Unsupported structured setting '$key'"),
     }
     let short = if key.starts_with("control.") { key["control.".len()..].clone() }
         else if key.starts_with("ui.") { key["ui.".len()..].clone() }
@@ -3119,8 +3582,79 @@ priv fn hud_memory_command(config_dir: Option<str>, input: str) -> str needs { s
     "Memory: add TEXT | search TEXT | edit INDEX TEXT | edit last TEXT | forget INDEX"
 }
 
-priv fn hud_present_layout(cfg: config.AppConfig, monitor: desktop.Rect, expanded: bool, model: str, status: str, tab: str, position: Option<(i32, i32)>) -> bool needs { overlay.Hud } {
-    let opacity = cfg.ui.hud_opacity
+pub service MainHudPresentation default NullMainHudPresentation {
+    fn presentation_state() -> std.sync.Shared<std.sync.Mutex<overlay.NativeHudState>>;
+    fn route_event(retained: std.sync.Shared<std.sync.Mutex<overlay.NativeHudState>>, event: overlay.HudNativeEvent) -> overlay.HudRecorder;
+    fn present_status(retained: std.sync.Shared<std.sync.Mutex<overlay.NativeHudState>>, status: str) fails { overlay.OverlayError, overlay.TrayError };
+    fn set_recording_state(recording: bool, paused: bool) fails { overlay.TrayError };
+    fn set_recording_mode(mode: u32) fails { overlay.TrayError };
+}
+
+pub layer NullMainHudPresentation: MainHudPresentation {
+    fn presentation_state() -> std.sync.Shared<std.sync.Mutex<overlay.NativeHudState>> {
+        overlay.retained_native_hud_state(overlay.hud_for_options(overlay.default_hud_options()))
+    }
+    fn route_event(retained: std.sync.Shared<std.sync.Mutex<overlay.NativeHudState>>, event: overlay.HudNativeEvent) -> overlay.HudRecorder {
+        let _ = event
+        overlay.retained_recorder(retained)
+    }
+    fn present_status(retained: std.sync.Shared<std.sync.Mutex<overlay.NativeHudState>>, status: str) fails { overlay.OverlayError, overlay.TrayError } {
+        let _ = status
+    }
+    fn set_recording_state(recording: bool, paused: bool) fails { overlay.TrayError } {
+        let _ = (recording, paused)
+    }
+    fn set_recording_mode(mode: u32) fails { overlay.TrayError } { let _ = mode }
+}
+
+pub layer MainHudPresentationLive(move state: std.sync.Shared<std.sync.Mutex<overlay.NativeHudState>>): MainHudPresentation needs { overlay.TrayService, overlay.HudSys, overlay.WaylandOverlaySys, std.mem.Arena } {
+    fn presentation_state() -> std.sync.Shared<std.sync.Mutex<overlay.NativeHudState>> { state.share() }
+    fn route_event(retained: std.sync.Shared<std.sync.Mutex<overlay.NativeHudState>>, event: overlay.HudNativeEvent) -> overlay.HudRecorder {
+        overlay.retained_handle_event(retained, event)
+    }
+    fn present_status(retained: std.sync.Shared<std.sync.Mutex<overlay.NativeHudState>>, status: str) fails { overlay.OverlayError, overlay.TrayError } {
+        std.sync.Shared.with_mutex<overlay.NativeHudState, ()>(retained, |mut current: overlay.NativeHudState| {
+            current.recorder = overlay.HudRecorder.set_status(current.recorder.clone(), status.clone())
+        })
+        let _ = overlay.TrayService.set_tooltip(status.clone()) catch { e => { let _ = dbg(e); () } }
+        let _ = overlay.TrayService.set_title("BloodDrive — $status") catch { e => { let _ = dbg(e); () } }
+        let _ = overlay.TrayService.set_status(status) catch { e => { let _ = dbg(e); () } }
+        overlay.retained_present_state(retained)?
+    }
+    fn set_recording_state(recording: bool, paused: bool) fails { overlay.TrayError } {
+        overlay.TrayService.set_recording_state(recording, paused)?
+    }
+    fn set_recording_mode(mode: u32) fails { overlay.TrayError } {
+        overlay.TrayService.set_recording_mode(mode)?
+    }
+}
+
+priv fn hud_pointer_motion(retained: std.sync.Shared<std.sync.Mutex<overlay.NativeHudState>>, x: i32, y: i32, topology: u64, owner: overlay.AnnotationOwner) -> overlay.HudRecorder needs { MainHudPresentation } {
+    let event = overlay.hud_pointer_motion_event(x, y, topology, owner)
+    MainHudPresentation.route_event(retained, event)
+}
+
+priv fn hud_retained_session_event(retained: std.sync.Shared<std.sync.Mutex<overlay.NativeHudState>>, intent: overlay.HudIntent) -> overlay.HudRecorder needs { MainHudPresentation } {
+    let event = overlay.HudNativeEvent {
+        code: overlay.hud_intent_code(intent),
+        intent: .Some(intent),
+        x: 0,
+        y: 0,
+        text: "",
+    }
+    MainHudPresentation.route_event(retained, event)
+}
+
+priv fn hud_present_status(retained: std.sync.Shared<std.sync.Mutex<overlay.NativeHudState>>, status: str) needs { MainHudPresentation } {
+    let _ = MainHudPresentation.present_status(retained, status) catch { e => { let _ = dbg(e); () } }
+}
+
+priv fn hud_retained_drag_offset(retained: std.sync.Shared<std.sync.Mutex<overlay.NativeHudState>>, event: overlay.HudNativeEvent, monitor: desktop.Rect) -> (i32, i32) {
+    let recorder = overlay.retained_recorder(retained)
+    if recorder.drag_offset is .Some(offset) { offset } else { (event.x - monitor.x, event.y - monitor.y) }
+}
+
+priv fn hud_present_layout(retained: std.sync.Shared<std.sync.Mutex<overlay.NativeHudState>>, cfg: config.AppConfig, monitor: desktop.Rect, expanded: bool, model: str, status: str, tab: str, position: Option<(i32, i32)>) -> bool needs { overlay.Hud } {
     let opts = hud_options_from_config(cfg)
     let opts = if expanded {
         let panel_scale = (opts.scale ?? 1.0) * 1.2
@@ -3128,7 +3662,9 @@ priv fn hud_present_layout(cfg: config.AppConfig, monitor: desktop.Rect, expande
     } else {
         opts
     }
-    let recorder = overlay.hud_for_options_at(opts, monitor)
+    let recorder = overlay.retained_recorder(retained)
+    let recorder = overlay.HudRecorder.show(recorder, opts)
+    recorder.monitor = monitor
     let recorder = if position is .Some((x, y)) {
         overlay.HudRecorder.drag_to(recorder, x - monitor.x, y - monitor.y)
     } else {
@@ -3142,16 +3678,39 @@ priv fn hud_present_layout(cfg: config.AppConfig, monitor: desktop.Rect, expande
         overlay.OverlayError.Unavailable { .. } | overlay.OverlayError.Layout { .. } => return false
     };
     overlay.Hud.set_panel(tab, "") catch { e => { let _ = dbg(e); () } }
-    overlay.Hud.set_opacity(opacity ?? 1.0) catch {
-        overlay.OverlayError.Unavailable { .. } | overlay.OverlayError.Layout { .. } => return false
-    }
+    // show_surface uploads the recorder's retained effective opacity. Do not
+    // overwrite it here with the unmultiplied configuration value.
     true
+}
+
+priv fn hud_semantic_intent_result(cfg: config.AppConfig, intent: host.SemanticHostIntent, target: str, text: str) -> str needs { blooddrive.desktop.AtspiButtonOps, blooddrive.engine.ConfirmGate } {
+    let snapshot = blooddrive.desktop.AtspiButtonOps.observation_snapshot()
+    let tree = match snapshot {
+        .Some(value) => value,
+        .None => {
+            if !(intent is .LaunchApp) { return "Semantic observation unavailable" }
+            blooddrive.desktop.SemanticTree { backend: "", mode: "", truncated: false, nodes: [] }
+        },
+    }
+    let guard = host.guard_semantic_host_intent(intent, target.clone(), tree.clone())
+    if guard != .Ready { return "Semantic target guard failed: ${std.text.show(guard)}" }
+    if (cfg.control.confirm_destructive ?? true) && !blooddrive.engine.ConfirmGate.confirm("Allow native semantic action '${std.text.show(intent)}' for exact target '${target}'?") {
+        return "Semantic action cancelled"
+    }
+    let outcome = host.run_semantic_host_intent(intent, target, text, tree)
+    "Native semantic ${std.text.show(intent)}: ${std.text.show(outcome)}"
 }
 
 /// Runs the persistent native pill. Intents are dispatched to the same control
 /// plane used by CLI, daemon and MCP; native presentation never approves a
 /// sensitive action by itself.
-pub fn hud_command(config_path: Option<str>, move cfg: config.AppConfig, detected: session.Session, dir: Option<str>, config_dir: Option<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Unix, std.sys.Net, audio.Audio, desktop.Backend, overlay.Hud, http.Client } fails { std.sys.IoError } {
+pub fn hud_command(config_path: Option<str>, move cfg: config.AppConfig, detected: session.Session, dir: Option<str>, config_dir: Option<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Unix, std.sys.Net, audio.Audio, desktop.Backend, overlay.Hud, http.Client, MainHudPresentation, blooddrive.desktop.AtspiButtonOps, blooddrive.engine.ConfirmGate } fails { std.sys.IoError } {
+    let retained = MainHudPresentation.presentation_state()
+    defer std.sync.Shared.release_mutex<overlay.NativeHudState>(move retained)
+    hud_command_retained(config_path, cfg, detected, dir, config_dir, retained)?
+}
+
+priv fn hud_command_retained(config_path: Option<str>, move cfg: config.AppConfig, detected: session.Session, dir: Option<str>, config_dir: Option<str>, retained: std.sync.Shared<std.sync.Mutex<overlay.NativeHudState>>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Unix, std.sys.Net, audio.Audio, desktop.Backend, overlay.Hud, http.Client, MainHudPresentation, blooddrive.desktop.AtspiButtonOps, blooddrive.engine.ConfirmGate } fails { std.sys.IoError } {
     if detected is session.Session.Headless {
         std.sys.Stdio.eprintln("error: the floating controller requires X11 or Wayland")
         return EXIT_UNAVAILABLE
@@ -3186,7 +3745,7 @@ pub fn hud_command(config_path: Option<str>, move cfg: config.AppConfig, detecte
     }
     let (model, initial_status) = hud_configured_model_context(cfg, config_dir)
     let panel_tab = "home"
-    if !hud_present_layout(cfg, monitor, false, model, initial_status, panel_tab, saved_position) {
+    if !hud_present_layout(retained, cfg, monitor, false, model, initial_status, panel_tab, saved_position) {
         std.sys.Stdio.eprintln("error: cannot present the floating controller on X11/XWayland")
         return EXIT_UNAVAILABLE
     }
@@ -3223,7 +3782,16 @@ pub fn hud_command(config_path: Option<str>, move cfg: config.AppConfig, detecte
             if event.code == -1 { close_requested = true }
             if event.code == -2 {
                 hud_status = "Tray watcher unavailable; floating HUD remains active"
-                let _ = overlay.Hud.set_status(hud_status) catch { e => { let _ = dbg(e); () } }
+                hud_present_status(retained, hud_status)
+            }
+            // Wayland slot 0 is the interactive pill. Slot 1 is never polled:
+            // it remains the click-through Guide/annotation canvas.
+            let defer_retained_event = event.intent is .Some(.Pause | .Resume | .Stop | .Tab | .RecordingStart | .RecordingStop | .RecordingPause | .RecordingResume | .RecordingStatus)
+            if event.topology_revision is .Some(topology) {
+                let owner = event.owner ?? .Session
+                let _ = hud_pointer_motion(retained, event.x, event.y, topology, owner)
+            } else if !defer_retained_event {
+                let _ = MainHudPresentation.route_event(retained, event.clone())
             }
             match event.intent {
                 .Some(.Stop) => {
@@ -3232,32 +3800,64 @@ pub fn hud_command(config_path: Option<str>, move cfg: config.AppConfig, detecte
                     hud_paused = false
                     hud_status = if daemon_stopped { "Stopped — local Resume required" } else { "Stopped; daemon shutdown incomplete" }
                     close_requested = true
-                    let _ = overlay.Hud.set_state(overlay.HudState.Stopped) catch { e => { let _ = dbg(e); () } }
-                    let _ = overlay.Hud.set_status(hud_status) catch { e => { let _ = dbg(e); () } }
+                    if daemon_stopped {
+                        let _ = hud_retained_session_event(retained, .Stop)
+                    }
+                    hud_present_status(retained, hud_status)
                 },
                 .Some(.Pause) => {
                     match hud_request(config_path, "pause", blooddrive.daemon.IpcRequest.Pause) {
                         blooddrive.daemon.IpcResponse.Ok { .. } => {
                             hud_paused = true
                             hud_status = "Paused"
+                            let _ = hud_retained_session_event(retained, .Pause)
                         },
                         blooddrive.daemon.IpcResponse.Error { detail } => hud_status = "Pause failed: $detail",
                         _ => hud_status = "Pause failed: unexpected daemon response",
                     }
-                    let _ = overlay.Hud.set_state(if hud_paused { overlay.HudState.Paused } else { overlay.HudState.Idle }) catch { e => { let _ = dbg(e); () } }
-                    let _ = overlay.Hud.set_status(hud_status) catch { e => { let _ = dbg(e); () } }
+                    hud_present_status(retained, hud_status)
                 },
                 .Some(.Resume) => {
                     match hud_request(config_path, "resume", blooddrive.daemon.IpcRequest.Resume) {
                         blooddrive.daemon.IpcResponse.Ok { .. } => {
                             hud_paused = false
                             hud_status = "Ready"
+                            let _ = hud_retained_session_event(retained, .Resume)
                         },
                         blooddrive.daemon.IpcResponse.Error { detail } => hud_status = "Resume failed: $detail",
                         _ => hud_status = "Resume failed: unexpected daemon response",
                     }
-                    let _ = overlay.Hud.set_state(if hud_paused { overlay.HudState.Paused } else { overlay.HudState.Idle }) catch { e => { let _ = dbg(e); () } }
-                    let _ = overlay.Hud.set_status(hud_status) catch { e => { let _ = dbg(e); () } }
+                    hud_present_status(retained, hud_status)
+                },
+                .Some(.Show) => {
+                    if hud_present_layout(retained, cfg, monitor, panel_open, model_name, hud_status, panel_tab, read_hud_position(hud_position_path(dir))) {
+                        hud_status = "HUD shown"
+                    } else {
+                        hud_status = "Cannot show the HUD"
+                    }
+                    hud_present_status(retained, hud_status)
+                },
+                .Some(.Hide) => {
+                    panel_open = false
+                    let hide_ok = try {
+                        overlay.Hud.hide()?
+                        true
+                    } catch {
+                        e => {
+                            hud_status = "Cannot hide the HUD: ${std.text.show(e)}"
+                            false
+                        }
+                    }
+                    if hide_ok { hud_status = "HUD hidden" }
+                },
+                .Some(.Activate) => {
+                    displayed = .None
+                    if hud_present_layout(retained, cfg, monitor, panel_open, model_name, hud_status, panel_tab, read_hud_position(hud_position_path(dir))) {
+                        hud_status = "HUD activated"
+                    } else {
+                        hud_status = "Cannot activate the HUD"
+                    }
+                    hud_present_status(retained, hud_status)
                 },
                 .Some(.MicrophoneOn) => {
                     let response = hud_request(config_path, "listen-start", blooddrive.daemon.IpcRequest.ListeningStart)
@@ -3269,10 +3869,10 @@ pub fn hud_command(config_path: Option<str>, move cfg: config.AppConfig, detecte
                         },
                         HudListeningUpdate.Error { detail } => {
                             hud_status = "Microphone unavailable: $detail"
-                            let _ = overlay.Hud.set_status(hud_status) catch { e => { let _ = dbg(e); () } }
+                            hud_present_status(retained, hud_status)
                         },
                     }
-                    let _ = overlay.Hud.set_status(hud_status) catch { e => { let _ = dbg(e); () } }
+                    hud_present_status(retained, hud_status)
                 },
                 .Some(.MicrophoneOff) => {
                     let response = hud_request(config_path, "listen-stop", blooddrive.daemon.IpcRequest.ListeningStop)
@@ -3284,24 +3884,24 @@ pub fn hud_command(config_path: Option<str>, move cfg: config.AppConfig, detecte
                         },
                         HudListeningUpdate.Error { detail } => hud_status = "Microphone stop failed: $detail",
                     }
-                    let _ = overlay.Hud.set_status(hud_status) catch { e => { let _ = dbg(e); () } }
+                    hud_present_status(retained, hud_status)
                 },
                 .Some(.Expand) => {
                     displayed = .None
                     panel_open = true
                     panel_tab = "home"
-                    if !hud_present_layout(cfg, monitor, true, model_name, hud_status, panel_tab, read_hud_position(hud_position_path(dir))) {
+                    if !hud_present_layout(retained, cfg, monitor, true, model_name, hud_status, panel_tab, read_hud_position(hud_position_path(dir))) {
                         panel_open = false
                         hud_status = "Expanded panel unavailable"
-                        let _ = overlay.Hud.set_status(hud_status) catch { e => { let _ = dbg(e); () } }
+                        hud_present_status(retained, hud_status)
                     }
                 },
                 .Some(.PanelClose) => {
                     displayed = .None
                     panel_open = false
-                    if !hud_present_layout(cfg, monitor, false, model_name, hud_status, panel_tab, read_hud_position(hud_position_path(dir))) {
+                    if !hud_present_layout(retained, cfg, monitor, false, model_name, hud_status, panel_tab, read_hud_position(hud_position_path(dir))) {
                         hud_status = "Cannot restore the collapsed pill"
-                        let _ = overlay.Hud.set_status(hud_status) catch { e => { let _ = dbg(e); () } }
+                        hud_present_status(retained, hud_status)
                     }
                 },
                 .Some(.Tab) => {
@@ -3311,6 +3911,7 @@ pub fn hud_command(config_path: Option<str>, move cfg: config.AppConfig, detecte
                     if !valid {
                         hud_status = "Unknown panel tab"
                     } else {
+                        let _ = MainHudPresentation.route_event(retained, event.clone())
                         panel_tab = tab.clone()
                         hud_status = match tab {
                             "models" => {
@@ -3341,18 +3942,18 @@ pub fn hud_command(config_path: Option<str>, move cfg: config.AppConfig, detecte
                             },
                             _ => "",
                         }
-                        if !hud_present_layout(cfg, monitor, true, model_name, hud_status, panel_tab, read_hud_position(hud_position_path(dir))) {
+                        if !hud_present_layout(retained, cfg, monitor, true, model_name, hud_status, panel_tab, read_hud_position(hud_position_path(dir))) {
                             hud_status = "Cannot redraw the panel"
                         }
                     }
-                    let _ = overlay.Hud.set_status(hud_status) catch { e => { let _ = dbg(e); () } }
+                    hud_present_status(retained, hud_status)
                 },
                 .Some(.PromptSubmit) => {
                     let command_confirmation = displayed
                     displayed = .None
                     let prompt = event.text.clone()
                     let next_status = ""
-                    let recording_prompt_status = hud_recording_prompt(config_path, prompt)
+                    let recording_prompt_status = hud_recording_prompt_retained(retained, config_path, prompt)
                     if prompt.trim().len() == 0 {
                         next_status = "Enter a task or command before submitting"
                     } else if recording_prompt_status is .Some(text) {
@@ -3362,9 +3963,40 @@ pub fn hud_command(config_path: Option<str>, move cfg: config.AppConfig, detecte
                         let task_prompt: Option<(str, blooddrive.daemon.ExecutionMode)> = .None
                         let route_changed = false
                         match action {
+                            .LaunchApp(target) => {
+                                next_status = hud_semantic_intent_result(cfg.clone(), .LaunchApp, target, "")
+                            },
+                            .FocusWindow(token) => {
+                                next_status = hud_semantic_intent_result(cfg.clone(), .FocusWindow, token, "")
+                            },
+                            .ClipboardPaste(token, text) => {
+                                next_status = hud_semantic_intent_result(cfg.clone(), .ClipboardPaste, token, text)
+                            },
                             .SessionStatus => {
                                 let response = hud_request(config_path, "session-status", blooddrive.daemon.IpcRequest.StatusCurrent)
                                 next_status = hud_ipc_detail(response)
+                            },
+                            .Pause => {
+                                match hud_request(config_path, "pause", blooddrive.daemon.IpcRequest.Pause) {
+                                    blooddrive.daemon.IpcResponse.Ok { .. } => {
+                                        hud_paused = true
+                                        next_status = "Paused"
+                                        let _ = hud_retained_session_event(retained, .Pause)
+                                    },
+                                    blooddrive.daemon.IpcResponse.Error { detail } => next_status = "Pause failed: $detail",
+                                    _ => next_status = "Pause failed: unexpected daemon response",
+                                }
+                            },
+                            .Resume => {
+                                match hud_request(config_path, "resume", blooddrive.daemon.IpcRequest.Resume) {
+                                    blooddrive.daemon.IpcResponse.Ok { .. } => {
+                                        hud_paused = false
+                                        next_status = "Ready"
+                                        let _ = hud_retained_session_event(retained, .Resume)
+                                    },
+                                    blooddrive.daemon.IpcResponse.Error { detail } => next_status = "Resume failed: $detail",
+                                    _ => next_status = "Resume failed: unexpected daemon response",
+                                }
                             },
                             .RetryTask => {
                                 match hud_task.clone() {
@@ -3519,19 +4151,25 @@ pub fn hud_command(config_path: Option<str>, move cfg: config.AppConfig, detecte
                                 next_status = hud_watch_text(response)
                             },
                             .RecordingStart => {
-                                match hud_recording_prompt(config_path, "record start") {
+                                match hud_recording_prompt_retained(retained, config_path, "record start") {
                                     .Some(text) => next_status = text,
                                     .None => next_status = "Recording request failed",
                                 }
                             },
                             .RecordingStop => {
-                                match hud_recording_prompt(config_path, "record stop") {
+                                match hud_recording_prompt_retained(retained, config_path, "record stop") {
                                     .Some(text) => next_status = text,
                                     .None => next_status = "Recording request failed",
                                 }
                             },
+                            .RecordingPause => {
+                                next_status = hud_recording_prompt_retained(retained, config_path, "record pause") ?? "Recording pause unavailable"
+                            },
+                            .RecordingResume => {
+                                next_status = hud_recording_prompt_retained(retained, config_path, "record resume") ?? "Recording resume unavailable"
+                            },
                             .RecordingStatus => {
-                                match hud_recording_prompt(config_path, "record status") {
+                                match hud_recording_prompt_retained(retained, config_path, "record status") {
                                     .Some(text) => next_status = text,
                                     .None => next_status = "Recording request failed",
                                 }
@@ -3687,42 +4325,60 @@ pub fn hud_command(config_path: Option<str>, move cfg: config.AppConfig, detecte
                             next_status = "${command_status}; ${discovery_state.status}"
                         }
                         if hud_current_monitor(cfg) is .Some(fresh_monitor) { monitor = fresh_monitor }
-                        if panel_open && !hud_present_layout(cfg, monitor, true, model_name.clone(), next_status.clone(), panel_tab, read_hud_position(hud_position_path(dir))) {
+                        if panel_open && !hud_present_layout(retained, cfg, monitor, true, model_name.clone(), next_status.clone(), panel_tab, read_hud_position(hud_position_path(dir))) {
                             next_status = "Command completed but panel redraw failed"
                         }
                     }
                     let completed_status = std.mem.replace(mut next_status, "")
                     hud_status = completed_status
                     let _ = overlay.Hud.set_panel(panel_tab, "") catch { e => { let _ = dbg(e); () } }
-                    let _ = overlay.Hud.set_status(hud_status) catch { e => { let _ = dbg(e); () } }
+                    hud_present_status(retained, hud_status)
                 },
                 .Some(.Approve) => {
                     hud_status = if blooddrive.confirm_ui.answer_displayed(displayed, true) { "Approval recorded for the pending action" } else { "No pending local confirmation" }
-                    let _ = overlay.Hud.set_status(hud_status) catch { e => { let _ = dbg(e); () } }
+                    hud_present_status(retained, hud_status)
                 },
                 .Some(.Reject) => {
                     hud_status = if blooddrive.confirm_ui.answer_displayed(displayed, false) { "Rejection recorded for the pending action" } else { "No pending local confirmation" }
-                    let _ = overlay.Hud.set_status(hud_status) catch { e => { let _ = dbg(e); () } }
+                    hud_present_status(retained, hud_status)
                 },
                 .Some(.Drag) => {
+                    let (dx, dy) = hud_retained_drag_offset(retained, event.clone(), monitor)
+                    let absolute_x = monitor.x + dx
+                    let absolute_y = monitor.y + dy
                     if hud_monitor_at(hud_presentation_monitors(), event.x, event.y) is .Some(drag_monitor) {
                         monitor = drag_monitor
                     }
-                    let _ = write_hud_position(hud_position_path(dir), event.x, event.y)
+                    let _ = write_hud_position(hud_position_path(dir), absolute_x, absolute_y)
                 },
                 .Some(.RecordingStart) => {
-                    match hud_recording_prompt(config_path, "record start") {
+                    match hud_recording_prompt_retained(retained, config_path, "record start") {
                         .Some(text) => hud_status = text,
                         .None => hud_status = "Recording request failed",
                     }
-                    let _ = overlay.Hud.set_status(hud_status) catch { e => { let _ = dbg(e); () } }
+                    hud_present_status(retained, hud_status)
                 },
                 .Some(.RecordingStop) => {
-                    match hud_recording_prompt(config_path, "record stop") {
+                    match hud_recording_prompt_retained(retained, config_path, "record stop") {
                         .Some(text) => hud_status = text,
                         .None => hud_status = "Recording request failed",
                     }
-                    let _ = overlay.Hud.set_status(hud_status) catch { e => { let _ = dbg(e); () } }
+                    hud_present_status(retained, hud_status)
+                },
+                .Some(.RecordingPause) => {
+                    hud_status = hud_recording_prompt_retained(retained, config_path, "record pause") ?? "Recording pause unavailable"
+                    hud_present_status(retained, hud_status)
+                },
+                .Some(.RecordingResume) => {
+                    hud_status = hud_recording_prompt_retained(retained, config_path, "record resume") ?? "Recording resume unavailable"
+                    hud_present_status(retained, hud_status)
+                },
+                .Some(.RecordingStatus) => {
+                    match hud_recording_prompt_retained(retained, config_path, "record status") {
+                        .Some(text) => hud_status = text,
+                        .None => hud_status = "Recording request failed",
+                    }
+                    hud_present_status(retained, hud_status)
                 },
                 .None => (),
             }
@@ -3748,10 +4404,10 @@ pub fn hud_command(config_path: Option<str>, move cfg: config.AppConfig, detecte
                 hud_status = model_status.clone()
             }
             discovery_status = model_status.clone()
-            if !hud_present_layout(cfg, monitor, panel_open, model_name, hud_status, panel_tab, read_hud_position(hud_position_path(dir))) {
+            if !hud_present_layout(retained, cfg, monitor, panel_open, model_name, hud_status, panel_tab, read_hud_position(hud_position_path(dir))) {
                 hud_status = "Worker finished but HUD redraw failed"
             }
-            let _ = overlay.Hud.set_status(hud_status) catch { e => { let _ = dbg(e); () } }
+            hud_present_status(retained, hud_status)
         }
         // Consume input for the previous frame before replacing its request.
         let pending = blooddrive.confirm_ui.pending_for_hud()
@@ -3779,11 +4435,11 @@ pub fn hud_command(config_path: Option<str>, move cfg: config.AppConfig, detecte
                             let _ = desktop.Backend.release_all_inputs() catch { e => { let _ = dbg(e); () } }
                         }
                         let _ = overlay.Hud.set_state(hud_task_hud_state(progress.status)) catch { e => { let _ = dbg(e); () } }
-                        let _ = overlay.Hud.set_status(hud_status) catch { e => { let _ = dbg(e); () } }
+                        hud_present_status(retained, hud_status)
                     },
                     HudTaskUpdate.Error { detail } => {
                         hud_status = "Task status unavailable: $detail"
-                        let _ = overlay.Hud.set_status(hud_status) catch { e => { let _ = dbg(e); () } }
+                        hud_present_status(retained, hud_status)
                     },
                 }
             }
@@ -4099,6 +4755,10 @@ priv fn print_recording_status(status: session.RecordingStatus, sub: cli.RecordC
     match sub {
         .Start => print_kv("output", status.output_dir ?? "unknown")?,
         .Stop => print_kv("file", status.last_file ?? "none")?,
+        .Pause | .Resume => {
+            print_kv("frames", "${status.frames}")?
+            print_kv("output", status.output_dir ?? "none")?
+        },
         .Status => {
             print_kv("frames", "${status.frames}")?
             print_kv("output", status.output_dir ?? "none")?
@@ -4112,16 +4772,22 @@ priv fn recording_command_error(detail: str) -> u8 needs { std.sys.Stdio } {
     EXIT_RUNTIME
 }
 
+priv fn recording_ipc_request(sub: cli.RecordCommand) -> blooddrive.daemon.IpcRequest {
+    match sub {
+        .Start => blooddrive.daemon.IpcRequest.RecordingStart { output_dir: .None, monitor_id: .None },
+        .Stop => blooddrive.daemon.IpcRequest.RecordingStop,
+        .Pause => blooddrive.daemon.IpcRequest.RecordingPause,
+        .Resume => blooddrive.daemon.IpcRequest.RecordingResume,
+        .Status => blooddrive.daemon.IpcRequest.RecordingStatus,
+    }
+}
+
 /// Legacy record commands use the same typed daemon operations as MCP and the
 /// HUD. With a resident daemon these requests start/stop its single worker;
 /// without one, the daemon retains the offline session-API fallback.
 pub fn record_command(sub: cli.RecordCommand, dir: Option<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, desktop.Backend } fails { std.sys.IoError } {
     let _ = dir
-    let request = match sub {
-        .Start => blooddrive.daemon.IpcRequest.RecordingStart { output_dir: .None, monitor_id: .None },
-        .Stop => blooddrive.daemon.IpcRequest.RecordingStop,
-        .Status => blooddrive.daemon.IpcRequest.RecordingStatus,
-    }
+    let request = recording_ipc_request(sub)
     let response = blooddrive.daemon.handle_request(request)
     match response {
         .Error { detail } => recording_command_error(detail),
@@ -4206,12 +4872,38 @@ layer MainAtspiFake: desktop.AtspiButtonOps {
     fn press(target: desktop.DesktopButtonTarget) -> i64 { let _ = target; -1 }
 }
 
+priv fn panel_semantic_node(token: str, editable: bool) -> desktop.SemanticNode {
+    desktop.SemanticNode {
+        id: "panel-node", app: "editor", role: "text", name: "Editor", description: "",
+        depth: 1, active: false, focused: false, showing: true, visible: true, bounds: .None,
+        element_token: token.clone(), editable,
+    }
+}
+
+priv fn panel_semantic_tree() -> desktop.SemanticTree {
+    desktop.SemanticTree {
+        backend: "mock", mode: "tree", truncated: false,
+        nodes: [panel_semantic_node("window-token", false), panel_semantic_node("edit-token", true)],
+    }
+}
+
+layer PanelSemanticAtspiFake: desktop.AtspiButtonOps {
+    fn buttons() -> Option<desktop.SemanticTree> { .Some(panel_semantic_tree()) }
+    fn observation_snapshot() -> Option<desktop.SemanticTree> { .Some(panel_semantic_tree()) }
+    fn press(target: desktop.DesktopButtonTarget) -> i64 { let _ = target; -1 }
+    fn launch_app(target: str) -> i64 { if target == "editor.desktop" { 0 } else { -2 } }
+    fn focus_window(token: str) -> i64 { if token == "window-token" { 0 } else { -2 } }
+    fn paste_text(token: str, text: str) -> i64 {
+        if token == "edit-token" && text == "héllo 😀" { 0 } else { -2 }
+    }
+}
+
 /// Defects 1/3/15 regression: the `plan` and `guide` commands run in their
 /// own task kind (not the configured default), plan applies nothing, guide
 /// prints annotations, and headless runs say the backend is simulated.
 test "regression 1/3/15: plan and guide dispatch, headless is explicit" {
     let env: std.sys.EnvMap = std.sys.EnvMap.from([("HOME", "/home/plan"), ("STUB_KEY", "sk-test")])?
-    provide { desktop.Fake, audio.Silent, http.Client.Stub(.empty()), voice.LocalWatchSpeechToText, std.tasks.Tasks.Deterministic, std.sys.Stdio.Capture, std.sys.Env.Fixed(move env), std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Process.Test, std.sys.Random.Fixed, std.sys.Unix.Live, std.sys.Net.Live, blooddrive.engine.ConsoleConfirm, blooddrive.engine.Permissive, overlay.NullHud, MainAtspiFake, session.FfmpegEncoder, session.FfmpegAudioMuxer, std.mem.Arena, mcp_server.McpDispatchLive, host.SocketHost, host.DaemonAgentPermissionGate } {
+    provide { desktop.Fake, audio.Silent, http.Client.Stub(.empty()), voice.LocalWatchSpeechToText, std.tasks.Tasks.Deterministic, std.sys.Stdio.Capture, std.sys.Env.Fixed(move env), std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Process.Test, std.sys.Random.Fixed, std.sys.Unix.Live, std.sys.Net.Live, blooddrive.engine.ConsoleConfirm, blooddrive.engine.Permissive, overlay.NullHud, NullMainHudPresentation, MainAtspiFake, mcp_server.McpAtspiHost.Fake, session.FfmpegEncoder, session.FfmpegAudioMuxer, std.mem.Arena, mcp_server.McpDispatchLive, host.SocketHost, host.DaemonAgentPermissionGate } {
         let cfg_text = """
 [providers.stub]
 kind = "openai-compatible"
@@ -4250,6 +4942,143 @@ max_task_responses = 2
     }
 }
 
+layer MainCommitFaultFs(
+    fail_at: u64,
+    renames: std.sync.Shared<std.sync.Mutex<u64>>,
+): std.sys.Fs needs { std.sys.Fs } {
+    fn rename_os(from: std.path.OsPath, to: std.path.OsPath) fails { std.sys.IoError } {
+        let current: u64 = std.sync.Shared.with_mutex<u64, u64>(renames, |mut n: u64| {
+            n = n + 1
+            n
+        })
+        if current == fail_at || (fail_at == 3 && current == 2) {
+            fail std.sys.io(std.sys.IoKind.Other { code: std.os.EINTR }, "rename")
+        }
+        std.sys.Fs.rename_os(from, to)?
+    }
+    fn exchange(from: str, to: str) fails { std.sys.IoError } {
+        let current: u64 = std.sync.Shared.with_mutex<u64, u64>(renames, |mut n: u64| {
+            n = n + 1
+            n
+        })
+        if current == fail_at || (fail_at == 3 && current == 2) {
+            fail std.sys.io(std.sys.IoKind.Other { code: std.os.EINTR }, "exchange")
+        }
+        std.sys.Fs.exchange(from, to)?
+    }
+    ..
+}
+
+test "config migration previews a diff and rollback validates exact backup input" {
+    provide { std.sys.MemFs(), std.sys.Env.Test, std.sys.Stdio.Capture } {
+        let path = "/migrate-cli/blooddrive.toml"
+        std.sys.Fs.make_dir_all("/migrate-cli")?
+        let original = "version = 1\nunknown_extension = \"keep\"\n"
+        std.sys.write_text(path.clone(), original.clone())?
+        let preview_code = config_command(false, .Some(path.clone()), config.default_config(), cli.ConfigCommand.Migrate { preview: true, apply: false })?
+        assert preview_code == EXIT_OK
+        let diff = std.sys.Stdio.CaptureControl.stdout_text()?
+        assert diff.starts_with("--- a/blooddrive.toml\n+++ b/blooddrive.toml\n@@")
+        assert diff.contains("-version = 1") && diff.contains("+version = 2")
+        assert std.sys.Fs.read_text(path.clone())? == original
+        assert !std.sys.Fs.exists("$path.bak")?
+
+        let apply_code = config_command(false, .Some(path.clone()), config.default_config(), cli.ConfigCommand.Migrate { preview: false, apply: true })?
+        assert apply_code == EXIT_OK
+        assert std.sys.Fs.read_text("$path.bak")? == original
+        let migrated_source = std.sys.Fs.read_text(path.clone())?
+        assert migrated_source.contains("unknown_extension = \"keep\"")
+        assert migrated_source.contains("version = 2")
+
+        let changed = "version = 2\nunknown_extension = \"changed\"\n"
+        std.sys.write_text(path.clone(), changed.clone())?
+        let rollback_code = config_command(false, .Some(path.clone()), config.default_config(), cli.ConfigCommand.Rollback)?
+        assert rollback_code == EXIT_OK
+        assert std.sys.Fs.read_text(path.clone())? == original
+        assert std.sys.Fs.read_text("$path.rollback-backup")? == changed
+
+        std.sys.write_text("$path.bak", "{not-valid-toml")?
+        let before_malformed = std.sys.Fs.read_text(path.clone())?
+        let rejected = try {
+            let _ = config_command(false, .Some(path.clone()), config.default_config(), cli.ConfigCommand.Rollback)?
+            false
+        } catch {
+            config.ConfigError.Parse { .. } => true,
+            e => { let _ = dbg(e); false },
+        }
+        assert rejected
+        assert std.sys.Fs.read_text(path.clone())? == before_malformed
+    }
+}
+
+test "config migration propagates backup commit and restore failures" {
+    provide { std.sys.MemFs() } {
+        for fail_at in 1..4 {
+            let path = "/migrate-fault-$fail_at.toml"
+            let original = "version = 1\nunknown_extension = \"keep\"\n"
+            std.sys.write_text(path.clone(), original.clone())?
+            let expected = preview_config_migration(path.clone())?
+            let renames: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(0)
+            provide { MainCommitFaultFs(fail_at, renames) } {
+                let outcome = try {
+                    let _ = apply_config_migration(path.clone(), expected)?
+                    "accepted".clone()
+                } catch {
+                    config.ConfigError.Io { detail } => detail,
+                    e => std.text.show(e),
+                }
+                assert outcome != "accepted"
+                if fail_at == 3 {
+                    assert outcome.contains("recovery copy")
+                }
+            }
+            std.sync.Shared.release_mutex<u64>(move renames)
+            if fail_at == 1 {
+                assert !std.sys.Fs.exists("$path.bak")?
+            } else {
+                assert std.sys.Fs.read_text("$path.bak")? == original
+            }
+            assert std.sys.Fs.read_text(path.clone())? == original
+        }
+    }
+}
+
+test "config migration rejects stale previews and recovers stale staging" {
+    provide { std.sys.MemFs() } {
+        let path = "/migrate-stale.toml"
+        let original = "version = 1\nunknown_extension = \"keep\"\n"
+        std.sys.write_text(path.clone(), original.clone())?
+        let expected = preview_config_migration(path.clone())?
+        let changed = "version = 2\nunknown_extension = \"changed\"\n"
+        std.sys.write_text(path.clone(), changed.clone())?
+        let stale = try {
+            let _ = apply_config_migration(path.clone(), expected)?
+            false
+        } catch {
+            config.ConfigError.InvalidValue { .. } => true,
+            e => { let _ = dbg(e); false },
+        }
+        assert stale
+        assert std.sys.Fs.read_text(path.clone())? == changed
+        assert !std.sys.Fs.exists("$path.bak")?
+
+        std.sys.write_text(path.clone(), original.clone())?
+        let expected = preview_config_migration(path.clone())?
+        for index in 0..64 {
+            let target_tmp = "/.migrate-stale.toml.blood-tmp-0-0-$index"
+            let backup_tmp = "/.migrate-stale.toml.bak.blood-tmp-0-0-$index"
+            std.sys.write_text(target_tmp.clone(), "stale")?
+            std.sys.write_text(backup_tmp.clone(), "stale")?
+        }
+        let (changed, backup) = apply_config_migration(path.clone(), expected)?
+        assert changed && backup is .Some
+        let entries = std.sys.Fs.list("/")?
+        for entry in entries {
+            assert !entry.name.contains("blood-tmp")
+        }
+    }
+}
+
 /// Defect 10 regression: a provider edit without flags keeps every
 /// untouched field, and migration backs the old file up before saving.
 test "regression 10: provider edits preserve settings and migrate keeps a backup" {
@@ -4267,6 +5096,30 @@ test "regression 10: provider edits preserve settings and migrate keeps a backup
             timeout_secs: .Some(45),
             vision_max_edge: .Some(1024),
         }
+        pc.transcription_language = .Some("en-US")
+        pc.r#region = .Some("singapore")
+        pc.workspace_id = .Some("space-1")
+        pc.supports_store_false = .Some(true)
+        pc.tools = .Some(false)
+        pc.strict_confirmed_playback = .Some(true)
+        pc.thinking_budget = .Some(2048)
+        pc.temperature = .Some(0.4)
+        pc.top_p = .Some(0.8)
+        pc.voice = .Some("voice-1")
+        pc.context_window = .Some(32768)
+        pc.max_tokens = .Some(4096)
+        pc.duplex = .Some(true)
+        pc.vision_detail = .Some("high")
+        pc.http_headers = [config.HttpHeader { name: "X-Trace", value: "trace-id" }]
+        pc.cache = .Some(config.ProviderCacheConfig {
+            prompt_cache_key: .Some("cache-key"),
+            anthropic_breakpoint: .Some(true),
+            gemini_prefix: .Some(false),
+            cache_prompt: .Some(true),
+            id_slot: .Some(7),
+            keep_alive: .Some("5m"),
+        })
+        pc.lifecycle = .Some(config.ProviderLifecycle { install_snapshot: true, drain: false, frame_delivery: true, pointing: false })
         let providers = Vec.new<(str, config.ProviderConfig)>()
         providers.push(("work", pc))
         let cfg2 = config.AppConfig { providers: providers, ..cfg }
@@ -4296,10 +5149,120 @@ test "regression 10: provider edits preserve settings and migrate keeps a backup
         assert kept.1.thinking == .Some(true)
         assert kept.1.timeout_secs == .Some(45)
         assert kept.1.vision_max_edge == .Some(1024)
-        // Migration keeps a private backup of the previous file.
+        assert kept.1.transcription_language == .Some("en-US")
+        assert kept.1.r#region == .Some("singapore")
+        assert kept.1.workspace_id == .Some("space-1")
+        assert kept.1.supports_store_false == .Some(true)
+        assert kept.1.tools == .Some(false)
+        assert kept.1.strict_confirmed_playback == .Some(true)
+        assert kept.1.thinking_budget == .Some(2048)
+        assert kept.1.temperature == .Some(0.4)
+        assert kept.1.top_p == .Some(0.8)
+        assert kept.1.voice == .Some("voice-1")
+        assert kept.1.context_window == .Some(32768)
+        assert kept.1.max_tokens == .Some(4096)
+        assert kept.1.duplex == .Some(true)
+        assert kept.1.vision_detail == .Some("high")
+        assert kept.1.http_headers == [config.HttpHeader { name: "X-Trace", value: "trace-id" }]
+        let cache = kept.1.cache.clone()
+        assert cache is .Some
+        if cache is .Some(value) {
+            assert value.prompt_cache_key == .Some("cache-key")
+            assert value.anthropic_breakpoint == .Some(true)
+            assert value.gemini_prefix == .Some(false)
+            assert value.cache_prompt == .Some(true)
+            assert value.id_slot == .Some(7)
+            assert value.keep_alive == .Some("5m")
+        }
+        let lifecycle = kept.1.lifecycle.clone()
+        assert lifecycle is .Some
+        if lifecycle is .Some(value) {
+            assert value.install_snapshot && !value.drain && value.frame_delivery && !value.pointing
+        }
+        // Migration keeps a private backup of the previous legacy file.
+        std.sys.write_text("/cfg.toml", "version = 1\nunknown_extension = \"keep\"\n")?
         let migrated = config_command(false, .Some("/cfg.toml"), re, cli.ConfigCommand.Migrate { preview: false, apply: true })?
         assert migrated == EXIT_OK
         assert std.sys.Fs.exists("/cfg.toml.bak")?
+    }
+}
+
+test "provider add and edit apply every extended field" {
+    let parsed = cli.parse<cli.ProviderCommand>([
+        "add", "extended", "--kind", "openai-compatible", "--protocol", "chat",
+        "--endpoint", "https://api.example.com/v1", "--model", "model-a", "--api-key-env", "KEY",
+        "--credential-name", "credential", "--keyless", "--thinking",
+        "--timeout-secs", "60", "--vision-max-edge", "2048", "--transcription-language", "en-GB",
+        "--region", "beijing", "--workspace-id", "workspace-2", "--no-supports-store-false",
+        "--tools", "--no-strict-confirmed-playback", "--thinking-budget", "4096",
+        "--reasoning-effort", "high", "--temperature", "0.7", "--top-p", "0.9", "--voice", "voice-2",
+        "--context-window", "65536", "--max-tokens", "8192", "--no-duplex", "--vision-detail", "low",
+        "--http-headers", "{\"X-Trace\":\"extended\"}", "--cache-prompt-key", "new-cache",
+        "--no-cache-anthropic-breakpoint", "--cache-gemini-prefix", "--no-cache-prompt",
+        "--cache-id-slot", "9", "--cache-keep-alive", "10m", "--no-lifecycle-install-snapshot",
+        "--lifecycle-drain", "--no-lifecycle-frame-delivery", "--lifecycle-pointing",
+    ])?
+    if parsed is .Add { fields, .. } {
+        let base = empty_provider_config("placeholder")
+        let updated = apply_provider_fields(base, fields)?
+        assert updated.kind == "openai-compatible" && updated.protocol == .Some("chat")
+        assert updated.timeout_secs == .Some(60) && updated.vision_max_edge == .Some(2048)
+        assert updated.transcription_language == .Some("en-GB") && updated.r#region == .Some("beijing")
+        assert updated.workspace_id == .Some("workspace-2")
+        assert updated.supports_store_false == .Some(false) && updated.tools == .Some(true)
+        assert updated.strict_confirmed_playback == .Some(false)
+        assert updated.thinking_budget == .Some(4096) && updated.reasoning_effort == .Some("high")
+        assert updated.temperature == .Some(0.7) && updated.top_p == .Some(0.9)
+        assert updated.voice == .Some("voice-2") && updated.context_window == .Some(65536)
+        assert updated.max_tokens == .Some(8192)
+        assert updated.duplex == .Some(false) && updated.vision_detail == .Some("low")
+        assert updated.http_headers == [config.HttpHeader { name: "X-Trace", value: "extended" }]
+        let cache = updated.cache.clone()
+        assert cache is .Some
+        if cache is .Some(value) {
+            assert value.prompt_cache_key == .Some("new-cache")
+            assert value.anthropic_breakpoint == .Some(false) && value.gemini_prefix == .Some(true)
+            assert value.cache_prompt == .Some(false) && value.id_slot == .Some(9) && value.keep_alive == .Some("10m")
+        }
+        let lifecycle = updated.lifecycle.clone()
+        assert lifecycle is .Some
+        if lifecycle is .Some(value) {
+            assert !value.install_snapshot && value.drain && !value.frame_delivery && value.pointing
+        }
+    } else {
+        assert false
+    }
+    let malformed = try {
+        let _ = parse_provider_http_headers("{\"X-Trace\":42}")?
+        false
+    } catch {
+        config.ConfigError.InvalidValue { .. } => true,
+        e => { let _ = dbg(e); false },
+    }
+    assert malformed
+}
+
+test "provider extended values use the existing config boundary" {
+    provide { std.sys.MemFs(), std.sys.Env.Test, std.sys.Stdio.Null, std.sys.Clock.Fixed, std.tasks.Tasks.Deterministic, http.Client.Stub(.empty()) } {
+        let parsed = cli.parse<cli.ProviderCommand>(["add", "invalid", "--kind", "openai-compatible", "--timeout-secs", "0"])?
+        let rejected = try {
+            let _ = provider_command(false, .Some("/invalid.toml"), config.default_config(), parsed)?
+            false
+        } catch {
+            config.ConfigError.InvalidValue { key, .. } => key.contains("timeout_secs"),
+            e => { let _ = dbg(e); false },
+        }
+        assert rejected
+        let zero_tokens = cli.parse<cli.ProviderCommand>(["add", "invalid", "--kind", "openai-compatible", "--max-tokens", "0"])?
+        let rejected_tokens = try {
+            let _ = provider_command(false, .Some("/invalid.toml"), config.default_config(), zero_tokens)?
+            false
+        } catch {
+            config.ConfigError.InvalidValue { key, .. } => key.contains("max_tokens"),
+            e => { let _ = dbg(e); false },
+        }
+        assert rejected_tokens
+        assert !std.sys.Fs.exists("/invalid.toml")?
     }
 }
 
@@ -4362,10 +5325,157 @@ test "record-worker validates its supervisor and audio environment" {
     }
 }
 
+test "HUD monitor lookup finds configured display after primary" {
+    let cfg = config.default_config()
+    cfg.ui.hud_monitor = .Some("dp-3")
+    let first = desktop.MonitorInfo { id: "dp-1", bounds: desktop.Rect { x: 0, y: 0, width: 1920, height: 1080 }, scale_factor: 1.0, primary: false }
+    let primary = desktop.MonitorInfo { id: "dp-2", bounds: desktop.Rect { x: 1920, y: 0, width: 2560, height: 1440 }, scale_factor: 1.0, primary: true }
+    let selected = desktop.MonitorInfo { id: "dp-3", bounds: desktop.Rect { x: -1280, y: 0, width: 1280, height: 1024 }, scale_factor: 1.0, primary: false }
+    let monitors: Vec<desktop.MonitorInfo> = Vec.new<desktop.MonitorInfo>()
+    monitors.push(first)
+    monitors.push(primary.clone())
+    monitors.push(selected.clone())
+    assert hud_monitor_from_config(cfg.clone(), monitors.clone()) == .Some(selected.bounds)
+    cfg.ui.hud_monitor = .Some("missing")
+    assert hud_monitor_from_config(cfg, monitors) == .Some(primary.bounds)
+}
+
+layer MainPresentationSpy(calls: std.sync.Shared<std.sync.Mutex<Vec<str>>>): MainHudPresentation {
+    fn presentation_state() -> std.sync.Shared<std.sync.Mutex<overlay.NativeHudState>> {
+        overlay.retained_native_hud_state(overlay.HudRecorder.new())
+    }
+    fn route_event(retained: std.sync.Shared<std.sync.Mutex<overlay.NativeHudState>>, event: overlay.HudNativeEvent) -> overlay.HudRecorder {
+        let _ = event
+        overlay.retained_recorder(retained)
+    }
+    fn present_status(retained: std.sync.Shared<std.sync.Mutex<overlay.NativeHudState>>, status: str) fails { overlay.OverlayError, overlay.TrayError } {
+        std.sync.Shared.with_mutex<overlay.NativeHudState, ()>(retained, |mut current: overlay.NativeHudState| {
+            current.recorder = overlay.HudRecorder.set_status(current.recorder.clone(), status.clone())
+        })
+        std.sync.Shared.with_mutex<Vec<str>, ()>(calls, |mut entries: Vec<str>| entries.push("present".clone()))
+    }
+    fn set_recording_state(recording: bool, paused: bool) fails { overlay.TrayError } {
+        let label = if paused { "paused" } else if recording { "active" } else { "stopped" }
+        std.sync.Shared.with_mutex<Vec<str>, ()>(calls, |mut entries: Vec<str>| entries.push(label.clone()))
+    }
+    fn set_recording_mode(mode: u32) fails { overlay.TrayError } {
+        std.sync.Shared.with_mutex<Vec<str>, ()>(calls, |mut entries: Vec<str>| entries.push("mode-$mode"))
+    }
+}
+
+test "panel semantic intents confirm and preserve exact native targets" {
+    provide { PanelSemanticAtspiFake, blooddrive.engine.AutoConfirm } {
+        let cfg = config.default_config()
+        cfg.control.confirm_destructive = .Some(true)
+        assert hud_semantic_intent_result(cfg.clone(), .LaunchApp, "editor.desktop", "").contains("Launched")
+        assert hud_semantic_intent_result(cfg.clone(), .FocusWindow, "window-token", "").contains("Focused")
+        assert hud_semantic_intent_result(cfg.clone(), .ClipboardPaste, "edit-token", "héllo 😀").contains("Pasted")
+        assert hud_semantic_intent_result(cfg.clone(), .FocusWindow, "missing-token", "").contains("Stale")
+    }
+    provide { PanelSemanticAtspiFake, blooddrive.engine.DenyConfirm } {
+        let cfg = config.default_config()
+        cfg.control.confirm_destructive = .Some(true)
+        assert hud_semantic_intent_result(cfg, .LaunchApp, "editor.desktop", "").contains("cancelled")
+    }
+}
+
+test "pointer motion continuously applies owner and topology guards" {
+    provide { std.sys.Host, std.mem.Arena } {
+        let bounds = desktop.Rect { x: 0, y: 0, width: 100, height: 100 }
+        let owner = overlay.AnnotationOwner.Client { client: host.ClientId { id: 9 } }
+        let layer = overlay.annotation_layer_with_owner(overlay.annotation_layer_at_source(bounds, .None, .Some(5)), owner)
+        let layer = overlay.annotation_layer_with_lifecycle(layer, .ClearOnHover)
+        let layer = overlay.annotation_add(layer, .Rect, [(0, 0), (10, 10)], 0xFFFFFFFF, .None)
+        let recorder = overlay.HudRecorder.at(bounds)
+        recorder.annotations = layer.clone()
+        let retained = overlay.retained_native_hud_state(recorder)
+        defer std.sync.Shared.release_mutex<overlay.NativeHudState>(move retained)
+        let layer_state = retained.share()
+        provide { overlay.NativeTray, MainHudPresentationLive(move layer_state) } {
+            let first = hud_pointer_motion(retained, 5, 5, 5, owner)
+            assert first.annotations.annotations.len() == 0
+            std.sync.Shared.with_mutex<overlay.NativeHudState, ()>(retained, |mut current: overlay.NativeHudState| {
+                current.recorder.annotations = layer.clone()
+            })
+            let second = hud_pointer_motion(retained, 6, 6, 5, owner)
+            assert second.annotations.annotations.len() == 0
+            let snapshot = overlay.retained_recorder(retained)
+            assert snapshot.calls.filter { (call) -> bool => call == "hover" }.len() >= 2
+
+            std.sync.Shared.with_mutex<overlay.NativeHudState, ()>(retained, |mut current: overlay.NativeHudState| {
+                current.recorder.annotations = layer.clone()
+            })
+            let stale = hud_pointer_motion(retained, 5, 5, 6, owner)
+            assert stale.annotations.annotations.len() == 1
+            std.sync.Shared.with_mutex<overlay.NativeHudState, ()>(retained, |mut current: overlay.NativeHudState| {
+                current.recorder.annotations = layer.clone()
+            })
+            let foreign = hud_pointer_motion(retained, 5, 5, 5, .Session)
+            assert foreign.annotations.annotations.len() == 1
+        }
+    }
+}
+
+test "retained slot zero routing converts drag into monitor-relative offset" {
+    provide { std.sys.Host, std.mem.Arena } {
+        let monitor = desktop.Rect { x: 100, y: -50, width: 1280, height: 720 }
+        let recorder = overlay.hud_for_options_at(overlay.default_hud_options(), monitor)
+        let retained = overlay.retained_native_hud_state(recorder)
+        defer std.sync.Shared.release_mutex<overlay.NativeHudState>(move retained)
+        let layer_state = retained.share()
+        provide { overlay.NativeTray, MainHudPresentationLive(move layer_state) } {
+            let .Some(event) = overlay.hud_native_event_from_code(7, 140, 25, "") else { assert false; return }
+            let updated = MainHudPresentation.route_event(retained, event)
+            assert updated.drag_offset == .Some((40, 75))
+            let snapshot = overlay.retained_recorder(retained)
+            assert snapshot.drag_offset == .Some((40, 75))
+            assert snapshot.calls.contains("drag")
+            let _ = hud_retained_session_event(retained, .Pause)
+            assert overlay.retained_recorder(retained).state == .Paused
+            let _ = hud_retained_session_event(retained, .Resume)
+            assert overlay.retained_recorder(retained).state == .Idle
+        }
+    }
+}
+
+test "recording presentation changes only after a typed daemon status" {
+    let calls: std.sync.Shared<std.sync.Mutex<Vec<str>>> = std.sync.Shared.new_mutex(Vec.new<str>())
+    defer std.sync.Shared.release_mutex<Vec<str>>(move calls)
+    let call_layer = calls.share()
+    defer std.sync.Shared.release_mutex<Vec<str>>(move call_layer)
+    provide { MainPresentationSpy(call_layer) } {
+        let retained = overlay.retained_native_hud_state(overlay.HudRecorder.new())
+        defer std.sync.Shared.release_mutex<overlay.NativeHudState>(move retained)
+        let status = session.RecordingStatus.idle()
+        status.state = .ProtectedPaused
+        let text = hud_apply_recording_update(retained, HudRecordingUpdate.Status { status: status.clone() })
+        assert text is .Some
+        if text is .Some(value) { assert value.contains("ProtectedPaused") }
+        let snapshot = overlay.retained_recorder(retained)
+        assert snapshot.status.contains("ProtectedPaused")
+        let entries = std.sync.Shared.with_mutex<Vec<str>, Vec<str>>(calls, |mut entries: Vec<str>| entries.clone())
+        assert entries.contains("paused")
+        assert entries.contains("mode-2")
+        assert entries.contains("present")
+        let before = entries.len()
+        let _ = hud_apply_recording_update(retained, HudRecordingUpdate.Error { detail: "offline" })
+        let after = std.sync.Shared.with_mutex<Vec<str>, Vec<str>>(calls, |mut entries: Vec<str>| entries.clone())
+        assert after.len() == before
+        assert overlay.retained_recorder(retained).status == snapshot.status
+    }
+}
+
 test "HUD recording commands parse and decode typed status" {
     assert hud_recording_request("record start") == .Some(("recording.start", blooddrive.daemon.IpcRequest.RecordingStart { output_dir: .None, monitor_id: .None }))
     assert hud_recording_request("recording stop") == .Some(("recording.stop", blooddrive.daemon.IpcRequest.RecordingStop))
     assert hud_recording_request("record status") == .Some(("recording.status", blooddrive.daemon.IpcRequest.RecordingStatus))
+    assert hud_recording_request("record pause") == .Some(("recording.pause", blooddrive.daemon.IpcRequest.RecordingPause))
+    assert hud_recording_request("record resume") == .Some(("recording.resume", blooddrive.daemon.IpcRequest.RecordingResume))
+    assert hud_recording_unsupported("recording pause")
+    assert hud_recording_unsupported("record resume")
+    assert hud_panel_action("automation", "record pause") == .RecordingPause
+    assert hud_panel_action("automation", "recording resume") == .RecordingResume
+    assert hud_panel_action("automation", "recording status") == .RecordingStatus
     assert hud_recording_request("open editor") is .None
 
     let status = session.RecordingStatus.idle()
@@ -4383,9 +5493,19 @@ test "HUD recording commands parse and decode typed status" {
 test "legacy record commands use the offline session fallback honestly" {
     let env: std.sys.EnvMap = std.sys.EnvMap.from([("HOME", "/home/record-cli")])?
     provide { desktop.Fake, std.sys.Env.Fixed(move env), std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Process.Test, std.sys.Stdio.Capture } {
+        assert recording_ipc_request(cli.RecordCommand.Pause) == blooddrive.daemon.IpcRequest.RecordingPause
+        assert recording_ipc_request(cli.RecordCommand.Resume) == blooddrive.daemon.IpcRequest.RecordingResume
         assert record_command(cli.RecordCommand.Start, .None)? == EXIT_OK
         let started = std.sys.Stdio.CaptureControl.stdout_text()?
         assert started.contains("Recording")
+        std.sys.Stdio.CaptureControl.clear_stdout()
+        assert record_command(cli.RecordCommand.Pause, .None)? == EXIT_OK
+        let paused = std.sys.Stdio.CaptureControl.stdout_text()?
+        assert paused.contains("ProtectedPaused")
+        std.sys.Stdio.CaptureControl.clear_stdout()
+        assert record_command(cli.RecordCommand.Resume, .None)? == EXIT_OK
+        let resumed = std.sys.Stdio.CaptureControl.stdout_text()?
+        assert resumed.contains("Recording")
         assert record_command(cli.RecordCommand.Status, .None)? == EXIT_OK
         // No frames were captured; stop must not invent an MP4.
         assert record_command(cli.RecordCommand.Stop, .None)? == EXIT_RUNTIME
@@ -4404,8 +5524,13 @@ test "HUD quick actions cover every tab without key-value input" {
     assert hud_panel_action("models", "model use mistral") == .UseModel("mistral")
     assert hud_panel_action("models", "route brain basalt mistral") == .RouteModel("brain", "basalt", .Some("mistral"))
     assert hud_panel_action("desktop", "capture region 10 -20 300 200") == .ExportRegion(desktop.Rect { x: 10, y: -20, width: 300, height: 200 })
+    assert hud_panel_action("desktop", "launch app editor.desktop") == .LaunchApp("editor.desktop")
+    assert hud_panel_action("desktop", "focus_window window-token") == .FocusWindow("window-token")
+    assert hud_panel_action("desktop", "clipboard paste edit-token héllo 😀") == .ClipboardPaste("edit-token", "héllo 😀")
     assert hud_panel_action("automation", "recording limit duration 60") == .ConfigUpdate("recording.max_duration_secs", .Integer { number: 60 })
     assert hud_panel_action("settings", "opacity 0.85") == .ConfigUpdate("ui.hud_opacity", .Float { number: 0.85 })
+    assert hud_panel_action("home", "pause") == .Pause
+    assert hud_panel_action("task", "session resume") == .Resume
     assert hud_panel_action("settings", "on-demand off") == .OnDemand(false)
     assert hud_panel_action("memory", "edit 1 replacement") == .ConfigUpdate("memory.edit.1", .String { text: "replacement" })
     assert hud_panel_action("home", "an ordinary desktop task") == .Unknown
@@ -4578,5 +5703,47 @@ input = 'argument'
         } else {
             assert false
         }
+    }
+}
+
+test "direct agent command dispatches without a configured shell profile" {
+    if std.os.target() is .Windows | .Wasm { return }
+    let root = "/tmp/opencode/blooddrive-direct-agent-${std.os.current_pid()}"
+    let env: std.sys.EnvMap = std.sys.EnvMap.from([
+        ("HOME", root.clone()),
+        ("XDG_CONFIG_HOME", "$root/config"),
+        ("PWD", "/tmp"),
+        ("PATH", "$root:/usr/bin:/bin"),
+    ])?
+    let config_text = "version = 2\n# direct agents need no [shell] selection\n"
+    provide { desktop.Fake, audio.Silent, http.Client.Stub(.empty()), voice.LocalWatchSpeechToText, std.tasks.PoolTasks, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Random.Fixed, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Env.Fixed(move env), std.sys.Stdio.Capture, blooddrive.engine.ConsoleConfirm, blooddrive.engine.Permissive, overlay.NullHud, NullMainHudPresentation, MainAtspiFake, mcp_server.McpAtspiHost.Fake, session.FfmpegEncoder, session.FfmpegAudioMuxer, std.mem.Arena, mcp_server.McpDispatchLive, host.SocketHost, host.DaemonAgentPermissionGate } {
+        defer { let _ = std.sys.Fs.remove_tree(root.clone()) catch { e => { let _ = dbg(e); () } } }
+        std.sys.Fs.make_dir_all(root.clone())?
+        std.sys.write_text("$root/codex", """
+#!/bin/sh
+IFS= read -r request || true
+printf '%s\\n' '{"type":"thread.started","thread_id":"direct-thread"}'
+printf '%s\\n' '{"type":"item.completed","item":{"type":"agent_message","text":"direct answer"}}'
+printf '%s\\n' '{"type":"turn.completed"}'
+""")?
+        let chmod = std.sys.command("/bin/chmod")
+        std.sys.arg(mut chmod, "+x")
+        std.sys.arg(mut chmod, "$root/codex")
+        let _ = std.sys.Process.run(chmod)?
+        std.sys.write_text("$root/config.toml", config_text.clone())?
+        let command = cli.parse<cli.Cli>(["--config", "$root/config.toml", "agent", "codex", "direct prompt", "--headless"])?
+        let code = run_cli(command, session.Session.Headless)?
+        assert code == EXIT_OK
+        let output = std.sys.Stdio.CaptureControl.stdout_text()?
+        assert output.contains("direct answer")
+        let state_text = std.sys.Fs.read_text("$root/.local/share/blooddrive/run/session.json")?
+        let state = std.json.decode<RunState>(state_text)?
+        assert state.status == "completed" && state.turns == 1
+        let context_text = std.sys.Fs.read_text("$root/config/blooddrive/agents/codex/agent-shell-context.json")?
+        let context = std.json.decode<host.AgentContext>(context_text)?
+        assert context.conversation_id == .Some("direct-thread")
+        assert context.handoff is .Some
+        assert !std.sys.Fs.exists("$root/config/blooddrive/agent-shell-context.json")?
+        assert std.sys.Fs.read_text("$root/config.toml")? == config_text
     }
 }

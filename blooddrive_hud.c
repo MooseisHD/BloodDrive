@@ -15,6 +15,7 @@
 #include <X11/keysym.h>
 #include <X11/extensions/shape.h>
 #include <ctype.h>
+#include <limits.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -65,13 +66,22 @@ static void *hud_xft_draw_font = NULL;
 static void *hud_xft_draw = NULL;
 static uint64_t hud_xft_color[4] = {0};
 static XImage *hud_image = NULL;
+static XImage *hud_canvas_image = NULL;
 static int hud_cleanup_registered = 0;
 static int hud_image_width = 0;
 static int hud_image_height = 0;
+static int hud_canvas_width = 0;
+static int hud_canvas_height = 0;
 static int hud_x = 0;
 static int hud_y = 0;
+static int hud_canvas_x = 0;
+static int hud_canvas_y = 0;
 static int hud_opaque_frame = 1;
-static double hud_opacity = 0.82;
+static int hud_canvas_opaque_frame = 1;
+/* Blood applies the configured opacity immediately after the first probe.
+ * Start fully opaque so that probe does not spuriously reject the default. */
+static double hud_opacity = 1.0;
+static double hud_canvas_opacity = 1.0;
 static KeyCode hud_stop_keycode = 0;
 static void hud_ungrab_emergency_stop(void);
 
@@ -200,10 +210,11 @@ static int hud_max_int(int a, int b) {
     return a > b ? a : b;
 }
 
-/* Only the collapsed pill is interactive. Panels and metadata surfaces stay
- * click-through, and the Guide canvas never uses this geometry. */
+/* The collapsed pill and expanded panel controls are interactive. Other
+ * metadata surfaces stay click-through, and the Guide canvas never uses this
+ * geometry. */
 static int hud_dimensions_are_collapsed(int w, int h) {
-    return w >= 140 && h >= 28 && w >= h * 7 / 2;
+    return w >= 140 && h >= 28 && (int64_t)w >= ((int64_t)h * 7) / 2;
 }
 
 static int hud_is_collapsed(void) {
@@ -216,7 +227,8 @@ static int hud_is_collapsed(void) {
 static int hud_dimensions_are_expanded_panel(int w, int h) {
     if (hud_dimensions_are_collapsed(w, h)) return 0;
     return w >= 100 && h >= 200 &&
-           w * 5 >= h * 4 && w * 5 <= h * 6;
+           (int64_t)w * 5 >= (int64_t)h * 4 &&
+           (int64_t)w * 5 <= (int64_t)h * 6;
 }
 
 static int hud_is_expanded_panel(void) {
@@ -237,10 +249,10 @@ static int hud_control_rects(uint32_t state, HudRect out[4]) {
     if (button_h <= 0) return 0;
     int gap = hud_max_int(3, w / 60);
     if (gap > pad) gap = pad;
-    int expand_w = hud_max_int(30, w * 15 / 100);
-    int mic_w = hud_max_int(28, w * 14 / 100);
+    int expand_w = hud_max_int(30, (int)((int64_t)w * 15 / 100));
+    int mic_w = hud_max_int(28, (int)((int64_t)w * 14 / 100));
     int pause_w = mic_w;
-    int stop_w = hud_max_int(36, w * 16 / 100);
+    int stop_w = hud_max_int(36, (int)((int64_t)w * 16 / 100));
     int x = pad;
     out[HUD_BUTTON_EXPAND] = (HudRect){ x, pad, expand_w, button_h };
     x += expand_w + gap;
@@ -350,16 +362,17 @@ static int hud_panel_control_enabled(int control) {
 static HudRect hud_panel_rect(int dx, int dy, int dw, int dh) {
     /* Match resample_frame_rgba's forward edge mapping. Each design pixel
      * starts at ceil(design * destination / source), so native chrome and the
-     * upscaled RGBA controls share exactly the same edges. */
-    int x1 = (dx * hud_image_width + HUD_PANEL_BASE_WIDTH - 1) / HUD_PANEL_BASE_WIDTH;
-    int y1 = (dy * hud_image_height + HUD_PANEL_BASE_HEIGHT - 1) / HUD_PANEL_BASE_HEIGHT;
-    int x2 = ((dx + dw) * hud_image_width + HUD_PANEL_BASE_WIDTH - 1) / HUD_PANEL_BASE_WIDTH;
-    int y2 = ((dy + dh) * hud_image_height + HUD_PANEL_BASE_HEIGHT - 1) / HUD_PANEL_BASE_HEIGHT;
+     * upscaled RGBA controls share exactly the same edges.  Use int64_t here:
+     * hi-DPI frames can be large enough to overflow 32-bit design products. */
+    int64_t x1 = ((int64_t)dx * hud_image_width + HUD_PANEL_BASE_WIDTH - 1) / HUD_PANEL_BASE_WIDTH;
+    int64_t y1 = ((int64_t)dy * hud_image_height + HUD_PANEL_BASE_HEIGHT - 1) / HUD_PANEL_BASE_HEIGHT;
+    int64_t x2 = (((int64_t)dx + dw) * hud_image_width + HUD_PANEL_BASE_WIDTH - 1) / HUD_PANEL_BASE_WIDTH;
+    int64_t y2 = (((int64_t)dy + dh) * hud_image_height + HUD_PANEL_BASE_HEIGHT - 1) / HUD_PANEL_BASE_HEIGHT;
     HudRect rect = {
-        .x = x1,
-        .y = y1,
-        .width = x2 - x1,
-        .height = y2 - y1,
+        .x = (int)x1,
+        .y = (int)y1,
+        .width = (int)(x2 - x1),
+        .height = (int)(y2 - y1),
     };
     if (rect.width < 1) rect.width = 1;
     if (rect.height < 1) rect.height = 1;
@@ -390,8 +403,38 @@ static int hud_panel_control_rects(HudRect out[HUD_PANEL_CONTROL_CAP]) {
 }
 
 static int hud_point_in_rect(HudRect rect, int x, int y) {
-    return x >= rect.x && y >= rect.y &&
-           x < rect.x + rect.width && y < rect.y + rect.height;
+    return (int64_t)x >= rect.x && (int64_t)y >= rect.y &&
+           (int64_t)x < (int64_t)rect.x + rect.width &&
+           (int64_t)y < (int64_t)rect.y + rect.height;
+}
+
+static int hud_round_inset(int row, int radius);
+
+/* The input shape and hit testing use the same circular corner approximation
+ * as ShapeBounding.  In particular, a corner pixel is not an implicit button
+ * merely because it lies inside the control's bounding rectangle. */
+static int hud_rounded_rect_contains(HudRect rect, int x, int y, int radius) {
+    if (!hud_point_in_rect(rect, x, y) || rect.width <= 0 || rect.height <= 0) return 0;
+    if (radius > rect.width / 2) radius = rect.width / 2;
+    if (radius > rect.height / 2) radius = rect.height / 2;
+    if (radius < 1) return 1;
+    int row = y - rect.y;
+    int edge = row < radius ? row :
+               (rect.height - 1 - row < radius ? rect.height - 1 - row : radius);
+    int inset = edge < radius ? hud_round_inset(edge, radius) : 0;
+    int column = x - rect.x;
+    return column >= inset && column < rect.width - inset;
+}
+
+static int hud_button_radius(HudRect rect) {
+    int radius = rect.height / 3;
+    return radius > 9 ? 9 : radius;
+}
+
+static int hud_panel_control_radius(int control, HudRect rect) {
+    if (control == HUD_PANEL_PROMPT) return rect.height > 0 ? 7 : 0;
+    int radius = rect.height / 4;
+    return radius > 8 ? 8 : radius;
 }
 
 static int hud_hit_button_local(int x, int y) {
@@ -400,7 +443,7 @@ static int hud_hit_button_local(int x, int y) {
     /* Check stop first so its emergency area always wins any narrow-layout
      * overlap. */
     for (int i = HUD_BUTTON_STOP; i >= HUD_BUTTON_EXPAND; i--) {
-        if (hud_point_in_rect(rects[i], x, y)) return i;
+        if (hud_rounded_rect_contains(rects[i], x, y, hud_button_radius(rects[i]))) return i;
     }
     return HUD_BUTTON_NONE;
 }
@@ -409,7 +452,9 @@ static int hud_hit_panel_control_local(int x, int y) {
     HudRect rects[HUD_PANEL_CONTROL_CAP];
     if (hud_panel_control_rects(rects) != HUD_PANEL_CONTROL_CAP) return HUD_PANEL_NONE;
     for (int i = 0; i < HUD_PANEL_CONTROL_CAP; i++) {
-        if (hud_panel_control_enabled(i) && hud_point_in_rect(rects[i], x, y)) return i;
+        if (hud_panel_control_enabled(i) &&
+            hud_rounded_rect_contains(rects[i], x, y,
+                                      hud_panel_control_radius(i, rects[i]))) return i;
     }
     return HUD_PANEL_NONE;
 }
@@ -646,6 +691,10 @@ static void hud_cleanup(void) {
             XDestroyImage(hud_image);
             hud_image = NULL;
         }
+        if (hud_canvas_image != NULL) {
+            XDestroyImage(hud_canvas_image);
+            hud_canvas_image = NULL;
+        }
         if (hud_window != 0) XDestroyWindow(hud_display, hud_window);
         if (hud_canvas_window != 0) XDestroyWindow(hud_display, hud_canvas_window);
         if (hud_gc != NULL) XFreeGC(hud_display, hud_gc);
@@ -662,10 +711,16 @@ static void hud_cleanup(void) {
         hud_canvas_gc = NULL;
         hud_image_width = 0;
         hud_image_height = 0;
+        hud_canvas_width = 0;
+        hud_canvas_height = 0;
+        hud_canvas_x = 0;
+        hud_canvas_y = 0;
+        hud_canvas_opaque_frame = 1;
     }
 }
 
-static Window hud_create_window(const char *name, GC *gc_out, int interactive) {
+static Window hud_create_window(const char *name, GC *gc_out, int interactive,
+                                double opacity) {
     int screen = DefaultScreen(hud_display);
     Window root = RootWindow(hud_display, screen);
     XSetWindowAttributes attr;
@@ -695,9 +750,9 @@ static Window hud_create_window(const char *name, GC *gc_out, int interactive) {
     Atom states[3] = { above, skip_taskbar, skip_pager };
     XChangeProperty(hud_display, window, state, XA_ATOM, 32, PropModeReplace,
                     (unsigned char *)states, 3);
-    Atom opacity = XInternAtom(hud_display, "_NET_WM_WINDOW_OPACITY", False);
-    uint32_t alpha = (uint32_t)(hud_opacity * 4294967295.0);
-    XChangeProperty(hud_display, window, opacity, XA_CARDINAL, 32, PropModeReplace,
+    Atom opacity_atom = XInternAtom(hud_display, "_NET_WM_WINDOW_OPACITY", False);
+    uint32_t alpha = (uint32_t)(opacity * 4294967295.0);
+    XChangeProperty(hud_display, window, opacity_atom, XA_CARDINAL, 32, PropModeReplace,
                     (unsigned char *)&alpha, 1);
 
     // No keyboard focus is requested. The caller installs the pill's button-
@@ -723,8 +778,9 @@ static int hud_round_inset(int row, int radius) {
     int dy = radius - row;
     int inset = 0;
     while (inset < radius) {
-        int dx = radius - inset;
-        if (dx * dx + dy * dy <= radius * radius) break;
+        int64_t dx = radius - inset;
+        int64_t dy64 = dy;
+        if (dx * dx + dy64 * dy64 <= (int64_t)radius * radius) break;
         inset++;
     }
     return inset;
@@ -734,12 +790,51 @@ static int hud_round_inset(int row, int radius) {
  * panel content is click-through. ShapeBounding rounds only the visible pill;
  * the Guide canvas has an empty input region and remains click-through. */
 static int hud_rounded_pixel_inside(int x, int y, int w, int h) {
+    if (w <= 0 || h <= 0 || x < 0 || y < 0 || x >= w || y >= h) return 0;
     int radius = h / 2;
     if (radius < 4) radius = 4;
     if (radius > h / 2) radius = h / 2;
     int edge = y < radius ? y : (h - 1 - y < radius ? h - 1 - y : radius);
     int inset = edge < radius ? hud_round_inset(edge, radius) : 0;
     return x >= inset && x < w - inset;
+}
+
+static int hud_panel_input_contains(int x, int y) {
+    if (!hud_is_expanded_panel()) return 0;
+    HudRect title = hud_panel_rect(0, 0, HUD_PANEL_BASE_WIDTH, 48);
+    if (hud_point_in_rect(title, x, y)) return 1;
+    HudRect rects[HUD_PANEL_CONTROL_CAP];
+    if (hud_panel_control_rects(rects) != HUD_PANEL_CONTROL_CAP) return 0;
+    for (int i = 0; i < HUD_PANEL_CONTROL_CAP; i++) {
+        if (hud_rounded_rect_contains(rects[i], x, y,
+                                      hud_panel_control_radius(i, rects[i]))) return 1;
+    }
+    return 0;
+}
+
+static void hud_union_rounded_rect(Region region, HudRect rect, int radius) {
+    if (region == NULL || rect.width <= 0 || rect.height <= 0) return;
+    if (radius > rect.width / 2) radius = rect.width / 2;
+    if (radius > rect.height / 2) radius = rect.height / 2;
+    if (radius < 1) {
+        XRectangle all = {
+            .x = (short)rect.x, .y = (short)rect.y,
+            .width = (unsigned short)rect.width,
+            .height = (unsigned short)rect.height,
+        };
+        XUnionRectWithRegion(&all, region, region);
+        return;
+    }
+    for (int row = 0; row < rect.height; row++) {
+        int edge = row < radius ? row :
+                   (rect.height - 1 - row < radius ? rect.height - 1 - row : radius);
+        int inset = edge < radius ? hud_round_inset(edge, radius) : 0;
+        XRectangle scanline = {
+            .x = (short)(rect.x + inset), .y = (short)(rect.y + row),
+            .width = (unsigned short)(rect.width - inset * 2), .height = 1,
+        };
+        XUnionRectWithRegion(&scanline, region, region);
+    }
 }
 
 static void hud_update_shapes(void) {
@@ -752,13 +847,8 @@ static void hud_update_shapes(void) {
         HudRect rects[HUD_PANEL_CONTROL_CAP];
         if (hud_panel_control_rects(rects) == HUD_PANEL_CONTROL_CAP) {
             for (int i = 0; i < HUD_PANEL_CONTROL_CAP; i++) {
-                XRectangle rect = {
-                    .x = (short)rects[i].x,
-                    .y = (short)rects[i].y,
-                    .width = (unsigned short)rects[i].width,
-                    .height = (unsigned short)rects[i].height,
-                };
-                XUnionRectWithRegion(&rect, input, input);
+                hud_union_rounded_rect(input, rects[i],
+                                       hud_panel_control_radius(i, rects[i]));
             }
         }
         HudRect title = hud_panel_rect(0, 0, 520, 48);
@@ -770,10 +860,10 @@ static void hud_update_shapes(void) {
         };
         XUnionRectWithRegion(&drag, input, input);
     } else {
-        /* The whole pill is draggable. Individual controls still activate on
-         * release; gaps and padding are drag surface, not dead click-through. */
-        XRectangle all = { 0, 0, (unsigned short)w, (unsigned short)h };
-        XUnionRectWithRegion(&all, input, input);
+        /* The rounded pill is draggable. Individual controls still activate
+         * on release; gaps and padding are drag surface, not dead click-through. */
+        HudRect pill = { 0, 0, w, h };
+        hud_union_rounded_rect(input, pill, h / 2);
     }
     XShapeCombineRegion(hud_display, hud_window, ShapeInput, 0, 0, input, ShapeSet);
     XDestroyRegion(input);
@@ -781,20 +871,10 @@ static void hud_update_shapes(void) {
     if (hud_is_collapsed()) {
         Region bounds = XCreateRegion();
         if (bounds != NULL) {
+            HudRect pill = { 0, 0, w, h };
             int radius = h / 2;
             if (radius < 4) radius = 4;
-            if (radius > h / 2) radius = h / 2;
-            for (int y = 0; y < h; y++) {
-                int edge = y < radius ? y : (h - 1 - y < radius ? h - 1 - y : radius);
-                int inset = edge < radius ? hud_round_inset(edge, radius) : 0;
-                XRectangle row = {
-                    .x = (short)inset,
-                    .y = (short)y,
-                    .width = (unsigned short)(w - inset * 2),
-                    .height = 1,
-                };
-                XUnionRectWithRegion(&row, bounds, bounds);
-            }
+            hud_union_rounded_rect(bounds, pill, radius);
             XShapeCombineRegion(hud_display, hud_window, ShapeBounding, 0, 0, bounds, ShapeSet);
             XDestroyRegion(bounds);
         }
@@ -877,11 +957,12 @@ static int hud_ensure(void) {
         hud_cleanup_registered = 1;
     }
     if (hud_window == 0) {
-        hud_window = hud_create_window("BloodDrive HUD", &hud_gc, 1);
+        hud_window = hud_create_window("BloodDrive HUD", &hud_gc, 1, hud_opacity);
         if (hud_window == 0) return -1;
     }
     if (hud_canvas_window == 0) {
-        hud_canvas_window = hud_create_window("BloodDrive Guide annotations", &hud_canvas_gc, 0);
+        hud_canvas_window = hud_create_window("BloodDrive Guide annotations", &hud_canvas_gc, 0,
+                                               hud_canvas_opacity);
         if (hud_canvas_window == 0) return -1;
     }
     if (hud_font == NULL) {
@@ -895,6 +976,14 @@ static int hud_ensure(void) {
     (void)hud_xft_load();
     XSync(hud_display, False);
     return 0;
+}
+
+static int hud_rgba_frame_is_opaque(const uint8_t *rgba, size_t frame_bytes) {
+    if (rgba == NULL || frame_bytes < 4 || frame_bytes % 4u != 0) return 0;
+    for (size_t i = 3; i < frame_bytes; i += 4) {
+        if (rgba[i] != 255) return 0;
+    }
+    return 1;
 }
 
 static XImage *hud_make_image(uint32_t width, uint32_t height,
@@ -1275,7 +1364,7 @@ static void hud_draw_panel_chrome(void) {
             hud_draw_panel_button(rects[i], i, hud_quick_labels[selected][slot], 0);
         }
     }
-    HudRect bottom_band = hud_panel_rect(0, 572, w, 68);
+    HudRect bottom_band = hud_panel_rect(0, 572, HUD_PANEL_BASE_WIDTH, 68);
     hud_fill_rect(bottom_band.x, bottom_band.y, bottom_band.width, bottom_band.height, 0xFF181519);
     hud_draw_text_width(hud_panel_rect(16, 0, 0, 0).x,
                         hud_panel_rect(0, 584, 0, 0).y, w - hud_panel_rect(32, 0, 0, 0).x,
@@ -1336,6 +1425,15 @@ static void hud_redraw(void) {
     XSync(hud_display, False);
 }
 
+static void hud_redraw_canvas(void) {
+    if (hud_display == NULL || hud_canvas_window == 0 || hud_canvas_gc == NULL ||
+        hud_canvas_image == NULL) return;
+    XPutImage(hud_display, hud_canvas_window, hud_canvas_gc, hud_canvas_image,
+              0, 0, 0, 0, (unsigned int)hud_canvas_width,
+              (unsigned int)hud_canvas_height);
+    XSync(hud_display, False);
+}
+
 int64_t blooddrive_hud_show(int32_t x, int32_t y, uint32_t width, uint32_t height,
                             const uint8_t *rgba, int64_t cap) {
     if (hud_ensure() != 0) return -1;
@@ -1357,12 +1455,7 @@ int64_t blooddrive_hud_show(int32_t x, int32_t y, uint32_t width, uint32_t heigh
             }
         }
     } else {
-        for (size_t i = 3; i < frame_bytes; i += 4) {
-            if (rgba[i] != 255) {
-                hud_opaque_frame = 0;
-                break;
-            }
-        }
+        hud_opaque_frame = hud_rgba_frame_is_opaque(rgba, frame_bytes);
     }
     int geometry_changed = hud_image_width != (int)width || hud_image_height != (int)height;
     if (geometry_changed && hud_prompt_editing) hud_restore_focus();
@@ -1392,14 +1485,19 @@ int64_t blooddrive_hud_show_canvas(int32_t x, int32_t y, uint32_t width, uint32_
     uint8_t *pixels = NULL;
     XImage *image = hud_make_image(width, height, rgba, cap, &pixels);
     if (image == NULL) return -1;
+    size_t frame_bytes = (size_t)width * (size_t)height * 4u;
+    hud_canvas_opaque_frame = hud_rgba_frame_is_opaque(rgba, frame_bytes);
+    if (hud_canvas_image != NULL) XDestroyImage(hud_canvas_image);
+    hud_canvas_image = image;
+    hud_canvas_width = (int)width;
+    hud_canvas_height = (int)height;
+    hud_canvas_x = x;
+    hud_canvas_y = y;
     XMoveResizeWindow(hud_display, hud_canvas_window, x, y, width, height);
     XMapWindow(hud_display, hud_canvas_window);
-    XPutImage(hud_display, hud_canvas_window, hud_canvas_gc, image, 0, 0, 0, 0,
-              width, height);
-    XSync(hud_display, False);
-    XDestroyImage(image);
+    hud_redraw_canvas();
     (void)pixels;
-    return (int64_t)((size_t)width * (size_t)height * 4u);
+    return (int64_t)frame_bytes;
 }
 
 int64_t blooddrive_hud_hide_canvas(void) {
@@ -1458,7 +1556,7 @@ int64_t blooddrive_hud_set_confirmation(const char *prompt) {
     if (hud_panel_focus == HUD_PANEL_APPROVE || hud_panel_focus == HUD_PANEL_REJECT)
         hud_panel_focus = HUD_PANEL_NONE;
     hud_copy_text(hud_prompt, sizeof(hud_prompt), prompt);
-    hud_confirmation_pending = prompt != NULL && prompt[0] != '\0';
+    hud_confirmation_pending = hud_text_has_nonspace(prompt);
     hud_redraw();
     return 0;
 }
@@ -1485,8 +1583,13 @@ int64_t blooddrive_hud_set_panel_prompt(const char *prompt) {
     return 0;
 }
 
+/* Never retain a sharing claim after the native surfaces become translucent. */
 int64_t blooddrive_hud_set_annotations_shared(int32_t shared) {
-    hud_annotations_shared = shared != 0;
+    int allowed = shared != 0;
+    if (allowed && (!hud_opaque_frame || !hud_canvas_opaque_frame ||
+                    !(hud_opacity >= 1.0 && hud_opacity <= 1.0) ||
+                    !(hud_canvas_opacity >= 1.0 && hud_canvas_opacity <= 1.0))) allowed = 0;
+    hud_annotations_shared = allowed;
     return 0;
 }
 
@@ -1495,12 +1598,22 @@ int64_t blooddrive_hud_annotations_shared(void) {
 }
 
 int64_t blooddrive_hud_set_opacity(double value) {
-    if (hud_display == NULL || hud_window == 0 || value < 0.2 || value > 1.0) return -1;
+    /* Written as a positive range check so NaN is rejected as well. */
+    if (hud_display == NULL || hud_window == 0 ||
+        !(value >= 0.2 && value <= 1.0)) return -1;
     hud_opacity = value;
-    uint32_t alpha = (uint32_t)(hud_opacity * 4294967295.0);
+    hud_canvas_opacity = value;
+    /* Blood publishes annotation sharing just before applying opacity.  A
+     * translucent update invalidates the earlier positive probe. */
+    if (value < 1.0) hud_annotations_shared = 0;
+    uint32_t alpha = (uint32_t)(value * 4294967295.0);
     Atom opacity = XInternAtom(hud_display, "_NET_WM_WINDOW_OPACITY", False);
     XChangeProperty(hud_display, hud_window, opacity, XA_CARDINAL, 32, PropModeReplace,
                     (unsigned char *)&alpha, 1);
+    if (hud_canvas_window != 0) {
+        XChangeProperty(hud_display, hud_canvas_window, opacity, XA_CARDINAL, 32, PropModeReplace,
+                        (unsigned char *)&alpha, 1);
+    }
     XSync(hud_display, False);
     return 0;
 }
@@ -1643,7 +1756,7 @@ static void hud_handle_panel_pointer_event(XEvent *event) {
         hud_panel_hover = hud_panel_pressed;
         if (hud_panel_pressed != HUD_PANEL_NONE) hud_panel_focus = hud_panel_pressed;
         hud_dragging = 0;
-        hud_press_draggable = 1;
+        hud_press_draggable = hud_panel_input_contains(event->xbutton.x, event->xbutton.y);
         hud_press_root_x = event->xbutton.x_root;
         hud_press_root_y = event->xbutton.y_root;
         hud_press_window_x = hud_x;
@@ -1735,7 +1848,8 @@ static void hud_handle_event(XEvent *event) {
         hud_pressed_button = hud_hit_button_local(event->xbutton.x, event->xbutton.y);
         hud_hover_button = hud_pressed_button;
         hud_dragging = 0;
-        hud_press_draggable = 1;
+        hud_press_draggable = hud_rounded_pixel_inside(event->xbutton.x, event->xbutton.y,
+                                                       hud_image_width, hud_image_height);
         hud_press_root_x = event->xbutton.x_root;
         hud_press_root_y = event->xbutton.y_root;
         hud_press_window_x = hud_x;
@@ -1859,53 +1973,239 @@ static int hud_probe_error_handler(Display *display, XErrorEvent *event) {
     return 0;
 }
 
-// Probe actual root captures on X11.  Wayland/XWayland and translucent frames
-// return unknown: a skip-pager hint is not proof of capture exclusion.  The
-// probe briefly unmaps only our own pill, never another application's window.
+static int hud_contains_case(const char *text, const char *needle) {
+    if (text == NULL || needle == NULL) return 0;
+    size_t length = strlen(needle);
+    if (length == 0) return 1;
+    for (const char *p = text; *p != '\0'; p++) {
+        if (strncasecmp(p, needle, length) == 0) return 1;
+    }
+    return 0;
+}
+
+/* XWayland can advertise an X11 session while still having a Wayland compositor
+ * underneath it.  Its XWAYLAND extension is authoritative when present.  The
+ * optional server pid provides a second check on servers which do not advertise
+ * that extension; an absent pid property is not an error on plain X servers. */
+static int hud_backend_unavailable(Display *display) {
+    const char *session = getenv("XDG_SESSION_TYPE");
+    if (getenv("WAYLAND_DISPLAY") != NULL || session == NULL ||
+        hud_contains_case(session, "wayland")) return 1;
+    const char *vendor = ServerVendor(display);
+    if (vendor == NULL || hud_contains_case(vendor, "xwayland") ||
+        hud_contains_case(vendor, "wayland")) return 1;
+    int extension_opcode = 0;
+    int extension_event = 0;
+    int extension_error = 0;
+    if (XQueryExtension(display, "XWAYLAND", &extension_opcode,
+                        &extension_event, &extension_error)) return 1;
+
+    Atom pid_atom = XInternAtom(display, "_NET_WM_PID", True);
+    if (pid_atom == None) return 0;
+    Atom actual_type = None;
+    int actual_format = 0;
+    unsigned long items = 0;
+    unsigned long bytes_after = 0;
+    unsigned char *property = NULL;
+    int status = XGetWindowProperty(display, DefaultRootWindow(display), pid_atom,
+                                    0, 1, False, XA_CARDINAL, &actual_type,
+                                    &actual_format, &items, &bytes_after, &property);
+    if (status != Success) {
+        if (property != NULL) XFree(property);
+        return 1;
+    }
+    if (actual_type == None && items == 0 && property == NULL) return 0;
+    if (actual_type != XA_CARDINAL || actual_format != 32 ||
+        items < 1 || property == NULL) {
+        if (property != NULL) XFree(property);
+        return 1;
+    }
+    unsigned long pid = *(unsigned long *)property;
+    XFree(property);
+    if (pid == 0) return 1;
+    char path[64];
+    snprintf(path, sizeof(path), "/proc/%lu/comm", pid);
+    FILE *comm_file = fopen(path, "r");
+    if (comm_file == NULL) return 1;
+    char comm[128];
+    char *line = fgets(comm, sizeof(comm), comm_file);
+    fclose(comm_file);
+    if (line == NULL) return 1;
+    return hud_contains_case(comm, "xwayland") || hud_contains_case(comm, "wayland") ? 1 : 0;
+}
+
+static XImage *hud_x_get_root_image(Display *display, Window root, int x, int y,
+                                    unsigned int width, unsigned int height) {
+    return XGetImage(display, root, x, y, width, height, AllPlanes, ZPixmap);
+}
+
+static Window hud_x_get_root(Display *display) {
+    return DefaultRootWindow(display);
+}
+
+static int hud_x_sync(Display *display) {
+    return XSync(display, False);
+}
+
+static unsigned long hud_x_get_pixel(XImage *image, int x, int y) {
+    return XGetPixel(image, x, y);
+}
+
+static int hud_x_destroy_image(XImage *image) {
+    return XDestroyImage(image);
+}
+
+/* Private test seam: production uses Xlib, while native tests can supply a
+ * deterministic root-image/unmap/map implementation without an X server.  It
+ * is deliberately private and does not alter the established intent ABI. */
+typedef struct {
+    int (*get_attributes)(Display *, Window, XWindowAttributes *);
+    XImage *(*get_root_image)(Display *, Window, int, int, unsigned int, unsigned int);
+    Window (*get_root)(Display *);
+    int (*sync)(Display *);
+    int (*unmap_window)(Display *, Window);
+    int (*map_window)(Display *, Window);
+    XErrorHandler (*set_error_handler)(XErrorHandler);
+    unsigned long (*get_pixel)(XImage *, int, int);
+    int (*destroy_image)(XImage *);
+    int (*backend_unavailable)(Display *);
+} HudCaptureOps;
+
+static HudCaptureOps hud_capture_ops = {
+    .get_attributes = XGetWindowAttributes,
+    .get_root_image = hud_x_get_root_image,
+    .get_root = hud_x_get_root,
+    .sync = hud_x_sync,
+    .unmap_window = XUnmapWindow,
+    .map_window = XMapWindow,
+    .set_error_handler = XSetErrorHandler,
+    .get_pixel = hud_x_get_pixel,
+    .destroy_image = hud_x_destroy_image,
+    .backend_unavailable = hud_backend_unavailable,
+};
+
+/* Probe actual root captures on X11.  Both our pill and Guide canvas must be
+ * viewable and opaque.  The visible root is captured before unmapping both;
+ * the hidden root is captured after both are unmapped, and both are always
+ * mapped again before the result is returned.  Partial X errors and missing
+ * canvas state produce unknown (-1), never a positive exclusion claim. */
 int blooddrive_hud_capture_exclusion(void) {
-    if (hud_display == NULL || hud_window == 0 || hud_image == NULL) return -1;
-    if (getenv("WAYLAND_DISPLAY") != NULL || getenv("XDG_SESSION_TYPE") == NULL ||
-        strcmp(getenv("XDG_SESSION_TYPE"), "wayland") == 0 || !hud_opaque_frame) {
+    if (hud_display == NULL || hud_window == 0 || hud_canvas_window == 0 ||
+        hud_image == NULL || hud_canvas_image == NULL ||
+        hud_image_width <= 0 || hud_image_height <= 0 ||
+        hud_canvas_width <= 0 || hud_canvas_height <= 0) return -1;
+    if (!hud_opaque_frame || !hud_canvas_opaque_frame ||
+        !(hud_opacity >= 1.0 && hud_opacity <= 1.0) ||
+        !(hud_canvas_opacity >= 1.0 && hud_canvas_opacity <= 1.0)) return -1;
+    if (hud_capture_ops.get_attributes == NULL || hud_capture_ops.get_root_image == NULL ||
+        hud_capture_ops.get_root == NULL || hud_capture_ops.sync == NULL ||
+        hud_capture_ops.unmap_window == NULL || hud_capture_ops.map_window == NULL ||
+        hud_capture_ops.set_error_handler == NULL || hud_capture_ops.get_pixel == NULL ||
+        hud_capture_ops.destroy_image == NULL || hud_capture_ops.backend_unavailable == NULL)
         return -1;
-    }
-    XWindowAttributes attributes;
-    if (!XGetWindowAttributes(hud_display, hud_window, &attributes) ||
-        attributes.map_state != IsViewable) return -1;
-    int screen = DefaultScreen(hud_display);
-    Window root = RootWindow(hud_display, screen);
-    XErrorHandler saved = XSetErrorHandler(hud_probe_error_handler);
+
+    XErrorHandler saved = hud_capture_ops.set_error_handler(hud_probe_error_handler);
     hud_probe_error = 0;
-    XImage *visible = XGetImage(hud_display, root, hud_x, hud_y,
-                                (unsigned int)hud_image_width,
-                                (unsigned int)hud_image_height, AllPlanes, ZPixmap);
-    XSync(hud_display, False);
-    XUnmapWindow(hud_display, hud_window);
-    XSync(hud_display, False);
-    XImage *hidden = XGetImage(hud_display, root, hud_x, hud_y,
-                               (unsigned int)hud_image_width,
-                               (unsigned int)hud_image_height, AllPlanes, ZPixmap);
-    XSync(hud_display, False);
-    XMapWindow(hud_display, hud_window);
-    XSync(hud_display, False);
-    hud_redraw();
-    XSetErrorHandler(saved);
-    if (hud_probe_error || visible == NULL || hidden == NULL) {
-        if (visible != NULL) XDestroyImage(visible);
-        if (hidden != NULL) XDestroyImage(hidden);
-        return -1;
+    XImage *visible = NULL;
+    XImage *hidden = NULL;
+    int unmapped = 0;
+    int map_failed = 0;
+    int unavailable = hud_capture_ops.backend_unavailable(hud_display);
+    if (!hud_capture_ops.sync(hud_display)) hud_probe_error = 1;
+    if (unavailable || hud_probe_error) goto fail;
+
+    XWindowAttributes pill_attributes;
+    XWindowAttributes canvas_attributes;
+    memset(&pill_attributes, 0, sizeof(pill_attributes));
+    memset(&canvas_attributes, 0, sizeof(canvas_attributes));
+    if (!hud_capture_ops.get_attributes(hud_display, hud_window, &pill_attributes) ||
+        !hud_capture_ops.get_attributes(hud_display, hud_canvas_window, &canvas_attributes) ||
+        hud_probe_error || pill_attributes.map_state != IsViewable ||
+        canvas_attributes.map_state != IsViewable ||
+        pill_attributes.width != hud_image_width || pill_attributes.height != hud_image_height ||
+        canvas_attributes.width != hud_canvas_width || canvas_attributes.height != hud_canvas_height) {
+        goto fail;
     }
+
+    int64_t left = pill_attributes.x < canvas_attributes.x ? pill_attributes.x : canvas_attributes.x;
+    int64_t top = pill_attributes.y < canvas_attributes.y ? pill_attributes.y : canvas_attributes.y;
+    int64_t right = (int64_t)pill_attributes.x + pill_attributes.width;
+    int64_t canvas_right = (int64_t)canvas_attributes.x + canvas_attributes.width;
+    if (canvas_right > right) right = canvas_right;
+    int64_t bottom = (int64_t)pill_attributes.y + pill_attributes.height;
+    int64_t canvas_bottom = (int64_t)canvas_attributes.y + canvas_attributes.height;
+    if (canvas_bottom > bottom) bottom = canvas_bottom;
+    int64_t probe_width = right - left;
+    int64_t probe_height = bottom - top;
+    if (left < INT_MIN || top < INT_MIN || right > INT_MAX || bottom > INT_MAX ||
+        probe_width <= 0 || probe_height <= 0 || probe_width > INT_MAX ||
+        probe_height > INT_MAX ||
+        (uint64_t)probe_width * (uint64_t)probe_height > HUD_MAX_FRAME_BYTES / 4u) {
+        goto fail;
+    }
+    Window root = hud_capture_ops.get_root(hud_display);
+    if (root == None) goto fail;
+    visible = hud_capture_ops.get_root_image(hud_display, root, (int)left, (int)top,
+                                              (unsigned int)probe_width,
+                                              (unsigned int)probe_height);
+    if (!hud_capture_ops.sync(hud_display)) hud_probe_error = 1;
+    if (visible == NULL || hud_probe_error) goto fail;
+
+    /* Unmap both even if one request reports an error; the common restore path
+     * below still maps both and redraws both retained images. */
+    if (!hud_capture_ops.unmap_window(hud_display, hud_window)) hud_probe_error = 1;
+    if (!hud_capture_ops.unmap_window(hud_display, hud_canvas_window)) hud_probe_error = 1;
+    unmapped = 1;
+    if (!hud_capture_ops.sync(hud_display)) hud_probe_error = 1;
+    hidden = hud_capture_ops.get_root_image(hud_display, root, (int)left, (int)top,
+                                             (unsigned int)probe_width,
+                                             (unsigned int)probe_height);
+    if (!hud_capture_ops.sync(hud_display)) hud_probe_error = 1;
+
+    if (!hud_capture_ops.map_window(hud_display, hud_window)) {
+        hud_probe_error = 1;
+        map_failed = 1;
+    }
+    if (!hud_capture_ops.map_window(hud_display, hud_canvas_window)) {
+        hud_probe_error = 1;
+        map_failed = 1;
+    }
+    if (!hud_capture_ops.sync(hud_display)) {
+        hud_probe_error = 1;
+        map_failed = 1;
+    }
+    unmapped = map_failed;
+    hud_redraw();
+    hud_redraw_canvas();
+    if (hud_probe_error || hidden == NULL) goto fail;
+
     int same = 1;
-    for (int y = 0; y < hud_image_height && same; y++) {
-        for (int x = 0; x < hud_image_width; x++) {
-            if (XGetPixel(visible, x, y) != XGetPixel(hidden, x, y)) {
+    for (int y = 0; y < (int)probe_height && same; y++) {
+        for (int x = 0; x < (int)probe_width; x++) {
+            if (hud_capture_ops.get_pixel(visible, x, y) !=
+                hud_capture_ops.get_pixel(hidden, x, y)) {
                 same = 0;
                 break;
             }
         }
     }
-    XDestroyImage(visible);
-    XDestroyImage(hidden);
-    // Identical visible/hidden roots prove exclusion; differing roots prove the
-    // pill was present.  No compositor hint is being treated as a guarantee.
+    hud_capture_ops.destroy_image(visible);
+    hud_capture_ops.destroy_image(hidden);
+    hud_capture_ops.set_error_handler(saved);
+    /* Identical roots prove that neither surface was captured.  Different roots
+     * prove that at least one was present; neither case invents a guarantee. */
     return same ? 1 : 0;
+
+fail:
+    if (unmapped) {
+        if (!hud_capture_ops.map_window(hud_display, hud_window)) hud_probe_error = 1;
+        if (!hud_capture_ops.map_window(hud_display, hud_canvas_window)) hud_probe_error = 1;
+        if (!hud_capture_ops.sync(hud_display)) hud_probe_error = 1;
+        hud_redraw();
+        hud_redraw_canvas();
+    }
+    if (visible != NULL) hud_capture_ops.destroy_image(visible);
+    if (hidden != NULL) hud_capture_ops.destroy_image(hidden);
+    hud_capture_ops.set_error_handler(saved);
+    return -1;
 }

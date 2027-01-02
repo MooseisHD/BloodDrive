@@ -73,6 +73,10 @@ shareable extern service WaylandSys {
     fn blooddrive_atspi_focus(mut dst: [u8]) -> i64 = "blooddrive_atspi_focus";
     fn blooddrive_atspi_foreground(mut dst: [u8]) -> i64 = "blooddrive_atspi_foreground";
     fn blooddrive_atspi_observation(mut dst: [u8]) -> i64 = "blooddrive_atspi_observation";
+    /// Observation walk with request-scoped node/depth/role-name-UTF-8-byte/
+    /// deadline budgets. Zero is an immediate, fail-closed budget. The result retains
+    /// earlier nodes and any UTF-8-clipped current node with `truncated=true`.
+    fn blooddrive_atspi_observation_budget(mut dst: [u8], nodes: u64, depth: u64, utf8_bytes: u64, deadline_ns: u64) -> i64 = "blooddrive_atspi_observation_budget";
     fn blooddrive_png_bound(raw_size: u64) -> i64 = "blooddrive_png_bound";
     fn blooddrive_png_encode_rgba(pixels: [u8], width: u32, height: u32, mut dst: [u8], cap: i64) -> i64 = "blooddrive_png_encode_rgba";
     /// Bounded native push-button records, using the same H/N wire format as
@@ -82,6 +86,17 @@ shareable extern service WaylandSys {
     /// push button's Action interface. 0=pressed, -2=stale, -3=ambiguous,
     /// -4=incomplete, -1=other failure.
     fn blooddrive_atspi_press_button(application: std.ffi.CStr, pid: i64, label: std.ffi.CStr, window: std.ffi.CStr, element_token: std.ffi.CStr, press_index: i64) -> i64 = "blooddrive_atspi_press_button";
+    /// Recheck one stable node token and invoke its indexed AT-SPI Action.
+    /// 0=acted, -2=stale, -3=ambiguous, -4=incomplete, -1=other failure.
+    fn blooddrive_atspi_action(element_token: std.ffi.CStr, action_index: i64) -> i64 = "blooddrive_atspi_action";
+    /// Exact XDG application launch. 0=launched, -1=unavailable, -2=invalid,
+    /// -3=not found, -4=launcher failure, -5=ambiguous application name.
+    fn blooddrive_atspi_launch_app(target: std.ffi.CStr) -> i64 = "blooddrive_atspi_launch_app";
+    /// Fresh stable-window recheck followed by Component.GrabFocus.
+    fn blooddrive_atspi_focus_window(element_token: std.ffi.CStr) -> i64 = "blooddrive_atspi_focus_window";
+    /// Fresh editable-node recheck, focus, then UTF-8 EditableText insertion.
+    fn blooddrive_atspi_paste_text(element_token: std.ffi.CStr, text: std.ffi.CStr) -> i64 = "blooddrive_atspi_paste_text";
+    fn blooddrive_atspi_clipboard_paste(element_token: std.ffi.CStr, text: std.ffi.CStr) -> i64 = "blooddrive_atspi_clipboard_paste";
     fn blooddrive_atspi_insert_text(text: std.ffi.CStr) -> i64 = "blooddrive_atspi_insert_text";
     fn blooddrive_atspi_key_event(text: std.ffi.CStr, pressed: i64) -> i64 = "blooddrive_atspi_key_event";
     fn blooddrive_atspi_focus_editable() -> i64 = "blooddrive_atspi_focus_editable";
@@ -120,11 +135,13 @@ shareable extern service PortalSys {
     fn blooddrive_portal_capabilities() -> i64 = "blooddrive_portal_capabilities";
     /// The combined session handshake (RemoteDesktop CreateSession ->
     /// SelectDevices -> ScreenCast SelectSources -> RemoteDesktop Start ->
-    /// OpenPipeWireRemote); writes "node=<n> width=<w> height=<h> canvas_w=<cw>
-    /// canvas_h=<ch>"; bytes written or negative.
+    /// OpenPipeWireRemote); writes the primary stream, every authorized
+    /// stream rectangle, and the actual canvas origin/size; bytes or negative.
     fn blooddrive_portal_screencast(mut dst: [u8]) -> i64 = "blooddrive_portal_screencast";
     /// One composed frame (all shared monitors) into tightly packed RGBA8;
-    /// bytes written or negative.
+    /// bytes written or negative.  The destination is already zeroed.
+    fn blooddrive_portal_capture_canvas(mut dst: [u8], width: i64, height: i64) -> i64 = "blooddrive_portal_capture_canvas";
+    /// Zeroing full-canvas entry point for native compatibility callers.
     fn blooddrive_portal_capture(mut dst: [u8], width: i64, height: i64) -> i64 = "blooddrive_portal_capture";
     /// Bound one-shot frame sharing to one multi-output observation.
     fn blooddrive_portal_batch_scope(regions: i64) -> i64 = "blooddrive_portal_batch_scope";
@@ -133,8 +150,8 @@ shareable extern service PortalSys {
     /// Copy and nearest-neighbour resample one logical portal frame into a
     /// physical RGBA canvas. Returns 0 on success and negative on invalid input.
     fn blooddrive_copy_portal_region(mut dst: [u8], dst_w: u32, dst_h: u32, src: [u8], src_w: u32, src_h: u32, dx: i64, dy: i64, copy_w: u32, copy_h: u32) -> i64 = "blooddrive_copy_portal_region";
-    /// The cached primary stream: "node=<n> width=<w> height=<h>"; negative
-    /// when no session is live.
+    /// The complete cached stream/canvas descriptor; negative when no session
+    /// is live or its geometry is malformed.
     fn blooddrive_portal_stream_info(mut dst: [u8]) -> i64 = "blooddrive_portal_stream_info";
     /// Ensure the combined session; 1 when live, negative on error.
     fn blooddrive_portal_remote_ensure() -> i64 = "blooddrive_portal_remote_ensure";
@@ -162,24 +179,71 @@ shareable extern service PortalSys {
     fn blooddrive_portal_mark_owner() -> i64 = "blooddrive_portal_mark_owner";
 }
 
+/// One authorized logical stream rectangle from the portal Start response.
+@derive(Copy, std.Eq, std.Show)
+pub struct PortalStreamRegion {
+    node: u32,
+    x: i32,
+    y: i32,
+    width: u32,
+    height: u32,
+}
+
 /// The shared ScreenCast stream reported by the portal handshake (node id,
 /// optional pipewire serial, stream geometry, composed canvas over all
-/// shared monitors).
+/// shared monitors).  Canvas origin fields are explicit so a missing origin
+/// can never be confused with a valid origin at (0, 0).
 @derive(Copy, std.Eq, std.Show)
 pub struct PortalStreamInfo {
     node: u64,
     serial: Option<u64>,
     width: u32,
     height: u32,
-    /// Composed canvas width over all shared monitors (0 = the stream size).
+    /// Composed canvas width over all shared monitors (0 = unspecified).
     canvas_w: u32 = 0,
-    /// Composed canvas height over all shared monitors (0 = the stream size).
+    /// Composed canvas height over all shared monitors (0 = unspecified).
     canvas_h: u32 = 0,
+    canvas_x: i64 = 0,
+    canvas_y: i64 = 0,
+    has_canvas: bool = false,
+    has_canvas_origin: bool = false,
 }
 
-/// Parses the shim's descriptor "node=<n> [serial=<s>] width=<w> height=<h>
-/// [canvas_w=<cw> canvas_h=<ch>]" (serial/canvas optional). Pure; .None
-/// when the descriptor lacks node/width/height.
+priv fn portal_parse_u64(text: str) -> Option<u64> {
+    let parsed: Option<u64> = try { .Some(std.num.parse_u64(text)?) } catch {
+        std.Malformed { .. } | std.Overflow { .. } => .None,
+    }
+    parsed
+}
+
+priv fn portal_parse_i64(text: str) -> Option<i64> {
+    let parsed: Option<i64> = try { .Some(std.num.parse_i64(text)?) } catch {
+        std.Malformed { .. } | std.Overflow { .. } => .None,
+    }
+    parsed
+}
+
+/// Parses one `stream=node:x:y:width:height` descriptor record.  Sizes are
+/// positive signed-portal values; positions retain their signed origin.
+priv fn portal_parse_stream_region(part: str) -> Option<PortalStreamRegion> {
+    let fields = part.split(":")
+    if fields.len() != 5 { return .None }
+    let node = portal_parse_u64(fields.get_cloned(0) ?? "") ?? return .None
+    let x = portal_parse_i64(fields.get_cloned(1) ?? "") ?? return .None
+    let y = portal_parse_i64(fields.get_cloned(2) ?? "") ?? return .None
+    let width = portal_parse_u64(fields.get_cloned(3) ?? "") ?? return .None
+    let height = portal_parse_u64(fields.get_cloned(4) ?? "") ?? return .None
+    if node == 0 || node > 4294967295 || width == 0 || height == 0 ||
+        width > 2147483647 || height > 2147483647 ||
+        x < -2147483648 || x > 2147483647 || y < -2147483648 || y > 2147483647 {
+        return .None
+    }
+    .Some(PortalStreamRegion { node: node.to_u32(), x: x.to_i32(), y: y.to_i32(), width: width.to_u32(), height: height.to_u32() })
+}
+
+/// Parses the shim descriptor.  Legacy primary-only descriptors remain
+/// readable, but unknown fields, duplicate fields, malformed numbers and
+/// malformed stream records are rejected rather than defaulted.
 pub fn parse_portal_stream_info(text: str) -> Option<PortalStreamInfo> {
     let node: Option<u64> = .None
     let serial: Option<u64> = .None
@@ -187,31 +251,156 @@ pub fn parse_portal_stream_info(text: str) -> Option<PortalStreamInfo> {
     let height: Option<u32> = .None
     let canvas_w: Option<u32> = .None
     let canvas_h: Option<u32> = .None
+    let canvas_x: Option<i64> = .None
+    let canvas_y: Option<i64> = .None
+    let regions = Vec.new<PortalStreamRegion>()
     for part in text.split(" ") {
         let p = part.trim()
         if p.len() == 0 { continue }
         if p.starts_with("node=") {
-            node = .Some(std.num.parse_u64(p[5..p.len()].clone()) catch { std.Malformed { .. } | std.Overflow { .. } => 0 })
+            if node is .Some(_) { return .None }
+            node = portal_parse_u64(p[5..p.len()].clone())
+            if node is .None { return .None }
         } else if p.starts_with("serial=") {
-            serial = .Some(std.num.parse_u64(p[7..p.len()].clone()) catch { std.Malformed { .. } | std.Overflow { .. } => 0 })
+            if serial is .Some(_) { return .None }
+            serial = portal_parse_u64(p[7..p.len()].clone())
+            if serial is .None { return .None }
         } else if p.starts_with("width=") {
-            let w = std.num.parse_u64(p[6..p.len()].clone()) catch { std.Malformed { .. } | std.Overflow { .. } => 0 }
+            if width is .Some(_) { return .None }
+            let w = portal_parse_u64(p[6..p.len()].clone()) ?? return .None
+            if w == 0 || w > 4294967295 { return .None }
             width = .Some(w.to_u32())
         } else if p.starts_with("height=") {
-            let h = std.num.parse_u64(p[7..p.len()].clone()) catch { std.Malformed { .. } | std.Overflow { .. } => 0 }
+            if height is .Some(_) { return .None }
+            let h = portal_parse_u64(p[7..p.len()].clone()) ?? return .None
+            if h == 0 || h > 4294967295 { return .None }
             height = .Some(h.to_u32())
         } else if p.starts_with("canvas_w=") {
-            let cw = std.num.parse_u64(p[9..p.len()].clone()) catch { std.Malformed { .. } | std.Overflow { .. } => 0 }
+            if canvas_w is .Some(_) { return .None }
+            let cw = portal_parse_u64(p[9..p.len()].clone()) ?? return .None
+            if cw == 0 || cw > 4294967295 { return .None }
             canvas_w = .Some(cw.to_u32())
         } else if p.starts_with("canvas_h=") {
-            let ch = std.num.parse_u64(p[9..p.len()].clone()) catch { std.Malformed { .. } | std.Overflow { .. } => 0 }
+            if canvas_h is .Some(_) { return .None }
+            let ch = portal_parse_u64(p[9..p.len()].clone()) ?? return .None
+            if ch == 0 || ch > 4294967295 { return .None }
             canvas_h = .Some(ch.to_u32())
+        } else if p.starts_with("canvas_x=") {
+            if canvas_x is .Some(_) { return .None }
+            canvas_x = portal_parse_i64(p[9..p.len()].clone())
+            if canvas_x is .None { return .None }
+        } else if p.starts_with("canvas_y=") {
+            if canvas_y is .Some(_) { return .None }
+            canvas_y = portal_parse_i64(p[9..p.len()].clone())
+            if canvas_y is .None { return .None }
+        } else if p.starts_with("stream=") {
+            let stream_region = portal_parse_stream_region(p[7..p.len()].clone()) ?? return .None
+            for old in regions {
+                if old.node == stream_region.node { return .None }
+            }
+            regions.push(stream_region)
+        } else {
+            return .None
         }
     }
-    match (node, width, height) {
-        (.Some(n), .Some(w), .Some(h)) if w > 0 && h > 0 => .Some(PortalStreamInfo { node: n, serial: serial, width: w, height: h, canvas_w: canvas_w ?? 0, canvas_h: canvas_h ?? 0 }),
-        _ => .None,
+    let n = node ?? 0
+    let w = width ?? 0
+    let h = height ?? 0
+    if n == 0 || w == 0 || h == 0 { return .None }
+    let has_canvas = canvas_w is .Some(_) || canvas_h is .Some(_)
+    let has_canvas_origin = canvas_x is .Some(_) || canvas_y is .Some(_)
+    if has_canvas && (canvas_w is .None || canvas_h is .None) { return .None }
+    if has_canvas_origin && (canvas_x is .None || canvas_y is .None) { return .None }
+    if regions.len() > 0 {
+        let primary_match = false
+        for stream_region in regions {
+            if stream_region.node.to_u64() == n && stream_region.width == w && stream_region.height == h { primary_match = true }
+        }
+        if !primary_match { return .None }
     }
+    .Some(PortalStreamInfo {
+        node: n, serial: serial, width: w, height: h,
+        canvas_w: canvas_w ?? 0, canvas_h: canvas_h ?? 0,
+        canvas_x: canvas_x ?? 0, canvas_y: canvas_y ?? 0,
+        has_canvas: has_canvas, has_canvas_origin: has_canvas_origin,
+    })
+}
+
+/// Returns all authorized stream rectangles.  An empty vector is a legacy
+/// primary-only descriptor and is not sufficient for full-canvas capture.
+pub fn parse_portal_stream_regions(text: str) -> Option<Vec<PortalStreamRegion>> {
+    if parse_portal_stream_info(text) is .None { return .None }
+    let regions = Vec.new<PortalStreamRegion>()
+    for part in text.split(" ") {
+        let p = part.trim()
+        if p.starts_with("stream=") {
+            let stream_region = portal_parse_stream_region(p[7..p.len()].clone()) ?? return .None
+            regions.push(stream_region)
+        }
+    }
+    .Some(regions)
+}
+
+/// Finds exactly one authorized stream with the requested native logical
+/// rectangle.  Duplicate matches are ambiguous and fail closed.
+priv fn portal_find_stream_region(logical: Rect, regions: Vec<PortalStreamRegion>) -> Option<PortalStreamRegion> {
+    let found: Option<PortalStreamRegion> = .None
+    for stream_region in regions {
+        if stream_region.x == logical.x && stream_region.y == logical.y &&
+            stream_region.width == logical.width && stream_region.height == logical.height {
+            if found is .Some(_) { return .None }
+            found = .Some(stream_region)
+        }
+    }
+    found
+}
+
+/// Checked RGBA allocation size, capped at the backend's 1 GiB canvas limit.
+priv fn portal_rgba_byte_count(width: u32, height: u32) -> Option<u64> {
+    if width == 0 || height == 0 { return .None }
+    let w = width.to_u64()
+    let h = height.to_u64()
+    if h > 268435456 || w > 268435456 / h { return .None }
+    .Some(w * h * 4)
+}
+
+/// Validates that the descriptor's canvas is exactly the union of all
+/// authorized stream rectangles, including its actual origin.
+priv fn portal_stream_regions_cover_canvas(regions: Vec<PortalStreamRegion>, info: PortalStreamInfo) -> bool {
+    if regions.len() == 0 || !info.has_canvas || !info.has_canvas_origin ||
+        info.canvas_w == 0 || info.canvas_h == 0 { return false }
+    for i in 0..regions.len() {
+        let .Some(a) = regions.get_view(i) else { return false }
+        for j in i + 1..regions.len() {
+            let .Some(b) = regions.get_view(j) else { return false }
+            if a.x == b.x && a.y == b.y && a.width == b.width && a.height == b.height { return false }
+        }
+    }
+    let first = regions.get_cloned(0) ?? return false
+    let union_min_x = first.x.to_i64()
+    let union_min_y = first.y.to_i64()
+    let union_max_x = union_min_x + first.width.to_i64()
+    let union_max_y = union_min_y + first.height.to_i64()
+    for stream_region in regions {
+        let x = stream_region.x.to_i64()
+        let y = stream_region.y.to_i64()
+        let right = x + stream_region.width.to_i64()
+        let bottom = y + stream_region.height.to_i64()
+        if x < union_min_x { union_min_x = x }
+        if y < union_min_y { union_min_y = y }
+        if right > union_max_x { union_max_x = right }
+        if bottom > union_max_y { union_max_y = bottom }
+    }
+    if union_min_x != info.canvas_x || union_min_y != info.canvas_y ||
+        union_max_x - union_min_x != info.canvas_w.to_i64() ||
+        union_max_y - union_min_y != info.canvas_h.to_i64() { return false }
+    for stream_region in regions {
+        let x = stream_region.x.to_i64() - info.canvas_x
+        let y = stream_region.y.to_i64() - info.canvas_y
+        if x < 0 || y < 0 || x + stream_region.width.to_i64() > info.canvas_w.to_i64() ||
+            y + stream_region.height.to_i64() > info.canvas_h.to_i64() { return false }
+    }
+    true
 }
 
 /// Nearest-neighbour resample of one RGBA8 frame.  Portal streams use logical
@@ -454,7 +643,12 @@ pub fn parse_outputs(text: str) -> Vec<WaylandOutput> {
 
 /// Rectangle overlap test for capture-target selection (upstream `overlaps`).
 pub fn rect_overlaps(a: Rect, b: Rect) -> bool {
-    a.x < b.x + b.width.to_i32() && b.x < a.x + a.width.to_i32() && a.y < b.y + b.height.to_i32() && b.y < a.y + a.height.to_i32()
+    let ax = a.x.to_i64()
+    let ay = a.y.to_i64()
+    let bx = b.x.to_i64()
+    let by = b.y.to_i64()
+    ax < bx + b.width.to_i64() && bx < ax + a.width.to_i64() &&
+        ay < by + b.height.to_i64() && by < ay + a.height.to_i64()
 }
 
 /// Blits one captured output's RGBA8 rows into a canvas at (dx, dy), clipping
@@ -533,6 +727,57 @@ priv fn copy_portal_region(mut canvas: Vec<u8>, bounds: Rect, src: Vec<u8>, logi
             canvas[di + 3] = src[si + 3]
         }
     }
+}
+
+/// Copies one authorized logical stream directly from a composed canvas into
+/// the requested physical output.  `source` is canvas-relative, so rows may be
+/// strided and no per-monitor temporary frame is needed.  The nearest-neighbour
+/// mapping matches copy_portal_region(), including mixed-scale outputs.
+priv fn copy_portal_canvas_region(mut pixels: Vec<u8>, bounds: Rect, canvas: Vec<u8>, canvas_w: u32, source: Rect, physical: Rect) -> bool {
+    if canvas_w == 0 || source.width == 0 || source.height == 0 ||
+        physical.width == 0 || physical.height == 0 || bounds.width == 0 || bounds.height == 0 { return false }
+    let .Some(pixel_bytes) = portal_rgba_byte_count(bounds.width, bounds.height) else { return false }
+    if pixels.len() != pixel_bytes { return false }
+    let row_bytes = canvas_w.to_u64() * 4
+    if row_bytes == 0 || canvas.len() % row_bytes != 0 { return false }
+    let canvas_h = canvas.len() / row_bytes
+    let sx = source.x.to_i64()
+    let sy = source.y.to_i64()
+    if sx < 0 || sy < 0 || sx + source.width.to_i64() > canvas_w.to_i64() ||
+        sy + source.height.to_i64() > canvas_h.to_i64() { return false }
+    let dx = physical.x.to_i64() - bounds.x.to_i64()
+    let dy = physical.y.to_i64() - bounds.y.to_i64()
+    let x0 = std.num.max<i64>(0, dx)
+    let y0 = std.num.max<i64>(0, dy)
+    let x1 = std.num.min<i64>(bounds.width.to_i64(), dx + physical.width.to_i64())
+    let y1 = std.num.min<i64>(bounds.height.to_i64(), dy + physical.height.to_i64())
+    if x0 >= x1 || y0 >= y1 { return false }
+    if source.width == physical.width && source.height == physical.height &&
+        dx >= 0 && dy >= 0 && dx + physical.width.to_i64() <= bounds.width.to_i64() &&
+        dy + physical.height.to_i64() <= bounds.height.to_i64() {
+        for row in 0..physical.height.to_u64() {
+            let dst_i = ((dy + row.to_i64()).to_u64() * bounds.width.to_u64() + dx.to_u64()) * 4
+            let src_i = ((sy + row.to_i64()).to_u64() * canvas_w.to_u64() + sx.to_u64()) * 4
+            if dst_i + physical.width.to_u64() * 4 > pixels.len() ||
+                src_i + source.width.to_u64() * 4 > canvas.len() { return false }
+            std.Vec.copy_from_slice(mut pixels, dst_i, canvas.view_of(), src_i, source.width.to_u64() * 4)
+        }
+        return true
+    }
+    for y in y0..y1 {
+        let source_y = sy + (y - dy) * source.height.to_i64() / physical.height.to_i64()
+        for x in x0..x1 {
+            let source_x = sx + (x - dx) * source.width.to_i64() / physical.width.to_i64()
+            let si = (source_y * canvas_w.to_i64() + source_x).to_u64() * 4
+            let di = (y * bounds.width.to_i64() + x).to_u64() * 4
+            if si + 3 >= canvas.len() || di + 3 >= pixels.len() { return false }
+            pixels[di] = canvas[si]
+            pixels[di + 1] = canvas[si + 1]
+            pixels[di + 2] = canvas[si + 2]
+            pixels[di + 3] = canvas[si + 3]
+        }
+    }
+    true
 }
 
 /// Use the native region copier when available. The pure implementation remains
@@ -797,6 +1042,15 @@ pub fn spectacle_args(path: str) -> Vec<str> {
 
 // --- AT-SPI semantic tree, focus and window semantics ---
 
+/// One native AT-SPI Action entry. `index` is the stable index within this
+/// node's Action interface; names are inspection evidence, not a second identity.
+@derive(std.Eq, std.Show)
+pub struct SemanticAction {
+    index: u64,
+    name: str,
+    localized_name: str,
+}
+
 /// One bounded native AT-SPI record. `bounds` is present only for a valid
 /// screen-coordinate component extent; unknown extents stay .None.
 @derive(std.Eq, std.Show)
@@ -820,10 +1074,26 @@ pub struct SemanticNode {
     element_token: str = "",
     /// Zero-based occurrence among equal app/PID/window/label push buttons.
     press_index: u64 = 0,
+    /// Stable parent node id. Empty only for the desktop root; a partial tree
+    /// may contain a child whose parent was beyond the traversal budget.
+    parent_id: str = "",
+    /// Generic AT-SPI Action metadata for this role, including non-buttons.
+    actions: Vec<SemanticAction> = [],
+    /// Provenance of the identity and record: native accessible id or the
+    /// structural-path fallback. This is evidence, not a fabricated focus.
+    entry_evidence: str = "",
+    /// Password/masked nodes are nameless leaves; editable values are never
+    /// emitted as names or descriptions.
+    protected: bool = false,
+    editable: bool = false,
 }
 
 /// Copies a borrowed semantic node into an owned value for target matching.
 pub fn SemanticNode.owned(node: view SemanticNode) -> SemanticNode {
+    let actions = Vec.new<SemanticAction>()
+    for action in node.actions.view_of() {
+        actions.push(SemanticAction { index: action.index, name: action.name.clone(), localized_name: action.localized_name.clone() })
+    }
     SemanticNode {
         id: node.id.clone(),
         app: node.app.clone(),
@@ -840,17 +1110,30 @@ pub fn SemanticNode.owned(node: view SemanticNode) -> SemanticNode {
         window: node.window.clone(),
         element_token: node.element_token.clone(),
         press_index: node.press_index,
+        parent_id: node.parent_id.clone(),
+        actions,
+        entry_evidence: node.entry_evidence.clone(),
+        protected: node.protected,
+        editable: node.editable,
     }
 }
 
-/// A native tree walk. `truncated` is true when the node/depth bound stopped
-/// the walk; callers must not describe it as a complete accessibility tree.
+/// A native tree walk. `truncated` is true when a node/depth/UTF-8-byte/deadline
+/// bound stopped the walk; callers must not describe it as a complete tree.
+/// `elapsed_ns` is measured native traversal time, not a requested estimate.
 @derive(std.Eq, std.Show)
 pub struct SemanticTree {
     backend: str,
     mode: str,
     truncated: bool,
     nodes: Vec<SemanticNode>,
+    /// Actual monotonic native traversal time, excluding Blood/JSON encoding.
+    elapsed_ns: u64 = 0,
+    /// Requested native walk deadline; zero means an immediate deadline.
+    deadline_ns: u64 = 0,
+    timed_out: bool = false,
+    /// First exhaustion reason: node, depth, utf8, deadline, output or memory.
+    truncation_reason: str = "",
 }
 
 /// Summary retained for diagnostics and older callers.
@@ -892,6 +1175,22 @@ pub enum AtspiPressOutcome {
     Failed,
 }
 
+/// Native host action result. Launch/not-found and invalid-target cases are
+/// kept distinct from activation and editable-text failures.
+@derive(Copy, std.Eq, std.Show)
+pub enum AtspiHostOutcome {
+    Launched,
+    Focused,
+    Pasted,
+    Stale,
+    Ambiguous,
+    Incomplete,
+    Unavailable,
+    InvalidTarget,
+    NotFound,
+    Failed,
+}
+
 /// Testable seam over the existing native AT-SPI shim. The native layer is the
 /// default; MCP and other callers can provide this service without calling FFI.
 pub service AtspiButtonOps default AtspiButtonOps.Native {
@@ -900,14 +1199,46 @@ pub service AtspiButtonOps default AtspiButtonOps.Native {
     /// Optional full snapshot shared by foreground and button observation metadata.
     fn observation_snapshot_available() -> bool { false }
     fn observation_snapshot() -> Option<SemanticTree> { .None }
+    /// Budgeted native observation. Mock/legacy services may retain the
+    /// unbounded method and perform their own request-budget clipping.
+    fn observation_snapshot_budget(nodes: u64, depth: u64, utf8_bytes: u64, deadline_ns: u64) -> Option<SemanticTree> {
+        let _ = (nodes, depth, utf8_bytes, deadline_ns)
+        AtspiButtonOps.observation_snapshot()
+    }
     /// Recheck and press one binding; negative values are native shim errors.
     fn press(target: DesktopButtonTarget) -> i64;
+    /// Recheck and invoke one generic action on a stable semantic node.
+    fn action(element_token: str, action_index: i64) -> i64 { -1 }
+    /// Exact safe XDG application launch; native result codes are documented
+    /// on WaylandSys.blooddrive_atspi_launch_app.
+    fn launch_app(target: str) -> i64 { -1 }
+    /// Fresh stable window identity recheck and focus.
+    fn focus_window(element_token: str) -> i64 { -1 }
+    /// Fresh editable identity recheck, focus and Unicode clipboard insertion.
+    fn paste_text(element_token: str, text: str) -> i64 { -1 }
+}
+
+/// Parse one action subrecord: index, native name and localized name separated
+/// by \x1c. Actions use \x1d between entries, so neither names nor the outer
+/// N-record can be confused with the wire delimiters.
+priv fn parse_atspi_action(record: str) -> Option<SemanticAction> {
+    let fields = record.split("\x1c")
+    if fields.len() != 3 { return .None }
+    let index = std.num.parse_u64(fields.get_cloned(0) ?? "") catch {
+        std.Malformed { .. } | std.Overflow { .. } => return .None
+    }
+    .Some(SemanticAction {
+        index: index,
+        name: fields.get_cloned(1) ?? "",
+        localized_name: fields.get_cloned(2) ?? "",
+    })
 }
 
 /// Parses one `N`-record emitted by blooddrive_wayland.c. The original wire
 /// fields are depth,id,app,role,name,description,active,focused,showing,visible,
-/// x,y,w,h. New shims append pid,window,element_token,press_index; older records
-/// remain accepted with zero/empty binding metadata.
+/// x,y,w,h. New shims append pid,window,element_token,press_index,parent_id,
+/// actions,entry_evidence,protected,editable; older records remain accepted
+/// with zero/empty binding metadata.
 pub fn parse_atspi_node(record: str) -> Option<SemanticNode> {
     if !record.starts_with("N\x1f") { return .None }
     let fields = record.split("\x1f")
@@ -922,6 +1253,15 @@ pub fn parse_atspi_node(record: str) -> Option<SemanticNode> {
     let bounds: Option<Rect> = .None
     if w > 0 && h > 0 && x != -2147483648 && y != -2147483648 {
         bounds = .Some(Rect { x: x, y: y, width: w.to_u32(), height: h.to_u32() })
+    }
+    let actions = Vec.new<SemanticAction>()
+    let action_text = fields.get_cloned(20) ?? ""
+    if action_text.len() > 0 {
+        for encoded in action_text.split("\x1d") {
+            if encoded.len() == 0 { continue }
+            let .Some(action) = parse_atspi_action(encoded) else { return .None }
+            actions.push(action)
+        }
     }
     .Some(SemanticNode {
         id: fields.get_cloned(2) ?? "",
@@ -939,6 +1279,11 @@ pub fn parse_atspi_node(record: str) -> Option<SemanticNode> {
         window: fields.get_cloned(16) ?? "",
         element_token: fields.get_cloned(17) ?? "",
         press_index: press_index,
+        parent_id: fields.get_cloned(19) ?? "",
+        actions: actions,
+        entry_evidence: fields.get_cloned(21) ?? "",
+        protected: (fields.get_cloned(22) ?? "0") == "1",
+        editable: (fields.get_cloned(23) ?? "0") == "1",
     })
 }
 
@@ -955,6 +1300,17 @@ pub fn parse_atspi_tree(text: str) -> Option<SemanticTree> {
     let backend = if backend_field.starts_with("backend=") { backend_field[8..backend_field.len()].clone() } else { "unknown" }
     let mode = if mode_field.starts_with("mode=") { mode_field[5..mode_field.len()].clone() } else { "unknown" }
     let truncated = (fields.get_cloned(4) ?? "") == "truncated=1"
+    let elapsed_field = fields.get_cloned(5) ?? ""
+    let deadline_field = fields.get_cloned(6) ?? ""
+    let elapsed_ns = if elapsed_field.starts_with("elapsed_ns=") {
+        std.num.parse_u64(elapsed_field[11..elapsed_field.len()].clone()) catch { std.Malformed { .. } | std.Overflow { .. } => 0 }
+    } else { 0 }
+    let deadline_ns = if deadline_field.starts_with("deadline_ns=") {
+        std.num.parse_u64(deadline_field[12..deadline_field.len()].clone()) catch { std.Malformed { .. } | std.Overflow { .. } => 0 }
+    } else { 0 }
+    let timed_out = (fields.get_cloned(7) ?? "") == "timed_out=1"
+    let reason_field = fields.get_cloned(8) ?? ""
+    let truncation_reason = if reason_field.starts_with("reason=") { reason_field[7..reason_field.len()].clone() } else { "" }
     let nodes = Vec.new<SemanticNode>()
     for i in 1..records.len() {
         let .Some(record) = records.get_cloned(i) else { continue }
@@ -964,7 +1320,11 @@ pub fn parse_atspi_tree(text: str) -> Option<SemanticTree> {
         let .Some(node) = parsed else { continue }
         nodes.push(node)
     }
-    .Some(SemanticTree { backend: backend, mode: mode, truncated: truncated, nodes: nodes })
+    .Some(SemanticTree {
+        backend: backend, mode: mode, truncated: truncated || timed_out, nodes: nodes,
+        elapsed_ns: elapsed_ns, deadline_ns: deadline_ns, timed_out: timed_out,
+        truncation_reason: truncation_reason,
+    })
 }
 
 /// Selects the focused semantic node, if the accessibility bus exposes one.
@@ -1006,7 +1366,7 @@ pub fn atspi_push_button(node: SemanticNode) -> bool {
 /// Bind one push button to every stable semantic identity field. Incomplete
 /// legacy records (which have no native element token) are not press targets.
 pub fn atspi_target_from_node(node: SemanticNode) -> Option<DesktopButtonTarget> {
-    if !atspi_push_button(node) || node.app.len() == 0 || node.element_token.len() == 0 { return .None }
+    if !atspi_push_button(node) || node.protected || node.editable || node.app.len() == 0 || node.element_token.len() == 0 { return .None }
     .Some(DesktopButtonTarget {
         application: node.app.clone(),
         pid: node.pid,
@@ -1085,7 +1445,28 @@ pub layer AtspiButtonOps.Native: AtspiButtonOps needs { WaylandSys, std.mem.Aren
     fn buttons() -> Option<SemanticTree> { semantic_button_tree() }
     fn observation_snapshot_available() -> bool { true }
     fn observation_snapshot() -> Option<SemanticTree> { semantic_observation_tree() }
+    fn observation_snapshot_budget(nodes: u64, depth: u64, utf8_bytes: u64, deadline_ns: u64) -> Option<SemanticTree> {
+        semantic_observation_tree_with_budget(nodes, depth, utf8_bytes, deadline_ns)
+    }
     fn press(target: DesktopButtonTarget) -> i64 { atspi_native_press(target) }
+    fn action(element_token: str, action_index: i64) -> i64 {
+        if action_index < 0 { return -1 }
+        let token = std.ffi.CStr.from_str(element_token) catch { std.Malformed { .. } => return -1 }
+        WaylandSys.blooddrive_atspi_action(token, action_index)
+    }
+    fn launch_app(target: str) -> i64 {
+        let target_c = std.ffi.CStr.from_str(target) catch { std.Malformed { .. } => return -1 }
+        WaylandSys.blooddrive_atspi_launch_app(target_c)
+    }
+    fn focus_window(element_token: str) -> i64 {
+        let token = std.ffi.CStr.from_str(element_token) catch { std.Malformed { .. } => return -1 }
+        WaylandSys.blooddrive_atspi_focus_window(token)
+    }
+    fn paste_text(element_token: str, text: str) -> i64 {
+        let token = std.ffi.CStr.from_str(element_token) catch { std.Malformed { .. } => return -1 }
+        let text_c = std.ffi.CStr.from_str(text) catch { std.Malformed { .. } => return -1 }
+        WaylandSys.blooddrive_atspi_paste_text(token, text_c)
+    }
 }
 
 /// Recheck in Blood, then ask the native shim to recheck and press. A stale,
@@ -1107,7 +1488,7 @@ pub fn press_atspi_button(target: DesktopButtonTarget) -> AtspiPressOutcome need
 }
 
 /// Native bounded tree walk through libatspi. .None means unavailable or an
-/// over-large result; `truncated` distinguishes a partial successful walk.
+/// output/header failure; `truncated` distinguishes a partial successful walk.
 pub fn semantic_tree() -> Option<SemanticTree> needs { WaylandSys } {
     let buf = Vec.filled<u8>(4194304, 0)
     let n = WaylandSys.blooddrive_atspi_tree(mut buf)
@@ -1116,15 +1497,89 @@ pub fn semantic_tree() -> Option<SemanticTree> needs { WaylandSys } {
     parse_atspi_tree(text)
 }
 
-/// Observation uses the combined foreground/button walk with its shorter
-/// discovery budget. Other semantic queries retain the standard timeout.
+/// Observation uses the complete semantic walk with the documented default
+/// request budget. The no-argument ABI remains available to older callers.
 priv fn semantic_observation_tree() -> Option<SemanticTree> needs { WaylandSys } {
+    semantic_observation_tree_with_budget(512, 32, 65_536, 100_000_000)
+}
+
+/// Walk with explicit request-scoped ceilings. Earlier complete records survive
+/// every stop; UTF-8 exhaustion may also retain a code-point-safe clipped node.
+pub fn semantic_observation_tree_with_budget(nodes: u64, depth: u64, utf8_bytes: u64, deadline_ns: u64) -> Option<SemanticTree> needs { WaylandSys } {
     let buf = Vec.filled<u8>(4194304, 0)
-    let n = WaylandSys.blooddrive_atspi_observation(mut buf)
+    let n = WaylandSys.blooddrive_atspi_observation_budget(mut buf, nodes, depth, utf8_bytes, deadline_ns)
     if n <= 0 { return .None }
     let text = std.text.from_utf8(buf.slice(0, n.to_u64())) ?? ""
     parse_atspi_tree(text)
 }
+
+/// Invoke a generic action only after the native shim has rechecked the stable
+/// node token in a fresh walk. This is intentionally separate from the
+/// six-field push-button target, whose duplicate disambiguation is unchanged.
+pub fn act_on_atspi_node(element_token: str, action_index: i64) -> AtspiPressOutcome needs { AtspiButtonOps } {
+    if action_index < 0 || element_token.len() == 0 { return .Failed }
+    let rc = AtspiButtonOps.action(element_token.clone(), action_index)
+    if rc == 0 { .Pressed }
+    else if rc == -2 { .Stale }
+    else if rc == -3 { .Ambiguous }
+    else if rc == -4 { .Incomplete }
+    else { .Failed }
+}
+
+priv fn atspi_launch_outcome(rc: i64) -> AtspiHostOutcome {
+    if rc == 0 { .Launched }
+    else if rc == -1 { .Unavailable }
+    else if rc == -2 { .InvalidTarget }
+    else if rc == -3 { .NotFound }
+    else if rc == -5 { .Ambiguous }
+    else { .Failed }
+}
+
+priv fn atspi_activation_outcome(rc: i64, paste: bool) -> AtspiHostOutcome {
+    if rc == 0 { if paste { .Pasted } else { .Focused } }
+    else if rc == -1 { .Unavailable }
+    else if rc == -2 { .Stale }
+    else if rc == -3 { .Ambiguous }
+    else if rc == -4 { .Incomplete }
+    else { .Failed }
+}
+
+/// Launch only an exact safe XDG application identity resolved by the native
+/// shim. No unresolved display name or shell command is promoted to a launch.
+pub fn launch_atspi_application(target: str) -> AtspiHostOutcome needs { AtspiButtonOps } {
+    if target.trim().len() == 0 { return .InvalidTarget }
+    atspi_launch_outcome(AtspiButtonOps.launch_app(target.clone()))
+}
+
+/// Focus a window only when its stable identity is unique in a fresh tree.
+pub fn focus_atspi_window(element_token: str) -> AtspiHostOutcome needs { AtspiButtonOps } {
+    if element_token.trim().len() == 0 { return .InvalidTarget }
+    atspi_activation_outcome(AtspiButtonOps.focus_window(element_token.clone()), false)
+}
+
+/// Paste UTF-8 text into the exact editable node from the delivered semantic
+/// observation. The native path rechecks identity and grabs focus before insert.
+pub fn paste_atspi_text(element_token: str, text: str) -> AtspiHostOutcome needs { AtspiButtonOps } {
+    if element_token.trim().len() == 0 { return .InvalidTarget }
+    atspi_activation_outcome(AtspiButtonOps.paste_text(element_token.clone(), text.clone()), true)
+}
+
+/// Concise MCP-facing aliases; the explicit names above remain the canonical
+/// native API for older callers.
+pub fn launch_app(target: str) -> AtspiHostOutcome needs { AtspiButtonOps } {
+    launch_atspi_application(target)
+}
+
+pub fn focus_window(element_token: str) -> AtspiHostOutcome needs { AtspiButtonOps } {
+    focus_atspi_window(element_token)
+}
+
+pub fn clipboard_paste(element_token: str, text: str) -> AtspiHostOutcome needs { AtspiButtonOps } {
+    paste_atspi_text(element_token, text)
+}
+
+/// Native diagnostic detail for the most recent host action.
+pub fn atspi_native_error() -> str needs { WaylandSys } { wayland_error_text() }
 
 /// Native focused-entry query. Empty means no AT-SPI focused accessible was
 /// reported (which is common while GNOME is locked); it is not a fabricated
@@ -1489,6 +1944,32 @@ priv fn pair_monitor_layouts(facts: Vec<WaylandOutput>) -> Vec<WaylandMonitorLay
     out
 }
 
+/// Returns a monitor's canvas-relative origin only when its complete logical
+/// rectangle is covered by the authorized canvas. Widen before adding extents
+/// so negative origins and mixed-scale rectangles cannot wrap at i32 limits.
+priv fn portal_canvas_region_origin(logical: Rect, origin_x: i64, origin_y: i64, canvas_w: u32, canvas_h: u32) -> Option<(i64, i64)> {
+    let src_x = logical.x.to_i64() - origin_x
+    let src_y = logical.y.to_i64() - origin_y
+    if src_x < 0 || src_y < 0 ||
+        src_x + logical.width.to_i64() > canvas_w.to_i64() ||
+        src_y + logical.height.to_i64() > canvas_h.to_i64() {
+        return .None
+    }
+    .Some((src_x, src_y))
+}
+
+/// A partial composition is never a successful screenshot: every requested
+/// monitor must contribute exactly one region.
+priv fn portal_composition_complete(captured: u64, requested: u64) -> bool {
+    requested > 0 && captured == requested
+}
+
+/// Native frame delivery is successful only when the complete RGBA byte count
+/// was returned.  Short, negative and inconsistent results all fail closed.
+priv fn portal_frame_complete(got: i64, expected: u64) -> bool {
+    got >= 0 && got.to_u64() == expected
+}
+
 /// Converts a point from the physical monitor grid to the logical coordinate
 /// system used by RemoteDesktop stream positions.  Fractional scaling must be
 /// applied per output; using the physical point directly selects the wrong
@@ -1560,22 +2041,36 @@ priv fn capture_shm(bounds: Rect) -> Frame needs { WaylandSys, std.mem.Arena } f
         fail DesktopError.Backend { detail: "capture bounds are outside every monitor" }
     }
     // Pack "name\x1fx\x1fy\x1f" triples with canvas-relative positions.
+    // Names are required and unique; the native parser rejects any unknown,
+    // duplicate, empty or malformed record instead of guessing an output.
     let records = std.bytes.Bytes.new()
+    let seen_names = Vec.new<str>()
     for i in 0..hits.len() {
         let .Some(m) = hits.get_cloned(i) else { continue }
+        if m.id.len() == 0 { fail DesktopError.Backend { detail: "native monitor has an empty output name" } }
+        for old in seen_names {
+            if old == m.id { fail DesktopError.Backend { detail: "duplicate native monitor record '${m.id}'" } }
+        }
+        seen_names.push(m.id.clone())
         records.push_str(m.id.clone())
         records.push_byte(0x1f)
-        records.push_i64((m.bounds.x - bounds.x).to_i64())
+        records.push_i64(m.bounds.x.to_i64() - bounds.x.to_i64())
         records.push_byte(0x1f)
-        records.push_i64((m.bounds.y - bounds.y).to_i64())
+        records.push_i64(m.bounds.y.to_i64() - bounds.y.to_i64())
         records.push_byte(0x1f)
     }
     let rec = records.to_str() ?? ""
     let cname = std.ffi.CStr.from_str(rec) catch { _ => fail DesktopError.InvalidInput { detail: "monitor records are not valid UTF-8 for a C string" } }
-    let canvas = Vec.filled<u8>(bounds.width.to_u64() * 4 * bounds.height.to_u64(), 0)
+    let .Some(canvas_bytes) = portal_rgba_byte_count(bounds.width, bounds.height) else {
+        fail DesktopError.Backend { detail: "SHM capture canvas is too large" }
+    }
+    let canvas = Vec.filled<u8>(canvas_bytes, 0)
     let n = WaylandSys.blooddrive_wl_capture_canvas(cname, mut canvas, bounds.width, bounds.height)
     if n < 0 {
         fail DesktopError.Backend { detail: wayland_error_text() }
+    }
+    if !portal_frame_complete(n, canvas_bytes) || canvas.len() != canvas_bytes {
+        fail DesktopError.Backend { detail: "SHM canvas returned a short or inconsistent frame" }
     }
     Frame { bounds, pixels: canvas }
 }
@@ -1642,152 +2137,122 @@ priv fn capture_kwin(bounds: Rect) -> Frame needs { std.sys.Env, std.sys.Process
 priv fn capture_portal(bounds: Rect) -> Frame needs { PortalSys, WaylandSys, std.sys.Env, std.sys.Fs, std.mem.Arena, std.sys.Unix, std.sys.Net, std.sys.Process, std.sys.Clock } fails { DesktopError } {
     if portal_proxy_enabled() { return blooddrive.portal_owner.capture(bounds)? }
     portal_session_seed()
-    let desc = Vec.filled<u8>(256, 0)
+    // Eight streams with signed positions and node ids fit comfortably in this
+    // bounded descriptor; a truncated descriptor is an error, not a frame.
+    let desc = Vec.filled<u8>(8192, 0)
     let n = PortalSys.blooddrive_portal_screencast(mut desc)
-    // A failed retry can clear a stale token even when no frame is produced.
+    // A stale-token retry may have cleared the old token even when Start fails.
     portal_session_persist()
-    if n > 0 {
-        let text = std.text.from_utf8(desc.slice(0, n.to_u64())) ?? ""
-        match parse_portal_stream_info(text) {
-            .Some(info) => {
-                let layouts: Vec<WaylandMonitorLayout> = shm_monitor_layout() catch {
-                    blooddrive.desktop.DesktopError.Unavailable { .. } => Vec.new<WaylandMonitorLayout>(),
-                    _ => ?,
-                }
-                if layouts.len() > 0 {
-                    // Full-canvas capture strategy: acquire the complete
-                    // authorized logical canvas once, then extract, resample
-                    // and compose each monitor's region in memory.  This
-                    // replaces the per-monitor capture_region loop, whose
-                    // first call misses the persistent-reader cache and falls
-                    // back to a one-shot GStreamer child that can time out.
-                    let cw = if info.canvas_w > 0 { info.canvas_w } else { info.width }
-                    let ch = if info.canvas_h > 0 { info.canvas_h } else { info.height }
-                    if cw > 0 && ch > 0 {
-                        let canvas = Vec.filled<u8>(cw.to_u64() * 4 * ch.to_u64(), 0)
-                        let got = PortalSys.blooddrive_portal_capture(mut canvas, cw.to_i64(), ch.to_i64())
-                        if got > 0 {
-                            // Canvas origin = min over monitor logical positions.
-                            let origin_x: i32 = 0
-                            let origin_y: i32 = 0
-                            let have_origin = false
-                            for i in 0..layouts.len() {
-                                let .Some(layout) = layouts.get_view(i) else { continue }
-                                if !have_origin {
-                                    origin_x = layout.logical.x
-                                    origin_y = layout.logical.y
-                                    have_origin = true
-                                } else {
-                                    if layout.logical.x < origin_x { origin_x = layout.logical.x }
-                                    if layout.logical.y < origin_y { origin_y = layout.logical.y }
-                                }
-                            }
-                            if have_origin {
-                                let pixels = Vec.new<u8>()
-                                let captured_monitors: u64 = 0
-                                for i in 0..layouts.len() {
-                                    let .Some(layout) = layouts.get_cloned(i) else { continue }
-                                    let m = layout.info.clone()
-                                    let logical_bounds = layout.logical
-                                    if !rect_overlaps(m.bounds, bounds) { continue }
-                                    let src_x = logical_bounds.x - origin_x
-                                    let src_y = logical_bounds.y - origin_y
-                                    if src_x < 0 || src_y < 0 ||
-                                        src_x + logical_bounds.width.to_i32() > cw.to_i32() ||
-                                        src_y + logical_bounds.height.to_i32() > ch.to_i32() {
-                                        continue
-                                    }
-                                    let logical = Vec.filled<u8>(logical_bounds.width.to_u64() * 4 * logical_bounds.height.to_u64(), 0)
-                                    for row in 0..logical_bounds.height {
-                                        let src_off = ((src_y + row.to_i32()).to_u64() * cw.to_u64() + src_x.to_u64()) * 4
-                                        let dst_off = row.to_u64() * logical_bounds.width.to_u64() * 4
-                                        std.Vec.copy_from_slice(mut logical, dst_off, canvas.view_of(), src_off, logical_bounds.width.to_u64() * 4)
-                                    }
-                                    if captured_monitors == 0 {
-                                        pixels = Vec.filled<u8>(bounds.width.to_u64() * 4 * bounds.height.to_u64(), 0)
-                                    }
-                                    copy_portal_region_native(mut pixels, bounds, logical, logical_bounds, m.bounds)
-                                    captured_monitors += 1
-                                }
-                                if captured_monitors > 0 {
-                                    return Frame { bounds, pixels }
-                                }
-                            }
-                        }
-                    }
-                    // Fallback: capture one logical monitor rectangle at a
-                    // time, then resample it to the physical monitor and clip
-                    // into the requested physical region.  This preserves
-                    // negative origins and mixed per-monitor scale factors.
-                    let pixels = Vec.new<u8>()
-                    let requested: i64 = 0
-                    for i in 0..layouts.len() {
-                        let .Some(layout) = layouts.get_view(i) else { continue }
-                        if rect_overlaps(layout.info.bounds, bounds) { requested += 1 }
-                    }
-                    let _ = PortalSys.blooddrive_portal_batch_scope(requested)
-                    defer { let _ = PortalSys.blooddrive_portal_batch_scope(0) }
-                    let captured_monitors: u64 = 0
-                    for i in 0..layouts.len() {
-                        let .Some(layout) = layouts.get_cloned(i) else { continue }
-                        let m = layout.info.clone()
-                        let logical_bounds = layout.logical
-                        let mid = m.id.clone()
-                        if !rect_overlaps(m.bounds, bounds) { continue }
-                        let logical = Vec.filled<u8>(logical_bounds.width.to_u64() * 4 * logical_bounds.height.to_u64(), 0)
-                        let got = PortalSys.blooddrive_portal_capture_region(mut logical, logical_bounds.width.to_i64(), logical_bounds.height.to_i64(), logical_bounds.x.to_i64(), logical_bounds.y.to_i64())
-                        if got == 0 { continue }
-                        if got < 0 {
-                            // Recoverable frame acquisition failure: the C
-                            // layer preserves the authorized session, so do
-                            // not close it here either.
-                            let detail = portal_error_text()
-                            fail DesktopError.Backend { detail: "ScreenCast portal capture failed for monitor '$mid': $detail" }
-                        }
-                        if requested == 1 && m.bounds == bounds &&
-                            logical_bounds.width == bounds.width && logical_bounds.height == bounds.height {
-                            return Frame { bounds, pixels: logical }
-                        }
-                        if captured_monitors == 0 {
-                            pixels = Vec.filled<u8>(bounds.width.to_u64() * 4 * bounds.height.to_u64(), 0)
-                        }
-                        copy_portal_region_native(mut pixels, bounds, logical, logical_bounds, m.bounds)
-                        captured_monitors += 1
-                    }
-                    if captured_monitors == 0 {
-                        fail DesktopError.Backend { detail: "capture bounds are outside every shared portal monitor" }
-                    }
-                    return Frame { bounds, pixels }
-                }
-                // If native output enumeration is unavailable, retain the
-                // older full-canvas path rather than returning a black frame.
-                let cw = if info.canvas_w > 0 { info.canvas_w } else { info.width }
-                let ch = if info.canvas_h > 0 { info.canvas_h } else { info.height }
-                if cw > 0 && ch > 0 {
-                    let logical = Vec.filled<u8>(cw.to_u64() * 4 * ch.to_u64(), 0)
-                    let got = PortalSys.blooddrive_portal_capture(mut logical, cw.to_i64(), ch.to_i64())
-                    if got > 0 {
-                        let fitted = if cw == bounds.width && ch == bounds.height {
-                            logical
-                        } else {
-                            resample_frame_rgba(logical, cw, ch, bounds.width, bounds.height)
-                        }
-                        return Frame { bounds, pixels: fitted }
-                    }
-                    let detail = portal_error_text()
-                    portal_close_quiet()
-                    fail DesktopError.Backend { detail: "ScreenCast portal capture failed: $detail" }
-                }
-                portal_close_quiet()
-            },
-            .None => {
-                // A malformed stream descriptor cannot authorize a capture.
-                portal_close_quiet()
-            },
-        }
+    if n <= 0 {
+        let portal_detail = portal_error_text()
+        fail DesktopError.Unavailable { detail: "ScreenCast portal unavailable ($portal_detail). Check desktop authorization and session state." }
     }
-    let portal_detail = portal_error_text()
-    fail DesktopError.Unavailable { detail: "ScreenCast portal unavailable ($portal_detail). Check desktop authorization and session state." }
+    let text = std.text.from_utf8(desc.slice(0, n.to_u64())) ?? ""
+    let .Some(info) = parse_portal_stream_info(text) else {
+        fail DesktopError.Backend { detail: "ScreenCast portal returned a malformed stream descriptor" }
+    }
+    let .Some(regions) = parse_portal_stream_regions(text) else {
+        fail DesktopError.Backend { detail: "ScreenCast portal returned malformed authorized stream records" }
+    }
+    if regions.len() == 0 || !info.has_canvas || !info.has_canvas_origin ||
+        !portal_stream_regions_cover_canvas(regions, info) {
+        fail DesktopError.Backend { detail: "ScreenCast portal canvas does not cover every authorized stream" }
+    }
+    let cw = info.canvas_w
+    let ch = info.canvas_h
+    let .Some(canvas_bytes) = portal_rgba_byte_count(cw, ch) else {
+        fail DesktopError.Backend { detail: "ScreenCast portal canvas is too large" }
+    }
+    let layouts: Vec<WaylandMonitorLayout> = shm_monitor_layout() catch {
+        blooddrive.desktop.DesktopError.Unavailable { .. } => Vec.new<WaylandMonitorLayout>(),
+        _ => ?,
+    }
+    if layouts.len() > 0 {
+        let requested: u64 = 0
+        for i in 0..layouts.len() {
+            let .Some(layout) = layouts.get_view(i) else { continue }
+            if rect_overlaps(layout.info.bounds, bounds) { requested += 1 }
+        }
+        if requested == 0 {
+            fail DesktopError.Backend { detail: "capture bounds are outside every shared portal monitor" }
+        }
+        // Match every requested native logical monitor to exactly one
+        // authorized stream before acquiring pixels.  A missing middle stream
+        // or a shifted origin therefore cannot produce a full-canvas success.
+        for i in 0..layouts.len() {
+            let .Some(layout) = layouts.get_view(i) else { continue }
+            if !rect_overlaps(layout.info.bounds, bounds) { continue }
+            let logical = layout.logical
+            let .Some(stream_region) = portal_find_stream_region(logical, regions) else {
+                fail DesktopError.Backend { detail: "portal has no authorized stream for native monitor '${layout.info.id}'" }
+            }
+            let logical_region = Rect { x: stream_region.x, y: stream_region.y, width: stream_region.width, height: stream_region.height }
+            let .Some((_, _)) = portal_canvas_region_origin(logical_region, info.canvas_x, info.canvas_y, cw, ch) else {
+                fail DesktopError.Backend { detail: "portal canvas does not cover monitor '${layout.info.id}'" }
+            }
+        }
+        // Blood zeroes this destination once.  The native canvas entry point
+        // deliberately skips its second memset and reuses resident scratch
+        // frames for the individual stream acquisitions.
+        let canvas = Vec.filled<u8>(canvas_bytes, 0)
+        let got = PortalSys.blooddrive_portal_capture_canvas(mut canvas, cw.to_i64(), ch.to_i64())
+        if got < 0 {
+            let detail = portal_error_text()
+            fail DesktopError.Backend { detail: "ScreenCast portal capture failed: $detail" }
+        }
+        if !portal_frame_complete(got, canvas_bytes) || canvas.len() != canvas_bytes {
+            fail DesktopError.Backend { detail: "ScreenCast portal returned a short full-canvas frame" }
+        }
+        let .Some(pixel_bytes) = portal_rgba_byte_count(bounds.width, bounds.height) else {
+            fail DesktopError.Backend { detail: "requested portal output is too large" }
+        }
+        let pixels = Vec.filled<u8>(pixel_bytes, 0)
+        let captured_monitors: u64 = 0
+        for i in 0..layouts.len() {
+            let .Some(layout) = layouts.get_cloned(i) else { continue }
+            let m = layout.info.clone()
+            if !rect_overlaps(m.bounds, bounds) { continue }
+            let .Some(stream_region) = portal_find_stream_region(layout.logical, regions) else {
+                fail DesktopError.Backend { detail: "portal lost authorized stream for monitor '${m.id}'" }
+            }
+            let logical_region = Rect { x: stream_region.x, y: stream_region.y, width: stream_region.width, height: stream_region.height }
+            let .Some((src_x, src_y)) = portal_canvas_region_origin(logical_region, info.canvas_x, info.canvas_y, cw, ch) else {
+                fail DesktopError.Backend { detail: "portal canvas does not cover monitor '${m.id}'" }
+            }
+            if src_x > 2147483647 || src_y > 2147483647 {
+                fail DesktopError.Backend { detail: "portal canvas source origin is too large" }
+            }
+            // Copy directly from the strided full canvas.  There is no
+            // per-monitor logical RGBA allocation in this composition path.
+            let source = Rect { x: src_x.to_i32(), y: src_y.to_i32(), width: stream_region.width, height: stream_region.height }
+            if !copy_portal_canvas_region(mut pixels, bounds, canvas, cw, source, m.bounds) {
+                fail DesktopError.Backend { detail: "portal canvas composition failed for monitor '${m.id}'" }
+            }
+            captured_monitors += 1
+        }
+        if !portal_composition_complete(captured_monitors, requested) {
+            fail DesktopError.Backend { detail: "portal canvas is missing requested monitor regions" }
+        }
+        return Frame { bounds, pixels }
+    }
+    // Without native output enumeration there is no trustworthy logical-to-
+    // physical mapping.  Accept only an exact full-canvas request whose stream
+    // union and byte count have already been validated above; never resample
+    // an unverified canvas into an arbitrary requested rectangle.
+    if bounds.x.to_i64() != info.canvas_x || bounds.y.to_i64() != info.canvas_y ||
+        bounds.width != cw || bounds.height != ch {
+        fail DesktopError.Backend { detail: "native output enumeration is unavailable for this portal canvas" }
+    }
+    let logical = Vec.filled<u8>(canvas_bytes, 0)
+    let got = PortalSys.blooddrive_portal_capture_canvas(mut logical, cw.to_i64(), ch.to_i64())
+    if got < 0 {
+        let detail = portal_error_text()
+        fail DesktopError.Backend { detail: "ScreenCast portal capture failed: $detail" }
+    }
+    if !portal_frame_complete(got, canvas_bytes) || logical.len() != canvas_bytes {
+        fail DesktopError.Backend { detail: "ScreenCast portal returned a short full-canvas frame" }
+    }
+    Frame { bounds, pixels: logical }
 }
 
 /// Spectacle one-shot: shell out, read the PNG, decode with pkg/image.

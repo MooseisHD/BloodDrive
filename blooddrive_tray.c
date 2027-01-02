@@ -14,17 +14,38 @@
 //       exports /StatusNotifierItem and /MenuBar, and registers with the KDE
 //       watcher (the freedesktop watcher name is tried as a fallback).
 //   blooddrive_tray_show(visible) / blooddrive_tray_hide() -> 0 or -1
-//       Change the SNI Status between Active and Passive and emit NewStatus.
-//       They fail honestly while no watcher registration is live.
+//       Queue distinct Show/Hide intents and change SNI Status between Active
+//       and Passive when SNI is registered.  They fail honestly without SNI or
+//       a live X11 fallback.
 //   blooddrive_tray_activate() -> 0 or -1
-//       Queue an activation intent for the Blood event loop.
+//       Queue an activation intent without changing Show/Hide visibility.
 //   blooddrive_tray_menu_event(id) -> 0 or -1
 //       Synthesize a DBusMenu clicked event.  IDs are the constants below.
+//   blooddrive_tray_set_recording_state(recording, paused) -> 0 or -1
+//       Update the recording/paused presentation state (both are 0 or 1).
+//   blooddrive_tray_get_recording_state(&recording, &paused) -> 0 or -1
+//       Copy the current recording state; either output pointer may be NULL.
+//   blooddrive_tray_set_recording_mode(state) / blooddrive_tray_recording_state()
+//       Set/get 0=stopped, 1=recording, or 2=paused (convenience ABI).
+//   blooddrive_tray_set_recording(recording) / blooddrive_tray_set_paused(paused)
+//       Boolean convenience setters; pausing requires an active recording.
+//   blooddrive_tray_pause() / blooddrive_tray_resume() /
+//   blooddrive_tray_recording_status() / blooddrive_tray_record_start() /
+//   blooddrive_tray_record_stop() -> 0 or -1
+//       Queue the corresponding C intent without changing presentation state.
+//   blooddrive_tray_set_tooltip(text) / blooddrive_tray_get_tooltip(dst, cap)
+//       Update/copy the SNI ToolTip description and DBusMenu tooltip.  NULL
+//       clears it.  SNI ToolTip is the standard (sa(iiay)ss) structure; the
+//       string Tooltip property is retained as a small convenience extension.
+//   blooddrive_tray_set_title(text) / blooddrive_tray_get_title(dst, cap)
+//       Update/copy the SNI Title.  NULL is invalid; empty selects BloodDrive.
+//   blooddrive_tray_set_status(status) / blooddrive_tray_get_status(dst, cap)
+//       Set/copy the SNI Status: Active, Passive, or NeedsAttention.
 //   blooddrive_tray_set_x11_fallback(active) -> 0 or -1
-//       Tell the status ABI that the integration has a LIVE X11 tray fallback.
-//       This function does not create an X11 icon.  It is refused while SNI is
-//       registered; otherwise status becomes "x11-fallback".  With no such
-//       integration assertion the status remains "unavailable".
+//       Create/destroy a real 24x24 XEmbed icon in the X11 system-tray selection
+//       owner.  No display or selection owner is an honest error, not a marker.
+//       GNOME AppIndicator is not implemented in this shim; when no SNI/X11
+//       backend exists status is "unavailable" and error names that limitation.
 //   blooddrive_tray_status(dst, cap) -> length or -1
 //       "registered:visible", "registered:hidden", "x11-fallback", or
 //       "unavailable".  The output is always NUL-terminated when cap > 0.
@@ -40,7 +61,8 @@
 //       Number of primary/secondary/menu activations since initialization.
 //   blooddrive_tray_shutdown() -> 0 or -1
 //       Unexport both objects, remove matches/filter, release our name, close
-//       and unref the private connection.  Safe to call more than once.
+//       and unref the private connection, and destroy any XEmbed icon.  Safe to
+//       call more than once.
 //
 // Event bits returned by poll:
 //   BLOODDRIVE_TRAY_EVENT_ACTIVATED  primary/secondary/menu activation
@@ -50,11 +72,15 @@
 //   BLOODDRIVE_TRAY_EVENT_MENU_QUIT  menu Quit item clicked
 //   BLOODDRIVE_TRAY_EVENT_MENU_RECORD_START  Start Recording item clicked
 //   BLOODDRIVE_TRAY_EVENT_MENU_RECORD_STOP  Stop Recording item clicked
+//   BLOODDRIVE_TRAY_EVENT_MENU_PAUSE  Pause Recording item clicked
+//   BLOODDRIVE_TRAY_EVENT_MENU_RESUME  Resume Recording item clicked
+//   BLOODDRIVE_TRAY_EVENT_MENU_RECORDING_STATUS  Recording Status item clicked
 //   BLOODDRIVE_TRAY_EVENT_WATCHER_LOST  watcher/name/connection went away
 //
-// The menu has six real, stable entries: Activate, Show, Hide, Record Start,
-// Record Stop and Quit. The Quit event is deliberately not an implicit shutdown; the Blood owner decides
-// when to tear down the rest of the application.
+// EVENT_SHOW, EVENT_HIDE, and EVENT_ACTIVATE are aliases for the corresponding
+// menu intent bits.  They are deliberately distinct: activation never implies
+// show or hide.  The menu has nine stable entries.  Quit is not an implicit
+// shutdown; the Blood owner decides when to tear down the application.
 
 #ifndef __linux__
 #error "blooddrive_tray.c is Linux-only"
@@ -63,7 +89,10 @@
 #define _POSIX_C_SOURCE 200809L
 
 #include <dbus/dbus.h>
+#include <X11/Xlib.h>
+#include <X11/Xatom.h>
 
+#include <dlfcn.h>
 #include <errno.h>
 #include <limits.h>
 #include <pthread.h>
@@ -93,6 +122,16 @@
 #define BLOODDRIVE_TRAY_MENU_QUIT 4
 #define BLOODDRIVE_TRAY_MENU_RECORD_START 5
 #define BLOODDRIVE_TRAY_MENU_RECORD_STOP 6
+#define BLOODDRIVE_TRAY_MENU_PAUSE 7
+#define BLOODDRIVE_TRAY_MENU_RESUME 8
+#define BLOODDRIVE_TRAY_MENU_RECORDING_STATUS 9
+
+/* Recording presentation states.  The two-argument state ABI below uses
+ * boolean recording/paused values; these constants are convenient for callers
+ * which persist a single state value. */
+#define BLOODDRIVE_TRAY_RECORDING_STOPPED 0
+#define BLOODDRIVE_TRAY_RECORDING_ACTIVE 1
+#define BLOODDRIVE_TRAY_RECORDING_PAUSED 2
 
 #define BLOODDRIVE_TRAY_EVENT_ACTIVATED (1u << 0)
 #define BLOODDRIVE_TRAY_EVENT_MENU_OPEN (1u << 1)
@@ -102,6 +141,54 @@
 #define BLOODDRIVE_TRAY_EVENT_WATCHER_LOST (1u << 5)
 #define BLOODDRIVE_TRAY_EVENT_MENU_RECORD_START (1u << 6)
 #define BLOODDRIVE_TRAY_EVENT_MENU_RECORD_STOP (1u << 7)
+#define BLOODDRIVE_TRAY_EVENT_MENU_PAUSE (1u << 8)
+#define BLOODDRIVE_TRAY_EVENT_MENU_RESUME (1u << 9)
+#define BLOODDRIVE_TRAY_EVENT_MENU_RECORDING_STATUS (1u << 10)
+
+/* C intent names are aliases, not additional bits.  In particular ACTIVATED
+ * does not include SHOW or HIDE. */
+#define BLOODDRIVE_TRAY_EVENT_ACTIVATE BLOODDRIVE_TRAY_EVENT_ACTIVATED
+#define BLOODDRIVE_TRAY_EVENT_SHOW BLOODDRIVE_TRAY_EVENT_MENU_SHOW
+#define BLOODDRIVE_TRAY_EVENT_HIDE BLOODDRIVE_TRAY_EVENT_MENU_HIDE
+#define BLOODDRIVE_TRAY_EVENT_PAUSE BLOODDRIVE_TRAY_EVENT_MENU_PAUSE
+#define BLOODDRIVE_TRAY_EVENT_RESUME BLOODDRIVE_TRAY_EVENT_MENU_RESUME
+#define BLOODDRIVE_TRAY_EVENT_RECORDING_STATUS BLOODDRIVE_TRAY_EVENT_MENU_RECORDING_STATUS
+
+/* X11 is loaded at runtime so the existing DBus-only link command remains
+ * valid.  All Xlib entry points used here are resolved before use. */
+typedef struct {
+    void *handle;
+    Display *display;
+    Window window;
+    Window owner;
+    int screen;
+    int loaded;
+    Display *(*open_display)(const char *);
+    int (*close_display)(Display *);
+    int (*default_screen)(Display *);
+    Window (*default_root_window)(Display *);
+    Window (*create_simple_window)(Display *, Window, int, int, unsigned int,
+                                   unsigned int, unsigned int, unsigned long,
+                                   unsigned long);
+    int (*destroy_window)(Display *, Window);
+    int (*reparent_window)(Display *, Window, Window, int, int);
+    int (*move_resize_window)(Display *, Window, int, int, unsigned int, unsigned int);
+    int (*map_window)(Display *, Window);
+    int (*unmap_window)(Display *, Window);
+    int (*select_input)(Display *, Window, long);
+    int (*sync)(Display *, int);
+    int (*flush)(Display *);
+    Atom (*intern_atom)(Display *, const char *, int);
+    int (*change_property)(Display *, Window, Atom, Atom, int, int,
+                           const unsigned char *, int);
+    int (*store_name)(Display *, Window, const char *);
+    Window (*get_selection_owner)(Display *, Atom);
+    int (*query_tree)(Display *, Window, Window *, Window *, Window **,
+                      unsigned int *);
+    int (*pending)(Display *);
+    int (*next_event)(Display *, XEvent *);
+    int (*free_data)(void *);
+} BdX11;
 
 typedef struct {
     DBusConnection *conn;
@@ -115,6 +202,11 @@ typedef struct {
     int match_freedesktop;
     int registered;
     int visible;
+    int needs_attention;
+    int recording;
+    int recording_paused;
+    char title[256];
+    char tooltip[1024];
     int x11_fallback;
     int watcher_lost;
     int watcher_restarted;
@@ -127,10 +219,14 @@ typedef struct {
 } BdTray;
 
 static BdTray bd_tray;
+static BdX11 bd_x11;
 static unsigned long bd_tray_sequence;
 static int bd_tray_atexit_registered;
 static int bd_tray_fork_registered;
 static pid_t bd_tray_owner_pid;
+
+static void bd_x11_destroy(void);
+static void bd_x11_poll(void);
 
 static void bd_set_error(const char *fmt, ...) {
     va_list ap;
@@ -179,6 +275,9 @@ static const BdMenuItem bd_menu_items[] = {
     { BLOODDRIVE_TRAY_MENU_HIDE, "Hide BloodDrive" },
     { BLOODDRIVE_TRAY_MENU_RECORD_START, "Start BloodDrive Recording" },
     { BLOODDRIVE_TRAY_MENU_RECORD_STOP, "Stop BloodDrive Recording" },
+    { BLOODDRIVE_TRAY_MENU_PAUSE, "Pause BloodDrive Recording" },
+    { BLOODDRIVE_TRAY_MENU_RESUME, "Resume BloodDrive Recording" },
+    { BLOODDRIVE_TRAY_MENU_RECORDING_STATUS, "Recording Status BloodDrive" },
     { BLOODDRIVE_TRAY_MENU_QUIT, "Quit BloodDrive" },
 };
 
@@ -189,12 +288,166 @@ static const BdMenuItem *bd_menu_find(int32_t id) {
     return NULL;
 }
 
+static const char *bd_sni_status_value(void) {
+    if (bd_tray.needs_attention) return "NeedsAttention";
+    return bd_tray.visible ? "Active" : "Passive";
+}
+
+static const char *bd_menu_status_value(void) {
+    if (!bd_tray.recording) return "normal";
+    return bd_tray.recording_paused ? "paused" : "recording";
+}
+
+static const char *bd_menu_label(const BdMenuItem *item, char *buffer, size_t capacity) {
+    const char *title = bd_tray.title[0] != '\0' ? bd_tray.title : "BloodDrive";
+    switch (item->id) {
+        case BLOODDRIVE_TRAY_MENU_ACTIVATE:
+            snprintf(buffer, capacity, "Activate %s", title);
+            break;
+        case BLOODDRIVE_TRAY_MENU_SHOW:
+            snprintf(buffer, capacity, "Show %s", title);
+            break;
+        case BLOODDRIVE_TRAY_MENU_HIDE:
+            snprintf(buffer, capacity, "Hide %s", title);
+            break;
+        case BLOODDRIVE_TRAY_MENU_RECORD_START:
+            snprintf(buffer, capacity, "Start %s Recording", title);
+            break;
+        case BLOODDRIVE_TRAY_MENU_RECORD_STOP:
+            snprintf(buffer, capacity, "Stop %s Recording", title);
+            break;
+        case BLOODDRIVE_TRAY_MENU_PAUSE:
+            snprintf(buffer, capacity, "Pause %s Recording", title);
+            break;
+        case BLOODDRIVE_TRAY_MENU_RESUME:
+            snprintf(buffer, capacity, "Resume %s Recording", title);
+            break;
+        case BLOODDRIVE_TRAY_MENU_RECORDING_STATUS:
+            snprintf(buffer, capacity, "Recording Status %s", title);
+            break;
+        case BLOODDRIVE_TRAY_MENU_QUIT:
+            snprintf(buffer, capacity, "Quit %s", title);
+            break;
+        default:
+            snprintf(buffer, capacity, "%s", item->label);
+            break;
+    }
+    return buffer;
+}
+
+static int bd_menu_enabled(int32_t id) {
+    switch (id) {
+        case BLOODDRIVE_TRAY_MENU_SHOW: return !bd_tray.visible;
+        case BLOODDRIVE_TRAY_MENU_HIDE: return bd_tray.visible;
+        case BLOODDRIVE_TRAY_MENU_RECORD_START: return !bd_tray.recording;
+        case BLOODDRIVE_TRAY_MENU_RECORD_STOP: return bd_tray.recording;
+        case BLOODDRIVE_TRAY_MENU_PAUSE:
+            return bd_tray.recording && !bd_tray.recording_paused;
+        case BLOODDRIVE_TRAY_MENU_RESUME:
+            return bd_tray.recording && bd_tray.recording_paused;
+        case BLOODDRIVE_TRAY_MENU_RECORDING_STATUS:
+        case BLOODDRIVE_TRAY_MENU_ACTIVATE:
+        case BLOODDRIVE_TRAY_MENU_QUIT:
+            return 1;
+        default:
+            return 0;
+    }
+}
+
+/* DBusMenu revision/property signals make a state change observable even to
+ * clients which do not immediately issue another GetLayout call. */
+static void bd_emit_layout_updated(void) {
+    if (bd_tray.conn == NULL || !dbus_connection_get_is_connected(bd_tray.conn)) return;
+    DBusMessage *signal = dbus_message_new_signal(BD_TRAY_MENU_PATH, BD_TRAY_MENU_INTERFACE,
+                                                   "LayoutUpdated");
+    if (signal == NULL) return;
+    DBusMessageIter iter;
+    dbus_message_iter_init_append(signal, &iter);
+    uint32_t revision = bd_tray.revision;
+    int32_t parent = 0;
+    dbus_message_iter_append_basic(&iter, DBUS_TYPE_UINT32, &revision);
+    dbus_message_iter_append_basic(&iter, DBUS_TYPE_INT32, &parent);
+    dbus_connection_send(bd_tray.conn, signal, NULL);
+    dbus_connection_flush(bd_tray.conn);
+    dbus_message_unref(signal);
+}
+
+static void bd_emit_items_updated(void) {
+    if (bd_tray.conn == NULL || !dbus_connection_get_is_connected(bd_tray.conn)) return;
+    DBusMessage *signal = dbus_message_new_signal(BD_TRAY_MENU_PATH, BD_TRAY_MENU_INTERFACE,
+                                                   "ItemsUpdated");
+    if (signal == NULL) return;
+    DBusMessageIter iter, updated, removed;
+    dbus_message_iter_init_append(signal, &iter);
+    if (dbus_message_iter_open_container(&iter, DBUS_TYPE_ARRAY, "i", &updated)) {
+        for (size_t i = 0; i < sizeof(bd_menu_items) / sizeof(bd_menu_items[0]); i++) {
+            int32_t id = bd_menu_items[i].id;
+            dbus_message_iter_append_basic(&updated, DBUS_TYPE_INT32, &id);
+        }
+        dbus_message_iter_close_container(&iter, &updated);
+    }
+    if (dbus_message_iter_open_container(&iter, DBUS_TYPE_ARRAY, "i", &removed))
+        dbus_message_iter_close_container(&iter, &removed);
+    dbus_connection_send(bd_tray.conn, signal, NULL);
+    dbus_connection_flush(bd_tray.conn);
+    dbus_message_unref(signal);
+}
+
+static void bd_mark_menu_changed(void) {
+    if (bd_tray.revision != UINT32_MAX) bd_tray.revision++;
+    else bd_tray.revision = 1;
+    bd_emit_layout_updated();
+    bd_emit_items_updated();
+}
+
+static void bd_emit_sni_text_signal(const char *member, const char *value) {
+    (void)value; /* NewTitle/NewToolTip are refresh notifications, not payloads. */
+    if (bd_tray.conn == NULL || !dbus_connection_get_is_connected(bd_tray.conn)) return;
+    DBusMessage *signal = dbus_message_new_signal(BD_TRAY_ITEM_PATH, BD_TRAY_SNI_INTERFACE, member);
+    if (signal == NULL) return;
+    DBusMessageIter iter;
+    dbus_message_iter_init_append(signal, &iter);
+    dbus_connection_send(bd_tray.conn, signal, NULL);
+    dbus_connection_flush(bd_tray.conn);
+    dbus_message_unref(signal);
+}
+
+static void bd_emit_properties_changed(const char *path, const char *interface,
+                                       const char *name, char type, const void *value) {
+    if (bd_tray.conn == NULL || !dbus_connection_get_is_connected(bd_tray.conn)) return;
+    DBusMessage *signal = dbus_message_new_signal(path, BD_TRAY_PROPERTIES_INTERFACE,
+                                                   "PropertiesChanged");
+    if (signal == NULL) return;
+    DBusMessageIter iter, changed, entry, variant, invalidated;
+    dbus_message_iter_init_append(signal, &iter);
+    dbus_message_iter_append_basic(&iter, DBUS_TYPE_STRING, &interface);
+    if (dbus_message_iter_open_container(&iter, DBUS_TYPE_ARRAY, "{sv}", &changed)) {
+        if (dbus_message_iter_open_container(&changed, DBUS_TYPE_DICT_ENTRY, NULL, &entry)) {
+            dbus_message_iter_append_basic(&entry, DBUS_TYPE_STRING, &name);
+            char signature[2] = { type, '\0' };
+            if (dbus_message_iter_open_container(&entry, DBUS_TYPE_VARIANT, signature, &variant)) {
+                int basic_type = type == 'b' ? DBUS_TYPE_BOOLEAN : DBUS_TYPE_STRING;
+                dbus_message_iter_append_basic(&variant, basic_type, value);
+                dbus_message_iter_close_container(&entry, &variant);
+            }
+            dbus_message_iter_close_container(&changed, &entry);
+        }
+        dbus_message_iter_close_container(&iter, &changed);
+    }
+    if (dbus_message_iter_open_container(&iter, DBUS_TYPE_ARRAY, "s", &invalidated))
+        dbus_message_iter_close_container(&iter, &invalidated);
+    dbus_connection_send(bd_tray.conn, signal, NULL);
+    dbus_connection_flush(bd_tray.conn);
+    dbus_message_unref(signal);
+}
+
 typedef enum {
     BD_PROP_STRING,
     BD_PROP_BOOL,
     BD_PROP_UINT32,
     BD_PROP_INT32,
     BD_PROP_OBJECT_PATH,
+    BD_PROP_TOOLTIP,
     BD_PROP_EMPTY_STRING_ARRAY,
     BD_PROP_EMPTY_PIXMAP_ARRAY,
 } BdPropertyKind;
@@ -209,7 +462,10 @@ static const BdProperty bd_sni_properties[] = {
     { "Category", "s", BD_PROP_STRING },
     { "Id", "s", BD_PROP_STRING },
     { "Title", "s", BD_PROP_STRING },
+    /* Tooltip is a small SNI extension; standard SNI clients may ignore it. */
+    { "Tooltip", "s", BD_PROP_STRING },
     { "Status", "s", BD_PROP_STRING },
+    { "ToolTip", "(sa(iiay)ss)", BD_PROP_TOOLTIP },
     { "WindowId", "i", BD_PROP_INT32 },
     { "IconThemePath", "s", BD_PROP_STRING },
     { "Menu", "o", BD_PROP_OBJECT_PATH },
@@ -227,6 +483,8 @@ static const BdProperty bd_menu_interface_properties[] = {
     { "Version", "u", BD_PROP_UINT32 },
     { "TextDirection", "s", BD_PROP_STRING },
     { "Status", "s", BD_PROP_STRING },
+    { "Recording", "b", BD_PROP_BOOL },
+    { "Paused", "b", BD_PROP_BOOL },
     { "IconThemePath", "as", BD_PROP_EMPTY_STRING_ARRAY },
 };
 
@@ -234,6 +492,7 @@ static const BdProperty bd_menu_item_properties[] = {
     { "label", "s", BD_PROP_STRING },
     { "enabled", "b", BD_PROP_BOOL },
     { "visible", "b", BD_PROP_BOOL },
+    { "tooltip", "s", BD_PROP_STRING },
     { "type", "s", BD_PROP_STRING },
 };
 
@@ -253,30 +512,26 @@ static void bd_append_property_value(DBusMessageIter *variant, const BdProperty 
     switch (prop->kind) {
         case BD_PROP_STRING:
             if (prop->signature[0] == 's' && prop->signature[1] == '\0') {
-                // SNI and menu-interface string properties are distinguished by
-                // their names; all have a static value except SNI Status.
-                if (strcmp(prop->name, "Status") == 0 &&
-                    strcmp(prop->signature, "s") == 0) {
-                    // DBusMenu Status and SNI Status have different values.  The
-                    // caller selects the appropriate property set, so use the
-                    // pointer's identity to distinguish them.
-                    if (prop == &bd_sni_properties[3]) {
-                        string_value = bd_tray.visible ? "Active" : "Passive";
-                    } else {
-                        string_value = "normal";
-                    }
+                if (strcmp(prop->name, "Status") == 0) {
+                    /* The two property tables contain different Status values. */
+                    if (prop == &bd_sni_properties[4]) string_value = bd_sni_status_value();
+                    else string_value = bd_menu_status_value();
                 } else if (strcmp(prop->name, "Category") == 0) string_value = "ApplicationStatus";
                 else if (strcmp(prop->name, "Id") == 0) string_value = "blooddrive";
-                else if (strcmp(prop->name, "Title") == 0) string_value = "BloodDrive";
+                else if (strcmp(prop->name, "Title") == 0) string_value = bd_tray.title;
+                else if (strcmp(prop->name, "Tooltip") == 0 ||
+                         strcmp(prop->name, "ToolTip") == 0) string_value = bd_tray.tooltip;
                 else if (strcmp(prop->name, "Menu") == 0) string_value = BD_TRAY_MENU_PATH;
                 else if (strcmp(prop->name, "IconName") == 0) string_value = "blooddrive";
                 else if (strcmp(prop->name, "TextDirection") == 0) string_value = "ltr";
-                else string_value = "";
                 dbus_message_iter_append_basic(variant, DBUS_TYPE_STRING, &string_value);
             }
             break;
         case BD_PROP_BOOL:
-            if (strcmp(prop->name, "enabled") == 0 || strcmp(prop->name, "visible") == 0)
+            if (strcmp(prop->name, "Recording") == 0) bool_value = bd_tray.recording ? TRUE : FALSE;
+            else if (strcmp(prop->name, "Paused") == 0)
+                bool_value = bd_tray.recording && bd_tray.recording_paused ? TRUE : FALSE;
+            else if (strcmp(prop->name, "enabled") == 0 || strcmp(prop->name, "visible") == 0)
                 bool_value = TRUE;
             dbus_message_iter_append_basic(variant, DBUS_TYPE_BOOLEAN, &bool_value);
             break;
@@ -291,6 +546,22 @@ static void bd_append_property_value(DBusMessageIter *variant, const BdProperty 
             string_value = BD_TRAY_MENU_PATH;
             dbus_message_iter_append_basic(variant, DBUS_TYPE_OBJECT_PATH, &string_value);
             break;
+        case BD_PROP_TOOLTIP: {
+            DBusMessageIter tooltip;
+            if (!dbus_message_iter_open_container(variant, DBUS_TYPE_STRUCT, NULL, &tooltip))
+                break;
+            const char *icon_name = "blooddrive";
+            dbus_message_iter_append_basic(&tooltip, DBUS_TYPE_STRING, &icon_name);
+            DBusMessageIter pixmaps;
+            if (dbus_message_iter_open_container(&tooltip, DBUS_TYPE_ARRAY, "(iiay)", &pixmaps))
+                dbus_message_iter_close_container(&tooltip, &pixmaps);
+            const char *title = bd_tray.title;
+            const char *description = bd_tray.tooltip;
+            dbus_message_iter_append_basic(&tooltip, DBUS_TYPE_STRING, &title);
+            dbus_message_iter_append_basic(&tooltip, DBUS_TYPE_STRING, &description);
+            dbus_message_iter_close_container(variant, &tooltip);
+            break;
+        }
         case BD_PROP_EMPTY_STRING_ARRAY: {
             DBusMessageIter array;
             dbus_message_iter_open_container(variant, DBUS_TYPE_ARRAY, "s", &array);
@@ -317,6 +588,39 @@ static void bd_append_property_dict(DBusMessageIter *dict, const BdProperty *pro
     dbus_message_iter_close_container(dict, &entry);
 }
 
+static void bd_emit_tooltip_properties_changed(void) {
+    if (bd_tray.conn == NULL || !dbus_connection_get_is_connected(bd_tray.conn)) return;
+    const BdProperty *prop = bd_property_find(
+        bd_sni_properties, sizeof(bd_sni_properties) / sizeof(bd_sni_properties[0]), "ToolTip");
+    if (prop == NULL) return;
+    DBusMessage *signal = dbus_message_new_signal(BD_TRAY_ITEM_PATH,
+                                                   BD_TRAY_PROPERTIES_INTERFACE,
+                                                   "PropertiesChanged");
+    if (signal == NULL) return;
+    DBusMessageIter iter, changed, entry, variant, invalidated;
+    dbus_message_iter_init_append(signal, &iter);
+    const char *interface = BD_TRAY_SNI_INTERFACE;
+    const char *name = "ToolTip";
+    dbus_message_iter_append_basic(&iter, DBUS_TYPE_STRING, &interface);
+    if (dbus_message_iter_open_container(&iter, DBUS_TYPE_ARRAY, "{sv}", &changed)) {
+        if (dbus_message_iter_open_container(&changed, DBUS_TYPE_DICT_ENTRY, NULL, &entry)) {
+            dbus_message_iter_append_basic(&entry, DBUS_TYPE_STRING, &name);
+            if (dbus_message_iter_open_container(&entry, DBUS_TYPE_VARIANT,
+                                                 "(sa(iiay)ss)", &variant)) {
+                bd_append_property_value(&variant, prop);
+                dbus_message_iter_close_container(&entry, &variant);
+            }
+            dbus_message_iter_close_container(&changed, &entry);
+        }
+        dbus_message_iter_close_container(&iter, &changed);
+    }
+    if (dbus_message_iter_open_container(&iter, DBUS_TYPE_ARRAY, "s", &invalidated))
+        dbus_message_iter_close_container(&iter, &invalidated);
+    dbus_connection_send(bd_tray.conn, signal, NULL);
+    dbus_connection_flush(bd_tray.conn);
+    dbus_message_unref(signal);
+}
+
 // Menu item properties need the item id, so they are appended separately from
 // the interface-level property table above.
 static const BdProperty *bd_menu_item_property_find(const char *name) {
@@ -328,11 +632,18 @@ static const BdProperty *bd_menu_item_property_find(const char *name) {
 static void bd_append_menu_item_value(DBusMessageIter *variant, const BdProperty *prop,
                                       const BdMenuItem *item) {
     if (strcmp(prop->name, "label") == 0) {
-        const char *label = item ? item->label : "";
+        char label_buffer[512];
+        const char *label = item ? bd_menu_label(item, label_buffer, sizeof(label_buffer)) : "";
         dbus_message_iter_append_basic(variant, DBUS_TYPE_STRING, &label);
-    } else if (strcmp(prop->name, "enabled") == 0 || strcmp(prop->name, "visible") == 0) {
+    } else if (strcmp(prop->name, "enabled") == 0) {
+        dbus_bool_t value = item != NULL && bd_menu_enabled(item->id) ? TRUE : FALSE;
+        dbus_message_iter_append_basic(variant, DBUS_TYPE_BOOLEAN, &value);
+    } else if (strcmp(prop->name, "visible") == 0) {
         dbus_bool_t value = item != NULL ? TRUE : FALSE;
         dbus_message_iter_append_basic(variant, DBUS_TYPE_BOOLEAN, &value);
+    } else if (strcmp(prop->name, "tooltip") == 0) {
+        const char *tooltip = item ? bd_tray.tooltip : "";
+        dbus_message_iter_append_basic(variant, DBUS_TYPE_STRING, &tooltip);
     } else if (strcmp(prop->name, "type") == 0) {
         const char *type = "standard";
         dbus_message_iter_append_basic(variant, DBUS_TYPE_STRING, &type);
@@ -430,7 +741,9 @@ static const char bd_sni_introspection_xml[] =
     "<property name='Category' type='s' access='read'/>"
     "<property name='Id' type='s' access='read'/>"
     "<property name='Title' type='s' access='read'/>"
+    "<property name='Tooltip' type='s' access='read'/>"
     "<property name='Status' type='s' access='read'/>"
+    "<property name='ToolTip' type='(sa(iiay)ss)' access='read'/>"
     "<property name='WindowId' type='i' access='read'/>"
     "<property name='IconThemePath' type='s' access='read'/>"
     "<property name='Menu' type='o' access='read'/>"
@@ -449,6 +762,8 @@ static const char bd_sni_introspection_xml[] =
     "<method name='XAyatanaSecondaryActivate'><arg type='u' direction='in'/></method>"
     "<method name='Scroll'><arg type='i' direction='in'/><arg type='s' direction='in'/></method>"
     "<signal name='NewStatus'><arg type='s'/></signal>"
+    "<signal name='NewTitle'/>"
+    "<signal name='NewToolTip'/>"
     "</interface></node>";
 
 static const char bd_menu_introspection_xml[] =
@@ -457,7 +772,12 @@ static const char bd_menu_introspection_xml[] =
     "<property name='Version' type='u' access='read'/>"
     "<property name='TextDirection' type='s' access='read'/>"
     "<property name='Status' type='s' access='read'/>"
+    "<property name='Recording' type='b' access='read'/>"
+    "<property name='Paused' type='b' access='read'/>"
     "<property name='IconThemePath' type='as' access='read'/>"
+    "<signal name='LayoutUpdated'><arg type='u'/><arg type='i'/></signal>"
+    "<signal name='ItemsUpdated'><arg type='ai'/><arg type='ai'/></signal>"
+    "<signal name='ItemActivationRequested'><arg type='i'/></signal>"
     "<method name='GetLayout'><arg type='i' direction='in'/><arg type='i' direction='in'/>"
     "<arg type='as' direction='in'/><arg type='u' direction='out'/>"
     "<arg type='(ia{sv}av)' direction='out'/></method>"
@@ -531,10 +851,15 @@ static int bd_message_args_i(DBusMessage *message) {
 // ---------------------------------------------------------------------------
 // StatusNotifierItem methods.
 
+static int bd_intent_backend_available(void) {
+    int sni_live = bd_tray.registered && bd_tray.conn != NULL &&
+                   dbus_connection_get_is_connected(bd_tray.conn);
+    return sni_live || bd_tray.x11_fallback;
+}
+
 static int bd_activate_intent(void) {
-    if (!bd_tray.registered || bd_tray.conn == NULL ||
-        !dbus_connection_get_is_connected(bd_tray.conn)) {
-        bd_set_error("StatusNotifierItem is unavailable; activation was not delivered");
+    if (!bd_intent_backend_available()) {
+        bd_set_error("No StatusNotifierItem or live X11 tray is available; activation was not delivered; GNOME AppIndicator is unavailable");
         return -1;
     }
     if (bd_tray.activations != UINT32_MAX) bd_tray.activations++;
@@ -606,18 +931,23 @@ static int bd_menu_action(int32_t id) {
         case BLOODDRIVE_TRAY_MENU_ACTIVATE:
             return bd_activate_intent();
         case BLOODDRIVE_TRAY_MENU_SHOW:
-            if (blooddrive_tray_show(1) != 0) return -1;
-            bd_queue_event(BLOODDRIVE_TRAY_EVENT_MENU_SHOW);
-            return 0;
+            return blooddrive_tray_show(1) == 0 ? 0 : -1;
         case BLOODDRIVE_TRAY_MENU_HIDE:
-            if (blooddrive_tray_show(0) != 0) return -1;
-            bd_queue_event(BLOODDRIVE_TRAY_EVENT_MENU_HIDE);
-            return 0;
+            return blooddrive_tray_show(0) == 0 ? 0 : -1;
         case BLOODDRIVE_TRAY_MENU_RECORD_START:
             bd_queue_event(BLOODDRIVE_TRAY_EVENT_MENU_RECORD_START);
             return 0;
         case BLOODDRIVE_TRAY_MENU_RECORD_STOP:
             bd_queue_event(BLOODDRIVE_TRAY_EVENT_MENU_RECORD_STOP);
+            return 0;
+        case BLOODDRIVE_TRAY_MENU_PAUSE:
+            bd_queue_event(BLOODDRIVE_TRAY_EVENT_MENU_PAUSE);
+            return 0;
+        case BLOODDRIVE_TRAY_MENU_RESUME:
+            bd_queue_event(BLOODDRIVE_TRAY_EVENT_MENU_RESUME);
+            return 0;
+        case BLOODDRIVE_TRAY_MENU_RECORDING_STATUS:
+            bd_queue_event(BLOODDRIVE_TRAY_EVENT_MENU_RECORDING_STATUS);
             return 0;
         case BLOODDRIVE_TRAY_MENU_QUIT:
             bd_queue_event(BLOODDRIVE_TRAY_EVENT_MENU_QUIT);
@@ -1067,6 +1397,9 @@ static int bd_register_watcher(void) {
         if (reply != NULL) {
             dbus_message_unref(reply);
             dbus_error_free(&error);
+            /* SNI is the preferred backend.  Do not leave a second, embedded
+             * icon alive when a watcher returns during fallback use. */
+            if (bd_tray.x11_fallback) bd_x11_destroy();
             bd_tray.registered = 1;
             bd_tray.watcher_lost = 0;
             bd_tray.watcher_restarted = 0;
@@ -1078,7 +1411,8 @@ static int bd_register_watcher(void) {
         dbus_error_free(&error);
     }
     bd_tray.registered = 0;
-    bd_set_error("StatusNotifierWatcher unavailable (%s); use the X11 fallback if available", last_error);
+    bd_set_error("StatusNotifierWatcher unavailable (%s); GNOME AppIndicator is unavailable (dynamic libappindicator not implemented); use the X11 fallback if available",
+                 last_error);
     return -1;
 }
 
@@ -1094,7 +1428,13 @@ static void bd_reset_state(void) {
     bd_tray.match_freedesktop = 0;
     bd_tray.registered = 0;
     bd_tray.visible = 0;
-    bd_tray.x11_fallback = 0;
+    bd_tray.needs_attention = 0;
+    bd_tray.recording = 0;
+    bd_tray.recording_paused = 0;
+    snprintf(bd_tray.title, sizeof(bd_tray.title), "BloodDrive");
+    bd_tray.tooltip[0] = '\0';
+    /* X11 resources are owned separately and are destroyed explicitly by the
+     * process which owns the fallback.  A fork child discards only its copy. */
     bd_tray.watcher_lost = 0;
     bd_tray.watcher_restarted = 0;
     bd_tray.name_lost = 0;
@@ -1113,6 +1453,13 @@ static void bd_reset_state(void) {
 static void bd_tray_fork_child(void) {
     DBusConnection *conn = bd_tray.conn;
     bd_tray.conn = NULL;
+    /* Do not call XCloseDisplay in the child: the parent still owns the X
+     * connection and its embedded window.  The inherited descriptor is closed
+     * by process exit without releasing the parent's X resources. */
+    bd_x11.display = NULL;
+    bd_x11.window = 0;
+    bd_x11.owner = 0;
+    bd_tray.x11_fallback = 0;
     if (conn != NULL) {
         dbus_connection_close(conn);
         dbus_connection_unref(conn);
@@ -1193,6 +1540,7 @@ static void bd_tray_at_exit(void) {
         return;
     }
     (void)bd_shutdown_inner(1);
+    bd_x11_destroy();
 }
 
 static int bd_emit_status(void) {
@@ -1204,7 +1552,7 @@ static int bd_emit_status(void) {
     }
     DBusMessageIter iter;
     dbus_message_iter_init_append(signal, &iter);
-    const char *status = bd_tray.visible ? "Active" : "Passive";
+    const char *status = bd_sni_status_value();
     dbus_message_iter_append_basic(&iter, DBUS_TYPE_STRING, &status);
     dbus_bool_t ok = dbus_connection_send(bd_tray.conn, signal, NULL);
     dbus_message_unref(signal);
@@ -1213,6 +1561,8 @@ static int bd_emit_status(void) {
         return -1;
     }
     dbus_connection_flush(bd_tray.conn);
+    bd_emit_properties_changed(BD_TRAY_ITEM_PATH, BD_TRAY_SNI_INTERFACE,
+                               "Status", 's', &status);
     return 0;
 }
 
@@ -1223,20 +1573,20 @@ static int bd_handle_connection_changes(void) {
         bd_tray.registered = 0;
         bd_tray.owns_name = 0;
         bd_queue_event(BLOODDRIVE_TRAY_EVENT_WATCHER_LOST);
-        bd_set_error("private session bus disconnected; StatusNotifierItem is unavailable");
+        bd_set_error("private session bus disconnected; StatusNotifierItem is unavailable; GNOME AppIndicator is unavailable");
     }
     if (bd_tray.name_lost) {
         bd_tray.name_lost = 0;
         bd_tray.owns_name = 0;
         bd_tray.registered = 0;
         bd_queue_event(BLOODDRIVE_TRAY_EVENT_WATCHER_LOST);
-        bd_set_error("StatusNotifierItem well-known name was lost");
+        bd_set_error("StatusNotifierItem well-known name was lost; GNOME AppIndicator is unavailable");
     }
     if (bd_tray.watcher_lost) {
         bd_tray.watcher_lost = 0;
         bd_tray.registered = 0;
         bd_queue_event(BLOODDRIVE_TRAY_EVENT_WATCHER_LOST);
-        bd_set_error("StatusNotifierWatcher disappeared; StatusNotifierItem is unavailable");
+        bd_set_error("StatusNotifierWatcher disappeared; StatusNotifierItem is unavailable; GNOME AppIndicator is unavailable");
     }
     if (bd_tray.watcher_restarted) {
         bd_tray.watcher_restarted = 0;
@@ -1248,7 +1598,172 @@ static int bd_handle_connection_changes(void) {
     return bd_tray.pending_events != 0;
 }
 
+// ---------------------------------------------------------------------------
+// Dynamically loaded X11 system-tray/XEmbed fallback.
+
+static int bd_x11_load(void) {
+    if (bd_x11.loaded) return 0;
+    if (bd_x11.handle == NULL) {
+        bd_x11.handle = dlopen("libX11.so.6", RTLD_LAZY | RTLD_LOCAL);
+        if (bd_x11.handle == NULL) bd_x11.handle = dlopen("libX11.so", RTLD_LAZY | RTLD_LOCAL);
+    }
+    if (bd_x11.handle == NULL) {
+        bd_set_error("X11 fallback unavailable: libX11 could not be loaded; GNOME AppIndicator is unavailable");
+        return -1;
+    }
+#define BD_X11_LOAD(member, symbol) do { \
+        *(void **)(&bd_x11.member) = dlsym(bd_x11.handle, symbol); \
+        if (bd_x11.member == NULL) { \
+            bd_set_error("X11 fallback unavailable: libX11 symbol %s is missing", symbol); \
+            return -1; \
+        } \
+    } while (0)
+    BD_X11_LOAD(open_display, "XOpenDisplay");
+    BD_X11_LOAD(close_display, "XCloseDisplay");
+    BD_X11_LOAD(default_screen, "XDefaultScreen");
+    BD_X11_LOAD(default_root_window, "XDefaultRootWindow");
+    BD_X11_LOAD(create_simple_window, "XCreateSimpleWindow");
+    BD_X11_LOAD(destroy_window, "XDestroyWindow");
+    BD_X11_LOAD(reparent_window, "XReparentWindow");
+    BD_X11_LOAD(move_resize_window, "XMoveResizeWindow");
+    BD_X11_LOAD(map_window, "XMapWindow");
+    BD_X11_LOAD(unmap_window, "XUnmapWindow");
+    BD_X11_LOAD(select_input, "XSelectInput");
+    BD_X11_LOAD(sync, "XSync");
+    BD_X11_LOAD(flush, "XFlush");
+    BD_X11_LOAD(intern_atom, "XInternAtom");
+    BD_X11_LOAD(change_property, "XChangeProperty");
+    BD_X11_LOAD(store_name, "XStoreName");
+    BD_X11_LOAD(get_selection_owner, "XGetSelectionOwner");
+    BD_X11_LOAD(query_tree, "XQueryTree");
+    BD_X11_LOAD(pending, "XPending");
+    BD_X11_LOAD(next_event, "XNextEvent");
+    BD_X11_LOAD(free_data, "XFree");
+#undef BD_X11_LOAD
+    bd_x11.loaded = 1;
+    return 0;
+}
+
+static void bd_x11_destroy(void) {
+    if (bd_x11.display != NULL) {
+        if (bd_x11.owner != 0 && bd_x11.get_selection_owner != NULL) {
+            char selection_name[64];
+            snprintf(selection_name, sizeof(selection_name), "_NET_SYSTEM_TRAY_S%d", bd_x11.screen);
+            Atom selection = bd_x11.intern_atom(bd_x11.display, selection_name, False);
+            if (bd_x11.get_selection_owner(bd_x11.display, selection) != bd_x11.owner)
+                bd_x11.window = 0; /* XCloseDisplay below releases the orphan. */
+        }
+        if (bd_x11.window != 0 && bd_x11.unmap_window != NULL &&
+            bd_x11.destroy_window != NULL) {
+            bd_x11.unmap_window(bd_x11.display, bd_x11.window);
+            bd_x11.destroy_window(bd_x11.display, bd_x11.window);
+            if (bd_x11.sync != NULL) bd_x11.sync(bd_x11.display, False);
+        }
+        if (bd_x11.close_display != NULL) bd_x11.close_display(bd_x11.display);
+    }
+    bd_x11.display = NULL;
+    bd_x11.window = 0;
+    bd_x11.owner = 0;
+    bd_tray.x11_fallback = 0;
+}
+
+static int bd_x11_create_fallback(void) {
+    if (bd_tray.registered) {
+        bd_set_error("X11 fallback cannot be active while StatusNotifierItem is registered");
+        return -1;
+    }
+    if (bd_tray.x11_fallback && bd_x11.display != NULL) return 0;
+    if (bd_x11_load() != 0) return -1;
+
+    Display *display = bd_x11.open_display(NULL);
+    if (display == NULL) {
+        const char *display_name = getenv("DISPLAY");
+        bd_set_error("X11 fallback unavailable: cannot open DISPLAY=%s; GNOME AppIndicator is unavailable",
+                     display_name != NULL ? display_name : "(unset)");
+        bd_x11_destroy();
+        return -1;
+    }
+    bd_x11.display = display;
+    bd_x11.screen = bd_x11.default_screen(display);
+    char selection_name[64];
+    snprintf(selection_name, sizeof(selection_name), "_NET_SYSTEM_TRAY_S%d", bd_x11.screen);
+    Atom selection = bd_x11.intern_atom(display, selection_name, False);
+    Window owner = bd_x11.get_selection_owner(display, selection);
+    if (owner == None) {
+        bd_set_error("X11 fallback unavailable: no system-tray selection owner for %s; GNOME AppIndicator is unavailable",
+                     selection_name);
+        bd_x11_destroy();
+        return -1;
+    }
+    bd_x11.owner = owner;
+    Window root = bd_x11.default_root_window(display);
+    Window window = bd_x11.create_simple_window(display, root, 0, 0, 24, 24, 0, 0, 0);
+    if (window == None) {
+        bd_set_error("X11 fallback unavailable: could not create 24x24 icon window");
+        bd_x11_destroy();
+        return -1;
+    }
+    bd_x11.window = window;
+    bd_x11.store_name(display, window, "BloodDrive");
+    Atom embed_info = bd_x11.intern_atom(display, "_XEMBED_INFO", False);
+    /* XEmbed protocol version 0, flags 0: an embedded, static tray icon. */
+    unsigned long embed[2] = { 0, 0 };
+    bd_x11.change_property(display, window, embed_info, XA_CARDINAL, 32,
+                           PropModeReplace, (const unsigned char *)embed, 2);
+    bd_x11.select_input(display, window, ButtonPressMask | StructureNotifyMask);
+    bd_x11.reparent_window(display, window, owner, 0, 0);
+    bd_x11.move_resize_window(display, window, 0, 0, 24, 24);
+    bd_x11.map_window(display, window);
+    bd_x11.sync(display, False);
+
+    /* Verify the actual parent, rather than merely asserting that a fallback
+     * was requested.  This catches a stale or invalid selection owner. */
+    Window query_root = None, query_parent = None;
+    Window *children = NULL;
+    unsigned int child_count = 0;
+    int queried = bd_x11.query_tree(display, window, &query_root, &query_parent,
+                                    &children, &child_count);
+    if (children != NULL) bd_x11.free_data(children);
+    if (!queried || query_parent != owner) {
+        bd_set_error("X11 fallback unavailable: selection owner %lu did not embed the icon", (unsigned long)owner);
+        bd_x11_destroy();
+        return -1;
+    }
+    bd_tray.x11_fallback = 1;
+    bd_set_error("X11 system-tray fallback active: 24x24 XEmbed window embedded in %s; GNOME AppIndicator is unavailable",
+                 selection_name);
+    return 0;
+}
+
+static void bd_x11_poll(void) {
+    if (!bd_tray.x11_fallback || bd_x11.display == NULL) return;
+    while (bd_x11.pending(bd_x11.display) > 0) {
+        XEvent event;
+        bd_x11.next_event(bd_x11.display, &event);
+        if (event.type == ButtonPress && event.xbutton.window == bd_x11.window) {
+            if (bd_tray.activations != UINT32_MAX) bd_tray.activations++;
+            bd_queue_event(BLOODDRIVE_TRAY_EVENT_ACTIVATED);
+        } else if (event.type == DestroyNotify && event.xdestroywindow.window == bd_x11.window) {
+            /* DestroyNotify means the server has already removed the window. */
+            bd_x11.window = 0;
+            bd_x11_destroy();
+            bd_set_error("X11 fallback icon window was destroyed");
+            bd_queue_event(BLOODDRIVE_TRAY_EVENT_WATCHER_LOST);
+            return;
+        }
+    }
+    char selection_name[64];
+    snprintf(selection_name, sizeof(selection_name), "_NET_SYSTEM_TRAY_S%d", bd_x11.screen);
+    Atom selection = bd_x11.intern_atom(bd_x11.display, selection_name, False);
+    if (bd_x11.get_selection_owner(bd_x11.display, selection) != bd_x11.owner) {
+        bd_x11_destroy();
+        bd_set_error("X11 system-tray selection owner disappeared; fallback is unavailable");
+        bd_queue_event(BLOODDRIVE_TRAY_EVENT_WATCHER_LOST);
+    }
+}
+
 int64_t blooddrive_tray_initialize(void) {
+    if (bd_tray.title[0] == '\0') snprintf(bd_tray.title, sizeof(bd_tray.title), "BloodDrive");
     if (bd_tray.registered && bd_tray.conn != NULL &&
         dbus_connection_get_is_connected(bd_tray.conn)) return 0;
     if (!dbus_threads_init_default()) {
@@ -1276,7 +1791,7 @@ int64_t blooddrive_tray_initialize(void) {
     dbus_error_init(&error);
     DBusConnection *conn = dbus_bus_get_private(DBUS_BUS_SESSION, &error);
     if (conn == NULL) {
-        bd_set_error("no private session bus (%s); StatusNotifierItem unavailable, X11 fallback may be used",
+        bd_set_error("no private session bus (%s); StatusNotifierItem unavailable, X11 fallback may be used; GNOME AppIndicator is unavailable",
                      error.message ? error.message : "unknown D-Bus error");
         dbus_error_free(&error);
         bd_tray.x11_fallback = saved_fallback;
@@ -1332,6 +1847,7 @@ int64_t blooddrive_tray_initialize(void) {
     }
     bd_tray.revision = 1;
     bd_tray.visible = 0;
+    bd_tray.needs_attention = 0;
     bd_tray.activations = 0;
     bd_tray.pending_events = 0;
     if (bd_register_watcher() != 0) {
@@ -1344,19 +1860,27 @@ int64_t blooddrive_tray_initialize(void) {
 }
 
 int64_t blooddrive_tray_show(int64_t visible) {
-    if (!bd_tray.registered || bd_tray.conn == NULL ||
-        !dbus_connection_get_is_connected(bd_tray.conn)) {
-        bd_set_error("cannot show tray: StatusNotifierWatcher registration is unavailable");
+    if (!bd_intent_backend_available()) {
+        bd_set_error("cannot show/hide tray: no StatusNotifierItem or live X11 fallback; GNOME AppIndicator is unavailable");
         return -1;
     }
     int new_visible = visible != 0;
-    if (bd_tray.visible == new_visible) return 0;
     int old_visible = bd_tray.visible;
+    int old_attention = bd_tray.needs_attention;
+    int sni_live = bd_tray.registered && bd_tray.conn != NULL &&
+                   dbus_connection_get_is_connected(bd_tray.conn);
     bd_tray.visible = new_visible;
-    if (bd_emit_status() != 0) {
+    bd_tray.needs_attention = 0;
+    if (sni_live && (old_visible != new_visible || old_attention != 0) &&
+        bd_emit_status() != 0) {
         bd_tray.visible = old_visible;
+        bd_tray.needs_attention = old_attention;
         return -1;
     }
+    if (sni_live && (old_visible != new_visible || old_attention != 0))
+        bd_mark_menu_changed();
+    bd_queue_event(new_visible ? BLOODDRIVE_TRAY_EVENT_MENU_SHOW
+                               : BLOODDRIVE_TRAY_EVENT_MENU_HIDE);
     return 0;
 }
 
@@ -1368,38 +1892,225 @@ int64_t blooddrive_tray_activate(void) {
     return bd_activate_intent();
 }
 
+static int bd_simple_intent(uint32_t event, const char *name) {
+    if (!bd_intent_backend_available()) {
+        bd_set_error("%s intent unavailable: no StatusNotifierItem or live X11 fallback; GNOME AppIndicator is unavailable", name);
+        return -1;
+    }
+    bd_queue_event(event);
+    return 0;
+}
+
+int64_t blooddrive_tray_pause(void) {
+    return bd_simple_intent(BLOODDRIVE_TRAY_EVENT_MENU_PAUSE, "Pause");
+}
+
+int64_t blooddrive_tray_resume(void) {
+    return bd_simple_intent(BLOODDRIVE_TRAY_EVENT_MENU_RESUME, "Resume");
+}
+
+int64_t blooddrive_tray_recording_status(void) {
+    return bd_simple_intent(BLOODDRIVE_TRAY_EVENT_MENU_RECORDING_STATUS, "Recording Status");
+}
+
+int64_t blooddrive_tray_record_start(void) {
+    return bd_simple_intent(BLOODDRIVE_TRAY_EVENT_MENU_RECORD_START, "Start Recording");
+}
+
+int64_t blooddrive_tray_record_stop(void) {
+    return bd_simple_intent(BLOODDRIVE_TRAY_EVENT_MENU_RECORD_STOP, "Stop Recording");
+}
+
 int64_t blooddrive_tray_menu_event(int64_t id) {
     if (id < 0 || id > INT32_MAX || bd_menu_find((int32_t)id) == NULL) {
         bd_set_error("unknown DBusMenu item id");
         return -1;
     }
-    if (!bd_tray.registered || bd_tray.conn == NULL ||
-        !dbus_connection_get_is_connected(bd_tray.conn)) {
-        bd_set_error("DBusMenu is unavailable without a live StatusNotifierItem registration");
+    if (!bd_intent_backend_available()) {
+        bd_set_error("DBusMenu intents require a live StatusNotifierItem or X11 fallback");
         return -1;
     }
     return bd_menu_action((int32_t)id);
 }
 
-int64_t blooddrive_tray_set_x11_fallback(int64_t active) {
-    if (active && bd_tray.registered) {
-        bd_set_error("X11 fallback cannot be active while StatusNotifierItem is registered");
+static int bd_valid_sni_status(const char *status) {
+    return status != NULL && (strcmp(status, "Active") == 0 ||
+           strcmp(status, "Passive") == 0 || strcmp(status, "NeedsAttention") == 0);
+}
+
+int64_t blooddrive_tray_set_recording_state(int64_t recording, int64_t paused) {
+    if ((recording != 0 && recording != 1) || (paused != 0 && paused != 1)) {
+        bd_set_error("recording state expects boolean recording and paused values");
         return -1;
     }
-    bd_tray.x11_fallback = active != 0;
-    if (bd_tray.x11_fallback)
-        bd_set_error("X11 fallback is active and managed by the Blood integration");
-    else
-        bd_set_error("StatusNotifierItem unavailable; no X11 fallback marked active");
+    int new_recording = recording != 0;
+    int new_paused = new_recording && paused != 0;
+    if (bd_tray.recording == new_recording &&
+        bd_tray.recording_paused == new_paused) return 0;
+    bd_tray.recording = new_recording;
+    bd_tray.recording_paused = new_paused;
+    dbus_bool_t recording_value = new_recording ? TRUE : FALSE;
+    dbus_bool_t paused_value = new_paused ? TRUE : FALSE;
+    const char *status_value = bd_menu_status_value();
+    bd_emit_properties_changed(BD_TRAY_MENU_PATH, BD_TRAY_MENU_INTERFACE,
+                               "Recording", 'b', &recording_value);
+    bd_emit_properties_changed(BD_TRAY_MENU_PATH, BD_TRAY_MENU_INTERFACE,
+                               "Paused", 'b', &paused_value);
+    bd_emit_properties_changed(BD_TRAY_MENU_PATH, BD_TRAY_MENU_INTERFACE,
+                               "Status", 's', &status_value);
+    bd_mark_menu_changed();
     return 0;
 }
 
+int64_t blooddrive_tray_get_recording_state(int64_t *recording, int64_t *paused) {
+    if (recording == NULL && paused == NULL) return -1;
+    if (recording != NULL) *recording = bd_tray.recording;
+    if (paused != NULL) *paused = bd_tray.recording && bd_tray.recording_paused;
+    return 0;
+}
+
+/* Single-value convenience ABI for owners which persist 0=stopped, 1=recording,
+ * 2=paused. */
+int64_t blooddrive_tray_set_recording_mode(int64_t state) {
+    if (state == BLOODDRIVE_TRAY_RECORDING_STOPPED)
+        return blooddrive_tray_set_recording_state(0, 0);
+    if (state == BLOODDRIVE_TRAY_RECORDING_ACTIVE)
+        return blooddrive_tray_set_recording_state(1, 0);
+    if (state == BLOODDRIVE_TRAY_RECORDING_PAUSED)
+        return blooddrive_tray_set_recording_state(1, 1);
+    bd_set_error("unknown recording mode");
+    return -1;
+}
+
+int64_t blooddrive_tray_recording_state(void) {
+    if (!bd_tray.recording) return BLOODDRIVE_TRAY_RECORDING_STOPPED;
+    return bd_tray.recording_paused ? BLOODDRIVE_TRAY_RECORDING_PAUSED
+                                    : BLOODDRIVE_TRAY_RECORDING_ACTIVE;
+}
+
+int64_t blooddrive_tray_set_recording(int64_t recording) {
+    if (recording != 0 && recording != 1) {
+        bd_set_error("recording expects 0 or 1");
+        return -1;
+    }
+    return blooddrive_tray_set_recording_state(recording,
+                                                recording && bd_tray.recording_paused);
+}
+
+int64_t blooddrive_tray_set_paused(int64_t paused) {
+    if (paused != 0 && paused != 1) {
+        bd_set_error("paused expects 0 or 1");
+        return -1;
+    }
+    if (paused && !bd_tray.recording) {
+        bd_set_error("cannot pause while recording is stopped");
+        return -1;
+    }
+    return blooddrive_tray_set_recording_state(bd_tray.recording, paused);
+}
+
+int64_t blooddrive_tray_set_tooltip(const char *tooltip) {
+    if (tooltip == NULL) tooltip = "";
+    char value[sizeof(bd_tray.tooltip)];
+    if (bd_copy_string(value, sizeof(value), tooltip) < 0) {
+        bd_set_error("tooltip is too long");
+        return -1;
+    }
+    if (strcmp(value, bd_tray.tooltip) == 0) return 0;
+    snprintf(bd_tray.tooltip, sizeof(bd_tray.tooltip), "%s", value);
+    bd_emit_sni_text_signal("NewToolTip", bd_tray.tooltip);
+    const char *tooltip_value = bd_tray.tooltip;
+    bd_emit_properties_changed(BD_TRAY_ITEM_PATH, BD_TRAY_SNI_INTERFACE,
+                               "Tooltip", 's', &tooltip_value);
+    bd_emit_tooltip_properties_changed();
+    bd_mark_menu_changed();
+    return 0;
+}
+
+int64_t blooddrive_tray_get_tooltip(char *dst, int64_t cap) {
+    return bd_copy_string(dst, cap, bd_tray.tooltip);
+}
+
+int64_t blooddrive_tray_set_title(const char *title) {
+    if (title == NULL) {
+        bd_set_error("title must not be NULL");
+        return -1;
+    }
+    if (title[0] == '\0') title = "BloodDrive";
+    char value[sizeof(bd_tray.title)];
+    if (bd_copy_string(value, sizeof(value), title) < 0) {
+        bd_set_error("title is too long");
+        return -1;
+    }
+    if (strcmp(value, bd_tray.title) == 0) return 0;
+    snprintf(bd_tray.title, sizeof(bd_tray.title), "%s", value);
+    bd_emit_sni_text_signal("NewTitle", bd_tray.title);
+    /* The standard ToolTip structure contains the current title as well. */
+    bd_emit_sni_text_signal("NewToolTip", bd_tray.tooltip);
+    const char *title_value = bd_tray.title;
+    bd_emit_properties_changed(BD_TRAY_ITEM_PATH, BD_TRAY_SNI_INTERFACE,
+                               "Title", 's', &title_value);
+    bd_emit_tooltip_properties_changed();
+    bd_mark_menu_changed();
+    return 0;
+}
+
+int64_t blooddrive_tray_get_title(char *dst, int64_t cap) {
+    return bd_copy_string(dst, cap, bd_tray.title);
+}
+
+int64_t blooddrive_tray_set_status(const char *status) {
+    if (!bd_valid_sni_status(status)) {
+        bd_set_error("SNI status must be Active, Passive, or NeedsAttention");
+        return -1;
+    }
+    int old_visible = bd_tray.visible;
+    int old_attention = bd_tray.needs_attention;
+    if (strcmp(status, "Active") == 0) {
+        bd_tray.visible = 1;
+        bd_tray.needs_attention = 0;
+    } else if (strcmp(status, "Passive") == 0) {
+        bd_tray.visible = 0;
+        bd_tray.needs_attention = 0;
+    } else {
+        bd_tray.needs_attention = 1;
+    }
+    int sni_live = bd_tray.registered && bd_tray.conn != NULL &&
+                   dbus_connection_get_is_connected(bd_tray.conn);
+    if (sni_live && bd_emit_status() != 0) {
+        bd_tray.visible = old_visible;
+        bd_tray.needs_attention = old_attention;
+        return -1;
+    }
+    if (sni_live && (old_visible != bd_tray.visible || old_attention != bd_tray.needs_attention))
+        bd_mark_menu_changed();
+    return 0;
+}
+
+int64_t blooddrive_tray_get_status(char *dst, int64_t cap) {
+    return bd_copy_string(dst, cap, bd_sni_status_value());
+}
+
+int64_t blooddrive_tray_set_x11_fallback(int64_t active) {
+    if (active) bd_x11_poll();
+    if (!active) {
+        bd_x11_destroy();
+        if (bd_tray.registered)
+            bd_set_error("StatusNotifierItem is registered; X11 fallback is inactive");
+        else
+            bd_set_error("StatusNotifierItem unavailable; no live X11 fallback; GNOME AppIndicator is unavailable");
+        return 0;
+    }
+    return bd_x11_create_fallback() == 0 ? 0 : -1;
+}
+
 int64_t blooddrive_tray_status(char *dst, int64_t cap) {
+    bd_x11_poll();
     const char *status = "unavailable";
     if (bd_tray.registered && bd_tray.conn != NULL &&
         dbus_connection_get_is_connected(bd_tray.conn))
         status = bd_tray.visible ? "registered:visible" : "registered:hidden";
-    else if (bd_tray.x11_fallback)
+    else if (bd_tray.x11_fallback && bd_x11.display != NULL && bd_x11.window != 0)
         status = "x11-fallback";
     return bd_copy_string(dst, cap, status);
 }
@@ -1419,6 +2130,7 @@ uint32_t blooddrive_tray_activation_count(void) {
 int64_t blooddrive_tray_poll(int64_t timeout_ms) {
     if (timeout_ms < 0) timeout_ms = 0;
     if (timeout_ms > BD_TRAY_POLL_MAX_MS) timeout_ms = BD_TRAY_POLL_MAX_MS;
+    bd_x11_poll();
     if (bd_tray.conn == NULL) {
         uint32_t events = bd_tray.pending_events;
         bd_tray.pending_events = 0;
@@ -1435,11 +2147,13 @@ int64_t blooddrive_tray_poll(int64_t timeout_ms) {
         }
         if (!dbus_connection_read_write_dispatch(bd_tray.conn, wait_ms)) {
             bd_handle_connection_changes();
+            bd_x11_poll();
             uint32_t events = bd_tray.pending_events;
             bd_tray.pending_events = 0;
             return events != 0 ? (int64_t)events : -1;
         }
         bd_handle_connection_changes();
+        bd_x11_poll();
         if (bd_tray.pending_events != 0) {
             uint32_t events = bd_tray.pending_events;
             bd_tray.pending_events = 0;
@@ -1450,5 +2164,8 @@ int64_t blooddrive_tray_poll(int64_t timeout_ms) {
 }
 
 int64_t blooddrive_tray_shutdown(void) {
-    return bd_shutdown_inner(0);
+    int result = bd_shutdown_inner(0);
+    bd_x11_destroy();
+    bd_set_error("StatusNotifierItem and X11 fallback are shut down and unavailable; GNOME AppIndicator is unavailable");
+    return result;
 }

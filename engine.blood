@@ -163,6 +163,110 @@ priv fn claim_is_expired(issued_ns: u64, ttl_ns: u64, now_ns: u64) -> bool {
     now_ns >= issued_ns + ttl_ns
 }
 
+/// Named permission policy used by the production engine. `Unknown` is an
+/// explicit fail-closed profile for unrecognised environment values.
+@derive(Copy, std.Eq, std.Show)
+pub enum PermissionProfile {
+    /// The normal desktop grant: every action class.
+    Production,
+    /// Remote MCP control may inject input, but may not capture or record.
+    Mcp,
+    /// A watch/record session may capture, but may not inject input or draw.
+    CaptureOnly,
+    /// An unknown name grants no classes.
+    Unknown,
+}
+
+/// Resolves a profile name. Missing environment values select the production
+/// default; empty and unknown names deliberately select the fail-closed profile.
+pub fn permission_profile_from_name(name: str) -> PermissionProfile {
+    let normalized = std.text.ascii_lower_str(name.trim())
+    if normalized == "production" {
+        PermissionProfile.Production
+    } else if normalized == "mcp" {
+        PermissionProfile.Mcp
+    } else if normalized == "capture-only" || normalized == "capture_only" {
+        PermissionProfile.CaptureOnly
+    } else {
+        PermissionProfile.Unknown
+    }
+}
+
+/// Selects a profile from `BLOODDRIVE_PERMISSION_PROFILE`. `None` means the
+/// variable was not set and retains the production default.
+pub fn permission_profile_from_env(name: Option<str>) -> PermissionProfile {
+    match name {
+        .None => PermissionProfile.Production,
+        .Some(value) => permission_profile_from_name(value),
+    }
+}
+
+/// Production settings select the named profile; an explicit environment
+/// override remains available for operators and isolated tests.
+pub fn permission_profile_from_settings(configured: str, override_name: Option<str>) -> PermissionProfile {
+    match override_name {
+        .Some(value) => permission_profile_from_name(value),
+        .None => permission_profile_from_name(configured),
+    }
+}
+
+/// The classes granted by a named profile. Unknown profiles never fall back to
+/// the production allow-all mask.
+pub fn permission_profile_classes(profile: PermissionProfile) -> Vec<ActionClass> {
+    match profile {
+        .Production => all_classes(),
+        .Mcp => [ActionClass.Mouse, ActionClass.Keyboard, ActionClass.Text],
+        .CaptureOnly => [ActionClass.Capture, ActionClass.Audio, ActionClass.Record],
+        .Unknown => Vec.new<ActionClass>(),
+    }
+}
+
+/// A structured snapshot of the current permission claim. `owner` is the
+/// claim holder, `expires_ns` is its exclusive expiry instant, and `allowed`
+/// is the profile's class list at the time the snapshot was made.
+@derive(std.Eq, std.Show)
+pub struct PermissionStatus {
+    profile: PermissionProfile,
+    owner: str,
+    expires_ns: u64,
+    allowed: Vec<ActionClass>,
+    expired: bool,
+}
+
+/// Builds a permission snapshot at an explicit instant (the pure test seam).
+pub fn permission_status_at(profile: PermissionProfile, owner: str, expires_ns: u64, now_ns: u64) -> PermissionStatus {
+    PermissionStatus {
+        profile: profile,
+        owner: owner.clone(),
+        expires_ns: expires_ns,
+        allowed: permission_profile_classes(profile),
+        expired: now_ns >= expires_ns,
+    }
+}
+
+/// True when this snapshot is live and permits `class`.
+pub fn PermissionStatus.permits(status: PermissionStatus, class: ActionClass) -> bool {
+    !status.expired && status.allowed.contains(class)
+}
+
+/// Returns the allowed-class snapshot for MCP/status callers.
+pub fn PermissionStatus.allowed_classes(status: PermissionStatus) -> Vec<ActionClass> {
+    status.allowed.clone()
+}
+
+/// Maps a permission snapshot to the engine's structured refusal. Expiry is
+/// checked before class permission so an expired claim is never reported as a
+/// merely disallowed action.
+pub fn permission_status_refusal(status: PermissionStatus, class: ActionClass) -> Option<Refusal> {
+    if status.expired {
+        .Some(Refusal.Expired)
+    } else if !status.allowed.contains(class) {
+        .Some(Refusal.NoPermission { class: class })
+    } else {
+        .None
+    }
+}
+
 // ---------------------------------------------------------------------------
 // 4. Hold registry (held inputs)
 // ---------------------------------------------------------------------------
@@ -502,7 +606,34 @@ priv fn observation_frame_sha256(pixels: [u8]) -> str {
     std.enc.hex_str(std.crypto.sha256(pixels))
 }
 
+/// TTL expiry is inclusive at `issued_ns + ttl_ns`. A backwards clock makes an
+/// entry stale just as `ObservationLedger.check` does, without overflowing the
+/// timestamp arithmetic.
+priv fn observation_entry_expired(entry: ObservationEntry, now_ns: u64) -> bool {
+    now_ns < entry.issued_ns || now_ns - entry.issued_ns >= entry.ttl_ns
+}
+
+/// Removes expired observations at `now_ns` and returns the number removed.
+/// IDs and the generation are deliberately untouched: pruning must never make
+/// a delayed receipt alias a newer observation.
+pub fn ObservationLedger.prune_expired(mut reg: ObservationLedger, now_ns: u64) -> u64 {
+    let kept = Vec.new<ObservationEntry>()
+    let removed: u64 = 0
+    for entry in reg.entries {
+        if observation_entry_expired(entry.clone(), now_ns) {
+            removed = removed + 1
+        } else {
+            kept.push(entry.clone())
+        }
+    }
+    reg.entries = kept
+    removed
+}
+
 priv fn store_observation_at(mut reg: ObservationLedger, id: u64, bounds: blooddrive.desktop.Rect, ttl_ns: u64, now_ns: u64, move expected_window: Option<blooddrive.desktop.WindowInfo>, frame_hash: u64, move frame_sha256: str) -> ObservationEntry {
+    // Bound ledger growth on every insertion as well as through the explicit
+    // pruning seam. next_id/generation are intentionally preserved.
+    let _ = reg.prune_expired(now_ns)
     let actual_id = if id == 0 { reg.next_id } else { id }
     let entry = ObservationEntry { id: actual_id, bounds: bounds, issued_ns: now_ns, ttl_ns: ttl_ns, expected_window: expected_window, frame_hash: frame_hash, frame_sha256, topology_revision: 0 }
     let kept = Vec.new<ObservationEntry>()
@@ -589,7 +720,7 @@ pub fn ObservationLedger.observe(mut reg: ObservationLedger, cfg: blooddrive.con
 pub fn ObservationLedger.check(reg: ObservationLedger, id: u64, now_ns: u64) -> ObservationVerdict {
     for e in reg.entries {
         if e.id == id {
-            if now_ns < e.issued_ns || now_ns - e.issued_ns >= e.ttl_ns { return ObservationVerdict.Stale } else { return ObservationVerdict.Fresh }
+            if observation_entry_expired(e.clone(), now_ns) { return ObservationVerdict.Stale } else { return ObservationVerdict.Fresh }
         }
     }
     ObservationVerdict.Unknown
@@ -809,6 +940,8 @@ pub struct EngineKnobs {
     max_actions_per_turn: u64,
     /// Ask the ConfirmGate for destructive actions.
     confirm_destructive: bool,
+    /// Configured review band.
+    review_policy: ReviewPolicy,
     /// How long an observation stays fresh.
     observation_ttl_ns: u64,
     /// How long an execution claim stays valid.
@@ -824,6 +957,7 @@ priv fn default_knobs() -> EngineKnobs {
         motion_speed: DEFAULT_MOTION_SPEED,
         max_actions_per_turn: 12,
         confirm_destructive: true,
+        review_policy: ReviewPolicy.Standard,
         observation_ttl_ns: 30_000_000_000,
         claim_ttl_ns: 1_800_000_000_000,
         focus_policy: FocusPolicy.Refuse,
@@ -840,6 +974,7 @@ pub fn knobs_from_config(cfg: blooddrive.config.ControlSettings) -> EngineKnobs 
         motion_speed: cfg.execution_speed ?? d.motion_speed,
         max_actions_per_turn: cfg.max_actions_per_turn ?? d.max_actions_per_turn,
         confirm_destructive: cfg.confirm_destructive ?? d.confirm_destructive,
+        review_policy: review_policy_from_name(cfg.review_policy),
         observation_ttl_ns: cfg.observation_ttl_ns ?? d.observation_ttl_ns,
         claim_ttl_ns: cfg.claim_ttl_ns ?? d.claim_ttl_ns,
         focus_policy: match cfg.focus_mismatch {
@@ -1025,6 +1160,41 @@ pub fn prim_is_destructive(p: blooddrive.desktop.Primitive) -> bool {
     }
 }
 
+/// Applies the configured review band before dispatch. `standard` retains all
+/// destructive confirmations, `reduced` retains text and drag review, and
+/// `unattended` suppresses only these built-in bands. Unknown policies fail
+/// closed to the standard destructive set.
+pub fn review_policy_requires_confirmation(policy: str, p: blooddrive.desktop.Primitive, confirm_destructive: bool) -> bool {
+    if !confirm_destructive { return false }
+    if policy == "unattended" { return false }
+    if policy == "reduced" {
+        return p is .Text || p is .Drag
+    }
+    prim_is_destructive(p)
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum ReviewPolicy {
+    Standard,
+    Reduced,
+    Unattended,
+    Unknown,
+}
+
+pub fn review_policy_from_name(name: str) -> ReviewPolicy {
+    let normalized = std.text.ascii_lower_str(name.trim())
+    if normalized == "standard" { .Standard }
+    else if normalized == "reduced" { .Reduced }
+    else if normalized == "unattended" { .Unattended }
+    else { .Unknown }
+}
+
+pub fn review_policy_requires_confirmation_kind(policy: ReviewPolicy, p: blooddrive.desktop.Primitive, confirm_destructive: bool) -> bool {
+    if !confirm_destructive || policy is .Unattended { return false }
+    if policy is .Reduced { return p is .Text || p is .Drag }
+    prim_is_destructive(p)
+}
+
 /// The normalized points a primitive acts on (empty for keyboard/text prims).
 pub fn prim_points(p: blooddrive.desktop.Primitive) -> Vec<blooddrive.desktop.NormPoint> {
     let out = Vec.new<blooddrive.desktop.NormPoint>()
@@ -1085,7 +1255,7 @@ pub fn validate_primitive_at(p: blooddrive.desktop.Primitive, bounds: blooddrive
 }
 
 /// The action class a primitive exercises (for permission checks).
-priv fn class_of_prim(p: blooddrive.desktop.Primitive) -> ActionClass {
+pub fn class_of_prim(p: blooddrive.desktop.Primitive) -> ActionClass {
     match p {
         .Move { .. } | .Click { .. } | .Press { .. } | .Release { .. } | .Drag { .. } | .Scroll { .. } => ActionClass.Mouse,
         .Key { .. } => ActionClass.Keyboard,
@@ -1491,7 +1661,7 @@ pub fn execute_workflow_from(
             stopped_early = true
             break
         }
-        if knobs.confirm_destructive && prim_is_destructive(p) {
+        if review_policy_requires_confirmation_kind(knobs.review_policy, p.clone(), knobs.confirm_destructive) {
             let prompt = "Apply ${describe_prim(p)}?"
             let approved = if source is .LocalUser { ConfirmGate.confirm(prompt) } else { false }
             if !confirmation_permitted(source, approved) {
@@ -1971,13 +2141,25 @@ priv struct StandardCore {
     active: Option<Claim>,
     deadline_ns: u64,
     next_token: u64,
+    profile: PermissionProfile,
     allowed: Vec<ActionClass>,
     holds: HoldRegistry,
     claim_fd: i32,
 }
 
 priv fn standard_core_empty() -> StandardCore {
-    StandardCore { active: .None, deadline_ns: 0, next_token: 1, allowed: Vec.new<ActionClass>(), holds: HoldRegistry.new(), claim_fd: -1 }
+    StandardCore { active: .None, deadline_ns: 0, next_token: 1, profile: PermissionProfile.Unknown, allowed: Vec.new<ActionClass>(), holds: HoldRegistry.new(), claim_fd: -1 }
+}
+
+priv fn production_config() -> blooddrive.config.AppConfig needs { std.sys.Fs, std.sys.Env } {
+    blooddrive.config.load_config(.None) catch {
+        blooddrive.config.ConfigError.Missing { .. } | blooddrive.config.ConfigError.InvalidValue { .. } |
+        blooddrive.config.ConfigError.Parse { .. } | blooddrive.config.ConfigError.Io { .. } => blooddrive.config.default_config()
+    }
+}
+
+priv fn standard_knobs(cfg: blooddrive.config.AppConfig) -> EngineKnobs {
+    knobs_from_config(cfg.control)
 }
 
 priv fn engine_claim_path() -> Option<str> needs { std.sys.Env } {
@@ -2011,13 +2193,15 @@ pub fn release_execution_lock(fd: i32) needs { std.sys.Fs } {
     if fd >= 0 { std.sys.Fs.close_quiet(std.os.from_raw(fd)) }
 }
 
-pub layer Standard: Engine needs { blooddrive.desktop.Backend, ConfirmGate, std.sys.Fs, std.sys.Env } {
+pub layer Standard: Engine needs { blooddrive.desktop.Backend, ConfirmGate, std.sys.Fs, std.sys.Env, std.sys.Clock } {
     let core: std.sync.Mutex<StandardCore> = std.sync.Mutex.new<StandardCore>(standard_core_empty())
-    let knobs: EngineKnobs = default_knobs()
-    let policy_cfg: blooddrive.config.AppConfig = blooddrive.config.default_config()
+    let policy_cfg: blooddrive.config.AppConfig = production_config()
+    let knobs: EngineKnobs = standard_knobs(policy_cfg)
 
     fn claim(holder: str) -> Result<Claim, Refusal> fails { blooddrive.desktop.DesktopError } {
-        let now = std.perf.now_ns()
+        let now = std.sys.Clock.now()
+        let profile = permission_profile_from_settings(policy_cfg.control.permission_profile, std.sys.Env.var("BLOODDRIVE_PERMISSION_PROFILE"))
+        let allowed = permission_profile_classes(profile)
         let free_now = std.sync.Mutex.with(core, |c| match c.active {
             .None => true,
             .Some(_) => now >= c.deadline_ns,
@@ -2042,7 +2226,8 @@ pub layer Standard: Engine needs { blooddrive.desktop.Backend, ConfirmGate, std.
             c.next_token = tok + 1
             c.active = .Some(Claim { token: tok, holder: holder.clone() })
             c.deadline_ns = now + knobs.claim_ttl_ns
-            c.allowed = all_classes()
+            c.profile = profile
+            c.allowed = allowed.clone()
             c.holds = HoldRegistry.new()
             .Ok { value: Claim { token: tok, holder: holder.clone() } }
         })
@@ -2057,6 +2242,7 @@ pub layer Standard: Engine needs { blooddrive.desktop.Backend, ConfirmGate, std.
             if matches {
                 c.active = .None
                 c.deadline_ns = 0
+                c.profile = PermissionProfile.Unknown
                 c.allowed = Vec.new<ActionClass>()
                 c.holds = HoldRegistry.new()
                 true
@@ -2075,21 +2261,25 @@ pub layer Standard: Engine needs { blooddrive.desktop.Backend, ConfirmGate, std.
     }
 
     fn permit(class: ActionClass) -> Result<(), Refusal> {
-        let now = std.perf.now_ns()
-        let ok = std.sync.Mutex.with(core, |c| {
-            match c.active {
-                .None => false,
-                .Some(_) => now < c.deadline_ns && c.allowed.contains(class),
-            }
+        let now = std.sys.Clock.now()
+        let status: Option<PermissionStatus> = std.sync.Mutex.with(core, |c| match c.active {
+            .None => .None,
+            .Some(a) => .Some(permission_status_at(c.profile, a.holder.clone(), c.deadline_ns, now)),
         })
-        if ok { .Ok { value: () } } else { .Err { error: Refusal.NoPermission { class: class } } }
+        match status {
+            .None => .Err { error: Refusal.NoPermission { class: class } },
+            .Some(snapshot) => match permission_status_refusal(snapshot, class) {
+                .Some(refusal) => .Err { error: refusal },
+                .None => .Ok { value: () },
+            },
+        }
     }
 
     fn execute(prims: Vec<blooddrive.desktop.Primitive>, bounds: blooddrive.desktop.Rect, claim: Claim)
         -> Result<Vec<blooddrive.desktop.Primitive>, Refusal> fails { blooddrive.desktop.DesktopError } {
         let cancel = std.tasks.CancelSource.new()
         defer std.tasks.CancelSource.close(move cancel)
-        let now = std.perf.now_ns()
+        let now = std.sys.Clock.now()
         let verdict = std.sync.Mutex.with(core, |c| {
             match c.active {
                 .None => "unclaimed",

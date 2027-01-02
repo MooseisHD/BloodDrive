@@ -19,6 +19,10 @@ Usage:
   $PROGRAM uninstall [--no-systemd]
   $PROGRAM build
   $PROGRAM check
+  $PROGRAM dist [OUTPUT_DIR]
+  $PROGRAM checksums [OUTPUT_DIR|ARCHIVE ...]
+  $PROGRAM verify ARCHIVE [SHA256SUMS]
+  $PROGRAM download URL [SHA256SUMS]
   $PROGRAM --help
 
 Actions:
@@ -26,6 +30,21 @@ Actions:
   uninstall   Stop/disable the service and remove only installed files.
   build       Run compiler checks, uncached tests, lint, and a release build.
   check       Run compiler checks, uncached tests, and lint in the source tree.
+  dist        Create versioned source and binary .tar.gz and .zip archives.
+  checksums   Generate SHA256SUMS for archives in OUTPUT_DIR or for ARCHIVE(s).
+  verify      Verify ARCHIVE against SHA256SUMS beside it or at the given path.
+  download    Download and verify an archive, then atomically install blooddrive.
+
+Distribution details:
+  dist uses the existing executable release binary; it never runs a build.
+  BLOODDRIVE_DIST_DIR sets the default output directory (default: ./dist).
+  checksums writes OUTPUT_DIR/SHA256SUMS using archive basenames. With archive
+  arguments, it writes SHA256SUMS beside those archives (which must share a directory).
+  verify and download accept an optional local manifest path or manifest URL.
+  download accepts local archive paths, file:// URLs, HTTP(S) URLs, and zip/tar.gz.
+  It installs only the executable, replacing it atomically after verification.
+  A mismatch, invalid archive, or failed download preserves the previous executable
+  and removes all partial download and extraction files.
 
 Options:
   --build         Build a release binary before installing it.
@@ -36,7 +55,8 @@ Options:
 Paths can be overridden with PREFIX, BLOODDRIVE_BIN_DIR,
 BLOODDRIVE_SERVICE_DIR, BLOODDRIVE_DESKTOP_DIR, and BLOODDRIVE_ICON_DIR.
 XDG_CONFIG_HOME and XDG_DATA_HOME are honored. Configuration, credentials,
-data, voice models, and backups are preserved.
+data, voice models, and backups are preserved. Uninstall also preserves archives
+and SHA256SUMS in the source and distribution directories.
 EOF
 }
 
@@ -273,17 +293,370 @@ uninstall_files() {
     log "preserved data and voice models: $DATA_HOME/blooddrive"
 }
 
+distribution_version() {
+    [[ -f $SOURCE_DIR/package.blood ]] || die "package manifest is missing: $SOURCE_DIR/package.blood"
+    local line
+    while IFS= read -r line || [[ -n $line ]]; do
+        if [[ $line =~ ^[[:space:]]*version:[[:space:]]*\"([^\"]+)\"[[:space:]]*$ ]]; then
+            printf '%s\n' "${BASH_REMATCH[1]}"
+            return 0
+        fi
+    done <"$SOURCE_DIR/package.blood"
+    die "could not read the package version from $SOURCE_DIR/package.blood"
+}
+
+create_distributions() {
+    have tar || die "tar is required to create distribution archives"
+    have zip || die "zip is required to create distribution archives"
+    have sha256sum || die "sha256sum is required for distribution checksums"
+
+    local output_dir=${1:-${BLOODDRIVE_DIST_DIR:-$SOURCE_DIR/dist}}
+    [[ -n $output_dir ]] || die "the distribution output directory cannot be empty"
+    mkdir -p -- "$output_dir"
+    output_dir=$(CDPATH='' cd -- "$output_dir" && pwd -P)
+
+    local version archive_root relative_output=''
+    version=$(distribution_version)
+    [[ $version != */* && $version != '.' && $version != '..' ]] ||
+        die "package version is not a safe archive name component: $version"
+    archive_root=blooddrive-$version
+    case $output_dir in
+        "$SOURCE_DIR"/*) relative_output=${output_dir#"$SOURCE_DIR"/} ;;
+    esac
+
+    [[ -f $SOURCE_BINARY && -x $SOURCE_BINARY ]] ||
+        die "release binary is missing or not executable: $SOURCE_BINARY (dist never runs a build)"
+
+    local work stage_parent file_list path asset archive
+    work=$(mktemp -d "$output_dir/.dist.XXXXXX")
+    trap 'rm -rf -- "$work"' EXIT
+
+    stage_parent=$work/source-stage
+    mkdir -p -- "$stage_parent/$archive_root" || die "could not create source archive staging directory"
+    if git -C "$SOURCE_DIR" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+        file_list=$work/source-files
+        : >"$file_list"
+        while IFS= read -r -d '' path; do
+            if [[ $path == blooddrive || $path == SHA256SUMS || $path == dist ||
+                $path == dist/* || $path == .dist.* ]]; then
+                continue
+            fi
+            if [[ -n $relative_output ]]; then
+                case $path in
+                    "$relative_output"|"$relative_output"/*) continue ;;
+                esac
+            fi
+            printf '%s\0' "$path" >>"$file_list"
+        done < <(git -C "$SOURCE_DIR" ls-files --cached --others --exclude-standard -z)
+        if [[ -s $file_list ]]; then
+            tar -C "$SOURCE_DIR" --null --files-from="$file_list" -cf - |
+                tar -C "$stage_parent/$archive_root" -xf - ||
+                die "could not stage source files for distribution archives"
+        fi
+    else
+        local -a excludes=(
+            --exclude='./.git'
+            --exclude='./.blood'
+            --exclude='./blooddrive'
+            --exclude='./SHA256SUMS'
+            --exclude='./dist'
+            --exclude='./.dist.*'
+            --exclude='./__pycache__'
+            --exclude='*.pyc'
+        )
+        if [[ -n $relative_output ]]; then
+            excludes+=(--exclude="./$relative_output")
+        fi
+        tar -C "$SOURCE_DIR" "${excludes[@]}" -cf - . |
+            tar -C "$stage_parent/$archive_root" -xf - ||
+            die "could not stage source files for distribution archives"
+    fi
+
+    stage_parent=$work/binary-stage
+    mkdir -p -- "$stage_parent/$archive_root" || die "could not create binary archive staging directory"
+    for asset in blooddrive install.sh blooddrive.service blooddrive.desktop blooddrive.svg \
+        LICENSE-APACHE LICENSE-MIT NOTICE README.md; do
+        if [[ -f $SOURCE_DIR/$asset ]]; then
+            cp -a -- "$SOURCE_DIR/$asset" "$stage_parent/$archive_root/$asset" ||
+                die "could not stage distribution asset: $asset"
+        fi
+    done
+    [[ -x $stage_parent/$archive_root/blooddrive ]] ||
+        die "could not stage the executable release binary"
+
+    local kind
+    for kind in source binary; do
+        stage_parent=$work/$kind-stage
+        tar -C "$work/$kind-stage" -czf "$work/$archive_root-$kind.tar.gz" "$archive_root" ||
+            die "could not create $kind tar.gz distribution archive"
+        (
+            cd "$work/$kind-stage"
+            zip -q -y -r "$work/$archive_root-$kind.zip" "$archive_root"
+        ) || die "could not create $kind zip distribution archive"
+    done
+
+    for archive in "$work"/*.tar.gz "$work"/*.zip; do
+        [[ -f $archive ]] || continue
+        chmod 0644 -- "$archive" || die "could not set archive permissions: $archive"
+        mv -f -- "$archive" "$output_dir/" || die "could not publish distribution archive: $archive"
+        log "created distribution archive: $output_dir/${archive##*/}"
+    done
+    rm -rf -- "$work" || die "could not remove distribution staging directory"
+    trap - EXIT
+}
+
+generate_checksums() {
+    have sha256sum || die "sha256sum is required to generate SHA256SUMS"
+
+    local output_dir archive archive_dir
+    local -a archives=() names=()
+    if (($# == 0)) || [[ -d ${1:-} ]]; then
+        output_dir=${1:-${BLOODDRIVE_DIST_DIR:-$SOURCE_DIR/dist}}
+        [[ -d $output_dir ]] || die "distribution directory does not exist: $output_dir"
+        output_dir=$(CDPATH='' cd -- "$output_dir" && pwd -P)
+        for archive in "$output_dir"/blooddrive-*-source.tar.gz \
+            "$output_dir"/blooddrive-*-source.zip \
+            "$output_dir"/blooddrive-*-binary.tar.gz \
+            "$output_dir"/blooddrive-*-binary.zip; do
+            if [[ -f $archive ]]; then
+                archives+=("$archive")
+                names+=("${archive##*/}")
+            fi
+        done
+    else
+        (($#)) || die "at least one distribution archive is required"
+        output_dir=$(CDPATH='' cd -- "$(dirname -- "$1")" && pwd -P)
+        for archive in "$@"; do
+            [[ -f $archive ]] || die "distribution archive does not exist: $archive"
+            archive_dir=$(CDPATH='' cd -- "$(dirname -- "$archive")" && pwd -P)
+            [[ $archive_dir == "$output_dir" ]] ||
+                die "checksums accepts archives from only one directory"
+            archives+=("$output_dir/${archive##*/}")
+            names+=("${archive##*/}")
+        done
+    fi
+    ((${#archives[@]})) || die "no distribution archives found in $output_dir"
+
+    local tmp_manifest
+    tmp_manifest=$(mktemp "$output_dir/.SHA256SUMS.XXXXXX")
+    trap 'rm -f -- "$tmp_manifest"' EXIT
+    (
+        cd "$output_dir"
+        sha256sum -- "${names[@]}"
+    ) >"$tmp_manifest" || die "could not generate distribution checksums"
+    chmod 0644 -- "$tmp_manifest" || die "could not set SHA256SUMS permissions"
+    mv -f -- "$tmp_manifest" "$output_dir/SHA256SUMS" || die "could not publish SHA256SUMS"
+    trap - EXIT
+    log "wrote checksums for ${#archives[@]} archive(s): $output_dir/SHA256SUMS"
+}
+
+verify_archive() {
+    have sha256sum || die "sha256sum is required to verify archives"
+    have realpath || die "realpath is required to verify archives"
+    (($# >= 1 && $# <= 2)) || die "verify requires ARCHIVE and optional SHA256SUMS"
+    [[ -f $1 ]] || die "archive does not exist: $1"
+    local archive archive_name manifest manifest_dir
+    archive=$(realpath -e -- "$1")
+    archive_name=${archive##*/}
+
+    if (($# == 1)) || [[ -z ${2:-} ]]; then
+        manifest_dir=$(dirname -- "$archive")
+        if [[ -f $manifest_dir/SHA256SUMS ]]; then
+            manifest=$manifest_dir/SHA256SUMS
+        elif [[ -f ${BLOODDRIVE_DIST_DIR:-$SOURCE_DIR/dist}/SHA256SUMS ]]; then
+            manifest=${BLOODDRIVE_DIST_DIR:-$SOURCE_DIR/dist}/SHA256SUMS
+        else
+            die "SHA256SUMS is missing beside $archive and in the distribution directory"
+        fi
+    else
+        manifest=$2
+    fi
+    [[ -f $manifest ]] || die "checksum manifest does not exist: $manifest"
+    manifest=$(realpath -e -- "$manifest")
+    manifest_dir=$(dirname -- "$manifest")
+
+    local actual expected='' line separator name candidate found=false matched
+    actual=$(sha256sum -- "$archive")
+    actual=${actual%% *}
+    while IFS= read -r line || [[ -n $line ]]; do
+        line=${line%$'\r'}
+        [[ -z $line || $line == \#* ]] && continue
+        ((${#line} >= 67)) || die "malformed SHA256SUMS line in $manifest"
+        expected=${line:0:64}
+        [[ $expected =~ ^[0-9a-fA-F]{64}$ ]] || die "malformed SHA256SUMS line in $manifest"
+        separator=${line:64:2}
+        [[ $separator == '  ' || $separator == ' *' ]] ||
+            die "malformed SHA256SUMS line in $manifest"
+        name=${line:66}
+        matched=false
+        if [[ $name == "$archive_name" || $name == "$archive" ]]; then
+            matched=true
+        else
+            if [[ $name == /* ]]; then
+                candidate=$(realpath -m -- "$name")
+            else
+                candidate=$(realpath -m -- "$manifest_dir/$name")
+            fi
+            [[ $candidate == "$archive" ]] && matched=true
+            if [[ $name != /* ]]; then
+                candidate=$(realpath -m -- "$PWD/$name")
+                [[ $candidate == "$archive" ]] && matched=true
+            fi
+        fi
+        if [[ $matched == true ]]; then
+            found=true
+            break
+        fi
+    done <"$manifest"
+    [[ $found == true ]] || die "no checksum entry for $archive_name in $manifest"
+    [[ ${expected,,} == "${actual,,}" ]] ||
+        die "checksum mismatch for $archive_name; previous executable was not changed"
+    log "verified $archive_name against $manifest"
+}
+
+fetch_distribution() {
+    local url=$1 destination=$2
+    case $url in
+        http://*|https://*|file://*)
+            if have curl; then
+                if ! curl -fsSL -o "$destination" -- "$url"; then
+                    die "download failed: $url"
+                fi
+            elif have wget; then
+                if ! wget -q -O "$destination" -- "$url"; then
+                    die "download failed: $url"
+                fi
+            else
+                die "curl or wget is required to download $url"
+            fi
+            ;;
+        *)
+            [[ -f $url ]] || die "download source does not exist: $url"
+            if ! cp -- "$url" "$destination"; then
+                die "could not copy download source: $url"
+            fi
+            ;;
+    esac
+}
+
+validate_archive_entries() {
+    local entries=$1 entry
+    while IFS= read -r entry || [[ -n $entry ]]; do
+        [[ -z $entry ]] && continue
+        case $entry in
+            /*|..|../*|*/..|*/../*)
+                die "archive contains an unsafe path: $entry"
+                ;;
+        esac
+    done <"$entries"
+}
+
+download_archive() {
+    (($# >= 1 && $# <= 2)) || die "download requires URL and optional SHA256SUMS"
+    local archive_url=$1 archive_location archive_name archive_dir
+    archive_location=${archive_url%%\?*}
+    archive_location=${archive_location%%\#*}
+    archive_name=${archive_location##*/}
+    [[ -n $archive_name && $archive_name != '.' && $archive_name != '..' ]] ||
+        die "download URL does not name an archive: $archive_url"
+
+    mkdir -p -- "$BIN_DIR"
+    local download_tmp
+    download_tmp=$(mktemp -d "$BIN_DIR/.blooddrive-download.XXXXXX")
+    DOWNLOAD_TMP=$download_tmp
+    trap 'rm -rf -- "$DOWNLOAD_TMP"' EXIT
+    local archive_tmp=$download_tmp/$archive_name
+    fetch_distribution "$archive_url" "$archive_tmp"
+
+    local manifest=''
+    if (($# == 2)) && [[ -n $2 ]]; then
+        if [[ -d $2 ]]; then
+            manifest=$2/SHA256SUMS
+        elif [[ $2 == http://* || $2 == https://* || $2 == file://* ]]; then
+            manifest=$download_tmp/SHA256SUMS.remote
+            fetch_distribution "$2" "$manifest"
+        else
+            manifest=$2
+        fi
+    else
+        archive_dir=${archive_location%/*}
+        [[ $archive_dir != "$archive_location" ]] || archive_dir=.
+        if [[ $archive_location == file://* ]]; then
+            archive_location=${archive_location#file://}
+            archive_dir=${archive_location%/*}
+            [[ $archive_dir != "$archive_location" ]] || archive_dir=.
+        fi
+        if [[ -f $archive_dir/SHA256SUMS ]]; then
+            manifest=$archive_dir/SHA256SUMS
+        elif [[ -f ${BLOODDRIVE_DIST_DIR:-$SOURCE_DIR/dist}/SHA256SUMS ]]; then
+            manifest=${BLOODDRIVE_DIST_DIR:-$SOURCE_DIR/dist}/SHA256SUMS
+        else
+            archive_location=${archive_url%%\?*}
+            archive_location=${archive_location%%\#*}
+            if [[ $archive_location == */* ]]; then
+                manifest=$download_tmp/SHA256SUMS.remote
+                fetch_distribution "${archive_location%/*}/SHA256SUMS" "$manifest"
+            else
+                manifest=$download_tmp/SHA256SUMS.remote
+                fetch_distribution ./SHA256SUMS "$manifest"
+            fi
+        fi
+    fi
+    verify_archive "$archive_tmp" "$manifest"
+
+    local extract_dir=$download_tmp/extract entries=$download_tmp/entries
+    mkdir -p -- "$extract_dir" || die "could not create download extraction directory"
+    case $archive_name in
+        *.tar.gz|*.tgz)
+            have tar || die "tar is required to extract $archive_name"
+            tar -tzf "$archive_tmp" >"$entries" || die "could not read archive: $archive_name"
+            validate_archive_entries "$entries"
+            tar -xzf "$archive_tmp" -C "$extract_dir" || die "could not extract archive: $archive_name"
+            ;;
+        *.zip)
+            have unzip || die "unzip is required to extract $archive_name"
+            unzip -Z1 "$archive_tmp" >"$entries" || die "could not read archive: $archive_name"
+            validate_archive_entries "$entries"
+            unzip -qq "$archive_tmp" -d "$extract_dir" || die "could not extract archive: $archive_name"
+            ;;
+        *) die "unsupported archive format: $archive_name (expected .tar.gz or .zip)" ;;
+    esac
+
+    local candidate
+    local -a binaries=()
+    while IFS= read -r -d '' candidate; do
+        binaries+=("$candidate")
+    done < <(find "$extract_dir" -type f -name blooddrive -print0)
+    ((${#binaries[@]} == 1)) ||
+        die "archive must contain exactly one regular blooddrive executable; previous executable was not changed"
+    cp -- "${binaries[0]}" "$download_tmp/blooddrive.new" ||
+        die "could not stage the verified executable"
+    chmod 0755 -- "$download_tmp/blooddrive.new" || die "could not make the verified executable runnable"
+    mv -f -- "$download_tmp/blooddrive.new" "$INSTALLED_BINARY" ||
+        die "could not replace the installed executable; previous executable was not changed"
+    rm -rf -- "$download_tmp"
+    DOWNLOAD_TMP=''
+    trap - EXIT
+    log "installed verified executable: $INSTALLED_BINARY"
+}
+
+DOWNLOAD_TMP=''
 ACTION=install
 BUILD=false
 USE_SYSTEMD=true
 ENABLE_SERVICE=false
 ACTION_SET=false
+POSITIONAL_ARGS=()
 if (($#)); then
     case $1 in
         install|--install) ACTION=install ;;
         uninstall|--uninstall) ACTION=uninstall ;;
         build) ACTION=build ;;
         check) ACTION=check ;;
+        dist|archive|make-dist) ACTION=dist ;;
+        checksums|sha256sums|manifest|sums) ACTION=checksums ;;
+        verify|verify-archive) ACTION=verify ;;
+        download|fetch) ACTION=download ;;
         --build) BUILD=true ;;
         -h|--help) usage; exit 0 ;;
         *) usage >&2; exit 2 ;;
@@ -298,10 +671,37 @@ while (($#)); do
         --no-systemd) USE_SYSTEMD=false ;;
         --enable-service) ENABLE_SERVICE=true ;;
         -h|--help) usage; exit 0 ;;
-        *) die "unknown argument: $1 (use --help for usage)" ;;
+        --)
+            shift
+            while (($#)); do
+                POSITIONAL_ARGS+=("$1")
+                shift
+            done
+            ;;
+        -*) die "unknown argument: $1 (use --help for usage)" ;;
+        *) POSITIONAL_ARGS+=("$1") ;;
     esac
     shift
 done
+
+case $ACTION in
+    install|uninstall|build|check)
+        ((${#POSITIONAL_ARGS[@]} == 0)) || die "unexpected argument: ${POSITIONAL_ARGS[0]}"
+        ;;
+    dist)
+        ((${#POSITIONAL_ARGS[@]} <= 1)) || die "dist accepts at most one OUTPUT_DIR"
+        ;;
+    checksums)
+        ;;
+    verify)
+        ((${#POSITIONAL_ARGS[@]} >= 1 && ${#POSITIONAL_ARGS[@]} <= 2)) ||
+            die "verify requires ARCHIVE and optional SHA256SUMS"
+        ;;
+    download)
+        ((${#POSITIONAL_ARGS[@]} >= 1 && ${#POSITIONAL_ARGS[@]} <= 2)) ||
+            die "download requires URL and optional SHA256SUMS"
+        ;;
+esac
 
 if [[ $ACTION_SET == true && $ACTION != install && $ACTION != uninstall ]]; then
     [[ $BUILD == false && $USE_SYSTEMD == true ]] ||
@@ -314,7 +714,7 @@ if [[ $ENABLE_SERVICE == true && ( $ACTION != install || $USE_SYSTEMD != true ) 
     die "--enable-service applies only to install with systemd enabled"
 fi
 
-if [[ $ACTION == install || $ACTION == uninstall ]]; then
+if [[ $ACTION == install || $ACTION == uninstall || $ACTION == download ]]; then
     require_home
     CONFIG_HOME=${XDG_CONFIG_HOME:-$HOME/.config}
     DATA_HOME=${XDG_DATA_HOME:-$HOME/.local/share}
@@ -350,6 +750,18 @@ case $ACTION in
     build)
         build_release
         log "release binary built: $SOURCE_BINARY"
+        ;;
+    dist)
+        create_distributions "${POSITIONAL_ARGS[@]}"
+        ;;
+    checksums)
+        generate_checksums "${POSITIONAL_ARGS[@]}"
+        ;;
+    verify)
+        verify_archive "${POSITIONAL_ARGS[@]}"
+        ;;
+    download)
+        download_archive "${POSITIONAL_ARGS[@]}"
         ;;
     install)
         if [[ $BUILD == true ]]; then

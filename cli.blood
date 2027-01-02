@@ -33,10 +33,66 @@ pub struct ProviderFields {
     api_key_env: Option<str>,
     @cli.Command(help: "Credential name in the private credentials file")
     credential_name: Option<str>,
-    @cli.Command(help: "Allow keyless access even for a non-loopback endpoint")
+    @cli.Command(negatable: true, help: "Allow keyless access even for a non-loopback endpoint")
     keyless: Option<bool>,
-    @cli.Command(help: "Enable thinking/reasoning output")
+    @cli.Command(negatable: true, help: "Enable thinking/reasoning output")
     thinking: Option<bool>,
+    @cli.Command(help: "HTTP request timeout in seconds")
+    timeout_secs: Option<u64> = .None,
+    @cli.Command(help: "Maximum vision edge in pixels")
+    vision_max_edge: Option<u32> = .None,
+    @cli.Command(help: "Transcription language tag")
+    transcription_language: Option<str> = .None,
+    @cli.Command(help: "Provider region: beijing or singapore")
+    r#region: Option<str> = .None,
+    @cli.Command(help: "Provider workspace identifier")
+    workspace_id: Option<str> = .None,
+    @cli.Command(negatable: true, help: "Allow the providers.store=false response mode")
+    supports_store_false: Option<bool> = .None,
+    @cli.Command(negatable: true, help: "Enable provider tool calling")
+    tools: Option<bool> = .None,
+    @cli.Command(negatable: true, help: "Require confirmed playback timing")
+    strict_confirmed_playback: Option<bool> = .None,
+    @cli.Command(help: "Thinking token budget")
+    thinking_budget: Option<i64> = .None,
+    @cli.Command(help: "Reasoning effort level")
+    reasoning_effort: Option<str> = .None,
+    @cli.Command(help: "Sampling temperature")
+    temperature: Option<f64> = .None,
+    @cli.Command(help: "Nucleus sampling top-p")
+    top_p: Option<f64> = .None,
+    @cli.Command(help: "Provider voice identifier")
+    voice: Option<str> = .None,
+    @cli.Command(help: "Model context window size")
+    context_window: Option<u32> = .None,
+    @cli.Command(help: "Maximum generated tokens")
+    max_tokens: Option<u64> = .None,
+    @cli.Command(negatable: true, help: "Enable duplex realtime exchange")
+    duplex: Option<bool> = .None,
+    @cli.Command(help: "Vision detail: auto, low or high")
+    vision_detail: Option<str> = .None,
+    @cli.Command(help: "Public HTTP headers as a JSON object of string values")
+    http_headers: Option<str> = .None,
+    @cli.Command(help: "Prompt cache key")
+    cache_prompt_key: Option<str> = .None,
+    @cli.Command(negatable: true, help: "Enable Anthropic cache breakpoints")
+    cache_anthropic_breakpoint: Option<bool> = .None,
+    @cli.Command(negatable: true, help: "Enable Gemini prompt prefix caching")
+    cache_gemini_prefix: Option<bool> = .None,
+    @cli.Command(negatable: true, help: "Enable prompt caching")
+    cache_prompt: Option<bool> = .None,
+    @cli.Command(help: "Prompt cache ID slot")
+    cache_id_slot: Option<i64> = .None,
+    @cli.Command(help: "Prompt cache lifetime")
+    cache_keep_alive: Option<str> = .None,
+    @cli.Command(negatable: true, help: "Declare install_snapshot lifecycle support")
+    lifecycle_install_snapshot: Option<bool> = .None,
+    @cli.Command(negatable: true, help: "Declare drain lifecycle support")
+    lifecycle_drain: Option<bool> = .None,
+    @cli.Command(negatable: true, help: "Declare frame_delivery lifecycle support")
+    lifecycle_frame_delivery: Option<bool> = .None,
+    @cli.Command(negatable: true, help: "Declare pointing lifecycle support")
+    lifecycle_pointing: Option<bool> = .None,
 }
 
 @derive(cli.Command)
@@ -94,6 +150,8 @@ pub enum ConfigCommand {
         @cli.Command(help: "Apply the migration and save")
         apply: bool,
     },
+    /// Restore and validate the private configuration backup.
+    Rollback,
 }
 
 @derive(cli.Command)
@@ -220,6 +278,10 @@ pub enum RecordCommand {
     Start,
     /// Stop recording.
     Stop,
+    /// Pause recording without finalizing the active file.
+    Pause,
+    /// Resume a paused recording.
+    Resume,
     /// Show recording status.
     Status,
 }
@@ -300,6 +362,14 @@ pub enum Command {
     Plan(TaskOptions),
     /// Guide the operator without performing actions.
     Guide(TaskOptions),
+    /// Run one installed foreground-agent preset directly.
+    Agent {
+        @cli.Command(positional: true, help: "Agent preset: claude, codex, agy, opencode, gemini, dsh, cursor, copilot, qwen, goose, droid, grok, cline or kiro")
+        preset: str,
+        @cli.Command(help: "Attach the managed BloodDrive desktop server to this invocation")
+        desktop_required: bool,
+        options: TaskOptions,
+    },
     /// Check the desktop, audio tools, local workers and model configuration.
     Doctor {
         @cli.Command(help: "Check active HTTP and realtime routes with their configured credentials")
@@ -395,6 +465,78 @@ test "provider add flattens fields" {
         assert n == "work"
         assert f.kind == .Some("openai-compatible")
         assert f.endpoint == .Some("https://api.example.com")
+    } else {
+        assert false
+    }
+}
+
+test "record pause and resume parse independently" {
+    let paused = cli.parse<RecordCommand>(["pause"])?
+    assert paused is .Pause
+    let resumed = cli.parse<RecordCommand>(["resume"])?
+    assert resumed is .Resume
+}
+
+test "provider fields expose nested cache lifecycle and HTTP options" {
+    let c = cli.parse<ProviderCommand>([
+        "edit", "work", "--timeout-secs", "45", "--vision-max-edge", "1024",
+        "--transcription-language", "en-US", "--region", "singapore", "--workspace-id", "space-1",
+        "--supports-store-false", "--no-tools", "--strict-confirmed-playback",
+        "--thinking-budget", "2048", "--reasoning-effort", "high", "--temperature", "0.4", "--top-p", "0.8",
+        "--voice", "voice-1", "--context-window", "32768", "--max-tokens", "4096", "--duplex", "--vision-detail", "high",
+        "--http-headers", "{\"X-Trace\":\"abc\"}",
+        "--cache-prompt-key", "cache-key", "--cache-anthropic-breakpoint",
+        "--no-cache-gemini-prefix", "--cache-prompt", "--cache-id-slot", "7", "--cache-keep-alive", "5m",
+        "--lifecycle-install-snapshot", "--no-lifecycle-drain",
+        "--lifecycle-frame-delivery", "--no-lifecycle-pointing",
+    ])?
+    if c is .Edit { fields: f, .. } {
+        assert f.timeout_secs == .Some(45)
+        assert f.vision_max_edge == .Some(1024)
+        assert f.transcription_language == .Some("en-US")
+        assert f.r#region == .Some("singapore")
+        assert f.workspace_id == .Some("space-1")
+        assert f.supports_store_false == .Some(true)
+        assert f.tools == .Some(false)
+        assert f.strict_confirmed_playback == .Some(true)
+        assert f.thinking_budget == .Some(2048)
+        assert f.reasoning_effort == .Some("high")
+        assert f.temperature == .Some(0.4)
+        assert f.top_p == .Some(0.8)
+        assert f.voice == .Some("voice-1")
+        assert f.context_window == .Some(32768)
+        assert f.max_tokens == .Some(4096)
+        assert f.duplex == .Some(true)
+        assert f.vision_detail == .Some("high")
+        assert f.http_headers == .Some("{\"X-Trace\":\"abc\"}")
+        assert f.cache_prompt_key == .Some("cache-key")
+        assert f.cache_anthropic_breakpoint == .Some(true)
+        assert f.cache_gemini_prefix == .Some(false)
+        assert f.cache_prompt == .Some(true)
+        assert f.cache_id_slot == .Some(7)
+        assert f.cache_keep_alive == .Some("5m")
+        assert f.lifecycle_install_snapshot == .Some(true)
+        assert f.lifecycle_drain == .Some(false)
+        assert f.lifecycle_frame_delivery == .Some(true)
+        assert f.lifecycle_pointing == .Some(false)
+    } else {
+        assert false
+    }
+}
+
+test "direct agent and config rollback commands parse" {
+    let direct = cli.parse<Cli>(["agent", "opencode", "inspect the desktop", "--headless", "--desktop-required"])?
+    if direct.command is .Agent { preset, desktop_required, options } {
+        assert preset == "opencode"
+        assert desktop_required
+        assert options.prompt == .Some("inspect the desktop")
+        assert options.headless
+    } else {
+        assert false
+    }
+    let rollback = cli.parse<Cli>(["config", "rollback"])?
+    if rollback.command is .Config(sub) {
+        assert sub is .Rollback
     } else {
         assert false
     }

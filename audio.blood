@@ -43,10 +43,21 @@ pub fn default_audio_format() -> AudioFormat {
 }
 
 /// One audio device (mirrors the Rust `Microphone { id, name }`).
-@derive(std.Eq, std.Show)
+@derive(std.Eq, std.Show, std.Json)
 pub struct DeviceInfo {
     id: str,
     name: str,
+}
+
+/// A snapshot of the devices and defaults reported by one audio backend.
+/// Enumeration failures are returned to the caller rather than being hidden as
+/// an empty or connected device list.
+@derive(std.Eq, std.Show)
+pub struct AudioDeviceStatus {
+    inputs: Vec<DeviceInfo>,
+    outputs: Vec<DeviceInfo>,
+    default_input: Option<str>,
+    default_output: Option<str>,
 }
 
 /// Validates an ALSA device name without silently replacing a bad selection
@@ -348,6 +359,86 @@ pub fn parse_device_listing(text: str) -> Vec<DeviceInfo> {
     devices
 }
 
+/// Chooses the system `default` PCM when it is enumerated, otherwise the first
+/// connected device. An empty listing stays `.None`; it never invents a device.
+pub fn default_device(devices: Vec<DeviceInfo>) -> Option<str> {
+    if devices.len() == 0 {
+        return .None
+    }
+    for device in devices {
+        if device.id == "default" {
+            return .Some("default")
+        }
+    }
+    .Some(devices[0].id.clone())
+}
+
+/// Parses the node rows emitted by `wpctl status`. PipeWire's ALSA node names
+/// are used as ids so the result can be passed directly to `arecord`/`aplay`.
+/// Rows for the other direction and unrelated client/device sections are
+/// ignored. Malformed or truncated rows are skipped rather than guessed at.
+priv fn clean_pipewire_token(token: str) -> str {
+    let value = token.trim()
+    let value = if value.starts_with("*") || value.starts_with(".") || value.starts_with("(") { value[1..].clone() } else { value }
+    let value = if value.ends_with(")") || value.ends_with(".") || value.ends_with(":") { value[0..value.len() - 1].clone() } else { value }
+    value
+}
+
+pub fn parse_pipewire_listing(text: str, input: bool) -> Vec<DeviceInfo> {
+    let wanted = if input { "Audio/Source" } else { "Audio/Sink" }
+    let devices = Vec.new<DeviceInfo>()
+    for line in text.lines() {
+        let row = line.trim()
+        if !row.contains(wanted) {
+            continue
+        }
+        let parts = std.text.split(row, " ")
+        let compact = Vec.new<str>()
+        for part in parts {
+            if part.len() > 0 { compact.push(part.clone()) }
+        }
+        let typed = false
+        let id = ""
+        for token in compact.clone() {
+            let candidate = clean_pipewire_token(token.clone())
+            if candidate == wanted { typed = true }
+            if candidate.contains("alsa_") || candidate.contains("pipewire-") || candidate.contains("bluez_") || candidate.contains("usb-") {
+                id = candidate
+            }
+        }
+        if !typed { continue }
+        if id.len() == 0 && compact.len() >= 2 {
+            let candidate = clean_pipewire_token(compact[1].clone())
+            if candidate.len() > 0 && candidate != wanted && !candidate.contains("PipeWire") { id = candidate }
+        }
+        if id.len() == 0 || id == wanted { continue }
+        devices.push(DeviceInfo { id: id.clone(), name: "PipeWire: $id" })
+    }
+    devices
+}
+
+/// Alias for callers that receive the status tree rather than the flat node
+/// table. Both forms share the same parser and direction filtering.
+pub fn parse_pipewire_status_tree(text: str, input: bool) -> Vec<DeviceInfo> {
+    parse_pipewire_listing(text, input)
+}
+
+/// Appends PipeWire nodes without duplicating an ALSA id already present.
+priv fn append_unique_devices(devices: Vec<DeviceInfo>, extra: Vec<DeviceInfo>) -> Vec<DeviceInfo> {
+    let out = devices.clone()
+    for device in extra {
+        let found = for existing in out {
+            if existing.id == device.id {
+                break true
+            }
+        } else { false }
+        if !found {
+            out.push(device.clone())
+        }
+    }
+    out
+}
+
 /// One little-endian PCM byte as a signed-range i64, zero past the buffer end
 /// (so a short delivery decodes as silence instead of failing).
 priv fn pcm_byte(data: [u8], off: u64) -> i64 {
@@ -506,7 +597,75 @@ priv fn run_device_listing(program: str) -> str needs { std.sys.Process } fails 
     out.stdout
 }
 
+/// Best-effort PipeWire enumeration. A missing `wpctl` or disconnected server
+/// produces no nodes; callers still retain their ALSA result or error.
+/// Whether the PipeWire server answered `wpctl status`. This is intentionally
+/// separate from device presence: ALSA devices remain usable when PipeWire is
+/// disconnected, and an empty PipeWire tree is not a connection failure by itself.
+pub fn pipewire_connected() -> bool needs { std.sys.Process } {
+    let cmd = std.sys.command("wpctl")
+    std.sys.arg(mut cmd, "status")
+    cmd.timeout_ns = 2000000000
+    let out = std.sys.Process.run(cmd) catch {
+        std.sys.IoError { .. } | std.sys.Nonzero { .. } => return false,
+    }
+    out.status is .Code { code: 0 }
+}
+
+priv fn pipewire_devices(input: bool) -> Vec<DeviceInfo> needs { std.sys.Process } {
+    let cmd = std.sys.command("wpctl")
+    std.sys.arg(mut cmd, "status")
+    cmd.timeout_ns = 2000000000
+    let out = std.sys.Process.run(cmd) catch {
+        std.sys.IoError { .. } | std.sys.Nonzero { .. } => return Vec.new<DeviceInfo>(),
+    }
+    if out.status is .Code { code: code } && code != 0 {
+        return Vec.new<DeviceInfo>()
+    }
+    parse_pipewire_listing(out.stdout, input)
+}
+
+/// Enumerates ALSA first and appends PipeWire nodes without duplicates. If
+/// ALSA is unavailable, PipeWire can still provide the complete listing. If
+/// both sources fail, the original ALSA error is retained; a successful empty
+/// ALSA listing remains an empty listing rather than inventing a device.
+priv fn live_device_listing(program: str, input: bool) -> Vec<DeviceInfo> needs { std.sys.Process } fails { AudioError } {
+    let alsa: std.Result<Vec<DeviceInfo>, AudioError> = try {
+        .Ok(parse_device_listing(run_device_listing(program)?))
+    } catch {
+        e => .Err(e),
+    }
+    let pipewire = pipewire_devices(input)
+    if alsa is .Ok(devices) {
+        return append_unique_devices(devices, pipewire)
+    }
+    if pipewire.len() > 0 {
+        return pipewire
+    }
+    let error: AudioError = if alsa is .Err(e) { e } else { AudioError.Unavailable { detail: "$program device listing failed" } }
+    fail error
+}
+
+/// Public enumeration seam shared by audio clients and daemon device controls.
+/// ALSA remains authoritative when available; PipeWire is an honest optional
+/// supplement and a disconnected server never fabricates an empty device list.
+pub fn enumerate_devices(input: bool) -> Vec<DeviceInfo> needs { std.sys.Process } fails { AudioError } {
+    live_device_listing(if input { "arecord" } else { "aplay" }, input)?
+}
+
 // --- Service ---
+
+priv const PLAYBACK_REOPEN_ATTEMPTS: u64 = 3
+
+/// Reopen policies are shared by one-shot and persistent playback. Cancellation
+/// and format/busy failures are never retried; an accepted persistent burst is
+/// protected by its recording tap so a retry cannot publish it twice.
+pub fn playback_should_retry(error: AudioError, cancelled: bool) -> bool {
+    if cancelled {
+        return false
+    }
+    error is .Unavailable { .. } || error is .Device { .. }
+}
 
 /// Audio I/O: device enumeration, one-shot capture and playback.
 pub service Audio {
@@ -536,26 +695,64 @@ pub service Audio {
             Audio.play(fmt, chunk)?
         }
     }
-    /// Plays consecutive frames on a specific ALSA device.
+    /// Plays consecutive frames on a specific ALSA device. The default service
+    /// implementation reopens the selected output up to three times after a
+    /// disconnect; stateful backends may override this with tap-aware retries.
     fn play_chunks_device(fmt: AudioFormat, chunks: Vec<AudioFrame>, device: str) fails { AudioError } {
         let id = validate_device_id(device)?
-        if id == "default" {
-            Audio.use_default_output()?
-            return Audio.play_chunks(fmt, chunks)?
+        let last_error: Option<AudioError> = .None
+        for _attempt in 0..PLAYBACK_REOPEN_ATTEMPTS {
+            if id == "default" {
+                Audio.use_default_output()?
+            } else {
+                Audio.select_output(id)?
+            }
+            let result: std.Result<(), AudioError> = try {
+                Audio.play_chunks(fmt, chunks)?
+                .Ok(())
+            } catch {
+                e => .Err(e),
+            }
+            if result is .Ok(_) {
+                return
+            }
+            let error: AudioError = if result is .Err(e) { e } else { AudioError.Unavailable { detail: "playback failed" } }
+            if !playback_should_retry(error.clone(), false) {
+                fail error
+            }
+            last_error = .Some(error)
         }
-        Audio.select_output(id)?
-        Audio.play_chunks(fmt, chunks)?
+        let error: AudioError = last_error ?? AudioError.Unavailable { detail: "playback could not be reopened" }
+        fail error
     }
     /// Plays on a specific ALSA device, with the same explicit-selection rule
-    /// as [[capture_device_ms]].
+    /// as [[capture_device_ms]] and bounded output reconnect coverage.
     fn play_device(fmt: AudioFormat, frame: AudioFrame, device: str) fails { AudioError } {
         let id = validate_device_id(device)?
-        if id == "default" {
-            Audio.use_default_output()?
-            return Audio.play(fmt, frame)?
+        let last_error: Option<AudioError> = .None
+        for _attempt in 0..PLAYBACK_REOPEN_ATTEMPTS {
+            if id == "default" {
+                Audio.use_default_output()?
+            } else {
+                Audio.select_output(id)?
+            }
+            let result: std.Result<(), AudioError> = try {
+                Audio.play(fmt, frame)?
+                .Ok(())
+            } catch {
+                e => .Err(e),
+            }
+            if result is .Ok(_) {
+                return
+            }
+            let error: AudioError = if result is .Err(e) { e } else { AudioError.Unavailable { detail: "playback failed" } }
+            if !playback_should_retry(error.clone(), false) {
+                fail error
+            }
+            last_error = .Some(error)
         }
-        Audio.select_output(id)?
-        Audio.play(fmt, frame)?
+        let error: AudioError = last_error ?? AudioError.Unavailable { detail: "playback could not be reopened" }
+        fail error
     }
     /// Clears any backend-specific input override. Stateless backends need no
     /// action; stateful ALSA layers select their system default here.
@@ -580,6 +777,30 @@ pub service Audio {
         fail AudioError.Unavailable { detail: "this audio backend does not support output selection" }
     }
     fn default_input() -> Option<str> fails { AudioError };
+    /// The system default output, derived from the actual enumeration when the
+    /// backend has no explicit default. No devices means `.None`.
+    fn default_output() -> Option<str> fails { AudioError } {
+        default_device(Audio.list_output_devices()?)
+    }
+    /// Restores both directions to their backend defaults. Implementations with
+    /// selection state override the two direction-specific reset methods.
+    fn reset_devices() fails { AudioError } {
+        Audio.use_default_input()?
+        Audio.use_default_output()?
+        ()
+    }
+    /// Reports one coherent device/default snapshot. A failed enumeration is an
+    /// error, not a successful status with missing hardware.
+    fn device_status() -> AudioDeviceStatus fails { AudioError } {
+        let inputs = Audio.list_input_devices()?
+        let outputs = Audio.list_output_devices()?
+        AudioDeviceStatus {
+            inputs: inputs.clone(),
+            outputs: outputs.clone(),
+            default_input: Audio.default_input()?,
+            default_output: Audio.default_output()?,
+        }
+    }
     /// Registers a local voice-engine child so [[cancel]] can interrupt it too.
     /// Simple backends have no shared worker registry and retain a no-op default.
     fn register_worker(pid: u64) fails { AudioError } {
@@ -1311,7 +1532,7 @@ priv fn join_playback_frames(frames: Vec<AudioFrame>) -> AudioFrame {
 }
 
 /// Shared non-cancellable ALSA playback core, including optional `-D` routing.
-priv fn play_live(fmt: AudioFormat, frame: AudioFrame, device: Option<str>) needs { std.sys.Process } fails { AudioError } {
+priv fn play_live_once(fmt: AudioFormat, frame: AudioFrame, device: Option<str>) needs { std.sys.Process } fails { AudioError } {
     let spec = validate_format(fmt)?
     if frame.samples.len() > 0 {
         let from = if frame.sample_rate == 0 { spec.sample_rate } else { frame.sample_rate }
@@ -1362,6 +1583,30 @@ priv fn play_live(fmt: AudioFormat, frame: AudioFrame, device: Option<str>) need
     ()
 }
 
+/// Reopens a one-shot ALSA output after a disconnected server/device. Every
+/// attempt reconstructs `aplay` and re-applies the requested device id.
+priv fn play_live(fmt: AudioFormat, frame: AudioFrame, device: Option<str>) needs { std.sys.Process } fails { AudioError } {
+    let last_error: Option<AudioError> = .None
+    for _attempt in 0..PLAYBACK_REOPEN_ATTEMPTS {
+        let result: std.Result<(), AudioError> = try {
+            play_live_once(fmt, frame, device)?
+            .Ok(())
+        } catch {
+            e => .Err(e),
+        }
+        if result is .Ok(_) {
+            return
+        }
+        let error: AudioError = if result is .Err(e) { e } else { AudioError.Unavailable { detail: "playback failed" } }
+        if !playback_should_retry(error.clone(), false) {
+            fail error
+        }
+        last_error = .Some(error)
+    }
+    let error: AudioError = last_error ?? AudioError.Unavailable { detail: "playback could not be reopened" }
+    fail error
+}
+
 /// Real audio over the ALSA command-line tools (mirrors the Rust `LinuxAudio`:
 /// `arecord` for capture, `aplay` for playback, both `-t raw` PCM). Frames are
 /// converted to/from pkg/audio's f32 domain and resampled with its
@@ -1369,14 +1614,13 @@ priv fn play_live(fmt: AudioFormat, frame: AudioFrame, device: Option<str>) need
 pub layer Live: Audio needs { std.sys.Process } {
     /// Enumerates ALSA capture devices via `arecord -L`.
     fn list_input_devices() -> Vec<DeviceInfo> fails { AudioError } {
-        let text = run_device_listing("arecord")?
-        parse_device_listing(text)
+        live_device_listing("arecord", true)?
     }
 
-    /// Enumerates ALSA playback devices via `aplay -L`.
+    /// Enumerates ALSA playback devices via `aplay -L`, augmented with
+    /// PipeWire sink nodes when `wpctl` is available.
     fn list_output_devices() -> Vec<DeviceInfo> fails { AudioError } {
-        let text = run_device_listing("aplay")?
-        parse_device_listing(text)
+        live_device_listing("aplay", false)?
     }
 
     /// One-shot capture: runs `arecord -f <pcm> -r <rate> -c <ch> -t raw` for
@@ -1419,16 +1663,7 @@ pub layer Live: Audio needs { std.sys.Process } {
     /// first listed device, else `.None` (mirrors the Rust lazy "System default"
     /// microphone).
     fn default_input() -> Option<str> fails { AudioError } {
-        let devices = parse_device_listing(run_device_listing("arecord")?)
-        if devices.len() == 0 {
-            return .None
-        }
-        for d in devices {
-            if d.id == "default" {
-                return .Some("default")
-            }
-        }
-        .Some(devices[0].id.clone())
+        default_device(live_device_listing("arecord", true)?)
     }
 }
 
@@ -1630,15 +1865,6 @@ priv fn play_cancellable_chunks(
     ()
 }
 
-priv const PLAYBACK_REOPEN_ATTEMPTS: u64 = 3
-
-priv fn playback_should_retry(error: AudioError, cancelled: bool) -> bool {
-    if cancelled {
-        return false
-    }
-    error is .Unavailable { .. } || error is .Device { .. }
-}
-
 /// Reopens `aplay` up to three times after an unavailable/device failure. This
 /// is the Linux AudioServer restart path: every attempt constructs a fresh
 /// child and re-reads the selected output. Cancellation is never retried.
@@ -1678,11 +1904,11 @@ priv fn play_cancellable(
 /// playback poll the epoch while waiting, and `cancel` signals the active pid.
 pub layer CancellableLive(move control: std.sync.Shared<std.sync.Mutex<AudioControl>>, move runtime: str): Audio needs { std.sys.Process, std.sys.Fs } {
     fn list_input_devices() -> Vec<DeviceInfo> fails { AudioError } {
-        parse_device_listing(run_device_listing("arecord")?)
+        live_device_listing("arecord", true)?
     }
 
     fn list_output_devices() -> Vec<DeviceInfo> fails { AudioError } {
-        parse_device_listing(run_device_listing("aplay")?)
+        live_device_listing("aplay", false)?
     }
 
     fn capture_ms(fmt: AudioFormat, ms: u64) -> AudioFrame fails { AudioError } {
@@ -1695,16 +1921,7 @@ pub layer CancellableLive(move control: std.sync.Shared<std.sync.Mutex<AudioCont
     }
 
     fn default_input() -> Option<str> fails { AudioError } {
-        let devices = parse_device_listing(run_device_listing("arecord")?)
-        if devices.len() == 0 {
-            return .None
-        }
-        for d in devices {
-            if d.id == "default" {
-                return .Some("default")
-            }
-        }
-        .Some(devices[0].id.clone())
+        default_device(live_device_listing("arecord", true)?)
     }
 
     fn capture_device_ms(fmt: AudioFormat, ms: u64, device: str) -> AudioFrame fails { AudioError } {

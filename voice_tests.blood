@@ -143,6 +143,27 @@ pub layer RecordingPlayback(move frames: std.sync.Shared<std.sync.Mutex<Vec<bloo
     fn default_input() -> Option<str> fails { blooddrive.audio.AudioError } { .None }
 }
 
+/// A recording confirmation gate for playback regressions. `cancel_during`
+/// models a raw Stop arriving while the local dialog is open.
+pub layer PlaybackConfirm(
+    move gate: std.sync.Shared<std.sync.Mutex<PlaybackGate>>,
+    move prompts: std.sync.Shared<std.sync.Mutex<Vec<str>>>,
+    approved: bool,
+    cancel_during: bool,
+): blooddrive.engine.ConfirmGate {
+    fn confirm(prompt: str) -> bool {
+        std.sync.Shared.with_mutex<Vec<str>, ()>(prompts, |mut seen: Vec<str>| {
+            seen.push(prompt.clone())
+        })
+        if cancel_during {
+            std.sync.Shared.with_mutex<PlaybackGate, ()>(gate, |mut g: PlaybackGate| {
+                g = gate_cancel(g)
+            })
+        }
+        approved
+    }
+}
+
 /// A canned STT layer for pipeline tests. It proves that capture/gating, not
 /// engine availability, determines whether text becomes a command.
 pub layer PipelineSTT(text: str): SpeechToText {
@@ -265,7 +286,29 @@ pub layer DeviceMic(
         std.sync.Shared.with_mutex<Vec<str>, ()>(seen, |mut l: Vec<str>| {
             l.push("play:$id")
         })
+        let remaining: u64 = std.sync.Shared.with_mutex<u64, u64>(fail_first, |mut n: u64| {
+            let current = n
+            if n > 0 { n = n - 1 }
+            current
+        })
+        if remaining > 0 {
+            fail blooddrive.audio.AudioError.Unavailable { detail: "test speaker disconnected" }
+        }
         let _ = (fmt, frame.clone())
+    }
+
+    fn select_input(device: str) fails { blooddrive.audio.AudioError } {
+        let id = blooddrive.audio.validate_device_id(device)?
+        std.sync.Shared.with_mutex<Vec<str>, ()>(seen, |mut l: Vec<str>| {
+            l.push("select-input:$id")
+        })
+    }
+
+    fn select_output(device: str) fails { blooddrive.audio.AudioError } {
+        let id = blooddrive.audio.validate_device_id(device)?
+        std.sync.Shared.with_mutex<Vec<str>, ()>(seen, |mut l: Vec<str>| {
+            l.push("select-output:$id")
+        })
     }
 
     fn default_input() -> Option<str> fails { blooddrive.audio.AudioError } {
@@ -683,7 +726,7 @@ test "echo stt maps frame energy onto canned transcripts" {
 test "local tts parses a pcm speech response" {
     let gate = new_shared_gate()
     defer std.sync.Shared.release_mutex<PlaybackGate>(move gate)
-    provide { LocalTts(default_tts_endpoint(), "tts", std.sync.Shared.share(gate)), http.Client.Stub(.empty()), blooddrive.audio.Silent } {
+    provide { blooddrive.engine.AutoConfirm,  LocalTts(default_tts_endpoint(), "tts", std.sync.Shared.share(gate)), http.Client.Stub(.empty()), blooddrive.audio.Silent } {
         http.ClientStubCtrl.on_post("/v1/audio/speech", 200, "abcdefghijkl")
         let frame = TextToSpeech.synthesize("hello", default_voice_options())?
         assert frame.sample_rate == 24000
@@ -700,7 +743,7 @@ test "local tts plays incremental PCM across one-byte HTTP reads" {
     let frames: std.sync.Shared<std.sync.Mutex<Vec<blooddrive.audio.AudioFrame>>> = std.sync.Shared.new_mutex<Vec<blooddrive.audio.AudioFrame>>(Vec.new<blooddrive.audio.AudioFrame>())
     defer std.sync.Shared.release_mutex<PlaybackGate>(move gate)
     defer std.sync.Shared.release_mutex<Vec<blooddrive.audio.AudioFrame>>(move frames)
-    provide {
+    provide { blooddrive.engine.AutoConfirm,
         LocalTts(default_tts_endpoint(), "tts", std.sync.Shared.share(gate)),
         RecordingPlayback(std.sync.Shared.share(frames)),
         http.Client.Stub(.empty()),
@@ -723,7 +766,7 @@ test "local tts plays incremental PCM across one-byte HTTP reads" {
 test "streaming local tts rejects empty and odd-byte PCM responses" {
     let gate = new_shared_gate()
     defer std.sync.Shared.release_mutex<PlaybackGate>(move gate)
-    provide { LocalTts(default_tts_endpoint(), "tts", std.sync.Shared.share(gate)), http.Client.Stub(.empty()), blooddrive.audio.Silent } {
+    provide { blooddrive.engine.AutoConfirm,  LocalTts(default_tts_endpoint(), "tts", std.sync.Shared.share(gate)), http.Client.Stub(.empty()), blooddrive.audio.Silent } {
         http.ClientStubCtrl.on_post("/v1/audio/speech", 200, "")
         let empty = try {
             TextToSpeech.speak("hello", default_voice_options())?
@@ -750,7 +793,7 @@ test "streaming local tts rejects empty and odd-byte PCM responses" {
 test "local tts rejects empty and odd-byte PCM responses" {
     let gate = new_shared_gate()
     defer std.sync.Shared.release_mutex<PlaybackGate>(move gate)
-    provide { LocalTts(default_tts_endpoint(), "tts", std.sync.Shared.share(gate)), http.Client.Stub(.empty()), blooddrive.audio.Silent } {
+    provide { blooddrive.engine.AutoConfirm,  LocalTts(default_tts_endpoint(), "tts", std.sync.Shared.share(gate)), http.Client.Stub(.empty()), blooddrive.audio.Silent } {
         http.ClientStubCtrl.on_post("/v1/audio/speech", 200, "")
         let empty = try {
             let _ = TextToSpeech.synthesize("hello", default_voice_options())?
@@ -830,7 +873,7 @@ test "echo tts synthesize returns the deterministic placeholder frame" {
     let log = new_echo_log()
     defer std.sync.Shared.release_mutex<PlaybackGate>(move gate)
     defer std.sync.Shared.release_mutex<Vec<str>>(move log)
-    provide { EchoTTS(std.sync.Shared.share(gate), std.sync.Shared.share(log)) } {
+    provide { blooddrive.engine.AutoConfirm,  EchoTTS(std.sync.Shared.share(gate), std.sync.Shared.share(log)) } {
         let frame = TextToSpeech.synthesize("anything", default_voice_options())?
         assert frame.sample_rate == 16000
         assert frame.samples.len() == 1600
@@ -843,7 +886,7 @@ test "stop speaking flags the shared gate cancelled" {
     let log = new_echo_log()
     defer std.sync.Shared.release_mutex<PlaybackGate>(move gate)
     defer std.sync.Shared.release_mutex<Vec<str>>(move log)
-    provide { EchoTTS(std.sync.Shared.share(gate), std.sync.Shared.share(log)) } {
+    provide { blooddrive.engine.AutoConfirm,  EchoTTS(std.sync.Shared.share(gate), std.sync.Shared.share(log)) } {
         TextToSpeech.stop_speaking()?
         let cancelled: bool = std.sync.Shared.with_mutex<PlaybackGate, bool>(gate, |mut g: PlaybackGate| {
             g.cancelled
@@ -959,6 +1002,10 @@ test "wake gating integration strips the matched word" {
     // Absent word -> unchanged; lone word -> empty.
     assert strip_wake_word("no match here", "hey") == "no match here"
     assert strip_wake_word("hey", "hey") == ""
+    assert strip_wake_word("Stop", "Stop") == ""
+    assert strip_wake_word("stop", "Stop") == "stop"
+    assert is_emergency_stop_phrase("STOP")
+    assert is_emergency_stop_phrase("stop")
     assert strip_wake_word("they dive", "hey") == "they dive"
     assert strip_wake_word("say hey dive", "hey") == "say hey dive"
     assert strip_wake_word("hey2 dive", "hey") == "hey2 dive"
@@ -1062,6 +1109,35 @@ test "voice settings come from the phase-1 config" {
     assert opts.speed == 1.0 && opts.volume == 1.0
 }
 
+test "strict playback follows the brain route then speech fallback" {
+    let provider = blooddrive.config.ProviderConfig {
+        kind: "ollama",
+        endpoint: .None,
+        model: .None,
+        api_key_env: .None,
+        credential_name: .None,
+        thinking: .None,
+        timeout_secs: .None,
+        vision_max_edge: .None,
+        strict_confirmed_playback: .Some(true),
+    }
+    let cfg = blooddrive.config.default_config()
+    cfg.providers = [("brain", provider.clone()), ("speech", provider.clone())]
+    cfg.routing.brain = blooddrive.config.RoleRoute { provider: "brain", model: .None }
+    cfg.routing.speech = blooddrive.config.RoleRoute { provider: "speech", model: .None }
+    let settings = voice_settings_from(cfg)
+    assert settings.strict_confirmed_playback
+    assert voice_options_from(settings).strict_confirmed_playback
+
+    let brain = provider.clone()
+    brain.strict_confirmed_playback = .None
+    let fallback = blooddrive.config.default_config()
+    fallback.providers = [("brain", brain), ("speech", provider)]
+    fallback.routing.brain = blooddrive.config.RoleRoute { provider: "brain", model: .None }
+    fallback.routing.speech = blooddrive.config.RoleRoute { provider: "speech", model: .None }
+    assert voice_settings_from(fallback).strict_confirmed_playback
+}
+
 test "voice settings consume the ControlSettings voice fields" {
     let cfg = blooddrive.config.default_config()
     cfg.control.stt_engine = "bundled"
@@ -1073,6 +1149,8 @@ test "voice settings consume the ControlSettings voice fields" {
     cfg.control.tts_volume = .Some(0.8)
     cfg.control.push_to_talk = true
     cfg.control.echo_suppression = true
+    cfg.control.input_device = .Some("usb-mic")
+    cfg.control.output_device = .Some("usb-speakers")
     let s = voice_settings_from(cfg)
     // Engine choice + TTS knobs map onto the settings and VoiceOptions.
     assert s.stt_engine == "bundled"
@@ -1089,6 +1167,9 @@ test "voice settings consume the ControlSettings voice fields" {
     assert opts.engine == .Some("piper")
     assert opts.voice == .Some("rms")
     assert opts.speed == 1.2 && opts.volume == 0.8
+    assert s.input_device == .Some("usb-mic")
+    assert s.output_device == .Some("usb-speakers")
+    assert opts.output_device == .Some("usb-speakers")
     // push_to_talk gates the pipeline; echo_suppression the mic gate.
     assert s.push_to_talk
     assert s.echo_suppression
@@ -1227,7 +1308,7 @@ test "selected output reaches the audio device" {
     defer std.sync.Shared.release_mutex<PlaybackGate>(move gate)
     defer std.sync.Shared.release_mutex<u64>(move counter)
     defer std.sync.Shared.release_mutex<Vec<str>>(move seen)
-    provide { DeviceMic(counter, seen) } {
+    provide { blooddrive.engine.AutoConfirm, DeviceMic(counter, seen) } {
         let frame = blooddrive.audio.AudioFrame { samples: Vec.filled<f64>(320, 0.2), sample_rate: 16000 }
         play_chunked_on(gate, frame, 20, .Some("test-speaker"))?
     }
@@ -1235,6 +1316,88 @@ test "selected output reaches the audio device" {
         l.clone()
     })
     assert routes.contains("play:test-speaker")
+}
+
+test "selected output reopens after two speaker disconnects" {
+    let gate = new_shared_gate()
+    let counter: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(2)
+    let seen: std.sync.Shared<std.sync.Mutex<Vec<str>>> = std.sync.Shared.new_mutex<Vec<str>>(Vec.new<str>())
+    defer std.sync.Shared.release_mutex<PlaybackGate>(move gate)
+    defer std.sync.Shared.release_mutex<u64>(move counter)
+    defer std.sync.Shared.release_mutex<Vec<str>>(move seen)
+    provide { blooddrive.engine.AutoConfirm, DeviceMic(counter, seen) } {
+        let frame = blooddrive.audio.AudioFrame { samples: Vec.filled<f64>(320, 0.2), sample_rate: 16000 }
+        play_chunked_on(gate, frame, 20, .Some("test-speaker"))?
+    }
+    let routes: Vec<str> = std.sync.Shared.with_mutex<Vec<str>, Vec<str>>(seen, |mut l: Vec<str>| { l.clone() })
+    assert routes.len() == 3
+    assert routes[0] == "play:test-speaker"
+    assert routes[2] == "play:test-speaker"
+}
+
+test "selected output exhaustion retains reconnect detail" {
+    let gate = new_shared_gate()
+    let counter: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(10)
+    let seen: std.sync.Shared<std.sync.Mutex<Vec<str>>> = std.sync.Shared.new_mutex<Vec<str>>(Vec.new<str>())
+    defer std.sync.Shared.release_mutex<PlaybackGate>(move gate)
+    defer std.sync.Shared.release_mutex<u64>(move counter)
+    defer std.sync.Shared.release_mutex<Vec<str>>(move seen)
+    provide { blooddrive.engine.AutoConfirm, DeviceMic(counter, seen) } {
+        let detail = try {
+            let frame = blooddrive.audio.AudioFrame { samples: Vec.filled<f64>(320, 0.2), sample_rate: 16000 }
+            play_chunked_on(gate, frame, 20, .Some("test-speaker"))?
+            "accepted"
+        } catch {
+            blooddrive.audio.AudioError.Unavailable { detail } => detail,
+            e => std.text.show(e),
+        }
+        assert detail.contains("test-speaker")
+        assert detail.contains("3 attempt")
+        assert detail.contains("test speaker disconnected")
+    }
+}
+
+test "voice device selection, reset and disconnected status stay honest" {
+    let counter: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(0)
+    let seen: std.sync.Shared<std.sync.Mutex<Vec<str>>> = std.sync.Shared.new_mutex<Vec<str>>(Vec.new<str>())
+    defer std.sync.Shared.release_mutex<u64>(move counter)
+    defer std.sync.Shared.release_mutex<Vec<str>>(move seen)
+    let pipe = new_voice_pipeline(default_voice_settings())
+    defer release_voice_pipeline(move pipe)
+    provide { blooddrive.engine.AutoConfirm, DeviceMic(counter, seen) } {
+        select_voice_input(mut pipe, "test-mic")?
+        select_voice_output(mut pipe, "test-speaker")?
+        assert pipe.settings.input_device == .Some("test-mic")
+        assert pipe.settings.output_device == .Some("test-speaker")
+        let status = voice_device_status(pipe)?
+        assert status.input_connected && status.output_connected
+        assert status.default_input == .Some("test-mic")
+        assert status.default_output == .Some("test-speaker")
+        reset_voice_devices(mut pipe)?
+        assert pipe.settings.input_device == .None
+        assert pipe.settings.output_device == .None
+    }
+    provide { blooddrive.audio.Silent } {
+        let rejected = try {
+            select_voice_output(mut pipe, "missing-speaker")?
+            "accepted"
+        } catch {
+            blooddrive.audio.AudioError.Device { .. } => "rejected",
+            e => fail e,
+        }
+        assert rejected == "rejected"
+        let status = voice_device_status(pipe)?
+        assert !status.input_connected && !status.output_connected
+        assert status.default_input == .None && status.default_output == .None
+        let unavailable = try {
+            let _ = resolve_output_device(.None)?
+            "accepted"
+        } catch {
+            blooddrive.audio.AudioError.Unavailable { .. } => "unavailable",
+            e => fail e,
+        }
+        assert unavailable == "unavailable"
+    }
 }
 
 // --- Pipeline ---
@@ -1344,7 +1507,7 @@ test "speak_response speaks only the filtered visible text" {
     let pipe = new_voice_pipeline_with_shared_gate(default_voice_settings(), std.sync.Shared.share(base))
     defer release_voice_pipeline(move pipe)
     let env: std.sys.EnvMap = std.sys.EnvMap.from([("HOME", "/home/voice-filter-test")])?
-    provide {
+    provide { blooddrive.engine.AutoConfirm,
         EchoTTS(std.sync.Shared.share(base), std.sync.Shared.share(log)),
         PipelineWatchSTT("click save"),
         QuietMic,
@@ -1500,7 +1663,7 @@ test "resident TTS falls back to the local service when local engines are missin
     let env: std.sys.EnvMap = std.sys.EnvMap.from([("TMPDIR", "/wt")])?
     let gate = new_shared_gate()
     defer std.sync.Shared.release_mutex<PlaybackGate>(move gate)
-    provide {
+    provide { blooddrive.engine.AutoConfirm,
         ResidentTextToSpeech("missing.onnx", "missing-kokoro", default_tts_endpoint(), "tts", std.sync.Shared.share(gate)),
         std.sys.Process.Test,
         std.sys.MemFs,
@@ -1549,7 +1712,7 @@ test "playback cancellation skips every remaining chunk" {
     std.sync.Shared.with_mutex<PlaybackGate, ()>(gate, |mut g: PlaybackGate| {
         g = gate_begin_speech(g)
     })
-    provide { CancelAfterFirstPlay(std.sync.Shared.share(gate), std.sync.Shared.share(plays)) } {
+    provide { blooddrive.engine.AutoConfirm, CancelAfterFirstPlay(std.sync.Shared.share(gate), std.sync.Shared.share(plays)) } {
         let frame = blooddrive.audio.AudioFrame { samples: Vec.filled<f64>(1000, 0.2), sample_rate: 1000 }
         play_chunked(gate, frame, 200)?
     }
@@ -1559,11 +1722,130 @@ test "playback cancellation skips every remaining chunk" {
     assert count == 1
 }
 
+test "strict playback asks once and plays only after approval" {
+    let gate = new_shared_gate()
+    let frames: std.sync.Shared<std.sync.Mutex<Vec<blooddrive.audio.AudioFrame>>> = std.sync.Shared.new_mutex<Vec<blooddrive.audio.AudioFrame>>(Vec.new<blooddrive.audio.AudioFrame>())
+    let prompts: std.sync.Shared<std.sync.Mutex<Vec<str>>> = std.sync.Shared.new_mutex<Vec<str>>(Vec.new<str>())
+    defer std.sync.Shared.release_mutex<PlaybackGate>(move gate)
+    defer std.sync.Shared.release_mutex<Vec<blooddrive.audio.AudioFrame>>(move frames)
+    defer std.sync.Shared.release_mutex<Vec<str>>(move prompts)
+    std.sync.Shared.with_mutex<PlaybackGate, ()>(gate, |mut g: PlaybackGate| {
+        g = gate_begin_speech(g)
+    })
+    let opts = VoiceOptions { strict_confirmed_playback: true, ..default_voice_options() }
+    provide {
+        PlaybackConfirm(std.sync.Shared.share(gate), std.sync.Shared.share(prompts), true, false),
+        RecordingPlayback(std.sync.Shared.share(frames)),
+    } {
+        play_chunked_on_with_options(gate, test_frame(0.2), 20, opts.clone())?
+        // A second chunk belongs to the same utterance and must not reopen the
+        // confirmation dialog.
+        play_chunked_on_with_options(gate, test_frame(0.2), 20, opts)?
+    }
+    let prompt_count: u64 = std.sync.Shared.with_mutex<Vec<str>, u64>(prompts, |mut seen: Vec<str>| {
+        seen.len()
+    })
+    let played: u64 = std.sync.Shared.with_mutex<Vec<blooddrive.audio.AudioFrame>, u64>(frames, |mut recorded: Vec<blooddrive.audio.AudioFrame>| {
+        recorded.len()
+    })
+    assert prompt_count == 1
+    assert played > 0
+}
+
+test "strict playback denial emits no audio" {
+    let gate = new_shared_gate()
+    let frames: std.sync.Shared<std.sync.Mutex<Vec<blooddrive.audio.AudioFrame>>> = std.sync.Shared.new_mutex<Vec<blooddrive.audio.AudioFrame>>(Vec.new<blooddrive.audio.AudioFrame>())
+    let prompts: std.sync.Shared<std.sync.Mutex<Vec<str>>> = std.sync.Shared.new_mutex<Vec<str>>(Vec.new<str>())
+    defer std.sync.Shared.release_mutex<PlaybackGate>(move gate)
+    defer std.sync.Shared.release_mutex<Vec<blooddrive.audio.AudioFrame>>(move frames)
+    defer std.sync.Shared.release_mutex<Vec<str>>(move prompts)
+    std.sync.Shared.with_mutex<PlaybackGate, ()>(gate, |mut g: PlaybackGate| {
+        g = gate_begin_speech(g)
+    })
+    let opts = VoiceOptions { strict_confirmed_playback: true, ..default_voice_options() }
+    provide {
+        PlaybackConfirm(std.sync.Shared.share(gate), std.sync.Shared.share(prompts), false, false),
+        RecordingPlayback(std.sync.Shared.share(frames)),
+    } {
+        let outcome = try {
+            play_chunked_on_with_options(gate, test_frame(0.2), 20, opts)?
+            "played"
+        } catch {
+            blooddrive.audio.AudioError.Busy { .. } => "denied",
+            e => std.text.show(e),
+        }
+        assert outcome == "denied"
+    }
+    let prompt_count: u64 = std.sync.Shared.with_mutex<Vec<str>, u64>(prompts, |mut seen: Vec<str>| {
+        seen.len()
+    })
+    let played: u64 = std.sync.Shared.with_mutex<Vec<blooddrive.audio.AudioFrame>, u64>(frames, |mut recorded: Vec<blooddrive.audio.AudioFrame>| {
+        recorded.len()
+    })
+    assert prompt_count == 1
+    assert played == 0
+}
+
+test "raw stop before strict playback does not prompt" {
+    let gate = new_shared_gate()
+    let frames: std.sync.Shared<std.sync.Mutex<Vec<blooddrive.audio.AudioFrame>>> = std.sync.Shared.new_mutex<Vec<blooddrive.audio.AudioFrame>>(Vec.new<blooddrive.audio.AudioFrame>())
+    let prompts: std.sync.Shared<std.sync.Mutex<Vec<str>>> = std.sync.Shared.new_mutex<Vec<str>>(Vec.new<str>())
+    defer std.sync.Shared.release_mutex<PlaybackGate>(move gate)
+    defer std.sync.Shared.release_mutex<Vec<blooddrive.audio.AudioFrame>>(move frames)
+    defer std.sync.Shared.release_mutex<Vec<str>>(move prompts)
+    std.sync.Shared.with_mutex<PlaybackGate, ()>(gate, |mut g: PlaybackGate| {
+        g.strict_confirmed_playback = true
+        g = gate_cancel(g)
+    })
+    let opts = VoiceOptions { strict_confirmed_playback: true, ..default_voice_options() }
+    provide {
+        PlaybackConfirm(std.sync.Shared.share(gate), std.sync.Shared.share(prompts), true, false),
+        RecordingPlayback(std.sync.Shared.share(frames)),
+    } {
+        play_chunked_on_with_options(gate, test_frame(0.2), 20, opts)?
+    }
+    let prompt_count: u64 = std.sync.Shared.with_mutex<Vec<str>, u64>(prompts, |mut seen: Vec<str>| {
+        seen.len()
+    })
+    let played: u64 = std.sync.Shared.with_mutex<Vec<blooddrive.audio.AudioFrame>, u64>(frames, |mut recorded: Vec<blooddrive.audio.AudioFrame>| {
+        recorded.len()
+    })
+    assert prompt_count == 0
+    assert played == 0
+}
+
+test "stop during strict confirmation suppresses approved playback" {
+    let gate = new_shared_gate()
+    let frames: std.sync.Shared<std.sync.Mutex<Vec<blooddrive.audio.AudioFrame>>> = std.sync.Shared.new_mutex<Vec<blooddrive.audio.AudioFrame>>(Vec.new<blooddrive.audio.AudioFrame>())
+    let prompts: std.sync.Shared<std.sync.Mutex<Vec<str>>> = std.sync.Shared.new_mutex<Vec<str>>(Vec.new<str>())
+    defer std.sync.Shared.release_mutex<PlaybackGate>(move gate)
+    defer std.sync.Shared.release_mutex<Vec<blooddrive.audio.AudioFrame>>(move frames)
+    defer std.sync.Shared.release_mutex<Vec<str>>(move prompts)
+    std.sync.Shared.with_mutex<PlaybackGate, ()>(gate, |mut g: PlaybackGate| {
+        g = gate_begin_speech(g)
+    })
+    let opts = VoiceOptions { strict_confirmed_playback: true, ..default_voice_options() }
+    provide {
+        PlaybackConfirm(std.sync.Shared.share(gate), std.sync.Shared.share(prompts), true, true),
+        RecordingPlayback(std.sync.Shared.share(frames)),
+    } {
+        play_chunked_on_with_options(gate, test_frame(0.2), 20, opts)?
+    }
+    let prompt_count: u64 = std.sync.Shared.with_mutex<Vec<str>, u64>(prompts, |mut seen: Vec<str>| {
+        seen.len()
+    })
+    let played: u64 = std.sync.Shared.with_mutex<Vec<blooddrive.audio.AudioFrame>, u64>(frames, |mut recorded: Vec<blooddrive.audio.AudioFrame>| {
+        recorded.len()
+    })
+    assert prompt_count == 1
+    assert played == 0
+}
+
 test "tts synthesis failure reopens the microphone gate" {
     let env: std.sys.EnvMap = std.sys.EnvMap.from([("TMPDIR", "/wt")])?
     let gate = new_shared_gate()
     defer std.sync.Shared.release_mutex<PlaybackGate>(move gate)
-    provide {
+    provide { blooddrive.engine.AutoConfirm,
         PiperTts("missing.onnx", std.sync.Shared.share(gate)),
         std.sys.Process.Test,
         std.sys.MemFs,
@@ -1696,7 +1978,7 @@ test "spoken stop cancels persistent TTS playback and reopens the mic" {
     let pipe = new_voice_pipeline_with_shared_gate(default_voice_settings(), std.sync.Shared.share(base))
     defer release_voice_pipeline(move pipe)
     let env: std.sys.EnvMap = std.sys.EnvMap.from([("HOME", "/home/voice-playback-stop")])?
-    provide {
+    provide { blooddrive.engine.AutoConfirm,
         LocalTts(default_tts_endpoint(), "tts", std.sync.Shared.share(base)),
         BlockingPersistentAudio(state),
         StateWatchSTT(state, "stop please"),
@@ -1729,7 +2011,7 @@ test "non-emergency playback audio does not latch a stop" {
     let pipe = new_voice_pipeline_with_shared_gate(default_voice_settings(), std.sync.Shared.share(base))
     defer release_voice_pipeline(move pipe)
     let env: std.sys.EnvMap = std.sys.EnvMap.from([("HOME", "/home/voice-playback-echo")])?
-    provide {
+    provide { blooddrive.engine.AutoConfirm,
         LocalTts(default_tts_endpoint(), "tts", std.sync.Shared.share(base)),
         BlockingPersistentAudio(state),
         StateWatchSTT(state, "click save"),

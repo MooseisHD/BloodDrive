@@ -52,6 +52,28 @@ shareable extern service HudSys {
     fn blooddrive_tray_shutdown() -> i64 = "blooddrive_tray_shutdown";
     fn blooddrive_tray_status(mut dst: [u8], cap: i64) -> i64 = "blooddrive_tray_status";
     fn blooddrive_tray_error(mut dst: [u8], cap: i64) -> i64 = "blooddrive_tray_error";
+    fn blooddrive_tray_activate() -> i64 = "blooddrive_tray_activate";
+    fn blooddrive_tray_menu_event(id: i64) -> i64 = "blooddrive_tray_menu_event";
+    fn blooddrive_tray_pause() -> i64 = "blooddrive_tray_pause";
+    fn blooddrive_tray_resume() -> i64 = "blooddrive_tray_resume";
+    fn blooddrive_tray_recording_status() -> i64 = "blooddrive_tray_recording_status";
+    fn blooddrive_tray_record_start() -> i64 = "blooddrive_tray_record_start";
+    fn blooddrive_tray_record_stop() -> i64 = "blooddrive_tray_record_stop";
+    fn blooddrive_tray_set_recording_state(recording: i64, paused: i64) -> i64 = "blooddrive_tray_set_recording_state";
+    fn blooddrive_tray_get_recording_state(mut recording: i64, mut paused: i64) -> i64 = "blooddrive_tray_get_recording_state";
+    fn blooddrive_tray_set_recording_mode(state: i64) -> i64 = "blooddrive_tray_set_recording_mode";
+    fn blooddrive_tray_recording_state() -> i64 = "blooddrive_tray_recording_state";
+    fn blooddrive_tray_set_recording(recording: i64) -> i64 = "blooddrive_tray_set_recording";
+    fn blooddrive_tray_set_paused(paused: i64) -> i64 = "blooddrive_tray_set_paused";
+    fn blooddrive_tray_set_tooltip(text: Option<std.ffi.CStr>) -> i64 = "blooddrive_tray_set_tooltip";
+    fn blooddrive_tray_get_tooltip(mut dst: [u8], cap: i64) -> i64 = "blooddrive_tray_get_tooltip";
+    fn blooddrive_tray_set_title(text: Option<std.ffi.CStr>) -> i64 = "blooddrive_tray_set_title";
+    fn blooddrive_tray_get_title(mut dst: [u8], cap: i64) -> i64 = "blooddrive_tray_get_title";
+    fn blooddrive_tray_set_status(status: Option<std.ffi.CStr>) -> i64 = "blooddrive_tray_set_status";
+    fn blooddrive_tray_get_status(mut dst: [u8], cap: i64) -> i64 = "blooddrive_tray_get_status";
+    fn blooddrive_tray_set_x11_fallback(active: i64) -> i64 = "blooddrive_tray_set_x11_fallback";
+    fn blooddrive_tray_service_name(mut dst: [u8], cap: i64) -> i64 = "blooddrive_tray_service_name";
+    fn blooddrive_tray_activation_count() -> u32 = "blooddrive_tray_activation_count";
 }
 
 /// Native Wayland xdg-toplevel fallback. Fixed slots keep pill/canvas handles
@@ -62,6 +84,17 @@ shareable extern service WaylandOverlaySys {
     fn blooddrive_wl_overlay_slot_update(slot: i32, rgba: [u8], rgba_len: u64, width: i32, height: i32, src_stride: i32) -> i32 = "blooddrive_wl_overlay_slot_update";
     fn blooddrive_wl_overlay_slot_hide(slot: i32) -> i32 = "blooddrive_wl_overlay_slot_hide";
     fn blooddrive_wl_overlay_slot_poll(slot: i32, timeout_ms: i32) -> i32 = "blooddrive_wl_overlay_slot_poll";
+    fn blooddrive_wl_overlay_slot_place(slot: i32, output: Option<std.ffi.CStr>, x: i32, y: i32) -> i32 = "blooddrive_wl_overlay_slot_place";
+    fn blooddrive_wl_overlay_slot_poll_event(slot: i32) -> i32 = "blooddrive_wl_overlay_slot_poll_event";
+    fn blooddrive_wl_overlay_slot_event_x(slot: i32) -> i32 = "blooddrive_wl_overlay_slot_event_x";
+    fn blooddrive_wl_overlay_slot_event_y(slot: i32) -> i32 = "blooddrive_wl_overlay_slot_event_y";
+    fn blooddrive_wl_overlay_slot_event_text(slot: i32, mut dst: [u8], cap: i64) -> i64 = "blooddrive_wl_overlay_slot_event_text";
+    fn blooddrive_wl_overlay_slot_set_state(slot: i32, state: u32) -> i32 = "blooddrive_wl_overlay_slot_set_state";
+    fn blooddrive_wl_overlay_slot_set_confirmation(slot: i32, prompt: Option<std.ffi.CStr>) -> i64 = "blooddrive_wl_overlay_slot_set_confirmation";
+    fn blooddrive_wl_overlay_slot_set_panel_tab(slot: i32, tab: Option<std.ffi.CStr>) -> i64 = "blooddrive_wl_overlay_slot_set_panel_tab";
+    fn blooddrive_wl_overlay_slot_set_panel_prompt(slot: i32, prompt: Option<std.ffi.CStr>) -> i64 = "blooddrive_wl_overlay_slot_set_panel_prompt";
+    fn blooddrive_wl_overlay_slot_set_scale(slot: i32, numerator: i32, denominator: i32) -> i32 = "blooddrive_wl_overlay_slot_set_scale";
+    fn blooddrive_wl_overlay_slot_capture_exclusion(slot: i32) -> i32 = "blooddrive_wl_overlay_slot_capture_exclusion";
     fn blooddrive_wl_overlay_slot_destroy(slot: i32) -> () = "blooddrive_wl_overlay_slot_destroy";
 }
 
@@ -109,7 +142,7 @@ pub enum Skin {
 
 /// Parses a skin name from config/CLI (case-insensitive; "high-contrast"
 /// and "highcontrast" both parse).
-priv fn skin_from_str(s: str) -> Option<Skin> {
+pub fn skin_from_str(s: str) -> Option<Skin> {
     match std.text.ascii_lower_str(s.trim()) {
         "dark" => .Some(.Dark),
         "light" => .Some(.Light),
@@ -128,6 +161,85 @@ priv fn skin_alpha(skin: Skin) -> f64 {
         .Light => 1.0,
         .HighContrast => 1.0,
         .Transparent => 0.85,
+    }
+}
+
+/// Combines the configured window opacity with the retained skin alpha. The
+/// recorder keeps this value so a later native upload cannot silently restore
+/// the default opacity after a skin or settings change.
+pub fn effective_opacity(opts: HudOptions) -> f64 {
+    let skin = skin_from_str(opts.skin.clone() ?? "dark") ?? .Dark
+    (opts.opacity ?? 1.0) * skin_alpha(skin)
+}
+
+/// The X11 shim accepts window opacity only in [0.2, 1.0]. Keep the pure
+/// effective value exact, but clamp the native property at that ABI boundary.
+priv fn native_opacity(value: f64) -> f64 {
+    if value < 0.2 { 0.2 } else if value > 1.0 { 1.0 } else { value }
+}
+
+/// RGB colors are kept separate from alpha so Light and HighContrast are real
+/// palettes rather than aliases for the default dark renderer.
+@derive(Copy, std.Eq, std.Show)
+priv struct HudPalette {
+    background: u32,
+    compact_background: u32,
+    header: u32,
+    surface: u32,
+    text: u32,
+    muted: u32,
+    accent: u32,
+    rim: u32,
+    control_fill: u32,
+    control_rim: u32,
+    disabled_fill: u32,
+    disabled_text: u32,
+}
+
+priv fn hud_palette(skin: Skin) -> HudPalette {
+    match skin {
+        .Light => HudPalette {
+            background: 0x00F4F1EA,
+            compact_background: 0x00E4E4E7,
+            header: 0x00D4D4D8,
+            surface: 0x00E4E4E7,
+            text: 0xFF17181C,
+            muted: 0xFF52525B,
+            accent: 0xFF9F1239,
+            rim: 0xFF9F1239,
+            control_fill: 0x00F4F1EA,
+            control_rim: 0xFF9F1239,
+            disabled_fill: 0x00D4D4D8,
+            disabled_text: 0xFF71717A,
+        },
+        .HighContrast => HudPalette {
+            background: 0x00000000,
+            compact_background: 0x00000000,
+            header: 0x00000000,
+            surface: 0x00000000,
+            text: 0xFFFFFFFF,
+            muted: 0xFFFFFF00,
+            accent: 0xFFFFFF00,
+            rim: 0xFFFFFF00,
+            control_fill: 0x00000000,
+            control_rim: 0xFFFFFFFF,
+            disabled_fill: 0x00000000,
+            disabled_text: 0xFFAAAAAA,
+        },
+        .Dark | .Transparent => HudPalette {
+            background: 0x00141518,
+            compact_background: 0x00191B20,
+            header: 0x00241820,
+            surface: 0x00211D24,
+            text: 0xFFF4F1EA,
+            muted: 0xFFC2BFB8,
+            accent: 0xFFFFD094,
+            rim: 0xFF9F1239,
+            control_fill: 0xFF451B29,
+            control_rim: 0xFF9F1239,
+            disabled_fill: 0xFF29282D,
+            disabled_text: 0xFF77777F,
+        },
     }
 }
 
@@ -197,6 +309,17 @@ pub fn capture_exclusion_from_code(code: i32) -> CaptureExclusion {
     if code > 0 { .Excluded } else if code == 0 { .Included } else { .Unknown }
 }
 
+/// Combines the X11 probe with the two fixed Wayland slots. A Wayland claim is
+/// made only when both the interactive pill and annotation canvas explicitly
+/// report exclusion; included (0), unknown (-1), and missing slots fail closed.
+pub fn native_capture_exclusion() -> CaptureExclusion needs { HudSys, WaylandOverlaySys } {
+    let x11 = capture_exclusion_from_code(HudSys.blooddrive_hud_capture_exclusion())
+    if x11 != .Unknown { return x11 }
+    let pill = WaylandOverlaySys.blooddrive_wl_overlay_slot_capture_exclusion(0)
+    let canvas = WaylandOverlaySys.blooddrive_wl_overlay_slot_capture_exclusion(1)
+    if pill == 1 && canvas == 1 { .Excluded } else { .Unknown }
+}
+
 /// Shared annotations are allowed only when both requested and verified.  A
 /// local Guide canvas is still rendered when sharing is unavailable; callers
 /// must not describe that local canvas as capture-excluded or shared.
@@ -250,18 +373,21 @@ priv fn hud_monitor_for(
     monitors: Vec<blooddrive.desktop.MonitorInfo>,
 ) -> Option<blooddrive.desktop.Rect> {
     let fallback: Option<blooddrive.desktop.Rect> = .None
+    let primary: Option<blooddrive.desktop.Rect> = .None
+    // Do not return the primary while scanning: a configured monitor may occur
+    // after it in the backend's enumeration order.
     for m in monitors {
         if opts.monitor_id is .Some(id) && m.id == id {
             return .Some(m.bounds)
         }
-        if m.primary {
-            return .Some(m.bounds)
+        if m.primary && primary is .None {
+            primary = .Some(m.bounds)
         }
         if fallback is .None {
             fallback = .Some(m.bounds)
         }
     }
-    fallback
+    if primary is .Some(_) { primary } else { fallback }
 }
 
 /// Pure placement: sizes the surface by style, scales it, then docks it at
@@ -336,6 +462,22 @@ pub struct Annotation {
     label: Option<str>,
 }
 
+/// Annotation ownership prevents one client's clear/replace operation from
+/// withdrawing another client's shapes.
+@derive(Copy, std.Eq, std.Show)
+pub enum AnnotationOwner {
+    Session,
+    Client { client: blooddrive.host.ClientId },
+}
+
+/// Annotation retention policy. ClearOnHover is armed only by a verified native
+/// cursor and a matching topology revision.
+@derive(Copy, std.Eq, std.Show)
+pub enum AnnotationLifecycle {
+    UntilCleared,
+    ClearOnHover,
+}
+
 /// An immutable annotation layer: helpers return new layers, so a renderer
 /// can snapshot one without aliasing (mirrors the Rust `AnnotationLayer`).
 @derive(std.Eq, std.Show)
@@ -350,6 +492,11 @@ pub struct AnnotationLayer {
     /// Optional desktop topology revision retained alongside the source bounds.
     /// MCP callers can supply this when their observation topology provides it.
     topology_revision: Option<u64> = .None,
+    /// Owner/client lifecycle and the base revision used for scene-delta
+    /// acceptance. Defaults preserve legacy session-owned layers.
+    owner: AnnotationOwner = .Session,
+    lifecycle: AnnotationLifecycle = .UntilCleared,
+    base_revision: Option<u64> = .None,
 }
 
 /// An empty layer (ids start at 1, like the Rust observation ids).
@@ -370,7 +517,16 @@ pub fn annotation_layer_at_source(
     source_observation: Option<u64>,
     topology_revision: Option<u64>,
 ) -> AnnotationLayer {
-    AnnotationLayer { annotations: [], next_id: 1, bounds, source_observation, topology_revision }
+    AnnotationLayer {
+        annotations: [],
+        next_id: 1,
+        bounds,
+        source_observation,
+        topology_revision,
+        owner: .Session,
+        lifecycle: .UntilCleared,
+        base_revision: topology_revision,
+    }
 }
 
 /// Rebinds a layer without changing its shapes or id sequence. This is used by
@@ -382,7 +538,28 @@ pub fn annotation_layer_bind(
     source_observation: Option<u64>,
     topology_revision: Option<u64>,
 ) -> AnnotationLayer {
-    AnnotationLayer { annotations: layer.annotations, next_id: layer.next_id, bounds, source_observation, topology_revision }
+    let base_revision = layer.base_revision
+    annotation_layer_bind_revision(layer, bounds, source_observation, topology_revision, base_revision)
+}
+
+/// Rebinds a layer and explicitly advances its scene-delta base revision.
+pub fn annotation_layer_bind_revision(
+    move layer: AnnotationLayer,
+    bounds: blooddrive.desktop.Rect,
+    source_observation: Option<u64>,
+    topology_revision: Option<u64>,
+    base_revision: Option<u64>,
+) -> AnnotationLayer {
+    AnnotationLayer {
+        annotations: layer.annotations,
+        next_id: layer.next_id,
+        bounds,
+        source_observation,
+        topology_revision,
+        owner: layer.owner,
+        lifecycle: layer.lifecycle,
+        base_revision,
+    }
 }
 
 /// Appends one annotation, assigning the next id; returns the new layer.
@@ -401,6 +578,9 @@ pub fn annotation_add(
         bounds: layer.bounds,
         source_observation: layer.source_observation,
         topology_revision: layer.topology_revision,
+        owner: layer.owner,
+        lifecycle: layer.lifecycle,
+        base_revision: layer.base_revision,
     }
 }
 
@@ -412,6 +592,9 @@ pub fn annotation_clear(layer: AnnotationLayer) -> AnnotationLayer {
         bounds: layer.bounds,
         source_observation: layer.source_observation,
         topology_revision: layer.topology_revision,
+        owner: layer.owner,
+        lifecycle: layer.lifecycle,
+        base_revision: layer.base_revision,
     }
 }
 
@@ -435,7 +618,60 @@ pub fn annotation_move(layer: AnnotationLayer, id: u64, dx: i32, dy: i32) -> Ann
         bounds: layer.bounds,
         source_observation: layer.source_observation,
         topology_revision: layer.topology_revision,
+        owner: layer.owner,
+        lifecycle: layer.lifecycle,
+        base_revision: layer.base_revision,
     }
+}
+
+/// Returns a layer with explicit owner/lifecycle metadata while retaining all
+/// shapes, bounds, observation identity, and revision information.
+pub fn annotation_layer_with_owner(move layer: AnnotationLayer, owner: AnnotationOwner) -> AnnotationLayer {
+    AnnotationLayer { owner, ..layer }
+}
+
+pub fn annotation_layer_with_lifecycle(move layer: AnnotationLayer, lifecycle: AnnotationLifecycle) -> AnnotationLayer {
+    AnnotationLayer { lifecycle, ..layer }
+}
+
+pub fn annotation_owner_matches(layer: AnnotationLayer, owner: AnnotationOwner) -> bool {
+    layer.owner == owner
+}
+
+/// Clears only when the caller owns the layer; other clients' annotations are
+/// never silently withdrawn.
+pub fn annotation_clear_for_owner(layer: AnnotationLayer, owner: AnnotationOwner) -> AnnotationLayer {
+    if annotation_owner_matches(layer.clone(), owner) { annotation_clear(layer) } else { layer }
+}
+
+/// A verified native cursor arms ClearOnHover only for the exact topology and
+/// inside the layer's source bounds. Synthetic pointer positions do not count.
+pub fn annotation_hover_point(layer: AnnotationLayer, native_cursor: Option<(i32, i32)>, topology: u64) -> Option<(i32, i32)> {
+    if layer.lifecycle != .ClearOnHover || layer.topology_revision != .Some(topology) { return .None }
+    let .Some((x, y)) = native_cursor else { return .None }
+    if blooddrive.desktop.rect_contains(layer.bounds, x, y) { .Some((x, y)) } else { .None }
+}
+
+pub fn annotation_hover_clear(layer: AnnotationLayer, native_cursor: Option<(i32, i32)>, topology: u64) -> AnnotationLayer {
+    if annotation_hover_point(layer.clone(), native_cursor, topology) is .Some(_) { annotation_clear(layer) } else { layer }
+}
+
+/// Owner-scoped form used by native pointer forwarding. A motion from another
+/// client, or from a stale topology, leaves the layer untouched.
+pub fn annotation_hover_clear_for_owner(
+    layer: AnnotationLayer,
+    native_cursor: Option<(i32, i32)>,
+    topology: u64,
+    owner: AnnotationOwner,
+) -> AnnotationLayer {
+    if !annotation_owner_matches(layer.clone(), owner) { return layer.clone() }
+    if annotation_hover_point(layer.clone(), native_cursor, topology) is .Some(_) { annotation_clear(layer) } else { layer }
+}
+
+/// Scene deltas are accepted only when their base revision matches the retained
+/// base revision. Legacy layers without one never match accidentally.
+pub fn annotation_revision_matches(layer: AnnotationLayer, base_revision: u64) -> bool {
+    layer.base_revision == .Some(base_revision)
 }
 
 /// Guide-mode presets (id 0 is a placeholder; `annotation_add` reassigns).
@@ -759,9 +995,18 @@ pub enum HudIntent {
     PromptSubmit,
     Approve,
     Reject,
-    /// Explicit tray recording lifecycle requests.
+    /// Explicit tray recording lifecycle requests. Pause/resume/status have
+    /// Blood-side codes; the current C panel sends their prompt-submit payload.
     RecordingStart,
     RecordingStop,
+    RecordingPause,
+    RecordingResume,
+    RecordingStatus,
+    /// Private tray menu/activation events use negative Blood-only codes. The
+    /// C shim supplies bitmasks, not these numeric HUD event codes.
+    Show,
+    Hide,
+    Activate,
 }
 
 /// Stable integer codes shared with `blooddrive_hud.c`.
@@ -781,6 +1026,12 @@ pub fn hud_intent_code(intent: HudIntent) -> i32 {
         .Reject => 12,
         .RecordingStart => 13,
         .RecordingStop => 14,
+        .RecordingPause => 15,
+        .RecordingResume => 16,
+        .RecordingStatus => 17,
+        .Show => -3,
+        .Hide => -4,
+        .Activate => -5,
     }
 }
 
@@ -802,6 +1053,12 @@ pub fn hud_intent_from_code(code: i32) -> Option<HudIntent> {
         12 => .Some(.Reject),
         13 => .Some(.RecordingStart),
         14 => .Some(.RecordingStop),
+        15 => .Some(.RecordingPause),
+        16 => .Some(.RecordingResume),
+        17 => .Some(.RecordingStatus),
+        -3 => .Some(.Show),
+        -4 => .Some(.Hide),
+        -5 => .Some(.Activate),
         _ => .None,
     }
 }
@@ -829,6 +1086,10 @@ pub struct HudNativeEvent {
     x: i32,
     y: i32,
     text: str,
+    /// Native hover events carry their observation topology and owner. Other
+    /// intent events leave both absent.
+    topology_revision: Option<u64> = .None,
+    owner: Option<AnnotationOwner> = .None,
 }
 
 /// Pure decoder for native event payloads, also useful for integration tests.
@@ -837,18 +1098,67 @@ pub fn hud_native_event_from_code(code: i32, x: i32, y: i32, move text: str) -> 
     .Some(HudNativeEvent { code, intent: hud_intent_from_code(code), x, y, text })
 }
 
-priv fn tray_native_event() -> Option<HudNativeEvent> needs { HudSys } {
-    let events = HudSys.blooddrive_tray_poll(0)
-    if events < 0 { return .None }
+/// Builds one native pointer-motion event for continuous ClearOnHover handling.
+/// The topology and owner are explicit so stale or foreign-client motion cannot
+/// clear another client's annotations.
+pub fn hud_pointer_hover_event(x: i32, y: i32, topology: u64, owner: AnnotationOwner) -> HudNativeEvent {
+    HudNativeEvent {
+        code: -6,
+        intent: .None,
+        x,
+        y,
+        text: "",
+        topology_revision: .Some(topology),
+        owner: .Some(owner),
+    }
+}
+
+/// Alias for event sources that call their callback pointer motion rather than
+/// hover. Both names produce the same retained intent.
+pub fn hud_pointer_motion_event(x: i32, y: i32, topology: u64, owner: AnnotationOwner) -> HudNativeEvent {
+    hud_pointer_hover_event(x, y, topology, owner)
+}
+
+/// Decodes the private tray bitmask without requiring a live D-Bus connection.
+/// Show, Hide and Activate remain separate intents instead of all becoming the
+/// collapsed pill's Expand action.
+pub fn tray_event_from_bits(events: i64) -> Option<HudNativeEvent> {
     let code: i32 = if (events & 16) != 0 { 6 }
-        else if (events & 8) != 0 { 8 }
-        else if (events & 64) != 0 { 13 }
+        else if (events & 1024) != 0 { 17 }
+        else if (events & 512) != 0 { 16 }
+        else if (events & 256) != 0 { 15 }
         else if (events & 128) != 0 { 14 }
-        else if (events & 1) != 0 || (events & 4) != 0 { 1 }
+        else if (events & 64) != 0 { 13 }
+        else if (events & 8) != 0 { -4 }
+        else if (events & 4) != 0 { -3 }
+        else if (events & 1) != 0 { -5 }
+        else if (events & 2) != 0 { 1 }
         else if (events & 32) != 0 { -2 }
         else { 0 }
     if code == 0 { return .None }
     hud_native_event_from_code(code, 0, 0, "")
+}
+
+priv fn tray_native_event() -> Option<HudNativeEvent> needs { HudSys } {
+    let events = HudSys.blooddrive_tray_poll(0)
+    if events < 0 { return .None }
+    tray_event_from_bits(events)
+}
+
+/// Drains one fixed Wayland slot through the same intent decoder used by X11.
+/// Slot 0 owns interactive pill/panel input; slot 1 remains click-through.
+priv fn wayland_slot_event(slot: i32) -> Option<HudNativeEvent> needs { WaylandOverlaySys } {
+    // poll_event also returns -1 for an absent slot. Probe first so an absent
+    // slot is not mistaken for a compositor-requested hide.
+    if WaylandOverlaySys.blooddrive_wl_overlay_slot_poll(slot, 0) < 0 { return .None }
+    let code = WaylandOverlaySys.blooddrive_wl_overlay_slot_poll_event(slot)
+    if code == 0 { return .None }
+    let x = WaylandOverlaySys.blooddrive_wl_overlay_slot_event_x(slot)
+    let y = WaylandOverlaySys.blooddrive_wl_overlay_slot_event_y(slot)
+    let buf = Vec.filled<u8>(1024, 0)
+    let n = WaylandOverlaySys.blooddrive_wl_overlay_slot_event_text(slot, mut buf, 1024)
+    let text = if n > 0 && n <= 1024 { std.text.from_utf8(buf.slice(0, n.to_u64())) ?? "" } else { "" }
+    hud_native_event_from_code(code, x, y, move text)
 }
 
 /// Nonblocking native event drain. Each call drains pending X11 and private
@@ -866,6 +1176,8 @@ pub fn hud_poll_event() -> Option<HudNativeEvent> needs { HudSys, WaylandOverlay
     }
     let tray_event = tray_native_event()
     if tray_event is .Some(_) { return tray_event }
+    let wayland_event = wayland_slot_event(0)
+    if wayland_event is .Some(_) { return wayland_event }
     if WaylandOverlaySys.blooddrive_wl_overlay_slot_poll(0, 0) == 1 {
         return hud_native_event_from_code(-1, 0, 0, "")
     }
@@ -1466,6 +1778,11 @@ priv fn hud_optional_cstr(move text: Option<str>) -> Option<std.ffi.CStr> needs 
     }
 }
 
+priv fn recorder_output(r: HudRecorder) -> Option<std.ffi.CStr> needs { std.mem.Arena } fails { OverlayError } {
+    let opts = r.opts.clone() ?? default_hud_options()
+    hud_optional_cstr(opts.monitor_id)?
+}
+
 /// Pushes all native metadata together so a confirmation clear also redraws the
 /// underlying transcript instead of leaving a stale prompt on the window.
 priv fn sync_native_content(move content: HudContent) needs { HudSys, std.mem.Arena } fails { OverlayError } {
@@ -1484,6 +1801,18 @@ priv fn sync_native_content(move content: HudContent) needs { HudSys, std.mem.Ar
     }
 }
 
+priv fn sync_wayland_content(content: HudContent) needs { WaylandOverlaySys, std.mem.Arena } fails { OverlayError } {
+    let confirmation = hud_optional_cstr(content.confirmation.clone())?
+    let tab = hud_cstr(content.panel_tab)?
+    let prompt = hud_cstr(content.panel_prompt)?
+    if WaylandOverlaySys.blooddrive_wl_overlay_slot_set_confirmation(0, confirmation) < 0 ||
+       WaylandOverlaySys.blooddrive_wl_overlay_slot_set_panel_tab(0, .Some(tab)) < 0 ||
+       WaylandOverlaySys.blooddrive_wl_overlay_slot_set_panel_prompt(0, .Some(prompt)) < 0 {
+        fail OverlayError.Unavailable { detail: "cannot update Wayland panel content" }
+    }
+    ()
+}
+
 /// X11/XWayland HUD presentation. The pure Hud service keeps headless tests
 /// independent of the host-provided extern service. The native fallback keeps
 /// non-button/Guide pixels click-through and redraws state/content through the
@@ -1491,17 +1820,19 @@ priv fn sync_native_content(move content: HudContent) needs { HudSys, std.mem.Ar
 pub layer NativeHud: Hud needs { HudSys, WaylandOverlaySys, std.mem.Arena } {
     fn show(opts: HudOptions) fails { OverlayError } {
         let recorder = hud_for_options(opts.clone())
-        if !present_hud(recorder) {
+        let output = recorder_output(recorder.clone())?
+        if !present_hud_with_output(recorder, output) {
             fail OverlayError.Unavailable { detail: "cannot present the HUD on X11/XWayland" }
         }
         sync_native_content(recorder.content.clone())?
-        let exclusion = capture_exclusion_from_code(HudSys.blooddrive_hud_capture_exclusion())
+        let exclusion = native_capture_exclusion()
         let shared = hud_shared_annotations_allowed(opts.share_annotations, exclusion)
         let _ = HudSys.blooddrive_hud_set_annotations_shared(if shared { 1 } else { 0 })
-        let _ = HudSys.blooddrive_hud_set_opacity(opts.opacity ?? 1.0)
+        let _ = HudSys.blooddrive_hud_set_opacity(native_opacity(effective_opacity(opts.clone())))
     }
     fn show_surface(recorder: HudRecorder) fails { OverlayError } {
-        if !present_hud(recorder) {
+        let output = recorder_output(recorder.clone())?
+        if !present_hud_with_output(recorder, output) {
             fail OverlayError.Unavailable { detail: "cannot present the positioned HUD" }
         }
         sync_native_content(recorder.content.clone())?
@@ -1509,14 +1840,10 @@ pub layer NativeHud: Hud needs { HudSys, WaylandOverlaySys, std.mem.Arena } {
             .Some(opts) => opts.share_annotations,
             .None => false,
         }
-        let opacity = match recorder.opts.clone() {
-            .Some(opts) => opts.opacity ?? 1.0,
-            .None => 1.0,
-        }
-        let exclusion = capture_exclusion_from_code(HudSys.blooddrive_hud_capture_exclusion())
+        let exclusion = native_capture_exclusion()
         let shared = hud_shared_annotations_allowed(requested, exclusion)
         let _ = HudSys.blooddrive_hud_set_annotations_shared(if shared { 1 } else { 0 })
-        let _ = HudSys.blooddrive_hud_set_opacity(opacity)
+        let _ = HudSys.blooddrive_hud_set_opacity(native_opacity(recorder.opacity))
     }
     fn poll_event() -> Option<HudNativeEvent> { hud_poll_event() }
     fn hide() fails { OverlayError } {
@@ -1534,7 +1861,7 @@ pub layer NativeHud: Hud needs { HudSys, WaylandOverlaySys, std.mem.Arena } {
         if render_annotations(annotations, .Some(preview.clone())) is .Some(frame) {
             let b = frame.bounds
             if HudSys.blooddrive_hud_show_canvas(b.x, b.y, b.width, b.height, frame.pixels.clone()) <= 0 {
-                if !wayland_present(1, b.x, b.y, b.width, b.height, frame.pixels, 1) {
+                if !wayland_present(1, .None, b.x, b.y, b.width, b.height, frame.pixels, 1) || !wayland_set_scale(1, 1.0) {
                     fail OverlayError.Unavailable { detail: "cannot present Guide annotations" }
                 }
             } else {
@@ -1553,23 +1880,29 @@ pub layer NativeHud: Hud needs { HudSys, WaylandOverlaySys, std.mem.Arena } {
             fail OverlayError.Unavailable { detail: "cannot update native HUD status" }
         }
     }
-    fn set_content(content: HudContent) fails { OverlayError } { sync_native_content(content.clone())? }
+    fn set_content(content: HudContent) fails { OverlayError } {
+        sync_native_content(content.clone())?
+        let _ = sync_wayland_content(content) catch { e => { let _ = dbg(e); } }
+    }
     fn set_state(state: HudState) fails { OverlayError } {
         if HudSys.blooddrive_hud_set_state(hud_state_code(state)) < 0 {
             fail OverlayError.Unavailable { detail: "cannot update native HUD state" }
         }
+        let _ = WaylandOverlaySys.blooddrive_wl_overlay_slot_set_state(0, hud_state_code(state))
     }
     fn set_confirmation(prompt: Option<str>) fails { OverlayError } {
         let cprompt = hud_optional_cstr(prompt.clone())?
         if HudSys.blooddrive_hud_set_confirmation(cprompt) < 0 {
             fail OverlayError.Unavailable { detail: "cannot update native HUD confirmation" }
         }
+        let _ = WaylandOverlaySys.blooddrive_wl_overlay_slot_set_confirmation(0, cprompt)
     }
     fn show_confirmation(prompt: str) fails { OverlayError } {
         let cprompt = hud_cstr(prompt)?
         if HudSys.blooddrive_hud_set_confirmation(.Some(cprompt)) < 0 {
             fail OverlayError.Unavailable { detail: "cannot show native HUD confirmation" }
         }
+        let _ = WaylandOverlaySys.blooddrive_wl_overlay_slot_set_confirmation(0, .Some(cprompt))
     }
     fn set_panel(tab: str, prompt: str) fails { OverlayError } {
         let ctab = hud_cstr(tab)?
@@ -1578,9 +1911,234 @@ pub layer NativeHud: Hud needs { HudSys, WaylandOverlaySys, std.mem.Arena } {
            HudSys.blooddrive_hud_set_panel_prompt(.Some(cprompt)) < 0 {
             fail OverlayError.Unavailable { detail: "cannot update native HUD panel" }
         }
+        let _ = WaylandOverlaySys.blooddrive_wl_overlay_slot_set_panel_tab(0, .Some(ctab))
+        let _ = WaylandOverlaySys.blooddrive_wl_overlay_slot_set_panel_prompt(0, .Some(cprompt))
     }
     fn set_opacity(value: f64) fails { OverlayError } {
         if HudSys.blooddrive_hud_set_opacity(value) < 0 {
+            fail OverlayError.Unavailable { detail: "cannot update native HUD opacity" }
+        }
+    }
+    fn grab_emergency_stop() fails { OverlayError } {
+        if HudSys.blooddrive_hud_grab_emergency_stop() < 0 {
+            fail OverlayError.Unavailable { detail: "cannot grab the global emergency-stop shortcut" }
+        }
+    }
+    fn shutdown() {
+        shutdown_native_tray()
+        shutdown_native_wayland()
+    }
+    fn tray_status() -> str { blooddrive.overlay.tray_status() }
+}
+
+/// Authoritative retained state for the stateful native HUD adapter.
+pub struct NativeHudState {
+    recorder: HudRecorder,
+}
+
+pub fn retained_native_hud_state(recorder: HudRecorder) -> std.sync.Shared<std.sync.Mutex<NativeHudState>> {
+    std.sync.Shared.new_mutex(NativeHudState { recorder: recorder.clone() })
+}
+
+/// Snapshots the authoritative recorder without consuming or replacing it.
+pub fn retained_recorder(state: std.sync.Shared<std.sync.Mutex<NativeHudState>>) -> HudRecorder {
+    std.sync.Shared.with_mutex<NativeHudState, HudRecorder>(state, |mut s: NativeHudState| s.recorder.clone())
+}
+
+priv fn sync_wayland_recorder(r: HudRecorder) needs { WaylandOverlaySys, std.mem.Arena } fails { OverlayError } {
+    let confirmation = hud_optional_cstr(r.content.confirmation.clone())?
+    let tab = hud_cstr(r.content.panel_tab)?
+    let prompt = hud_cstr(r.content.panel_prompt)?
+    if WaylandOverlaySys.blooddrive_wl_overlay_slot_set_state(0, hud_state_code(r.state)) < 0 ||
+       WaylandOverlaySys.blooddrive_wl_overlay_slot_set_confirmation(0, confirmation) < 0 ||
+       WaylandOverlaySys.blooddrive_wl_overlay_slot_set_panel_tab(0, .Some(tab)) < 0 ||
+       WaylandOverlaySys.blooddrive_wl_overlay_slot_set_panel_prompt(0, .Some(prompt)) < 0 {
+        fail OverlayError.Unavailable { detail: "cannot update Wayland HUD metadata" }
+    }
+    let opts = r.opts.clone() ?? default_hud_options()
+    if !wayland_set_scale(0, opts.scale ?? 1.0) || !wayland_set_scale(1, 1.0) {
+        fail OverlayError.Unavailable { detail: "cannot update Wayland HUD scale" }
+    }
+    ()
+}
+
+priv fn retained_present(r: HudRecorder) needs { HudSys, WaylandOverlaySys, std.mem.Arena } fails { OverlayError } {
+    let output = recorder_output(r.clone())?
+    if !present_hud_with_output(r.clone(), output) {
+        fail OverlayError.Unavailable { detail: "cannot re-present the retained HUD" }
+    }
+    sync_native_content(r.content.clone())?
+    sync_wayland_recorder(r)?
+    ()
+}
+
+/// Re-presents the current authoritative snapshot without changing it.
+pub fn retained_present_state(state: std.sync.Shared<std.sync.Mutex<NativeHudState>>) needs { HudSys, WaylandOverlaySys, std.mem.Arena } fails { OverlayError } {
+    retained_present(retained_recorder(state))?
+}
+
+priv fn retained_hover(move r: HudRecorder, event: HudNativeEvent) -> HudRecorder {
+    let owner = event.owner ?? r.annotations.owner
+    if event.topology_revision is .Some(topology) {
+        r.annotations = annotation_hover_clear_for_owner(r.annotations.clone(), .Some((event.x, event.y)), topology, owner)
+    }
+    r.calls.push("hover")
+    r
+}
+
+/// Applies one native intent to the authoritative recorder and re-presents it.
+/// This is the event-routing seam for main.blood; physical click hit-testing
+/// remains available through `HudRecorder.click`.
+pub fn retained_handle_event(
+    state: std.sync.Shared<std.sync.Mutex<NativeHudState>>,
+    event: HudNativeEvent,
+) -> HudRecorder needs { HudSys, WaylandOverlaySys, std.mem.Arena } {
+    let updated = std.sync.Shared.with_mutex<NativeHudState, HudRecorder>(state, |mut s: NativeHudState| {
+        let r = s.recorder.clone()
+        let r = match event.intent {
+            .Some(.Expand) => { r.calls.push("intent:expand"); r },
+            .Some(.MicrophoneOn) => { r.calls.push("intent:mic_on"); r },
+            .Some(.MicrophoneOff) => { r.calls.push("intent:mic_off"); r },
+            .Some(.Pause) => { r.calls.push("intent:pause"); HudRecorder.set_state(r, .Paused) },
+            .Some(.Resume) => { r.calls.push("intent:resume"); HudRecorder.set_state(r, .Idle) },
+            .Some(.Stop) => { r.calls.push("intent:stop"); HudRecorder.set_state(r, .Stopped) },
+            .Some(.Drag) => {
+                let dx = event.x - r.monitor.x
+                let dy = event.y - r.monitor.y
+                HudRecorder.drag_to(r, dx, dy)
+            },
+            .Some(.PanelClose) => { r.calls.push("intent:panel_close"); r },
+            .Some(.Tab) => {
+                let content = set_panel_tab(r.content.clone(), event.text.clone())
+                let content = set_panel_prompt(content, r.content.panel_prompt.clone())
+                let r = HudRecorder.set_content(r, content)
+                r.calls.push("intent:tab")
+                r
+            },
+            .Some(.PromptSubmit) => {
+                let content = set_panel_prompt(r.content.clone(), event.text.clone())
+                let r = HudRecorder.set_content(r, content)
+                r.calls.push("intent:prompt_submit")
+                r
+            },
+            .Some(.Approve) => { let r = HudRecorder.clear_confirmation(r); r.calls.push("intent:approve"); r },
+            .Some(.Reject) => { let r = HudRecorder.clear_confirmation(r); r.calls.push("intent:reject"); r },
+            .Some(.RecordingStart) => { r.calls.push("intent:recording_start"); r },
+            .Some(.RecordingStop) => { r.calls.push("intent:recording_stop"); r },
+            .Some(.RecordingPause) => { r.calls.push("intent:recording_pause"); r },
+            .Some(.RecordingResume) => { r.calls.push("intent:recording_resume"); r },
+            .Some(.RecordingStatus) => { r.calls.push("intent:recording_status"); r },
+            .Some(.Show) => {
+                let opts = r.opts.clone() ?? default_hud_options()
+                HudRecorder.show(r, opts)
+            },
+            .Some(.Hide) => HudRecorder.hide(r),
+            .Some(.Activate) => { r.calls.push("intent:activate"); r },
+            .None => {
+                if event.topology_revision is .Some(_) {
+                    retained_hover(r, event.clone())
+                } else {
+                    r
+                }
+            },
+        }
+        s.recorder = r.clone()
+        r
+    })
+    let _ = retained_present(updated.clone()) catch { e => { let _ = dbg(e); } }
+    updated
+}
+
+/// Continuous native pointer-motion entry point. Call this for every motion
+/// callback, not only when an observation arrives; the helper re-presents the
+/// retained recorder after applying owner/topology-checked ClearOnHover.
+pub fn retained_pointer_motion(
+    state: std.sync.Shared<std.sync.Mutex<NativeHudState>>,
+    x: i32,
+    y: i32,
+    topology: u64,
+    owner: AnnotationOwner,
+) -> HudRecorder needs { HudSys, WaylandOverlaySys, std.mem.Arena } {
+    retained_handle_event(state, hud_pointer_hover_event(x, y, topology, owner))
+}
+
+/// Stateful native HUD adapter. Every mutation updates the same retained
+/// recorder and immediately re-presents it, including expanded panel content.
+pub layer RetainedNativeHud(state: std.sync.Shared<std.sync.Mutex<NativeHudState>>): Hud needs { HudSys, WaylandOverlaySys, std.mem.Arena } {
+    fn show(opts: HudOptions) fails { OverlayError } {
+        let recorder = std.sync.Shared.with_mutex<NativeHudState, HudRecorder>(state, |mut s: NativeHudState| {
+            s.recorder = HudRecorder.show(s.recorder.clone(), opts.clone())
+            s.recorder.clone()
+        })
+        retained_present(recorder)?
+    }
+    fn show_surface(recorder: HudRecorder) fails { OverlayError } {
+        std.sync.Shared.with_mutex<NativeHudState, ()>(state, |mut s: NativeHudState| { s.recorder = recorder.clone() })
+        retained_present(recorder)?
+    }
+    fn poll_event() -> Option<HudNativeEvent> { hud_poll_event() }
+    fn hide() fails { OverlayError } {
+        std.sync.Shared.with_mutex<NativeHudState, ()>(state, |mut s: NativeHudState| { s.recorder = HudRecorder.hide(s.recorder.clone()) })
+        hide_hud()
+    }
+    fn update(preview: PlanPreview, annotations: AnnotationLayer) fails { OverlayError } {
+        let recorder = std.sync.Shared.with_mutex<NativeHudState, HudRecorder>(state, |mut s: NativeHudState| {
+            s.recorder = HudRecorder.update(s.recorder.clone(), preview.clone(), annotations.clone())
+            s.recorder.clone()
+        })
+        retained_present(recorder)?
+    }
+    fn set_status(status: str) fails { OverlayError } {
+        let recorder = std.sync.Shared.with_mutex<NativeHudState, HudRecorder>(state, |mut s: NativeHudState| {
+            s.recorder = HudRecorder.set_status(s.recorder.clone(), status.clone())
+            s.recorder.clone()
+        })
+        retained_present(recorder)?
+    }
+    fn set_content(content: HudContent) fails { OverlayError } {
+        let recorder = std.sync.Shared.with_mutex<NativeHudState, HudRecorder>(state, |mut s: NativeHudState| {
+            s.recorder = HudRecorder.set_content(s.recorder.clone(), content.clone())
+            s.recorder.clone()
+        })
+        retained_present(recorder)?
+    }
+    fn set_state(state_value: HudState) fails { OverlayError } {
+        let recorder = std.sync.Shared.with_mutex<NativeHudState, HudRecorder>(state, |mut s: NativeHudState| {
+            s.recorder = HudRecorder.set_state(s.recorder.clone(), state_value)
+            s.recorder.clone()
+        })
+        retained_present(recorder)?
+    }
+    fn set_confirmation(prompt: Option<str>) fails { OverlayError } {
+        let recorder = std.sync.Shared.with_mutex<NativeHudState, HudRecorder>(state, |mut s: NativeHudState| {
+            let content = set_confirmation_text(s.recorder.content.clone(), prompt.clone())
+            s.recorder = HudRecorder.set_content(s.recorder.clone(), content)
+            s.recorder.clone()
+        })
+        retained_present(recorder)?
+    }
+    fn show_confirmation(prompt: str) fails { OverlayError } {
+        let recorder = std.sync.Shared.with_mutex<NativeHudState, HudRecorder>(state, |mut s: NativeHudState| {
+            let content = set_confirmation_text(s.recorder.content.clone(), .Some(prompt.clone()))
+            s.recorder = HudRecorder.set_content(s.recorder.clone(), content)
+            s.recorder.clone()
+        })
+        retained_present(recorder)?
+    }
+    fn set_panel(tab: str, prompt: str) fails { OverlayError } {
+        let recorder = std.sync.Shared.with_mutex<NativeHudState, HudRecorder>(state, |mut s: NativeHudState| {
+            s.recorder = HudRecorder.set_panel(s.recorder.clone(), tab.clone(), prompt.clone())
+            s.recorder.clone()
+        })
+        retained_present(recorder)?
+    }
+    fn set_opacity(value: f64) fails { OverlayError } {
+        let recorder = std.sync.Shared.with_mutex<NativeHudState, HudRecorder>(state, |mut s: NativeHudState| {
+            s.recorder = HudRecorder.set_opacity(s.recorder.clone(), value)
+            s.recorder.clone()
+        })
+        retained_present(recorder)?
+        if HudSys.blooddrive_hud_set_opacity(native_opacity(value)) < 0 {
             fail OverlayError.Unavailable { detail: "cannot update native HUD opacity" }
         }
     }
@@ -1612,6 +2170,22 @@ pub service TrayService {
     fn resume() fails { TrayError };
     /// Requests stop at the session boundary; no immediate mutation is implied.
     fn stop() fails { TrayError };
+    fn show() fails { TrayError };
+    fn hide() fails { TrayError };
+    fn recording_status() fails { TrayError };
+    fn record_start() fails { TrayError };
+    fn record_stop() fails { TrayError };
+    fn set_recording_state(recording: bool, paused: bool) fails { TrayError };
+    fn get_recording_state() -> (bool, bool) fails { TrayError };
+    fn set_recording_mode(state: u32) fails { TrayError };
+    fn recording_state() -> u32 fails { TrayError };
+    fn set_recording(recording: bool) fails { TrayError };
+    fn set_paused(paused: bool) fails { TrayError };
+    fn get_tooltip() -> str fails { TrayError };
+    fn set_title(title: str) fails { TrayError };
+    fn get_title() -> str fails { TrayError };
+    fn set_status(status: str) fails { TrayError };
+    fn get_status() -> str fails { TrayError };
 }
 
 /// Tray failures: no tray host on this desktop (headless, minimal WM).
@@ -1646,6 +2220,142 @@ pub layer NullTray: TrayService {
     fn stop() fails { TrayError } {
         fail TrayError.Unavailable { detail: "no native tray control host" }
     }
+    fn show() fails { TrayError } { () }
+    fn hide() fails { TrayError } { () }
+    fn recording_status() fails { TrayError } {
+        fail TrayError.Unavailable { detail: "no native tray control host" }
+    }
+    fn record_start() fails { TrayError } {
+        fail TrayError.Unavailable { detail: "no native tray control host" }
+    }
+    fn record_stop() fails { TrayError } {
+        fail TrayError.Unavailable { detail: "no native tray control host" }
+    }
+    fn set_recording_state(recording: bool, paused: bool) fails { TrayError } {
+        let _ = (recording, paused)
+        fail TrayError.Unavailable { detail: "no native tray control host" }
+    }
+    fn get_recording_state() -> (bool, bool) fails { TrayError } {
+        fail TrayError.Unavailable { detail: "no native tray control host" }
+    }
+    fn set_recording_mode(state: u32) fails { TrayError } {
+        let _ = state
+        fail TrayError.Unavailable { detail: "no native tray control host" }
+    }
+    fn recording_state() -> u32 fails { TrayError } {
+        fail TrayError.Unavailable { detail: "no native tray control host" }
+    }
+    fn set_recording(recording: bool) fails { TrayError } {
+        let _ = recording
+        fail TrayError.Unavailable { detail: "no native tray control host" }
+    }
+    fn set_paused(paused: bool) fails { TrayError } {
+        let _ = paused
+        fail TrayError.Unavailable { detail: "no native tray control host" }
+    }
+    fn get_tooltip() -> str fails { TrayError } {
+        fail TrayError.Unavailable { detail: "no native tray control host" }
+    }
+    fn set_title(title: str) fails { TrayError } {
+        let _ = title
+        fail TrayError.Unavailable { detail: "no native tray control host" }
+    }
+    fn get_title() -> str fails { TrayError } {
+        fail TrayError.Unavailable { detail: "no native tray control host" }
+    }
+    fn set_status(status: str) fails { TrayError } {
+        let _ = status
+        fail TrayError.Unavailable { detail: "no native tray control host" }
+    }
+    fn get_status() -> str fails { TrayError } {
+        fail TrayError.Unavailable { detail: "no native tray control host" }
+    }
+}
+
+priv fn tray_cstr(text: str) -> std.ffi.CStr needs { std.mem.Arena } fails { TrayError } {
+    std.ffi.CStr.from_str(text) catch {
+        _ => fail TrayError.Unavailable { detail: "tray text contains a NUL byte" }
+    }
+}
+
+priv fn tray_require(code: i64) fails { TrayError } {
+    if code < 0 { fail TrayError.Unavailable { detail: "native tray operation failed" } }
+    ()
+}
+
+priv fn tray_read_text(kind: u32) -> str needs { HudSys } fails { TrayError } {
+    let buf = Vec.filled<u8>(1024, 0)
+    let n = match kind {
+        0 => HudSys.blooddrive_tray_get_tooltip(mut buf, 1024),
+        1 => HudSys.blooddrive_tray_get_title(mut buf, 1024),
+        2 => HudSys.blooddrive_tray_get_status(mut buf, 1024),
+        _ => -1,
+    }
+    if n < 0 { fail TrayError.Unavailable { detail: "cannot read native tray text" } }
+    if n == 0 { return "" }
+    std.text.from_utf8(buf.slice(0, n.to_u64())) ?? ""
+}
+
+/// Native StatusNotifierItem/DBusMenu adapter for the fixed tray ABI.
+pub layer NativeTray: TrayService needs { HudSys, std.mem.Arena } {
+    fn set_tooltip(text: str) fails { TrayError } {
+        let value = tray_cstr(text)?
+        tray_require(HudSys.blooddrive_tray_set_tooltip(.Some(value)))?
+    }
+    fn get_tooltip() -> str fails { TrayError } { tray_read_text(0)? }
+    fn set_title(title: str) fails { TrayError } {
+        let value = tray_cstr(title)?
+        tray_require(HudSys.blooddrive_tray_set_title(.Some(value)))?
+    }
+    fn get_title() -> str fails { TrayError } { tray_read_text(1)? }
+    fn set_status(status: str) fails { TrayError } {
+        let value = tray_cstr(status)?
+        tray_require(HudSys.blooddrive_tray_set_status(.Some(value)))?
+    }
+    fn get_status() -> str fails { TrayError } { tray_read_text(2)? }
+    fn set_visible(visible: bool) fails { TrayError } {
+        tray_require(HudSys.blooddrive_tray_show(if visible { 1 } else { 0 }))?
+    }
+    fn show() fails { TrayError } { tray_require(HudSys.blooddrive_tray_show(1))? }
+    fn hide() fails { TrayError } { tray_require(HudSys.blooddrive_tray_hide())? }
+    fn activate() -> bool fails { TrayError } {
+        let code = HudSys.blooddrive_tray_activate()
+        tray_require(code)?
+        code == 0
+    }
+    fn pause() fails { TrayError } { tray_require(HudSys.blooddrive_tray_pause())? }
+    fn resume() fails { TrayError } { tray_require(HudSys.blooddrive_tray_resume())? }
+    fn stop() fails { TrayError } {
+        // MENU_QUIT is the tray's application/stop intent; recording stop has
+        // its own record_stop call and never shares this path.
+        tray_require(HudSys.blooddrive_tray_menu_event(4))?
+    }
+    fn recording_status() fails { TrayError } { tray_require(HudSys.blooddrive_tray_recording_status())? }
+    fn record_start() fails { TrayError } { tray_require(HudSys.blooddrive_tray_record_start())? }
+    fn record_stop() fails { TrayError } { tray_require(HudSys.blooddrive_tray_record_stop())? }
+    fn set_recording_state(recording: bool, paused: bool) fails { TrayError } {
+        tray_require(HudSys.blooddrive_tray_set_recording_state(if recording { 1 } else { 0 }, if paused { 1 } else { 0 }))?
+    }
+    fn get_recording_state() -> (bool, bool) fails { TrayError } {
+        let recording: i64 = 0
+        let paused: i64 = 0
+        tray_require(HudSys.blooddrive_tray_get_recording_state(mut recording, mut paused))?
+        (recording != 0, paused != 0)
+    }
+    fn set_recording_mode(state: u32) fails { TrayError } {
+        tray_require(HudSys.blooddrive_tray_set_recording_mode(state.to_i64()))?
+    }
+    fn recording_state() -> u32 fails { TrayError } {
+        let state = HudSys.blooddrive_tray_recording_state()
+        if state < 0 { fail TrayError.Unavailable { detail: "cannot read native recording mode" } }
+        state.to_u32()
+    }
+    fn set_recording(recording: bool) fails { TrayError } {
+        tray_require(HudSys.blooddrive_tray_set_recording(if recording { 1 } else { 0 }))?
+    }
+    fn set_paused(paused: bool) fails { TrayError } {
+        tray_require(HudSys.blooddrive_tray_set_paused(if paused { 1 } else { 0 }))?
+    }
 }
 
 // --- Recorder (test seam) ---
@@ -1657,6 +2367,8 @@ pub layer NullTray: TrayService {
 pub struct HudRecorder {
     visible: bool,
     opts: Option<HudOptions>,
+    /// Effective window opacity retained with the recorder snapshot.
+    opacity: f64 = 1.0,
     state: HudState,
     status: str,
     content: HudContent,
@@ -1678,6 +2390,7 @@ pub fn HudRecorder.at(monitor: blooddrive.desktop.Rect) -> HudRecorder {
     HudRecorder {
         visible: false,
         opts: .None,
+        opacity: 1.0,
         state: .Idle,
         status: "",
         content: hud_content_new(),
@@ -1693,6 +2406,7 @@ pub fn HudRecorder.at(monitor: blooddrive.desktop.Rect) -> HudRecorder {
 /// Records a show call.
 pub fn HudRecorder.show(move r: HudRecorder, move opts: HudOptions) -> HudRecorder {
     r.visible = true
+    r.opacity = effective_opacity(opts.clone())
     r.opts = .Some(opts)
     r.calls.push("show")
     r
@@ -1702,6 +2416,14 @@ pub fn HudRecorder.show(move r: HudRecorder, move opts: HudOptions) -> HudRecord
 pub fn HudRecorder.hide(move r: HudRecorder) -> HudRecorder {
     r.visible = false
     r.calls.push("hide")
+    r
+}
+
+/// Records an explicit opacity update while retaining the rest of the HUD
+/// snapshot. `show` initializes this from the configured skin and opacity.
+pub fn HudRecorder.set_opacity(move r: HudRecorder, value: f64) -> HudRecorder {
+    r.opacity = value
+    r.calls.push("set_opacity")
     r
 }
 
@@ -2159,10 +2881,11 @@ fn draw_panel_button(
     label: str,
     selected: bool,
     alpha: u32,
+    palette: HudPalette,
 ) {
-    let rim = if !control.enabled { 0xFF4B4B52 } else if selected { 0xFFE11D48 } else if control.control == .Stop { 0xFFF43F5E } else { 0xFF9F1239 }
-    let fill = if !control.enabled { 0xFF29282D } else if selected { 0xFF9F1239 } else if control.control == .Stop { 0xFF9F1239 } else { 0xFF451B29 }
-    let text = if control.enabled { 0xFFF4F1EA } else { 0xFF77777F }
+    let rim = if !control.enabled { palette.disabled_text } else if selected { palette.accent } else if control.control == .Stop { 0xFFF43F5E } else { palette.control_rim }
+    let fill = if !control.enabled { palette.disabled_fill } else if selected { palette.accent } else if control.control == .Stop { palette.control_rim } else { palette.control_fill }
+    let text = if control.enabled { palette.text } else { palette.disabled_text }
     let radius = if control.height / 4 > 8 { 8 } else { control.height / 4 }
     fill_rounded_local(mut pixels, width, height, control.x, control.y, control.width, control.height, radius, panel_rgba(alpha, rim))
     fill_rounded_local(mut pixels, width, height, control.x + 1, control.y + 1, control.width - 2, control.height - 2, if radius > 1 { radius - 1 } else { 1 }, panel_rgba(alpha, fill))
@@ -2198,23 +2921,24 @@ fn render_expanded_panel(
     preview: Option<PlanPreview>,
     alpha: u32,
     native_chrome: bool,
+    palette: HudPalette,
 ) -> Vec<u8> {
     // Draw into an independent design-resolution buffer. The incoming pixel
     // vector has the destination stride and cannot be sampled as 520x640.
     let width: u32 = 520
     let height: u32 = 640
     let pixels = Vec.filled<u8>(width.to_u64() * height.to_u64() * 4, 0)
-    fill_local(mut pixels, width, height, 0, 0, width.to_i32(), height.to_i32(), panel_rgba(alpha, 0x00181519))
-    fill_local(mut pixels, width, height, 0, 0, width.to_i32(), (48 * height.to_i32() / 640), panel_rgba(alpha, 0x00241820))
-    draw_local_rect(mut pixels, width, height, (0, 0), (width.to_i32() - 1, height.to_i32() - 1), panel_rgba(alpha, 0x009F1239))
+    fill_local(mut pixels, width, height, 0, 0, width.to_i32(), height.to_i32(), panel_rgba(alpha, palette.background))
+    fill_local(mut pixels, width, height, 0, 0, width.to_i32(), (48 * height.to_i32() / 640), panel_rgba(alpha, palette.header))
+    draw_local_rect(mut pixels, width, height, (0, 0), (width.to_i32() - 1, height.to_i32() - 1), panel_rgba(alpha, palette.rim))
     if native_chrome {
         // Native C chrome is the sole renderer for controls and text. Avoid
         // drawing a second, slightly misaligned copy into the scaled bitmap.
         return blooddrive.desktop.resample_frame_rgba(pixels, 520, 640, layout.width, layout.height)
     }
     let status = if content.confirmation is .Some(_) { "CONFIRMATION REQUIRED" } else if content.status.trim().len() > 0 { content.status.clone() } else { hud_state_text(state) }
-    draw_local_text_clipped(mut pixels, width, height, 16, 22, width.to_i32() - 32, "BLOODDRIVE CONTROL", panel_rgba(alpha, 0x00F4F1EA))
-    draw_local_text_clipped(mut pixels, width, height, 16, 40, width.to_i32() - 32, status, panel_rgba(alpha, 0x00C2BFB8))
+    draw_local_text_clipped(mut pixels, width, height, 16, 22, width.to_i32() - 32, "BLOODDRIVE CONTROL", panel_rgba(alpha, palette.text))
+    draw_local_text_clipped(mut pixels, width, height, 16, 40, width.to_i32() - 32, status, panel_rgba(alpha, palette.muted))
 
     let controls = panel_control_rects(layout, content)
     if controls.len() == 21 {
@@ -2222,51 +2946,51 @@ fn render_expanded_panel(
         let tab_index: u64 = 0
         while tab_index < 11 {
             let selected = selected_tab == tab_index
-            draw_panel_button(mut pixels, width, height, controls[tab_index], panel_tab_name(tab_index), selected, alpha)
+            draw_panel_button(mut pixels, width, height, controls[tab_index], panel_tab_name(tab_index), selected, alpha, palette)
             tab_index = tab_index + 1
         }
 
-        fill_local(mut pixels, width, height, 12, 160, 496, 54, panel_rgba(alpha, 0x00211D24))
+        fill_local(mut pixels, width, height, 12, 160, 496, 54, panel_rgba(alpha, palette.surface))
         if selected_tab < 11 {
-            draw_local_text_clipped(mut pixels, width, height, 24, 180, 472, panel_tab_name(selected_tab), panel_rgba(alpha, 0x00FFD094))
+            draw_local_text_clipped(mut pixels, width, height, 24, 180, 472, panel_tab_name(selected_tab), panel_rgba(alpha, palette.accent))
         } else {
-            draw_local_text_clipped(mut pixels, width, height, 24, 180, 472, content.panel_tab, panel_rgba(alpha, 0x00FFD094))
+            draw_local_text_clipped(mut pixels, width, height, 24, 180, 472, content.panel_tab, panel_rgba(alpha, palette.accent))
         }
-        draw_local_text_clipped(mut pixels, width, height, 24, 200, 472, panel_tab_hint(content.panel_tab), panel_rgba(alpha, 0x00C2BFB8))
-        fill_local(mut pixels, width, height, 12, 214, 496, 66, panel_rgba(alpha, 0x00211D24))
-        draw_local_text_clipped(mut pixels, width, height, 24, 232, 472, status, panel_rgba(alpha, 0x00F4F1EA))
+        draw_local_text_clipped(mut pixels, width, height, 24, 200, 472, panel_tab_hint(content.panel_tab), panel_rgba(alpha, palette.muted))
+        fill_local(mut pixels, width, height, 12, 214, 496, 66, panel_rgba(alpha, palette.surface))
+        draw_local_text_clipped(mut pixels, width, height, 24, 232, 472, status, panel_rgba(alpha, palette.text))
         if content.model.trim().len() > 0 {
-            draw_local_text_clipped(mut pixels, width, height, 24, 252, 472, "MODEL ${content.model}", panel_rgba(alpha, 0x00C2BFB8))
+            draw_local_text_clipped(mut pixels, width, height, 24, 252, 472, "MODEL ${content.model}", panel_rgba(alpha, palette.muted))
         }
         if content.task.trim().len() > 0 {
-            draw_local_text_clipped(mut pixels, width, height, 24, 272, 472, "TASK ${content.task}", panel_rgba(alpha, 0x00C2BFB8))
+            draw_local_text_clipped(mut pixels, width, height, 24, 272, 472, "TASK ${content.task}", panel_rgba(alpha, palette.muted))
         }
         if content.confirmation is .Some(prompt) {
-            draw_local_text_clipped(mut pixels, width, height, 24, 292, 472, prompt, panel_rgba(alpha, 0x00FFD094))
+            draw_local_text_clipped(mut pixels, width, height, 24, 292, 472, prompt, panel_rgba(alpha, palette.accent))
         } else {
             if content.partial.trim().len() > 0 {
-                draw_local_text_clipped(mut pixels, width, height, 24, 292, 472, content.partial, panel_rgba(alpha, 0x00C2BFB8))
+                draw_local_text_clipped(mut pixels, width, height, 24, 292, 472, content.partial, panel_rgba(alpha, palette.muted))
             } else if content.final.len() > 0 {
-                draw_local_text_clipped(mut pixels, width, height, 24, 292, 472, content.final, panel_rgba(alpha, 0x00C2BFB8))
+                draw_local_text_clipped(mut pixels, width, height, 24, 292, 472, content.final, panel_rgba(alpha, palette.muted))
             }
         }
         if preview is .Some(p) {
             let step: u64 = 0
             for line in p.steps.clone() {
                 if step >= 1 { break }
-                draw_local_text_clipped(mut pixels, width, height, 24, 312, 472, line, panel_rgba(alpha, 0x00FFD094))
+                draw_local_text_clipped(mut pixels, width, height, 24, 312, 472, line, panel_rgba(alpha, palette.accent))
                 step = step + 1
             }
         }
 
-        draw_local_text_clipped(mut pixels, width, height, 12, 330, 496, "PROMPT  (CTRL+ENTER = SUBMIT)", panel_rgba(alpha, 0x00C2BFB8))
+        draw_local_text_clipped(mut pixels, width, height, 12, 330, 496, "PROMPT  (CTRL+ENTER = SUBMIT)", panel_rgba(alpha, palette.muted))
         let entry = controls[11]
-        fill_rounded_local(mut pixels, width, height, entry.x, entry.y, entry.width, entry.height, 7, panel_rgba(alpha, 0x00E11D48))
-        fill_rounded_local(mut pixels, width, height, entry.x + 1, entry.y + 1, entry.width - 2, entry.height - 2, 6, panel_rgba(alpha, 0x000F1115))
+        fill_rounded_local(mut pixels, width, height, entry.x, entry.y, entry.width, entry.height, 7, panel_rgba(alpha, palette.accent))
+        fill_rounded_local(mut pixels, width, height, entry.x + 1, entry.y + 1, entry.width - 2, entry.height - 2, 6, panel_rgba(alpha, palette.background))
         if content.panel_prompt.len() == 0 {
-            draw_local_text_clipped(mut pixels, width, height, entry.x + 10, entry.y + 18, entry.width - 20, "Type a multiline task...", panel_rgba(alpha, 0x0077777F))
+            draw_local_text_clipped(mut pixels, width, height, entry.x + 10, entry.y + 18, entry.width - 20, "Type a multiline task...", panel_rgba(alpha, palette.disabled_text))
         } else {
-            draw_local_multiline(mut pixels, width, height, entry.x + 10, entry.y + 18, entry.width - 20, 4, 20, content.panel_prompt, panel_rgba(alpha, 0x00F4F1EA))
+            draw_local_multiline(mut pixels, width, height, entry.x + 10, entry.y + 18, entry.width - 20, 4, 20, content.panel_prompt, panel_rgba(alpha, palette.text))
         }
 
         let action_index: u64 = 12
@@ -2281,7 +3005,7 @@ fn render_expanded_panel(
                 .Close => "Close",
                 _ => "",
             }
-            draw_panel_button(mut pixels, width, height, control, label, false, alpha)
+            draw_panel_button(mut pixels, width, height, control, label, false, alpha, palette)
             action_index = action_index + 1
         }
         if selected_tab < 11 && content.confirmation is .None {
@@ -2289,13 +3013,13 @@ fn render_expanded_panel(
             while quick_index < 3 {
                 let control = controls[18 + quick_index]
                 let label = panel_quick_label(content.panel_tab, quick_index)
-                draw_panel_button(mut pixels, width, height, control, label, false, alpha)
+                draw_panel_button(mut pixels, width, height, control, label, false, alpha, palette)
                 quick_index = quick_index + 1
             }
         }
     }
-    draw_local_text_clipped(mut pixels, width, height, 16, 584, width.to_i32() - 32, "TAB / ARROWS NAVIGATE   ESC CLOSE", panel_rgba(alpha, 0x009A929A))
-    draw_local_text_clipped(mut pixels, width, height, 16, 606, width.to_i32() - 32, status, panel_rgba(alpha, 0x00C2BFB8))
+    draw_local_text_clipped(mut pixels, width, height, 16, 584, width.to_i32() - 32, "TAB / ARROWS NAVIGATE   ESC CLOSE", panel_rgba(alpha, palette.muted))
+    draw_local_text_clipped(mut pixels, width, height, 16, 606, width.to_i32() - 32, status, panel_rgba(alpha, palette.muted))
     // The design canvas is 520x640. Scale the completed RGBA image so every
     // control and glyph grows together at fractional UI scales.
     blooddrive.desktop.resample_frame_rgba(pixels, 520, 640, layout.width, layout.height)
@@ -2314,38 +3038,36 @@ fn render_surface(
     let height = layout.height
     let pixels = Vec.filled<u8>(width.to_u64() * height.to_u64() * 4, 0)
     let alpha = (skin_alpha(skin) * 255.0).to_u32()
+    let palette = hud_palette(skin)
     if hud_is_expanded_layout(layout) {
-        let panel_pixels = render_expanded_panel(layout, state, content, preview, alpha, native_chrome)
+        let panel_pixels = render_expanded_panel(layout, state, content, preview, alpha, native_chrome, palette)
         return blooddrive.desktop.Frame {
             bounds: blooddrive.desktop.Rect { x: layout.x, y: layout.y, width, height },
             pixels: panel_pixels,
         }
     }
     let compact = hud_is_collapsed_layout(layout)
-    let background = (alpha << 24) | (if compact { 0x00191B20 } else { 0x00141518 })
+    let background = (alpha << 24) | (if compact { palette.compact_background } else { palette.background })
     let confirmation = match content.confirmation.clone() {
         .Some(prompt) => "CONFIRM: ${prompt}",
         .None => "",
     }
-    let rim = if confirmation.len() > 0 {
-        0xFFFFC148
-    } else {
-        match state {
-            .Paused => 0xFFFFC148,
-            .Listening | .Speaking => 0xFF7DD3FC,
-            .Thinking | .Executing | .Working => 0xFFFF6B35,
-            .Stopped => 0xFF9A9A9A,
-            _ => 0xFF74747B,
-        }
+    let state_rim = match state {
+        .Paused => 0xFFFFC148,
+        .Listening | .Speaking => 0xFF7DD3FC,
+        .Thinking | .Executing | .Working => 0xFFFF6B35,
+        .Stopped => 0xFF9A9A9A,
+        _ => 0xFF74747B,
     }
+    let rim = if confirmation.len() > 0 || skin == .HighContrast { palette.accent } else { state_rim }
     if compact {
-        let surface_rim = if confirmation.len() > 0 { 0xFFFFC148 } else { 0xFF9F1239 }
+        let surface_rim = if confirmation.len() > 0 { palette.accent } else { palette.control_rim }
         fill_rounded_local(mut pixels, width, height, 0, 0, width.to_i32(), height.to_i32(), height.to_i32() / 2, (alpha << 24) | (surface_rim & 0x00FFFFFF))
         fill_rounded_local(mut pixels, width, height, 1, 1, width.to_i32() - 2, height.to_i32() - 2, height.to_i32() / 2 - 1, background)
     } else {
         fill_local(mut pixels, width, height, 0, 0, width.to_i32(), height.to_i32(), background)
         draw_local_rect(mut pixels, width, height, (0, 0), (width.to_i32() - 1, height.to_i32() - 1), rim)
-        let orb = if state == .Paused || confirmation.len() > 0 { 0xFFFFC148 } else if state == .Idle { 0xFFF4F1EA } else { rim }
+        let orb = if state == .Paused || confirmation.len() > 0 { palette.accent } else if state == .Idle { palette.text } else { rim }
         draw_orb(mut pixels, width, height, 14, height.to_i32() / 2, orb)
     }
     let status = if confirmation.len() > 0 { confirmation.clone() } else if content.status.trim().len() > 0 { content.status.clone() } else { hud_state_text(state) }
@@ -2355,7 +3077,7 @@ fn render_surface(
             let status_x = controls[2].x + controls[2].width + 4
             let status_w = controls[3].x - 4 - status_x
             if status_w >= 36 {
-                draw_local_text(mut pixels, width, height, status_x, height.to_i32() / 2 - 2, status, if confirmation.len() > 0 { 0xFFFFC148 } else { 0xFFF4F1EA })
+                draw_local_text(mut pixels, width, height, status_x, height.to_i32() / 2 - 2, status, if confirmation.len() > 0 { palette.accent } else { palette.text })
             }
         }
         for control in controls.clone() {
@@ -2367,8 +3089,8 @@ fn render_surface(
                 height: control.height,
             }
             let radius = if local.height / 3 > 9 { 9 } else { local.height / 3 }
-            let surface_rim = if control.button == .Stop { 0xFFF43F5E } else { 0xFF9F1239 }
-            let fill = if control.button == .Stop { 0xFF9F1239 } else if control.button == .Microphone && state == .Listening { 0xFFBE123C } else { 0xFF451B29 }
+            let surface_rim = if control.button == .Stop { 0xFFF43F5E } else { palette.control_rim }
+            let fill = if control.button == .Stop { palette.control_rim } else if control.button == .Microphone && state == .Listening { 0xFFBE123C } else { palette.control_fill }
             fill_rounded_local(mut pixels, width, height, local.x, local.y, local.width, local.height, radius, (alpha << 24) | (surface_rim & 0x00FFFFFF))
             fill_rounded_local(mut pixels, width, height, local.x + 1, local.y + 1, local.width - 2, local.height - 2, if radius > 1 { radius - 1 } else { 1 }, (alpha << 24) | (fill & 0x00FFFFFF))
             let label = match control.button {
@@ -2378,26 +3100,26 @@ fn render_surface(
                 .Resume => ">",
                 .Stop => "STOP",
             }
-            draw_control_text(mut pixels, width, height, local, label, 0xFFF4F1EA)
+            draw_control_text(mut pixels, width, height, local, label, palette.text)
         }
     } else {
-        draw_local_text(mut pixels, width, height, 28, 7, status, if confirmation.len() > 0 { 0xFFFFC148 } else { 0xFFF4F1EA })
+        draw_local_text(mut pixels, width, height, 28, 7, status, if confirmation.len() > 0 { palette.accent } else { palette.text })
         if height.to_i32() > 40 {
             if confirmation.len() > 0 {
-                draw_local_text(mut pixels, width, height, 28, 25, confirmation, 0xFFFFD094)
+                draw_local_text(mut pixels, width, height, 28, 25, confirmation, palette.accent)
             } else if content.model.trim().len() > 0 {
-                draw_local_text(mut pixels, width, height, 28, 25, "MODEL ${content.model}", 0xFFC2BFB8)
+                draw_local_text(mut pixels, width, height, 28, 25, "MODEL ${content.model}", palette.muted)
             } else {
                 let transcript = if content.partial.trim().len() > 0 { content.partial.clone() } else { content.final.clone() }
-                draw_local_text(mut pixels, width, height, 28, 25, transcript, 0xFFC2BFB8)
+                draw_local_text(mut pixels, width, height, 28, 25, transcript, palette.muted)
             }
         }
         if height.to_i32() > 70 {
             if content.task.trim().len() > 0 {
-                draw_local_text(mut pixels, width, height, 28, 43, "TASK ${content.task}", 0xFFC2BFB8)
+                draw_local_text(mut pixels, width, height, 28, 43, "TASK ${content.task}", palette.muted)
             }
             if confirmation.len() > 0 {
-                draw_local_text(mut pixels, width, height, 28, 61, confirmation, 0xFFFFD094)
+                draw_local_text(mut pixels, width, height, 28, 61, confirmation, palette.accent)
             }
             if preview is .Some(p) {
                 let step: u64 = 0
@@ -2452,71 +3174,79 @@ fn annotation_canvas_bounds(layer: AnnotationLayer, preview: Option<PlanPreview>
     }
 }
 
-/// Rasterizes line/rect/circle/text/arrow annotations and Guide highlight frames.
+priv fn annotation_scaled_point(point: (i32, i32), source: blooddrive.desktop.Rect, scale: f64) -> (i32, i32) {
+    (((point.0 - source.x).to_f64() * scale + 0.5).to_i32(), ((point.1 - source.y).to_f64() * scale + 0.5).to_i32())
+}
+
+priv fn annotation_scaled_size(value: u32, scale: f64) -> u32 {
+    let scaled = (value.to_f64() * scale + 0.5).to_u32()
+    if scaled == 0 { 1 } else if scaled > 4096 { 4096 } else { scaled }
+}
+
+/// Rasterizes line/rect/circle/text/arrow annotations and Guide highlight
+/// frames. Oversized canvases are scaled honestly instead of being withdrawn;
+/// labels are clipped to the scaled destination rectangle.
 fn render_annotations(
     layer: AnnotationLayer,
     preview: Option<PlanPreview>,
 ) -> Option<blooddrive.desktop.Frame> {
-    let bounds = annotation_canvas_bounds(layer, preview) ?? return .None
-    if bounds.width == 0 || bounds.height == 0 || bounds.width > 4096 || bounds.height > 4096 { return .None }
+    let source_bounds = annotation_canvas_bounds(layer, preview) ?? return .None
+    if source_bounds.width == 0 || source_bounds.height == 0 { return .None }
+    let maximum = if source_bounds.width > source_bounds.height { source_bounds.width } else { source_bounds.height }
+    let scale = if maximum > 4096 { 4096.0 / maximum.to_f64() } else { 1.0 }
+    let bounds = blooddrive.desktop.Rect {
+        x: source_bounds.x,
+        y: source_bounds.y,
+        width: annotation_scaled_size(source_bounds.width, scale),
+        height: annotation_scaled_size(source_bounds.height, scale),
+    }
     let pixels = Vec.filled<u8>(bounds.width.to_u64() * bounds.height.to_u64() * 4, 0)
     let width = bounds.width
     let height = bounds.height
     for annotation in layer.annotations.clone() {
         let color = annotation.color
         match annotation.kind {
-            .Line => {
+            .Line | .Arrow => {
                 if annotation.points.len() >= 2 {
-                    let a = annotation.points[0]
-                    let b = annotation.points[1]
-                    draw_local_line(mut pixels, width, height, (a.0 - bounds.x, a.1 - bounds.y), (b.0 - bounds.x, b.1 - bounds.y), color)
+                    let a = annotation_scaled_point(annotation.points[0], source_bounds, scale)
+                    let b = annotation_scaled_point(annotation.points[1], source_bounds, scale)
+                    if annotation.kind == .Line {
+                        draw_local_line(mut pixels, width, height, a, b, color)
+                    } else {
+                        draw_local_arrow(mut pixels, width, height, a, b, color)
+                    }
                 }
-            }
-            .Arrow => {
-                if annotation.points.len() >= 2 {
-                    let a = annotation.points[0]
-                    let b = annotation.points[1]
-                    draw_local_arrow(mut pixels, width, height, (a.0 - bounds.x, a.1 - bounds.y), (b.0 - bounds.x, b.1 - bounds.y), color)
-                }
-            }
+            },
             .Rect => {
                 if annotation.points.len() >= 2 {
-                    let a = annotation.points[0]
-                    let b = annotation.points[1]
-                    draw_local_rect(mut pixels, width, height, (a.0 - bounds.x, a.1 - bounds.y), (b.0 - bounds.x, b.1 - bounds.y), color)
+                    let a = annotation_scaled_point(annotation.points[0], source_bounds, scale)
+                    let b = annotation_scaled_point(annotation.points[1], source_bounds, scale)
+                    draw_local_rect(mut pixels, width, height, a, b, color)
                 }
-            }
+            },
             .Circle => {
                 if annotation.points.len() >= 2 {
-                    let a = annotation.points[0]
-                    let b = annotation.points[1]
-                    draw_local_ellipse(mut pixels, width, height, (a.0 - bounds.x, a.1 - bounds.y), (b.0 - bounds.x, b.1 - bounds.y), color)
+                    let a = annotation_scaled_point(annotation.points[0], source_bounds, scale)
+                    let b = annotation_scaled_point(annotation.points[1], source_bounds, scale)
+                    draw_local_ellipse(mut pixels, width, height, a, b, color)
                 }
-            }
+            },
             .Text => (),
         }
-        // Labels are attached to every shape kind, not only standalone Text
-        // annotations. Keeping the anchor on the first point also preserves
-        // the source-observation coordinate through later HUD repaints.
         if annotation.points.len() > 0 {
-            let at = annotation.points[0]
+            let at = annotation_scaled_point(annotation.points[0], source_bounds, scale)
             if annotation.label is .Some(label) {
-                draw_local_text(mut pixels, width, height, at.0 - bounds.x, at.1 - bounds.y, label, color)
+                draw_local_text_clipped(mut pixels, width, height, at.0, at.1, width.to_i32() - at.0, label, color)
             }
         }
     }
     if preview is .Some(p) {
         let index: u64 = 1
         for highlight in p.highlights.clone() {
-            draw_local_rect(
-                mut pixels,
-                width,
-                height,
-                (highlight.x - bounds.x, highlight.y - bounds.y),
-                (highlight.x + highlight.width.to_i32() - bounds.x, highlight.y + highlight.height.to_i32() - bounds.y),
-                0xFF7DD3FC,
-            )
-            draw_local_text(mut pixels, width, height, highlight.x - bounds.x + 4, highlight.y - bounds.y + 4, std.text.show(index), 0xFFFF6B35)
+            let a = annotation_scaled_point((highlight.x, highlight.y), source_bounds, scale)
+            let b = annotation_scaled_point((highlight.x + highlight.width.to_i32(), highlight.y + highlight.height.to_i32()), source_bounds, scale)
+            draw_local_rect(mut pixels, width, height, a, b, 0xFF7DD3FC)
+            draw_local_text_clipped(mut pixels, width, height, a.0 + 4, a.1 + 4, width.to_i32() - a.0 - 4, std.text.show(index), 0xFFFF6B35)
             index = index + 1
         }
     }
@@ -2529,6 +3259,16 @@ fn recorder_layout(r: HudRecorder) -> PillLayout {
     pill_layout_at(opts, r.monitor, r.monitor, r.drag_offset)
 }
 
+priv fn apply_frame_opacity(frame: blooddrive.desktop.Frame, scale: f64) -> blooddrive.desktop.Frame {
+    let clamped_scale = if !scale.is_finite() || scale < 0.0 { 0.0 } else if scale > 1.0 { 1.0 } else { scale }
+    let out = frame.clone()
+    for i in 0..out.pixels.len() / 4 {
+        let at = i * 4 + 3
+        out.pixels[at] = (out.pixels[at].to_f64() * clamped_scale + 0.5).to_u8()
+    }
+    out
+}
+
 /// Pure composition of retained HUD state into uploadable RGBA frames.
 fn render_hud_internal(r: HudRecorder, native_chrome: bool) -> Option<HudFrame> {
     if !r.visible { return .None }
@@ -2537,6 +3277,12 @@ fn render_hud_internal(r: HudRecorder, native_chrome: bool) -> Option<HudFrame> 
     let skin = skin_from_str(opts.skin.clone() ?? "dark") ?? .Dark
     let pill = render_surface(layout, r.state, r.content, r.preview, skin, native_chrome)
     let canvas = render_annotations(r.annotations, r.preview)
+    let opacity_scale = r.opacity / skin_alpha(skin)
+    let pill = apply_frame_opacity(pill, opacity_scale)
+    let canvas: Option<blooddrive.desktop.Frame> = match canvas {
+        .Some(frame) => Option.Some(apply_frame_opacity(frame, opacity_scale)),
+        .None => Option.None,
+    }
     .Some(HudFrame { generation: r.calls.len(), pill, canvas })
 }
 
@@ -2553,10 +3299,34 @@ pub fn HudRecorder.render(r: HudRecorder) -> Option<HudFrame> {
     render_hud(r)
 }
 
-priv fn wayland_present(slot: i32, x: i32, y: i32, width: u32, height: u32, pixels: Vec<u8>, click_through: i32) -> bool needs { WaylandOverlaySys } {
+priv fn wayland_scale_ratio(scale: f64) -> (i32, i32) {
+    if !scale.is_finite() || scale <= 0.0 { return (1, 1) }
+    let clamped = if scale < 0.5 { 0.5 } else if scale > 3.0 { 3.0 } else { scale }
+    ((clamped * 1000.0 + 0.5).to_i32(), 1000)
+}
+
+priv fn wayland_set_scale(slot: i32, scale: f64) -> bool needs { WaylandOverlaySys } {
+    let (numerator, denominator) = wayland_scale_ratio(scale)
+    WaylandOverlaySys.blooddrive_wl_overlay_slot_set_scale(slot, numerator, denominator) == 0
+}
+
+priv fn wayland_present(
+    slot: i32,
+    output: Option<std.ffi.CStr>,
+    x: i32,
+    y: i32,
+    width: u32,
+    height: u32,
+    pixels: Vec<u8>,
+    click_through: i32,
+) -> bool needs { WaylandOverlaySys } {
     let w = width.to_i32()
     let h = height.to_i32()
-    if WaylandOverlaySys.blooddrive_wl_overlay_slot_create(slot, .None, x, y, click_through) != 0 { return false }
+    if WaylandOverlaySys.blooddrive_wl_overlay_slot_create(slot, output, x, y, click_through) != 0 { return false }
+    // place may destroy/recreate the xdg surface after an output/position/mode
+    // change. Always show and update again afterwards; logical dimensions do
+    // not change when the rational buffer scale changes.
+    if WaylandOverlaySys.blooddrive_wl_overlay_slot_place(slot, output, x, y) != 0 { return false }
     if WaylandOverlaySys.blooddrive_wl_overlay_slot_show(slot, w, h) != 0 { return false }
     let len = pixels.len()
     WaylandOverlaySys.blooddrive_wl_overlay_slot_update(slot, pixels, len, w, h, w * 4) == 0
@@ -2565,21 +3335,39 @@ priv fn wayland_present(slot: i32, x: i32, y: i32, width: u32, height: u32, pixe
 /// Uploads the retained pill and Guide canvas to native X11 windows, falling
 /// back to native Wayland xdg-toplevel surfaces when X11 is unavailable.
 pub fn present_hud(r: HudRecorder) -> bool needs { HudSys, WaylandOverlaySys } {
-    if render_hud_native(r) is .Some(frame) {
+    present_hud_with_output(r, .None)
+}
+
+/// Presents the retained recorder with an optional output name. X11 keeps its
+/// native chrome; the Wayland fallback uses the complete pure panel raster so
+/// expanded content is never replaced by an empty native background.
+priv fn present_hud_with_output(r: HudRecorder, output: Option<std.ffi.CStr>) -> bool needs { HudSys, WaylandOverlaySys } {
+    let native_frame = render_hud_native(r)
+    let wayland_frame = render_hud_internal(r, false)
+    if native_frame is .Some(frame) {
+        let wayland = wayland_frame ?? return false
         let b = frame.pill.bounds
-        if HudSys.blooddrive_hud_show(b.x, b.y, b.width, b.height, frame.pill.pixels.clone()) <= 0 {
-            if !wayland_present(0, b.x, b.y, b.width, b.height, frame.pill.pixels, 0) { return false }
-        } else {
+        let x11_visible = HudSys.blooddrive_hud_show(b.x, b.y, b.width, b.height, frame.pill.pixels.clone()) > 0
+        if x11_visible {
             let _ = WaylandOverlaySys.blooddrive_wl_overlay_slot_hide(0)
+        } else {
+            let wb = wayland.pill.bounds
+            if !wayland_present(0, output, wb.x, wb.y, wb.width, wb.height, wayland.pill.pixels.clone(), 0) { return false }
+            let opts = r.opts.clone() ?? default_hud_options()
+            if !wayland_set_scale(0, opts.scale ?? 1.0) { return false }
         }
         let _ = HudSys.blooddrive_tray_initialize()
         let _ = HudSys.blooddrive_tray_show(1)
         if frame.canvas is .Some(canvas) {
             let c = canvas.bounds
-            if HudSys.blooddrive_hud_show_canvas(c.x, c.y, c.width, c.height, canvas.pixels.clone()) <= 0 {
-                if !wayland_present(1, c.x, c.y, c.width, c.height, canvas.pixels, 1) { return false }
-            } else {
+            let wayland_canvas = wayland.canvas
+            if x11_visible && HudSys.blooddrive_hud_show_canvas(c.x, c.y, c.width, c.height, canvas.pixels.clone()) > 0 {
                 let _ = WaylandOverlaySys.blooddrive_wl_overlay_slot_hide(1)
+            } else {
+                let .Some(wc) = wayland_canvas else { return false }
+                let wb = wc.bounds
+                if !wayland_present(1, output, wb.x, wb.y, wb.width, wb.height, wc.pixels, 1) { return false }
+                if !wayland_set_scale(1, 1.0) { return false }
             }
             return true
         }
@@ -2652,7 +3440,9 @@ pub fn HudRecorder.click(move r: HudRecorder, x: i32, y: i32) -> HudRecorder {
                     r.calls.push("intent:stop")
                 },
                 .Close => r.calls.push("intent:panel_close"),
-                .RecordStart | .RecordStop | .RecordStatus => r.calls.push("intent:prompt_submit"),
+                .RecordStart => r.calls.push("intent:recording_start"),
+                .RecordStop => r.calls.push("intent:recording_stop"),
+                .RecordStatus => r.calls.push("intent:recording_status"),
             }
         }
         return r
@@ -2664,15 +3454,15 @@ pub fn HudRecorder.click(move r: HudRecorder, x: i32, y: i32) -> HudRecorder {
             .MicrophoneOff => r.calls.push("intent:mic_off"),
             .Pause => {
                 r = HudRecorder.set_state(r, .Paused)
-                r.calls.push("click")
+                r.calls.push("intent:pause")
             }
             .Resume => {
                 r = HudRecorder.set_state(r, .Idle)
-                r.calls.push("click")
+                r.calls.push("intent:resume")
             }
             .Stop => {
                 r = HudRecorder.set_state(r, .Stopped)
-                r.calls.push("click")
+                r.calls.push("intent:stop")
             }
             .Drag => r.calls.push("intent:drag"),
             .PanelClose => r.calls.push("intent:panel_close"),
@@ -2680,7 +3470,14 @@ pub fn HudRecorder.click(move r: HudRecorder, x: i32, y: i32) -> HudRecorder {
             .PromptSubmit => r.calls.push("intent:prompt_submit"),
             .Approve => r.calls.push("intent:approve"),
             .Reject => r.calls.push("intent:reject"),
-            .RecordingStart | .RecordingStop => r.calls.push("intent:record"),
+            .RecordingStart => r.calls.push("intent:recording_start"),
+            .RecordingStop => r.calls.push("intent:recording_stop"),
+            .RecordingPause => r.calls.push("intent:recording_pause"),
+            .RecordingResume => r.calls.push("intent:recording_resume"),
+            .RecordingStatus => r.calls.push("intent:recording_status"),
+            .Show => r.calls.push("intent:show"),
+            .Hide => r.calls.push("intent:hide"),
+            .Activate => r.calls.push("intent:activate"),
         }
     }
     r
@@ -2723,4 +3520,88 @@ pub fn hud_for_options_at(opts: HudOptions, monitor: blooddrive.desktop.Rect) ->
 pub fn hud_for_options(move opts: HudOptions) -> HudRecorder {
     let monitor = blooddrive.desktop.Rect { x: 0, y: 0, width: 1920, height: 1080 }
     hud_for_options_at(opts, monitor)
+}
+
+priv fn tray_intent_for_test(bits: i64) -> Option<HudIntent> {
+    let event = tray_event_from_bits(bits)
+    if event is .Some(event) { event.intent } else { .None }
+}
+
+test "fixed tray bits keep show hide activate and recording intents distinct" {
+    assert tray_intent_for_test(4) == .Some(.Show)
+    assert tray_intent_for_test(8) == .Some(.Hide)
+    assert tray_intent_for_test(1) == .Some(.Activate)
+    assert tray_intent_for_test(256) == .Some(.RecordingPause)
+    assert tray_intent_for_test(512) == .Some(.RecordingResume)
+    assert tray_intent_for_test(1024) == .Some(.RecordingStatus)
+    assert tray_intent_for_test(64) == .Some(.RecordingStart)
+    assert tray_intent_for_test(128) == .Some(.RecordingStop)
+}
+
+test "wayland scale is rational and clamped" {
+    assert wayland_scale_ratio(1.25) == (1250, 1000)
+    assert wayland_scale_ratio(0.25) == (500, 1000)
+    assert wayland_scale_ratio(4.0) == (3000, 1000)
+    assert wayland_scale_ratio(0.0) == (1, 1)
+}
+
+test "annotation owner lifecycle hover and base revision are explicit" {
+    let bounds = blooddrive.desktop.Rect { x: 0, y: 0, width: 100, height: 100 }
+    let owner = AnnotationOwner.Client { client: blooddrive.host.ClientId { id: 7 } }
+    let layer = annotation_layer_with_owner(annotation_layer_at(bounds), owner)
+    let layer = annotation_add(layer, .Rect, [(0, 0), (10, 10)], 0xFFFFFFFF, .None)
+    assert annotation_clear_for_owner(layer.clone(), .Session).annotations.len() == 1
+    assert annotation_clear_for_owner(layer.clone(), owner).annotations.len() == 0
+
+    let hover = annotation_layer_with_lifecycle(annotation_layer_at_source(bounds, .None, .Some(5)), .ClearOnHover)
+    let hover = annotation_add(hover, .Rect, [(0, 0), (10, 10)], 0xFFFFFFFF, .None)
+    assert annotation_hover_point(hover.clone(), .Some((5, 5)), 5) is .Some(_)
+    assert annotation_hover_point(hover.clone(), .Some((5, 5)), 6) is .None
+    assert annotation_hover_clear(hover, .Some((5, 5)), 5).annotations.len() == 0
+
+    let rebound = annotation_layer_bind_revision(layer, bounds, .None, .Some(6), .Some(6))
+    assert annotation_revision_matches(rebound.clone(), 6)
+    assert !annotation_revision_matches(rebound, 5)
+}
+
+test "retained pointer motion applies ClearOnHover continuously" {
+    let bounds = blooddrive.desktop.Rect { x: 0, y: 0, width: 100, height: 100 }
+    let owner = AnnotationOwner.Client { client: blooddrive.host.ClientId { id: 9 } }
+    let layer = annotation_layer_with_owner(annotation_layer_at_source(bounds, .None, .Some(5)), owner)
+    let layer = annotation_layer_with_lifecycle(layer, .ClearOnHover)
+    let layer = annotation_add(layer, .Rect, [(0, 0), (10, 10)], 0xFFFFFFFF, .None)
+    let recorder = HudRecorder.at(bounds)
+    recorder.annotations = layer
+    let first = retained_hover(recorder, hud_pointer_hover_event(5, 5, 5, owner))
+    assert first.annotations.annotations == Vec.new<Annotation>()
+
+    let recorder = HudRecorder.at(bounds)
+    recorder.annotations = annotation_add(annotation_layer_with_lifecycle(annotation_layer_with_owner(annotation_layer_at_source(bounds, .None, .Some(5)), owner), .ClearOnHover), .Rect, [(0, 0), (10, 10)], 0xFFFFFFFF, .None)
+    let stale = retained_hover(recorder.clone(), hud_pointer_hover_event(5, 5, 6, owner))
+    assert stale.annotations.annotations != Vec.new<Annotation>()
+    let foreign = retained_hover(recorder, hud_pointer_hover_event(5, 5, 5, .Session))
+    assert foreign.annotations.annotations != Vec.new<Annotation>()
+}
+
+test "oversized annotation canvases scale instead of withdrawing" {
+    let layer = annotation_layer_at(blooddrive.desktop.Rect { x: 0, y: 0, width: 8192, height: 8192 })
+    let layer = annotation_add(layer, .Rect, [(0, 0), (8191, 8191)], 0xFFFFFFFF, .None)
+    if render_annotations(layer, .None) is .Some(frame) {
+        assert frame.bounds.width <= 4096 && frame.bounds.height <= 4096
+        assert frame.pixels.len() > 0
+    } else {
+        assert false
+    }
+}
+
+test "retained opacity reaches raster alpha" {
+    let opts = HudOptions { opacity: .Some(0.5), ..default_hud_options() }
+    let recorder = HudRecorder.at(blooddrive.desktop.Rect { x: 0, y: 0, width: 400, height: 72 })
+    let recorder = HudRecorder.show(recorder, opts)
+    if render_hud(recorder) is .Some(frame) {
+        let center = (frame.pill.bounds.height / 2 * frame.pill.bounds.width + frame.pill.bounds.width / 2) * 4 + 3
+        assert frame.pill.pixels[center] <= 128
+    } else {
+        assert false
+    }
 }

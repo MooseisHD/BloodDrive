@@ -63,6 +63,23 @@ priv layer AtspiButtonOps.Mock: AtspiButtonOps {
     fn press(target: DesktopButtonTarget) -> i64 {
         if target.label == "native failure" { -1 } else { 0 }
     }
+    fn launch_app(target: str) -> i64 {
+        if target == "missing" { -3 }
+        else if target == "ambiguous" { -5 }
+        else if target == "invalid" { -2 }
+        else if target == "unavailable" { -1 }
+        else { 0 }
+    }
+    fn focus_window(token: str) -> i64 {
+        if token == "stale" { -2 }
+        else if token == "ambiguous" { -3 }
+        else if token == "incomplete" { -4 }
+        else { 0 }
+    }
+    fn paste_text(token: str, text: str) -> i64 {
+        let _ = text
+        if token == "stale" { -2 } else { 0 }
+    }
 }
 
 // --- scale + coordinate translation ---
@@ -387,12 +404,80 @@ test "parse_portal_stream_info reads the descriptor" {
     // Canvas fields (composed over all shared monitors).
     let info3 = parse_portal_stream_info("node=5 width=1920 height=1080 canvas_w=5120 canvas_h=1080") ?? info
     assert info3.canvas_w == 5120 && info3.canvas_h == 1080
-    // Absent canvas fields default to the stream size.
+    // Legacy descriptors leave canvas fields unspecified.
     let info4 = parse_portal_stream_info("node=6 width=800 height=600") ?? info
     assert info4.canvas_w == 0 && info4.canvas_h == 0
     // Malformed descriptors are .None.
     assert parse_portal_stream_info("garbage") is .None
     assert parse_portal_stream_info("width=100 height=50") is .None // no node
+}
+
+test "portal composition rejects missing canvas and monitor regions" {
+    let left = Rect { x: -1920, y: 0, width: 1920, height: 1080 }
+    match portal_canvas_region_origin(left, -1920, 0, 3840, 1080) {
+        .Some((x, y)) => assert x == 0 && y == 0,
+        .None => assert false,
+    }
+    let right = Rect { x: 1920, y: 0, width: 1920, height: 1080 }
+    assert portal_canvas_region_origin(right, 0, 0, 1920, 1080) is .None
+    assert portal_canvas_region_origin(Rect { x: -1, y: 0, width: 1920, height: 1080 }, 0, 0, 3840, 1080) is .None
+    assert !portal_composition_complete(1, 2)
+    assert portal_composition_complete(2, 2)
+    assert !portal_composition_complete(0, 0)
+}
+
+test "portal authorized streams match shifted native logical monitors" {
+    let text = "node=11 serial=91 width=2 height=2 canvas_w=6 canvas_h=2 canvas_x=-2 canvas_y=-1 stream=11:-2:-1:2:2 stream=12:0:-1:2:2 stream=13:2:-1:2:2"
+    let info = parse_portal_stream_info(text) ?? PortalStreamInfo { node: 0, serial: .None, width: 0, height: 0 }
+    let regions = parse_portal_stream_regions(text) ?? Vec.new<PortalStreamRegion>()
+    assert info.node == 11 && info.canvas_x == -2 && info.canvas_y == -1
+    assert info.has_canvas && info.has_canvas_origin
+    assert regions.len() == 3
+    assert portal_stream_regions_cover_canvas(regions, info)
+    let middle = Rect { x: 0, y: -1, width: 2, height: 2 }
+    let .Some(found) = portal_find_stream_region(middle, regions) else { assert false }
+    assert found.node == 12
+    let missing_middle = "node=11 width=2 height=2 canvas_w=6 canvas_h=2 canvas_x=-2 canvas_y=-1 stream=11:-2:-1:2:2 stream=13:2:-1:2:2"
+    let partial = parse_portal_stream_regions(missing_middle) ?? Vec.new<PortalStreamRegion>()
+    assert partial.len() == 2
+    assert portal_find_stream_region(middle, partial) is .None
+    let shifted = info
+    shifted.canvas_x = 0
+    assert !portal_stream_regions_cover_canvas(regions, shifted)
+    assert parse_portal_stream_info("node=11 width=2 height=2 stream=11:-2:-1:0:2") is .None
+    assert parse_portal_stream_info("node=11 width=2 height=2 stream=11:-2:-1:2") is .None
+    assert parse_portal_stream_info("node=11 width=2 height=2 stream=11:-2:-1:2:2 stream=11:0:-1:2:2") is .None
+}
+
+test "portal checked frame sizes and direct strided canvas composition" {
+    assert portal_rgba_byte_count(2, 2) == .Some(16)
+    assert portal_frame_complete(16, 16)
+    assert !portal_frame_complete(15, 16)
+    assert !portal_frame_complete(-1, 16)
+    assert portal_rgba_byte_count(0, 2) is .None
+    assert portal_rgba_byte_count(268435457, 1) is .None
+    let canvas = Vec.filled<u8>(4 * 2 * 4, 0)
+    for y in 0..2 {
+        for x in 0..4 {
+            let i = (y * 4 + x) * 4
+            canvas[i] = (x + y * 10).to_u8()
+            canvas[i + 1] = 20
+            canvas[i + 2] = 30
+            canvas[i + 3] = 255
+        }
+    }
+    let bounds = Rect { x: 0, y: 0, width: 4, height: 4 }
+    let pixels = Vec.filled<u8>(4 * 4 * 4, 0)
+    let source = Rect { x: 2, y: 0, width: 2, height: 2 }
+    let physical = Rect { x: 0, y: 0, width: 4, height: 4 }
+    assert copy_portal_canvas_region(mut pixels, bounds, canvas, 4, source, physical)
+    for y in 0..4 {
+        for x in 0..4 {
+            let i = (y * 4 + x) * 4
+            assert pixels[i] == (2 + x / 2 + (y / 2) * 10).to_u8()
+            assert pixels[i + 3] == 255
+        }
+    }
 }
 
 test "clipped portal composition matches resample then copy for mixed scales and negative origins" {
@@ -560,6 +645,38 @@ test "lean foreground and observation records keep the full field shape" {
     assert fg.name == "Notes"
 }
 
+test "AT-SPI semantic entries retain parent actions evidence and timing" {
+    let rec = "N\x1f3\x1fnode-menu\x1feditor\x1fmenu item\x1fOpen\x1fdescription\x1f0\x1f0\x1f1\x1f1\x1f10\x1f20\x1f300\x1f40\x1f42\x1fEditor\x1fnode-menu\x1f0\x1fnode-window\x1f0\x1cactivate\x1cOpen\x1d1\x1cclick\x1cClick\x1flibatspi:accessible_id\x1f1\x1f1"
+    let text = "H\x1fatspi-v1\x1fbackend=libatspi\x1fmode=observation\x1ftruncated=1\x1felapsed_ns=123\x1fdeadline_ns=456\x1ftimed_out=1\x1freason=deadline\x1e${rec}"
+    let tree = parse_atspi_tree(text) ?? test_tree()
+    assert tree.truncated && tree.timed_out
+    assert tree.elapsed_ns == 123 && tree.deadline_ns == 456
+    assert tree.truncation_reason == "deadline" && tree.nodes.len() == 1
+    let node = tree.nodes.get_cloned(0) ?? test_node()
+    assert node.id == "node-menu" && node.parent_id == "node-window"
+    assert node.entry_evidence == "libatspi:accessible_id"
+    assert node.protected && node.editable
+    assert node.actions.len() == 2
+    let first = node.actions.get_cloned(0) ?? SemanticAction { index: 99, name: "", localized_name: "" }
+    assert first.index == 0 && first.name == "activate" && first.localized_name == "Open"
+    let owned = SemanticNode.owned(node)
+    assert owned.parent_id == "node-window" && owned.actions.len() == 2
+    let second_action = owned.actions.get_cloned(1) ?? SemanticAction { index: 99, name: "", localized_name: "" }
+    assert second_action.name == "click"
+}
+
+test "AT-SPI partial semantic snapshots retain valid earlier nodes" {
+    let first = "N\x1f0\x1fnode-root\x1fapp\x1fdesktop\x1fRoot\x1fdesc\x1f0\x1f0\x1f0\x1f0\x1f0\x1f0\x1f0\x1f0\x1f0\x1f\x1f\x1froot-token\x1f0\x1f\x1f\x1flibatspi:structural-path"
+    let second = "N\x1f1\x1fnode-child\x1fapp\x1fpush button\x1fSave\x1fdesc\x1f0\x1f0\x1f1\x1f1\x1f10\x1f20\x1f300\x1f40\x1f42\x1fWindow\x1fnode-child\x1f0\x1fnode-root\x1f0\x1cpress\x1cPress\x1flibatspi:accessible_id"
+    let text = "H\x1fatspi-v1\x1fbackend=libatspi\x1fmode=observation\x1ftruncated=1\x1e${first}\x1e${second}\x1e"
+    let tree = parse_atspi_tree(text) ?? test_tree()
+    assert tree.truncated && tree.nodes.len() == 2
+    let child = tree.nodes.get_cloned(1) ?? test_node()
+    assert child.parent_id == "node-root" && child.actions.len() == 1
+    let target = atspi_target_from_node(child) ?? test_target()
+    assert recheck_atspi_button(target, tree) == .Incomplete
+}
+
 test "native AT-SPI focus and truncation are explicit" {
     let focused = "H\x1fatspi-v1\x1fbackend=libatspi\x1fmode=focus\x1ftruncated=0\x1eN\x1f7\x1fatspi-000042\x1fapp\x1ftext\x1fSearch\x1f\x1f0\x1f1\x1f1\x1f1\x1f10\x1f20\x1f300\x1f40\x1e"
     let node = atspi_focus_from_text(focused) ?? test_node()
@@ -635,6 +752,12 @@ test "AT-SPI button records bind application PID label window token and press in
     let toggle = test_button("Toggle", "/toggle", 0)
     toggle.role = "toggle button"
     assert !atspi_push_button(toggle)
+    let protected_button = test_button("Secret", "/secret", 0)
+    protected_button.protected = true
+    assert atspi_target_from_node(protected_button) is .None
+    let editable_button = test_button("Editor", "/editor", 0)
+    editable_button.editable = true
+    assert atspi_target_from_node(editable_button) is .None
     assert atspi_target_from_node(test_node()) is .None
 }
 
@@ -695,5 +818,23 @@ test "AT-SPI discovery service binds the complete mock snapshot" {
     provide { AtspiButtonOps.Mock } {
         let targets = discover_atspi_button_targets() ?? Vec.new<DesktopButtonTarget>()
         assert targets.len() == 6
+    }
+}
+
+test "AT-SPI host actions expose honest launch focus and paste outcomes" {
+    provide { AtspiButtonOps.Mock } {
+        assert launch_atspi_application("editor") == .Launched
+        assert launch_atspi_application("missing") == .NotFound
+        assert launch_atspi_application("ambiguous") == .Ambiguous
+        assert launch_atspi_application("invalid") == .InvalidTarget
+        assert launch_atspi_application("unavailable") == .Unavailable
+        assert launch_atspi_application("") == .InvalidTarget
+        assert focus_atspi_window("node-window") == .Focused
+        assert focus_atspi_window("stale") == .Stale
+        assert focus_atspi_window("ambiguous") == .Ambiguous
+        assert focus_atspi_window("incomplete") == .Incomplete
+        assert paste_atspi_text("node-text", "héllo 😀") == .Pasted
+        assert paste_atspi_text("stale", "text") == .Stale
+        assert paste_atspi_text("", "text") == .InvalidTarget
     }
 }

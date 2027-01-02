@@ -117,12 +117,25 @@ test "desktop IPC v2 requests and typed payloads round-trip" {
         IpcRequest.Approve { confirmation_id: "confirm-1", approval_token: .Some("local-token") },
         IpcRequest.Reject { confirmation_id: "confirm-1", approval_token: .None },
         IpcRequest.ConfigUpdate { key: "control.task_kind", value: ConfigValue.String { text: "guide" } },
+        IpcRequest.ConfigUpdate { key: "control.wake_words", value: ConfigValue.Array { items: [ConfigValue.String { text: "hey blooddrive" }] } },
+        IpcRequest.ConfigUpdate { key: "routing.brain", value: ConfigValue.Object { entries: [ConfigObjectEntry { name: "provider", value: ConfigValue.String { text: "work" } }, ConfigObjectEntry { name: "model", value: ConfigValue.String { text: "llama3.2" } }] } },
         IpcRequest.ConfigGet,
+        IpcRequest.OnboardingSet { completed: true },
+        IpcRequest.OnboardingStatus,
+        IpcRequest.CredentialList,
+        IpcRequest.CredentialSet { name: "work", secret: "secret" },
+        IpcRequest.CredentialRemove { name: "work" },
+        IpcRequest.DeviceList { input: true },
+        IpcRequest.DeviceSelect { input: true, device_id: .None },
+        IpcRequest.DeviceStatus { input: false },
+        IpcRequest.Usage { days: 7 },
         IpcRequest.ActivitySubscribe { session_id: "session-1", after: 4 },
         IpcRequest.TaskResult { task_id: "task-1" },
-        IpcRequest.RecordingStart { output_dir: .Some("/recordings"), monitor_id: .None },
+        IpcRequest.RecordingStart { output_dir: .Some("/recordings"), monitor_id: .None, include_hud: .Some(false), audio_path: .Some("/tmp/audio.wav") },
         IpcRequest.RecordingStop,
         IpcRequest.RecordingStatus,
+        IpcRequest.RecordingPause,
+        IpcRequest.RecordingResume,
         IpcRequest.RecordingHistory { max_rows: 20 },
         IpcRequest.Diagnostics,
         IpcRequest.ProviderList,
@@ -482,25 +495,79 @@ test "persistent configuration updates are typed and validated" {
 
         let wrong_type = desktop_payload(handle_request(IpcRequest.ConfigUpdate { key: "control.early_asr_ms", value: ConfigValue.String { text: "not-a-number" } }))
         assert wrong_type is .Error { .. }
-        let unsupported = desktop_payload(handle_request(IpcRequest.ConfigUpdate { key: "control.wake_words", value: ConfigValue.String { text: "not-supported" } }))
-        assert unsupported is .Unsupported { operation: "config.update", .. }
+        let words = desktop_payload(handle_request(IpcRequest.ConfigUpdate { key: "control.wake_words", value: ConfigValue.Array { items: [ConfigValue.String { text: "hey blooddrive" }, ConfigValue.String { text: "wake up" }] } }))
+        assert words is .ConfigurationUpdated { .. }
         let after = desktop_payload(handle_request(IpcRequest.ConfigGet))
         if after is .Configuration { text } {
             assert text.contains("early_asr_ms = 250")
             assert text.contains("task_kind = \"guide\"")
+            assert text.contains("wake_words")
+            assert text.contains("hey blooddrive")
         } else {
             assert false
         }
     }
 }
 
+test "credential onboarding and device IPC retain secrets and honest status" {
+    let env: std.sys.EnvMap = std.sys.EnvMap.from([("HOME", "/home/daemon-controls")])?
+    provide { std.sys.Env.Fixed(move env), std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Process.Test, blooddrive.desktop.Fake } {
+        let set = desktop_payload(handle_request(IpcRequest.CredentialSet { name: "work", secret: "never-return-this" }))
+        if set is .Credentials { names } {
+            assert names == ["work"]
+            assert !std.json.encode(set).contains("never-return-this")
+        } else {
+            assert false
+        }
+        let listed = desktop_payload(handle_request(IpcRequest.CredentialList))
+        if listed is .Credentials { names } { assert names == ["work"] } else { assert false }
+        let removed = desktop_payload(handle_request(IpcRequest.CredentialRemove { name: "work" }))
+        if removed is .Credentials { names } { assert names.len() == 0 } else { assert false }
+
+        let onboarding = desktop_payload(handle_request(IpcRequest.OnboardingSet { completed: true }))
+        assert onboarding is .Onboarding { completed: true }
+        assert desktop_payload(handle_request(IpcRequest.OnboardingStatus)) is .Onboarding { completed: true }
+
+        let devices = desktop_payload(handle_request(IpcRequest.DeviceStatus { input: true }))
+        if devices is .Devices { input, connected, detail, .. } {
+            assert input
+            assert !connected || detail.len() > 0
+        } else {
+            assert false
+        }
+        let reset = desktop_payload(handle_request(IpcRequest.DeviceSelect { input: true, device_id: .None }))
+        assert reset is .Devices { .. }
+
+        let envelope = IpcEnvelope {
+            version: IPC_PROTOCOL_VERSION,
+            token: "instance-a",
+            client_id: "client-a",
+            request: IpcRequest.CredentialSet { name: "replay", secret: "fingerprint-secret" },
+            request_id: .Some("1"),
+        }
+        let _reply = make_ipc_reply("instance-a", mut 0, .None, 1000, 1000, .Some(std.json.encode(envelope)))
+        let result = std.sys.Fs.read_text("/home/daemon-controls/.local/share/blooddrive/run/results/client-a/1.json")?
+        assert !result.contains("fingerprint-secret")
+        assert result.contains("fingerprint")
+    }
+}
+
 test "provider management persists routes and never returns secret values" {
     let env: std.sys.EnvMap = std.sys.EnvMap.from([("HOME", "/home/daemon-providers")])?
     provide { std.sys.Env.Fixed(move env), std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Process.Test, blooddrive.desktop.Fake } {
-        let added = desktop_payload(handle_request(IpcRequest.ProviderAdd { name: "work", provider: test_provider("llama3.2") }))
+        let initial = test_provider("llama3.2")
+        initial.api_key_env = .Some("WORK_KEY")
+        initial.credential_name = .Some("work-credential")
+        initial.context_window = .Some(131072)
+        initial.max_tokens = .Some(4096)
+        initial.r#region = .Some("singapore")
+        initial.http_headers = [blooddrive.config.HttpHeader { name: "X-Trace", value: "trace-id" }]
+        initial.cache = .Some(blooddrive.config.ProviderCacheConfig { prompt_cache_key: .Some("cache-key"), anthropic_breakpoint: .Some(true), gemini_prefix: .Some(false), cache_prompt: .Some(true), id_slot: .Some(2), keep_alive: .Some("5m") })
+        let added = desktop_payload(handle_request(IpcRequest.ProviderAdd { name: "work", provider: initial }))
         if added is .Providers { providers } {
             assert providers.len() == 1
             assert providers[0].name == "work"
+            assert providers[0].provider.max_tokens == .Some(4096)
             let encoded = std.json.encode(added)
             assert !encoded.contains("api_key =")
         } else {
@@ -512,11 +579,31 @@ test "provider management persists routes and never returns secret values" {
         if updated is .Providers { providers } {
             assert providers.len() == 1
             assert providers[0].provider.model == .Some("llama3.3")
+            assert providers[0].provider.api_key_env == .Some("WORK_KEY")
+            assert providers[0].provider.credential_name == .Some("work-credential")
+            assert providers[0].provider.context_window == .Some(131072)
+            assert providers[0].provider.max_tokens == .Some(4096)
+            assert providers[0].provider.r#region == .Some("singapore")
+            assert providers[0].provider.http_headers.len() == 1
+            assert providers[0].provider.cache is .Some(_)
+        } else {
+            assert false
+        }
+        let replacement = test_provider("llama3.4")
+        replacement.max_tokens = .Some(8192)
+        let replaced = desktop_payload(handle_request(IpcRequest.ProviderUpdate { name: "work", provider: replacement }))
+        if replaced is .Providers { providers } {
+            assert providers.len() == 1
+            assert providers[0].provider.model == .Some("llama3.4")
+            assert providers[0].provider.max_tokens == .Some(8192)
         } else {
             assert false
         }
         let listed = desktop_payload(handle_request(IpcRequest.ProviderList))
         assert listed is .Providers { .. }
+        let bound = desktop_payload(handle_request(IpcRequest.ProviderRemove { name: "work" }))
+        assert bound is .Error { .. }
+        assert desktop_payload(handle_request(IpcRequest.ProviderRoute { role: "brain", provider: "local", model: .None })) is .ConfigurationUpdated { .. }
         let removed = desktop_payload(handle_request(IpcRequest.ProviderRemove { name: "work" }))
         if removed is .Providers { providers } { assert providers.len() == 0 } else { assert false }
         assert desktop_payload(handle_request(IpcRequest.ProviderRemove { name: "work" })) is .Error { .. }
@@ -571,6 +658,10 @@ test "recording and diagnostics expose real status without fabricating a recordi
         } else {
             assert false
         }
+        let paused = desktop_payload(handle_request(IpcRequest.RecordingPause))
+        assert paused is .RecordingStatus { status: blooddrive.session.RecordingStatus { state: blooddrive.session.RecordingState.ProtectedPaused, .. } }
+        let resumed = desktop_payload(handle_request(IpcRequest.RecordingResume))
+        assert resumed is .RecordingStatus { status: blooddrive.session.RecordingStatus { state: blooddrive.session.RecordingState.Recording, .. } }
         let status = desktop_payload(handle_request(IpcRequest.RecordingStatus))
         assert status is .RecordingStatus { .. }
         // No frames were captured, so stop must fail rather than invent an MP4.
@@ -641,12 +732,24 @@ test "recording config patches preserve limits, audio and unknown source keys" {
         std.sys.write_text(path, source)?
         let updated = desktop_payload(handle_request(IpcRequest.ConfigUpdate { key: "recording.max_frames", value: ConfigValue.Integer { number: 9 } }))
         assert updated is .ConfigurationUpdated { .. }
+        assert desktop_payload(handle_request(IpcRequest.ConfigUpdate { key: "recording.output_dir", value: ConfigValue.String { text: "/new-recordings" } })) is .ConfigurationUpdated { .. }
+        assert desktop_payload(handle_request(IpcRequest.ConfigUpdate { key: "recording.include_hud", value: ConfigValue.Boolean { value: false } })) is .ConfigurationUpdated { .. }
+        assert desktop_payload(handle_request(IpcRequest.ConfigUpdate { key: "recording.monitor_id", value: ConfigValue.String { text: "DP-2" } })) is .ConfigurationUpdated { .. }
+        assert desktop_payload(handle_request(IpcRequest.ConfigUpdate { key: "recording.audio_device", value: ConfigValue.String { text: "usb-audio" } })) is .ConfigurationUpdated { .. }
+        assert desktop_payload(handle_request(IpcRequest.ConfigUpdate { key: "control.input_device", value: ConfigValue.String { text: "usb-mic" } })) is .ConfigurationUpdated { .. }
+        assert desktop_payload(handle_request(IpcRequest.ConfigUpdate { key: "control.output_device", value: ConfigValue.String { text: "usb-speakers" } })) is .ConfigurationUpdated { .. }
+        assert desktop_payload(handle_request(IpcRequest.ConfigUpdate { key: "allowed_urls", value: ConfigValue.Array { items: [ConfigValue.String { text: "https://docs.example" }] } })) is .ConfigurationUpdated { .. }
+        let route = ConfigValue.Object { entries: [ConfigObjectEntry { name: "provider", value: ConfigValue.String { text: "local" } }, ConfigObjectEntry { name: "model", value: ConfigValue.Null }] }
+        // Nested nulls are rejected without writing; use a valid object below.
+        assert desktop_payload(handle_request(IpcRequest.ConfigUpdate { key: "routing.brain", value: route })) is .Error { .. }
+        let valid_route = ConfigValue.Object { entries: [ConfigObjectEntry { name: "provider", value: ConfigValue.String { text: "local" } }] }
+        assert desktop_payload(handle_request(IpcRequest.ConfigUpdate { key: "routing.brain", value: valid_route })) is .ConfigurationUpdated { .. }
         let cleared = desktop_payload(handle_request(IpcRequest.ConfigUpdate { key: "recording.audio_path", value: ConfigValue.Null }))
         assert cleared is .ConfigurationUpdated { .. }
         let after = std.sys.Fs.read_text(path)?
         assert after.contains("# keep recording comment")
         assert after.contains("future_root = 'keep-root'")
-        assert after.contains("output_dir = '/keep-output'")
+        assert after.contains("output_dir = \"/new-recordings\"") || after.contains("output_dir = '/new-recordings'")
         assert after.contains("future_recording = 'keep-recording'")
         assert after.contains("max_frames = 9")
         assert after.contains("segment_frames = 2")
@@ -659,6 +762,14 @@ test "recording config patches preserve limits, audio and unknown source keys" {
         assert cfg.recording.limits.segment_bytes == 789
         assert cfg.recording.limits.segment_duration_secs == 10
         assert cfg.recording.audio_path is .None
+        assert cfg.recording.output_dir == .Some("/new-recordings")
+        assert !cfg.recording.include_hud
+        assert cfg.recording.monitor_id == .Some("DP-2")
+        assert cfg.recording.audio_device == .Some("usb-audio")
+        assert cfg.control.input_device == .Some("usb-mic")
+        assert cfg.control.output_device == .Some("usb-speakers")
+        assert cfg.allowed_urls == ["https://docs.example"]
+        assert cfg.routing.brain.provider == "local"
         let before_invalid = std.sys.Fs.read_text(path)?
         let wrong = desktop_payload(handle_request(IpcRequest.ConfigUpdate { key: "recording.audio_path", value: ConfigValue.Integer { number: 4 } }))
         assert wrong is .Error { .. }
@@ -667,6 +778,8 @@ test "recording config patches preserve limits, audio and unknown source keys" {
         if got is .Configuration { text } {
             assert text.contains("max_frames = 9")
             assert text.contains("segment_duration_secs")
+            assert text.contains("future_root = 'keep-root'")
+            assert text.contains("future_recording = 'keep-recording'")
         } else {
             assert false
         }
